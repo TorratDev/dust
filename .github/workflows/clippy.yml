@@ -11,6 +11,11 @@ env:
   FEATURES: xq-audio,discord-presence,log,debug-views,pu-checks,gdb-server,dldi,agent-server
   MACOSX_DEPLOYMENT_TARGET: 10.11
 
+# clippy-check reports its results as a check run.
+permissions:
+  contents: read
+  checks: write
+
 jobs:
   clippy:
     name: Clippy (${{ matrix.os }})
