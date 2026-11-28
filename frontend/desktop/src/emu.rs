@@ -812,9 +812,9 @@ pub(super) fn run(
 
         if playing {
             #[cfg(not(feature = "gdb-server"))]
-            let run_output = emu.run_frame(|emu| emu.run());
+            let run_output = emu.run_frame();
             #[cfg(feature = "gdb-server")]
-            let run_output = emu.run_frame(|emu| {
+            let run_output = emu.run_frame_with(|emu| {
                 let mut run_forever = [0; 2];
                 emu.run_with_cycles(if let Some(gdb_server) = &mut gdb_server {
                     &mut gdb_server.remaining_step_cycles
@@ -832,10 +832,14 @@ pub(super) fn run(
                         gdb_server.emu_shutdown();
                     }
                 }
-                #[cfg(feature = "gdb-server")]
+                // The agent server's breakpoints enable the debugger hooks too.
+                #[cfg(any(feature = "gdb-server", feature = "agent-server"))]
                 RunOutput::StoppedByDebugHook => {}
-                #[cfg(feature = "gdb-server")]
-                RunOutput::CyclesOver(core_mask) => {
+                #[cfg(any(feature = "gdb-server", feature = "agent-server"))]
+                #[allow(unused_variables)]
+                RunOutput::CyclesOver(core_mask) =>
+                {
+                    #[cfg(feature = "gdb-server")]
                     if let Some(gdb_server) = &mut gdb_server {
                         gdb_server.cycles_over(&mut *emu, core_mask);
                     }

@@ -112,7 +112,7 @@ pub struct Host {
     #[cfg(feature = "agent-server")]
     session: dust_agent::Session,
     #[cfg(feature = "agent-server")]
-    jobs: Option<dust_agent_grpc::HostedJobs>,
+    jobs: Option<dust_agent_grpc::HostedPoller>,
     #[cfg(feature = "agent-server")]
     human_keys: dust_core::emu::input::Keys,
     #[cfg(feature = "agent-server")]
@@ -137,6 +137,8 @@ impl Host {
         };
         let mut session = dust_agent::Session::hosted(emu, game_title);
         session.set_control(control);
+        // Breakpoint hits block this thread, serving agent calls until one continues.
+        let jobs = jobs.map(|jobs| jobs.attach(&mut session));
         Host {
             session,
             jobs,
@@ -198,12 +200,33 @@ impl Host {
         self.session.set_control(control);
     }
 
-    /// Runs one frame with `run` (applying the merged input first).
-    pub fn run_frame(&mut self, run: impl FnOnce(&mut Emu<Interpreter>) -> RunOutput) -> RunOutput {
+    /// Runs one frame (applying the merged input first and handling agent breakpoints).
+    #[cfg(not(feature = "gdb-server"))]
+    pub fn run_frame(&mut self) -> RunOutput {
         #[cfg(feature = "agent-server")]
-        return self.session.run_host_frame(run);
+        return agent_output(
+            self.session
+                .run_host_frame()
+                .map(|()| RunOutput::FrameFinished),
+        );
         #[cfg(not(feature = "agent-server"))]
-        run(&mut self.emu)
+        self.emu.run()
+    }
+
+    /// Like [`Host::run_frame`], with the caller running the emulator (the GDB server's stepping);
+    /// `run` is called again after a stop at an agent breakpoint.
+    #[cfg(feature = "gdb-server")]
+    pub fn run_frame_with(
+        &mut self,
+        run: impl FnMut(&mut Emu<Interpreter>) -> RunOutput,
+    ) -> RunOutput {
+        #[cfg(feature = "agent-server")]
+        return agent_output(self.session.run_host_frame_with(run));
+        #[cfg(not(feature = "agent-server"))]
+        {
+            let mut run = run;
+            run(&mut self.emu)
+        }
     }
 
     /// Replaces the emulator with the one `rebuild` makes from it (a reset).
@@ -228,6 +251,17 @@ impl Host {
         }
         #[cfg(not(feature = "agent-server"))]
         rebuild(self.emu).map(|emu| Host { emu })
+    }
+}
+
+/// Agent errors while running a frame: only a shutdown matters to the GUI; an agent that aborted
+/// a breakpoint stop (its session was removed) leaves the frame to finish on the next run.
+#[cfg(feature = "agent-server")]
+fn agent_output(result: Result<RunOutput, dust_agent::Error>) -> RunOutput {
+    match result {
+        Ok(output) => output,
+        Err(dust_agent::Error::Shutdown) => RunOutput::Shutdown,
+        Err(_) => RunOutput::StoppedByDebugHook,
     }
 }
 

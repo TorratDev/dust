@@ -1,4 +1,5 @@
 use crate::{
+    breakpoints::Hooks,
     memory::{self, Cpu, Regs, WatchChange, Watches},
     rtc, soft_renderer_3d, states, Keys,
 };
@@ -84,6 +85,15 @@ pub enum Error {
     Shutdown,
     /// A bad memory/register request (size, register index, watch id).
     InvalidArgument(String),
+    /// No breakpoint or watchpoint with this id.
+    NoSuchHook(u32),
+    InvalidHook(String),
+    /// Emulation can't be advanced or reset from a hook hit's handler; continue first.
+    StoppedAtHook,
+    /// Continue was requested while not stopped at a hook hit.
+    NotStopped,
+    /// The hit handler aborted the step; the emulator is left mid-frame.
+    Interrupted,
     /// A save state that can't be loaded.
     InvalidState(String),
     /// A cartridge save that can't be used (size, missing save).
@@ -105,6 +115,13 @@ impl fmt::Display for Error {
             }
             Error::Shutdown => f.write_str("the emulated system shut down"),
             Error::InvalidArgument(msg) => f.write_str(msg),
+            Error::NoSuchHook(id) => write!(f, "no breakpoint or watchpoint with id {id}"),
+            Error::InvalidHook(msg) => write!(f, "invalid hook: {msg}"),
+            Error::StoppedAtHook => {
+                f.write_str("stopped at a breakpoint or watchpoint; continue first")
+            }
+            Error::NotStopped => f.write_str("not stopped at a breakpoint or watchpoint"),
+            Error::Interrupted => f.write_str("the step was interrupted at a hook hit"),
             Error::InvalidState(msg) => write!(f, "invalid state: {msg}"),
             Error::InvalidSave(msg) => write!(f, "invalid save: {msg}"),
             Error::NoSave => f.write_str(
@@ -310,6 +327,8 @@ pub struct Session {
     /// Human input from a host (see `input.rs`); the touch position is in touchscreen units.
     pub(crate) human_keys: Keys,
     pub(crate) human_touch: Option<[u16; 2]>,
+    /// Breakpoints and watchpoints (see `breakpoints.rs`).
+    pub(crate) hooks: Hooks,
     /// Shown instead of the renderer's framebuffer until the next frame after loading a state.
     pub(crate) screen_override: Option<Box<Framebuffer>>,
 }
@@ -335,7 +354,9 @@ impl Session {
         )
     }
 
-    fn with_source(source: Source, emu: emu::Emu<Interpreter>, game_title: String) -> Self {
+    fn with_source(source: Source, mut emu: emu::Emu<Interpreter>, game_title: String) -> Self {
+        let mut hooks = Hooks::default();
+        hooks.install(&mut emu);
         Session {
             source,
             emu,
@@ -348,23 +369,19 @@ impl Session {
             touch: None,
             human_keys: Keys::empty(),
             human_touch: None,
+            hooks,
             screen_override: None,
         }
     }
 
     /// Emulates `frames` whole frames. Stepping works while paused: pausing only stops
-    /// free-running hosts (such as the desktop GUI) from advancing on their own.
+    /// free-running hosts (such as the desktop GUI) from advancing on their own. Breakpoint and
+    /// watchpoint hits call the hit handler mid-frame (see [`Session::set_hit_handler`]).
     pub fn step(&mut self, frames: u32) -> Result<StepResult, Error> {
         for _ in 0..frames {
             self.apply_input();
-            match self.emu.run() {
-                RunOutput::FrameFinished => self.frame_finished(),
-                RunOutput::Shutdown => return Err(Error::Shutdown),
-                // Only reachable with debugger hooks, when a host (the desktop GUI with its GDB
-                // server) enables them.
-                #[allow(unreachable_patterns)]
-                _ => {}
-            }
+            self.run_frame()?;
+            self.frame_finished();
         }
         Ok(StepResult {
             status: self.status(),
@@ -377,18 +394,38 @@ impl Session {
         self.screen_override = None;
     }
 
-    /// Runs one frame of a hosted session's own loop with `run` (e.g. `Emu::run`), applying the
-    /// merged agent and human input first and counting the frame if it finished.
-    pub fn run_host_frame(
-        &mut self,
-        run: impl FnOnce(&mut emu::Emu<Interpreter>) -> RunOutput,
-    ) -> RunOutput {
+    /// Runs one frame of a hosted session's own loop, applying the merged agent and human input
+    /// first and handling hook hits like [`Session::step`].
+    pub fn run_host_frame(&mut self) -> Result<(), Error> {
         self.apply_input();
-        let output = run(&mut self.emu);
-        if matches!(output, RunOutput::FrameFinished) {
-            self.frame_finished();
+        self.run_frame()?;
+        self.frame_finished();
+        Ok(())
+    }
+
+    /// Like [`Session::run_host_frame`], with the host running the emulator itself (`run` is
+    /// called again after each stop at one of the session's hooks). Other outputs, such as stops
+    /// at the host's own debugger hooks, are returned as they are; a frame is counted when one
+    /// finishes.
+    pub fn run_host_frame_with(
+        &mut self,
+        mut run: impl FnMut(&mut emu::Emu<Interpreter>) -> RunOutput,
+    ) -> Result<RunOutput, Error> {
+        self.check_not_stopped()?;
+        self.apply_input();
+        loop {
+            let output = run(&mut self.emu);
+            match output {
+                RunOutput::StoppedByDebugHook if self.hooks.has_triggers() => {
+                    self.handle_stop()?;
+                }
+                RunOutput::FrameFinished => {
+                    self.frame_finished();
+                    return Ok(output);
+                }
+                _ => return Ok(output),
+            }
         }
-        output
     }
 
     pub fn control(&self) -> Control {
@@ -419,8 +456,14 @@ impl Session {
     /// right away); its host rebuilds the emulator with [`Session::rebuild`] before running
     /// anything else.
     pub fn reset(&mut self) -> Result<(), Error> {
+        if self.current_hit().is_some() {
+            return Err(Error::StoppedAtHook);
+        }
         match &mut self.source {
-            Source::Owned(inputs) => self.emu = inputs.build_emu()?,
+            Source::Owned(inputs) => {
+                self.emu = inputs.build_emu()?;
+                self.hooks.install(&mut self.emu);
+            }
             Source::Hosted { reset_requested } => *reset_requested = true,
         }
         self.reset_state();
@@ -445,8 +488,8 @@ impl Session {
     }
 
     /// Replaces the emulator with the one `rebuild` makes from it (a host's reset), then resets
-    /// the session like [`Session::reset`]. Watches, control and pause state are kept. Returns
-    /// `None`, dropping the session, if `rebuild` does.
+    /// the session like [`Session::reset`]. Watches, hooks, control and pause state are kept.
+    /// Returns `None`, dropping the session, if `rebuild` does.
     pub fn rebuild(
         self,
         rebuild: impl FnOnce(emu::Emu<Interpreter>) -> Option<emu::Emu<Interpreter>>,
@@ -463,14 +506,17 @@ impl Session {
             touch,
             human_keys,
             human_touch,
+            mut hooks,
             screen_override,
         } = self;
         if let Source::Hosted { reset_requested } = &mut source {
             *reset_requested = false;
         }
+        let mut emu = rebuild(emu)?;
+        hooks.install(&mut emu);
         let mut session = Session {
             source,
-            emu: rebuild(emu)?,
+            emu,
             game_title,
             frame,
             paused,
@@ -480,6 +526,7 @@ impl Session {
             touch,
             human_keys,
             human_touch,
+            hooks,
             screen_override,
         };
         session.reset_state();

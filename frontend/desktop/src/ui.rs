@@ -757,13 +757,15 @@ impl UiState {
             #[cfg(feature = "debug-views")]
             self.debug_views.emu_stopped(_window, &emu.to_emu);
 
-            emu.send_message(emu::Message::Stop);
-            self.frame_tx = Some(emu.thread.join().expect("couldn't join emulation thread"));
-
+            // Unlink first: an agent breakpoint stop blocks the emulation thread until the
+            // session's job channel closes.
             #[cfg(feature = "agent-server")]
             if let Some(agent) = &self.agent {
                 agent.server.unlink();
             }
+
+            emu.send_message(emu::Message::Stop);
+            self.frame_tx = Some(emu.thread.join().expect("couldn't join emulation thread"));
 
             if let Some(path) = config.game_path.take() {
                 let game_config = config::File {
