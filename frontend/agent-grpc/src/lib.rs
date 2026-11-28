@@ -1,4 +1,6 @@
 //! tonic server for `proto/dust_agent.proto`: many sessions per process, one worker thread each.
+//! A host process (the desktop GUI) can also expose its own emulator as a session, see
+//! [`Registry::host`].
 
 mod worker;
 
@@ -7,8 +9,8 @@ pub mod pb {
 }
 
 use dust_agent::{
-    Control, HookKind, ImageFormat, InputStep, Keys, MemRange, SaveFormat, SessionOptions,
-    LID_CLOSED,
+    Control, Cpu, Hook, HookHit, HookKind, ImageFormat, InputStep, Keys, LogEntry, LogLevel,
+    MemRange, SaveFormat, SessionOptions, LID_CLOSED,
 };
 use pb::dust_agent_server::{DustAgent, DustAgentServer};
 use std::{
@@ -18,30 +20,65 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 use tokio::net::TcpListener;
 use tokio_stream::{
-    wrappers::{BroadcastStream, TcpListenerStream},
+    wrappers::{errors::BroadcastStreamRecvError, BroadcastStream, TcpListenerStream},
     Stream, StreamExt,
 };
 use tonic::{Request, Response, Status};
 use worker::{CallError, Worker};
+pub use worker::{HostedJobs, HostedPoller};
 
 /// Largest request or reply: save states (main RAM alone is 4 MiB) and big reads don't fit in
 /// gRPC's default 4 MiB.
 pub const MAX_MESSAGE_SIZE: usize = 64 << 20;
 
+type Sessions = Arc<Mutex<HashMap<String, Worker>>>;
+
 #[derive(Default)]
 pub struct AgentService {
-    sessions: Mutex<HashMap<String, Worker>>,
+    sessions: Sessions,
     next_id: AtomicU64,
+}
+
+/// A handle to a service's sessions, usable from outside the server (e.g. by the desktop GUI).
+#[derive(Clone)]
+pub struct Registry {
+    sessions: Sessions,
+}
+
+impl Registry {
+    /// Exposes a session that lives on the caller's thread under `session_id`, replacing any
+    /// session with that id. The caller polls the returned jobs with
+    /// [`HostedJobs::run_pending`]; calls fail with `ABORTED` once it drops them. Hosted sessions
+    /// can't be destroyed over the API.
+    pub fn host(&self, session_id: impl Into<String>) -> HostedJobs {
+        let (worker, jobs) = Worker::hosted();
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.into(), worker);
+        jobs
+    }
+
+    /// Removes a session; calls with its id then fail with `NOT_FOUND`.
+    pub fn remove(&self, session_id: &str) {
+        self.sessions.lock().unwrap().remove(session_id);
+    }
 }
 
 impl AgentService {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn registry(&self) -> Registry {
+        Registry {
+            sessions: Arc::clone(&self.sessions),
+        }
     }
 
     pub fn into_server(self) -> DustAgentServer<Self> {
@@ -64,19 +101,32 @@ impl AgentService {
         session_id: &str,
         f: impl FnOnce(&mut dust_agent::Session) -> R + Send + 'static,
     ) -> Result<R, Status> {
-        self.worker(session_id)?
-            .call(f)
-            .await
-            .map_err(|CallError::Stopped| Status::aborted("the session's worker thread stopped"))
+        // Don't hold on to the worker while waiting: destroying the session must be able to
+        // drop its last handle and abort a step stopped at a hook hit.
+        let result = self.worker(session_id)?.call(f);
+        result.await.map_err(stopped)
     }
+}
+
+fn stopped(_: CallError) -> Status {
+    Status::aborted("the session's worker thread stopped")
 }
 
 /// Serves the API on `listener` until the process exits.
 pub async fn serve(listener: TcpListener) -> Result<(), tonic::transport::Error> {
+    serve_service(listener, AgentService::new()).await
+}
+
+/// Like [`serve`], with a service created beforehand (to keep its [`AgentService::registry`]).
+pub async fn serve_service(
+    listener: TcpListener,
+    service: AgentService,
+) -> Result<(), tonic::transport::Error> {
     tonic::transport::Server::builder()
-        .add_service(AgentService::new().into_server())
-        // Without TCP_NODELAY, small replies (e.g. per-hit events) wait ~40 ms for delayed ACKs.
+        .add_service(service.into_server())
         .serve_with_incoming(TcpListenerStream::new(listener).map(|stream| {
+            // Small request/response exchanges (such as a hook hit and its Continue) otherwise
+            // wait out Nagle's algorithm and delayed ACKs: about 40 ms each.
             let stream = stream?;
             stream.set_nodelay(true)?;
             Ok::<_, std::io::Error>(stream)
@@ -105,39 +155,43 @@ fn status_to_pb(status: dust_agent::Status) -> pb::SessionStatus {
 }
 
 fn agent_error(err: dust_agent::Error) -> Status {
+    use dust_agent::Error;
     match err {
-        dust_agent::Error::Shutdown => Status::failed_precondition(err.to_string()),
-        dust_agent::Error::NoSave => Status::failed_precondition(err.to_string()),
-        dust_agent::Error::InHitHandler => Status::failed_precondition(err.to_string()),
+        Error::Shutdown | Error::StoppedAtHook | Error::NotStopped => {
+            Status::failed_precondition(err.to_string())
+        }
+        Error::NoSuchHook(_) => Status::not_found(err.to_string()),
+        Error::Interrupted => Status::aborted(err.to_string()),
+        Error::NoSave => Status::failed_precondition(err.to_string()),
         _ => Status::invalid_argument(err.to_string()),
     }
 }
 
-fn cpu_from_pb(cpu: i32) -> Result<dust_agent::Cpu, Status> {
+fn cpu_from_pb(cpu: i32) -> Result<Cpu, Status> {
     match pb::Cpu::try_from(cpu) {
-        Ok(pb::Cpu::Arm9) => Ok(dust_agent::Cpu::Arm9),
-        Ok(pb::Cpu::Arm7) => Ok(dust_agent::Cpu::Arm7),
+        Ok(pb::Cpu::Arm9) => Ok(Cpu::Arm9),
+        Ok(pb::Cpu::Arm7) => Ok(Cpu::Arm7),
         Err(_) => Err(Status::invalid_argument(format!("unknown cpu {cpu}"))),
     }
 }
 
-fn cpu_to_pb(cpu: dust_agent::Cpu) -> i32 {
+fn cpu_to_pb(cpu: Cpu) -> pb::Cpu {
     match cpu {
-        dust_agent::Cpu::Arm9 => pb::Cpu::Arm9 as i32,
-        dust_agent::Cpu::Arm7 => pb::Cpu::Arm7 as i32,
+        Cpu::Arm9 => pb::Cpu::Arm9,
+        Cpu::Arm7 => pb::Cpu::Arm7,
     }
 }
 
-fn hook_kind_to_pb(kind: HookKind) -> i32 {
+fn hook_kind_to_pb(kind: HookKind) -> pb::HookKind {
     match kind {
-        HookKind::Breakpoint => pb::HookKind::Breakpoint as i32,
-        HookKind::WriteWatchpoint => pb::HookKind::WriteWatchpoint as i32,
+        HookKind::Breakpoint => pb::HookKind::Breakpoint,
+        HookKind::WriteWatchpoint => pb::HookKind::WriteWatchpoint,
     }
 }
 
-fn ranges_from_pb(ranges: &[pb::MemRange]) -> Vec<MemRange> {
+fn ranges_from_pb(ranges: Vec<pb::MemRange>) -> Vec<MemRange> {
     ranges
-        .iter()
+        .into_iter()
         .map(|range| MemRange {
             addr: range.addr,
             len: range.len,
@@ -145,24 +199,39 @@ fn ranges_from_pb(ranges: &[pb::MemRange]) -> Vec<MemRange> {
         .collect()
 }
 
-fn regs_to_pb(regs: dust_agent::Regs) -> pb::Regs {
-    pb::Regs {
-        gprs: regs.gprs.to_vec(),
-        cpsr: regs.cpsr,
+fn hook_to_pb(hook: &Hook) -> pb::Hook {
+    pb::Hook {
+        id: hook.id,
+        kind: hook_kind_to_pb(hook.kind) as i32,
+        cpu: cpu_to_pb(hook.cpu) as i32,
+        addr: hook.addr,
+        size: hook.size,
+        reads: hook
+            .reads
+            .iter()
+            .map(|range| pb::MemRange {
+                addr: range.addr,
+                len: range.len,
+            })
+            .collect(),
     }
 }
 
-pub(crate) fn hit_to_pb(hit: &dust_agent::HookHit) -> pb::HookHit {
-    pb::HookHit {
-        id: hit.id,
-        kind: hook_kind_to_pb(hit.kind),
-        cpu: cpu_to_pb(hit.cpu),
-        addr: hit.addr,
-        value: hit.value,
-        frame: hit.frame,
-        regs: Some(regs_to_pb(hit.regs)),
-        reads: hit.reads.clone(),
-        size: hit.size,
+pub(crate) fn hit_event(hit: &HookHit) -> pb::Event {
+    pb::Event {
+        kind: Some(pb::event::Kind::HookHit(pb::HookHit {
+            id: hit.id,
+            kind: hook_kind_to_pb(hit.kind) as i32,
+            cpu: cpu_to_pb(hit.cpu) as i32,
+            addr: hit.addr,
+            value: hit.value,
+            frame: hit.frame,
+            regs: Some(pb::Regs {
+                gprs: hit.regs.gprs.to_vec(),
+                cpsr: hit.regs.cpsr,
+            }),
+            reads: hit.reads.clone(),
+        })),
     }
 }
 
@@ -193,6 +262,7 @@ fn image_format_from_pb(format: i32) -> Result<ImageFormat, Status> {
     match pb::ImageFormat::try_from(format) {
         Ok(pb::ImageFormat::RawRgb) => Ok(ImageFormat::RawRgb),
         Ok(pb::ImageFormat::Png) => Ok(ImageFormat::Png),
+        Ok(pb::ImageFormat::RawGray) => Ok(ImageFormat::RawGray),
         Err(_) => Err(Status::invalid_argument(format!(
             "unknown image format {format}"
         ))),
@@ -234,8 +304,129 @@ fn step_response(result: dust_agent::StepResult) -> pb::StepResponse {
                 new_data: change.new_data,
             })
             .collect(),
-        hits: result.hits.iter().map(hit_to_pb).collect(),
     }
+}
+
+fn log_level_from_pb(level: i32) -> Result<LogLevel, Status> {
+    match pb::LogLevel::try_from(level) {
+        Ok(pb::LogLevel::Trace) => Ok(LogLevel::Trace),
+        Ok(pb::LogLevel::Debug) => Ok(LogLevel::Debug),
+        Ok(pb::LogLevel::Info) => Ok(LogLevel::Info),
+        Ok(pb::LogLevel::Warning) => Ok(LogLevel::Warning),
+        Ok(pb::LogLevel::Error) => Ok(LogLevel::Error),
+        Err(_) => Err(Status::invalid_argument(format!(
+            "unknown log level {level}"
+        ))),
+    }
+}
+
+pub(crate) fn log_event(entry: &LogEntry) -> pb::Event {
+    pb::Event {
+        kind: Some(pb::event::Kind::Log(log_entry_to_pb(entry))),
+    }
+}
+
+fn log_entry_to_pb(entry: &LogEntry) -> pb::LogEntry {
+    pb::LogEntry {
+        seq: entry.seq,
+        frame: entry.frame,
+        level: match entry.level {
+            LogLevel::Trace => pb::LogLevel::Trace,
+            LogLevel::Debug => pb::LogLevel::Debug,
+            LogLevel::Info => pb::LogLevel::Info,
+            LogLevel::Warning => pb::LogLevel::Warning,
+            LogLevel::Error => pb::LogLevel::Error,
+        } as i32,
+        message: entry.message.clone(),
+        fields: entry
+            .fields
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    }
+}
+
+fn image_format_to_pb(format: ImageFormat) -> pb::ImageFormat {
+    match format {
+        ImageFormat::RawRgb => pb::ImageFormat::RawRgb,
+        ImageFormat::Png => pb::ImageFormat::Png,
+        ImageFormat::RawGray => pb::ImageFormat::RawGray,
+    }
+}
+
+/// A `BatchItem`, checked and converted before any session steps.
+struct BatchJob {
+    worker: Worker,
+    session_id: String,
+    step: InputStep,
+}
+
+fn batch_job(service: &AgentService, item: pb::BatchItem) -> Result<BatchJob, Status> {
+    let action = item.action.unwrap_or_default();
+    if action.discrete.is_some() {
+        return Err(Status::failed_precondition(format!(
+            "session {:?}: discrete actions need a loaded scenario (LoadScenario)",
+            item.session_id
+        )));
+    }
+    let touch = action
+        .touch
+        .map(|p| {
+            let (x, y) = (touch_coord(p.x), touch_coord(p.y));
+            if x >= dust_agent::TOUCH_WIDTH || y >= dust_agent::TOUCH_HEIGHT {
+                return Err(Status::invalid_argument(format!(
+                    "session {:?}: touch position ({}, {}) is outside the 256x192 screen",
+                    item.session_id, p.x, p.y
+                )));
+            }
+            Ok([x, y])
+        })
+        .transpose()?;
+    Ok(BatchJob {
+        worker: service.worker(&item.session_id)?,
+        step: InputStep {
+            keys: keys_from_pb(&action.buttons)?,
+            touch,
+            // Without a scenario the default frame skip is 1.
+            frames: item.frames.max(1),
+        },
+        session_id: item.session_id,
+    })
+}
+
+/// Steps one batch item and builds its observation; runs on the session's thread.
+fn step_and_observe(
+    session: &mut dust_agent::Session,
+    step: InputStep,
+    spec: &pb::ObservationSpec,
+) -> Result<pb::Observation, dust_agent::Error> {
+    let status = session.sequence(&[step])?.status;
+    let screen = if spec.screen {
+        let image = session.observe_screen(spec.grayscale, spec.downscale)?;
+        Some(pb::Image {
+            width: image.width,
+            height: image.height,
+            format: image_format_to_pb(image.format) as i32,
+            data: image.data,
+        })
+    } else {
+        None
+    };
+    let ram = spec
+        .ram
+        .iter()
+        .map(|range| session.read(dust_agent::Cpu::Arm9, range.addr, range.len))
+        .collect::<Result<_, _>>()?;
+    Ok(pb::Observation {
+        session_id: String::new(),
+        status: Some(status_to_pb(status)),
+        screen,
+        ram,
+        variables: Vec::new(),
+        reward: 0.0,
+        terminated: false,
+        truncated: false,
+    })
 }
 
 fn optional_path(path: String) -> Option<PathBuf> {
@@ -309,14 +500,16 @@ service_impl! {
             request: Request<pb::SessionRequest>,
         ) -> Result<Response<pb::Empty>, Status> {
             let session_id = request.into_inner().session_id;
-            let worker = self
-                .sessions
-                .lock()
-                .unwrap()
-                .remove(&session_id)
+            let mut sessions = self.sessions.lock().unwrap();
+            let worker = sessions
+                .get(&session_id)
                 .ok_or_else(|| Status::not_found(format!("no session with id {session_id:?}")))?;
-            // A step stopped at a hit would otherwise keep the session alive.
-            worker.release_hit();
+            if worker.is_hosted() {
+                return Err(Status::failed_precondition(format!(
+                    "session {session_id:?} belongs to its host (the GUI) and can't be destroyed"
+                )));
+            }
+            sessions.remove(&session_id);
             Ok(Response::new(pb::Empty {}))
         }
 
@@ -406,7 +599,10 @@ service_impl! {
             let regs = self
                 .call(&request.session_id, move |session| session.regs(cpu))
                 .await?;
-            Ok(Response::new(regs_to_pb(regs)))
+            Ok(Response::new(pb::Regs {
+                gprs: regs.gprs.to_vec(),
+                cpsr: regs.cpsr,
+            }))
         }
 
         async fn set_reg(
@@ -588,6 +784,80 @@ service_impl! {
             }))
         }
 
+        async fn step_batch(
+            &self,
+            request: Request<pb::StepBatchRequest>,
+        ) -> Result<Response<pb::StepBatchResponse>, Status> {
+            let request = request.into_inner();
+            let spec = std::sync::Arc::new(request.observation.unwrap_or_default());
+            if spec.variables {
+                return Err(Status::failed_precondition(
+                    "observation variables need a loaded scenario (LoadScenario)",
+                ));
+            }
+            if spec.downscale > dust_agent::SCREENSHOT_WIDTH {
+                return Err(Status::invalid_argument(format!(
+                    "downscale {} is larger than the screen width",
+                    spec.downscale
+                )));
+            }
+            let mut seen = std::collections::HashSet::new();
+            let jobs = request
+                .items
+                .into_iter()
+                .map(|item| {
+                    if !seen.insert(item.session_id.clone()) {
+                        return Err(Status::invalid_argument(format!(
+                            "session {:?} appears more than once",
+                            item.session_id
+                        )));
+                    }
+                    batch_job(self, item)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            // Queue every session's step before waiting on any, so they all run at once.
+            let pending: Vec<_> = jobs
+                .into_iter()
+                .map(|job| {
+                    let spec = spec.clone();
+                    let reply = job
+                        .worker
+                        .call(move |session| step_and_observe(session, job.step, &spec));
+                    (job.session_id, reply)
+                })
+                .collect();
+            let mut observations = Vec::with_capacity(pending.len());
+            let mut first_error = None;
+            for (session_id, reply) in pending {
+                let result = match reply.await {
+                    Ok(Ok(observation)) => Ok(observation),
+                    Ok(Err(err)) => Err(agent_error(err)),
+                    Err(CallError::Stopped) => {
+                        Err(Status::aborted("the session's worker thread stopped"))
+                    }
+                };
+                match result {
+                    Ok(mut observation) => {
+                        observation.session_id = session_id;
+                        observations.push(observation);
+                    }
+                    Err(status) => {
+                        first_error.get_or_insert_with(|| {
+                            Status::new(
+                                status.code(),
+                                format!("session {session_id:?}: {}", status.message()),
+                            )
+                        });
+                    }
+                }
+            }
+            match first_error {
+                Some(status) => Err(status),
+                None => Ok(Response::new(pb::StepBatchResponse { observations })),
+            }
+        }
+
         async fn save_state(
             &self,
             request: Request<pb::StatePathRequest>,
@@ -691,16 +961,113 @@ service_impl! {
             Ok(Response::new(pb::Empty {}))
         }
 
+        async fn memory_map(
+            &self,
+            request: Request<pb::SessionRequest>,
+        ) -> Result<Response<pb::MemoryMapResponse>, Status> {
+            let regions = self
+                .call(&request.into_inner().session_id, |session| session.memory_map())
+                .await?;
+            Ok(Response::new(pb::MemoryMapResponse {
+                regions: regions
+                    .into_iter()
+                    .map(|region| pb::MemoryRegion {
+                        name: region.name.to_owned(),
+                        cpu: cpu_to_pb(region.cpu) as i32,
+                        start: region.start,
+                        size: region.size,
+                    })
+                    .collect(),
+            }))
+        }
+
+        async fn dump(
+            &self,
+            request: Request<pb::DumpRequest>,
+        ) -> Result<Response<pb::ReadResponse>, Status> {
+            let request = request.into_inner();
+            let region = request.region;
+            let data = self
+                .call(&request.session_id, move |session| session.dump(&region))
+                .await?
+                .map_err(agent_error)?;
+            Ok(Response::new(pb::ReadResponse { data }))
+        }
+
+        async fn disasm(
+            &self,
+            request: Request<pb::DisasmRequest>,
+        ) -> Result<Response<pb::DisasmResponse>, Status> {
+            let request = request.into_inner();
+            let cpu = cpu_from_pb(request.cpu)?;
+            let instrs = self
+                .call(&request.session_id, move |session| {
+                    session.disasm(cpu, request.addr, request.count, request.thumb)
+                })
+                .await?
+                .map_err(agent_error)?;
+            Ok(Response::new(pb::DisasmResponse {
+                instructions: instrs
+                    .into_iter()
+                    .map(|instr| pb::Instruction {
+                        addr: instr.addr,
+                        raw: instr.raw,
+                        text: instr.text,
+                    })
+                    .collect(),
+            }))
+        }
+
+        async fn stats(
+            &self,
+            request: Request<pb::StatsRequest>,
+        ) -> Result<Response<pb::EmuStats>, Status> {
+            let request = request.into_inner();
+            let window = request.window;
+            let stats = self
+                .call(&request.session_id, move |session| session.stats(window))
+                .await?;
+            Ok(Response::new(pb::EmuStats {
+                fps: stats.fps,
+                speed_percent: stats.speed_percent,
+                frame_time_avg_us: stats.frame_time_avg_us,
+                frame_time_max_us: stats.frame_time_max_us,
+                late_frames: stats.late_frames,
+                dropped_frames: stats.dropped_frames,
+                total_frames: stats.total_frames,
+                polygons: stats.polygons,
+                vertices: stats.vertices,
+                polygon_ram_overflow: stats.polygon_ram_overflow,
+                vertex_ram_overflow: stats.vertex_ram_overflow,
+                geometry_fifo_level: stats.geometry_fifo_level,
+            }))
+        }
+
+        async fn logs(
+            &self,
+            request: Request<pb::LogsRequest>,
+        ) -> Result<Response<pb::LogsResponse>, Status> {
+            let request = request.into_inner();
+            let min_level = log_level_from_pb(request.min_level)?;
+            let since = request.since;
+            let entries = self
+                .call(&request.session_id, move |session| session.logs(since, min_level))
+                .await?;
+            Ok(Response::new(pb::LogsResponse {
+                entries: entries.iter().map(log_entry_to_pb).collect(),
+            }))
+        }
+
         async fn break_add(
             &self,
             request: Request<pb::BreakAddRequest>,
         ) -> Result<Response<pb::HookId>, Status> {
             let request = request.into_inner();
-            let cpu = cpu_from_pb(request.cpu)?;
-            let reads = ranges_from_pb(&request.reads);
+            let (cpu, addr, reads) =
+                (cpu_from_pb(request.cpu)?, request.addr, ranges_from_pb(request.reads));
             let id = self
                 .call(&request.session_id, move |session| {
-                    session.break_add(cpu, request.addr, reads)
+                    session.break_add(cpu, addr, reads)
                 })
                 .await?
                 .map_err(agent_error)?;
@@ -725,29 +1092,10 @@ service_impl! {
         ) -> Result<Response<pb::HookList>, Status> {
             let hooks = self
                 .call(&request.into_inner().session_id, |session| {
-                    session.hooks().to_vec()
+                    session.hooks().iter().map(hook_to_pb).collect()
                 })
                 .await?;
-            Ok(Response::new(pb::HookList {
-                hooks: hooks
-                    .into_iter()
-                    .map(|hook| pb::Hook {
-                        id: hook.id,
-                        kind: hook_kind_to_pb(hook.kind),
-                        cpu: cpu_to_pb(hook.cpu),
-                        addr: hook.addr,
-                        size: hook.size,
-                        reads: hook
-                            .reads
-                            .iter()
-                            .map(|range| pb::MemRange {
-                                addr: range.addr,
-                                len: range.len,
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-            }))
+            Ok(Response::new(pb::HookList { hooks }))
         }
 
         async fn watch_write_add(
@@ -755,11 +1103,15 @@ service_impl! {
             request: Request<pb::WatchWriteAddRequest>,
         ) -> Result<Response<pb::HookId>, Status> {
             let request = request.into_inner();
-            let cpu = cpu_from_pb(request.cpu)?;
-            let reads = ranges_from_pb(&request.reads);
+            let (cpu, addr, size, reads) = (
+                cpu_from_pb(request.cpu)?,
+                request.addr,
+                request.size,
+                ranges_from_pb(request.reads),
+            );
             let id = self
                 .call(&request.session_id, move |session| {
-                    session.watch_write_add(cpu, request.addr, request.size, reads)
+                    session.watch_write_add(cpu, addr, size, reads)
                 })
                 .await?
                 .map_err(agent_error)?;
@@ -772,11 +1124,9 @@ service_impl! {
         ) -> Result<Response<pb::Empty>, Status> {
             let request = request.into_inner();
             let id = request.id;
-            self.call(&request.session_id, move |session| {
-                session.watch_write_remove(id)
-            })
-            .await?
-            .map_err(agent_error)?;
+            self.call(&request.session_id, move |session| session.watch_write_remove(id))
+                .await?
+                .map_err(agent_error)?;
             Ok(Response::new(pb::Empty {}))
         }
 
@@ -784,40 +1134,32 @@ service_impl! {
             &self,
             request: Request<pb::SessionRequest>,
         ) -> Result<Response<Self::EventsStream>, Status> {
-            let events = self.worker(&request.into_inner().session_id)?.subscribe();
-            // A lagging subscriber skips events rather than failing (hits wait for Continue, so
-            // only bursts of other events can lag).
-            let stream = BroadcastStream::new(events).filter_map(|event| event.ok().map(Ok));
-            Ok(Response::new(Box::pin(stream)))
+            let subscribed = self.worker(&request.into_inner().session_id)?.subscribe();
+            let (events, current) = subscribed.await.map_err(stopped)?;
+            let live = BroadcastStream::new(events).map(|event| {
+                event.map_err(|BroadcastStreamRecvError::Lagged(missed)| {
+                    Status::data_loss(format!("this stream fell behind and missed {missed} events"))
+                })
+            });
+            let stream = tokio_stream::iter(current.map(Ok)).chain(live);
+            Ok(Response::new(Box::pin(stream) as Self::EventsStream))
         }
 
         async fn r#continue(
             &self,
             request: Request<pb::SessionRequest>,
         ) -> Result<Response<pb::Empty>, Status> {
-            let resumed = self
-                .worker(&request.into_inner().session_id)?
-                .continue_after_hit()
-                .await
-                .map_err(|CallError::Stopped| {
-                    Status::aborted("the session's worker thread stopped")
-                })?;
-            if !resumed {
-                return Err(Status::failed_precondition("not stopped at a hook hit"));
-            }
+            self.call(&request.into_inner().session_id, |session| {
+                session.request_continue()
+            })
+            .await?
+            .map_err(agent_error)?;
             Ok(Response::new(pb::Empty {}))
         }
     }
 
-    // Observability
-    memory_map(pb::SessionRequest) -> pb::MemoryMapResponse;
-    dump(pb::DumpRequest) -> pb::ReadResponse;
-    disasm(pb::DisasmRequest) -> pb::DisasmResponse;
-    stats(pb::StatsRequest) -> pb::EmuStats;
-    logs(pb::LogsRequest) -> pb::LogsResponse;
 
     // Parallel sessions and RL
-    step_batch(pb::StepBatchRequest) -> pb::StepBatchResponse;
     load_scenario(pb::LoadScenarioRequest) -> pb::Empty;
     reset_episode(pb::ResetEpisodeRequest) -> pb::Observation;
 

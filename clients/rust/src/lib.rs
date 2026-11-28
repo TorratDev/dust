@@ -12,30 +12,14 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! Breakpoints and write watchpoints run async closures while the emulator is stopped mid-frame:
-//!
-//! ```no_run
-//! # async fn run(session: dust_client::Session) -> Result<(), dust_client::Error> {
-//! use dust_client::Cpu;
-//! session
-//!     .on_exec(0x0200_0800, |emu, hit| async move {
-//!         let r0 = hit.regs.unwrap_or_default().gprs[0];
-//!         emu.write_u32(Cpu::Arm9, 0x0230_0000, r0).await
-//!     })
-//!     .await?;
-//! session.cycle(60).await?; // The closure runs on every hit; each hit waits for it.
-//! # Ok(())
-//! # }
-//! ```
 
 pub mod pb {
     tonic::include_proto!("dust_agent");
 }
 
 pub use pb::{
-    Button, Control, Cpu, Hook, HookHit, HookKind, Image, ImageFormat, MemRange, Regs, SaveFormat,
-    StateBytes, StepResponse, WatchChange,
+    Button, Control, Cpu, EmuStats, HookKind, Image, ImageFormat, Instruction, LogEntry, LogLevel,
+    MemRange, MemoryRegion, ObservationSpec, Regs, SaveFormat, StateBytes, WatchChange,
 };
 
 use pb::dust_agent_client::DustAgentClient;
@@ -47,19 +31,22 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    task::JoinHandle,
+    sync::Mutex,
 };
-use tonic::transport::Channel;
+use tonic::{transport::Channel, Streaming};
 
 /// Environment variable naming the `dust-headless` binary used by [`launch`] when
 /// [`LaunchOptions::headless_bin`] is unset.
 pub const HEADLESS_BIN_ENV: &str = "DUST_HEADLESS";
+
+/// Id of the desktop GUI's own session when it runs with `--agent-port` (see [`Client::session`]).
+pub const GUI_SESSION_ID: &str = "gui";
 
 const LISTENING_PREFIX: &str = "dust-headless listening on ";
 /// Largest request or reply (save states and big reads exceed gRPC's default 4 MiB); the
@@ -207,6 +194,17 @@ impl Client {
         self.grpc.clone()
     }
 
+    /// A handle to an existing session, such as the desktop GUI's [`GUI_SESSION_ID`]. Nothing is
+    /// checked until the first call.
+    pub fn session(&self, id: impl Into<String>) -> Session {
+        Session {
+            client: self.clone(),
+            id: id.into(),
+            _server: None,
+            hooks: Arc::default(),
+        }
+    }
+
     /// Starts a new emulator session on the server with `rom`.
     pub async fn create_session(
         &self,
@@ -225,7 +223,12 @@ impl Client {
             })
             .await?
             .into_inner();
-        Ok(Session::new(self.clone(), response.session_id))
+        Ok(Session {
+            client: self.clone(),
+            id: response.session_id,
+            _server: None,
+            hooks: Arc::default(),
+        })
     }
 }
 
@@ -272,25 +275,54 @@ pub async fn launch(rom: impl AsRef<Path>, opts: &LaunchOptions) -> Result<Sessi
     Ok(session)
 }
 
-type HitFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
-type HitHandler = Arc<dyn Fn(Session, HookHit) -> HitFuture + Send + Sync>;
-type HitHandlers = Arc<Mutex<HashMap<u32, HitHandler>>>;
-
-/// Runs the closures of [`Session::on_exec`] and [`Session::on_write`]: a task that reads the
-/// session's `Events` stream, calls the hit's closure and sends `Continue`. Stops when the last
-/// clone of the session that started it drops.
-#[derive(Default)]
-struct HitDispatcher {
-    handlers: HitHandlers,
-    task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+/// A breakpoint or watchpoint hit. The emulator is stopped mid-frame until it is continued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub id: u32,
+    pub kind: HookKind,
+    pub cpu: Cpu,
+    /// Executed address for breakpoints, written address for watchpoints.
+    pub addr: u32,
+    /// Written value for watchpoints (as wide as the store); 0 for breakpoints.
+    pub value: u32,
+    /// Frames finished before the hit.
+    pub frame: u64,
+    /// As [`Session::regs`] returns them: r15 reads ahead of the next instruction to execute.
+    pub regs: Regs,
+    /// Results of the reads registered with the hook, in order.
+    pub reads: Vec<Vec<u8>>,
 }
 
-impl Drop for HitDispatcher {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.get_mut().take() {
-            task.abort();
+impl From<pb::HookHit> for Hit {
+    fn from(hit: pb::HookHit) -> Self {
+        Hit {
+            kind: hit.kind(),
+            cpu: hit.cpu(),
+            id: hit.id,
+            addr: hit.addr,
+            value: hit.value,
+            frame: hit.frame,
+            regs: hit.regs.unwrap_or_default(),
+            reads: hit.reads,
         }
     }
+}
+
+/// A registered breakpoint or watchpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HookId {
+    pub id: u32,
+    pub kind: HookKind,
+}
+
+type BoxedHandler = Box<dyn FnMut(Session, Hit) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// Hit handlers registered with [`Session::on_exec`] and [`Session::on_write`], shared by a
+/// session's clones and run by one dispatcher task.
+#[derive(Default)]
+struct Hooks {
+    handlers: Mutex<HashMap<u32, Arc<Mutex<BoxedHandler>>>>,
+    dispatcher_started: Mutex<bool>,
 }
 
 /// One emulator instance on a server.
@@ -299,19 +331,10 @@ pub struct Session {
     client: Client,
     id: String,
     _server: Option<Arc<ServerProcess>>,
-    hits: Arc<HitDispatcher>,
+    hooks: Arc<Hooks>,
 }
 
 impl Session {
-    fn new(client: Client, id: String) -> Self {
-        Session {
-            client,
-            id,
-            _server: None,
-            hits: Arc::default(),
-        }
-    }
-
     /// See [`launch`].
     pub async fn launch(rom: impl AsRef<Path>, opts: &LaunchOptions) -> Result<Self> {
         launch(rom, opts).await
@@ -354,210 +377,6 @@ impl Session {
             .await?
             .into_inner();
         Ok((response.status.unwrap_or_default().into(), response.changes))
-    }
-
-    /// Like [`Session::step`], with the full reply (including breakpoint/watchpoint hits).
-    pub async fn step_response(&self, frames: u32) -> Result<StepResponse> {
-        Ok(self
-            .client
-            .grpc()
-            .step(pb::StepRequest {
-                session_id: self.id.clone(),
-                frames,
-            })
-            .await?
-            .into_inner())
-    }
-
-    /// Adds a breakpoint: `cpu` stops before executing `addr`; `reads` come with every hit. Hits
-    /// stop the emulator only while something reads [`Session::events`] (as
-    /// [`Session::on_exec`] does); otherwise they are just reported by [`Session::step_response`].
-    pub async fn break_add(&self, cpu: Cpu, addr: u32, reads: &[MemRange]) -> Result<u32> {
-        let response = self
-            .client
-            .grpc()
-            .break_add(pb::BreakAddRequest {
-                session_id: self.id.clone(),
-                cpu: cpu as i32,
-                addr,
-                reads: reads.to_vec(),
-            })
-            .await?;
-        Ok(response.into_inner().id)
-    }
-
-    pub async fn break_remove(&self, id: u32) -> Result<()> {
-        self.client
-            .grpc()
-            .break_remove(pb::HookRequest {
-                session_id: self.id.clone(),
-                id,
-            })
-            .await?;
-        self.hits.handlers.lock().unwrap().remove(&id);
-        Ok(())
-    }
-
-    /// Breakpoints and write watchpoints.
-    pub async fn break_list(&self) -> Result<Vec<Hook>> {
-        let response = self.client.grpc().break_list(self.request()).await?;
-        Ok(response.into_inner().hooks)
-    }
-
-    /// Adds a write watchpoint: `cpu` stops right after a store to any of the `size` bytes at
-    /// `addr`. See [`Session::break_add`].
-    pub async fn watch_write_add(
-        &self,
-        cpu: Cpu,
-        addr: u32,
-        size: u32,
-        reads: &[MemRange],
-    ) -> Result<u32> {
-        let response = self
-            .client
-            .grpc()
-            .watch_write_add(pb::WatchWriteAddRequest {
-                session_id: self.id.clone(),
-                cpu: cpu as i32,
-                addr,
-                size,
-                reads: reads.to_vec(),
-            })
-            .await?;
-        Ok(response.into_inner().id)
-    }
-
-    pub async fn watch_write_remove(&self, id: u32) -> Result<()> {
-        self.client
-            .grpc()
-            .watch_write_remove(pb::HookRequest {
-                session_id: self.id.clone(),
-                id,
-            })
-            .await?;
-        self.hits.handlers.lock().unwrap().remove(&id);
-        Ok(())
-    }
-
-    /// The raw event stream. While it is open, every hit stops the emulator until
-    /// [`Session::continue_`]. Don't combine with [`Session::on_exec`]/[`Session::on_write`],
-    /// which read it themselves.
-    pub async fn events(&self) -> Result<tonic::Streaming<pb::Event>> {
-        Ok(self
-            .client
-            .grpc()
-            .events(self.request())
-            .await?
-            .into_inner())
-    }
-
-    /// Resumes after a hit.
-    pub async fn continue_(&self) -> Result<()> {
-        self.client.grpc().r#continue(self.request()).await?;
-        Ok(())
-    }
-
-    /// Calls `handler` on every ARM9 execution of `addr`, before the instruction runs; the
-    /// emulator waits for it. See [`Session::on_exec_with`].
-    pub async fn on_exec<F, Fut>(&self, addr: u32, handler: F) -> Result<u32>
-    where
-        F: Fn(Session, HookHit) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
-        self.on_exec_with(Cpu::Arm9, addr, &[], handler).await
-    }
-
-    /// Adds a breakpoint whose hits run `handler` with a session handle (for reads, writes and
-    /// registers of the stopped emulator) and the hit (registers and `reads` results), then
-    /// continue. The handler must not step. Returns the breakpoint id.
-    pub async fn on_exec_with<F, Fut>(
-        &self,
-        cpu: Cpu,
-        addr: u32,
-        reads: &[MemRange],
-        handler: F,
-    ) -> Result<u32>
-    where
-        F: Fn(Session, HookHit) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
-        self.start_hit_dispatcher().await?;
-        let id = self.break_add(cpu, addr, reads).await?;
-        self.set_hit_handler(id, handler);
-        Ok(id)
-    }
-
-    /// Calls `handler` after every ARM9 store to the `size` bytes at `addr` (the hit's `value` is
-    /// the written value). See [`Session::on_exec_with`].
-    pub async fn on_write<F, Fut>(&self, addr: u32, size: u32, handler: F) -> Result<u32>
-    where
-        F: Fn(Session, HookHit) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
-        self.on_write_with(Cpu::Arm9, addr, size, &[], handler)
-            .await
-    }
-
-    /// Write watchpoint version of [`Session::on_exec_with`]. Returns the watchpoint id.
-    pub async fn on_write_with<F, Fut>(
-        &self,
-        cpu: Cpu,
-        addr: u32,
-        size: u32,
-        reads: &[MemRange],
-        handler: F,
-    ) -> Result<u32>
-    where
-        F: Fn(Session, HookHit) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
-        self.start_hit_dispatcher().await?;
-        let id = self.watch_write_add(cpu, addr, size, reads).await?;
-        self.set_hit_handler(id, handler);
-        Ok(id)
-    }
-
-    fn set_hit_handler<F, Fut>(&self, id: u32, handler: F)
-    where
-        F: Fn(Session, HookHit) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
-        let handler: HitHandler = Arc::new(move |session, hit| Box::pin(handler(session, hit)));
-        self.hits.handlers.lock().unwrap().insert(id, handler);
-    }
-
-    /// Subscribes to events once; returns after the subscription is active, so hits of steps
-    /// started afterwards reach the handlers.
-    async fn start_hit_dispatcher(&self) -> Result<()> {
-        let mut task = self.hits.task.lock().await;
-        if task.as_ref().is_some_and(|task| !task.is_finished()) {
-            return Ok(());
-        }
-        let mut events = self.events().await?;
-        let handlers = Arc::clone(&self.hits.handlers);
-        // Handlers get a handle that doesn't keep the dispatcher (or a launched server) alive.
-        let session = Session::new(self.client.clone(), self.id.clone());
-        *task = Some(tokio::spawn(async move {
-            while let Ok(Some(event)) = events.message().await {
-                let Some(pb::event::Kind::HookHit(hit)) = event.kind else {
-                    continue;
-                };
-                let handler = handlers.lock().unwrap().get(&hit.id).cloned();
-                if let Some(handler) = handler {
-                    if let Err(err) = handler(session.clone(), hit).await {
-                        eprintln!("dust-client: hook handler failed: {err}");
-                    }
-                }
-                match session.continue_().await {
-                    // The server stopped waiting (e.g. the session was reset meanwhile).
-                    Err(Error::Rpc(status)) if status.code() == tonic::Code::FailedPrecondition => {
-                    }
-                    Err(_) => break,
-                    Ok(()) => {}
-                }
-            }
-        }));
-        Ok(())
     }
 
     /// Reads `len` bytes at `addr` as `cpu` sees them.
@@ -927,9 +746,447 @@ impl Session {
         Ok(())
     }
 
+    /// The named regions [`Session::dump`] accepts: RAM, VRAM banks, palettes, OAM and I/O.
+    pub async fn memory_map(&self) -> Result<Vec<MemoryRegion>> {
+        Ok(self
+            .client
+            .grpc()
+            .memory_map(self.request())
+            .await?
+            .into_inner()
+            .regions)
+    }
+
+    /// The contents of a region from [`Session::memory_map`], by name (e.g. `"main_ram"`).
+    pub async fn dump(&self, region: &str) -> Result<Vec<u8>> {
+        Ok(self
+            .client
+            .grpc()
+            .dump(pb::DumpRequest {
+                session_id: self.id.clone(),
+                region: region.to_owned(),
+            })
+            .await?
+            .into_inner()
+            .data)
+    }
+
+    /// Disassembles `count` ARM (or Thumb) instructions from `addr` as `cpu` sees memory.
+    pub async fn disasm(
+        &self,
+        cpu: Cpu,
+        addr: u32,
+        count: u32,
+        thumb: bool,
+    ) -> Result<Vec<Instruction>> {
+        Ok(self
+            .client
+            .grpc()
+            .disasm(pb::DisasmRequest {
+                session_id: self.id.clone(),
+                cpu: cpu as i32,
+                addr,
+                count,
+                thumb,
+            })
+            .await?
+            .into_inner()
+            .instructions)
+    }
+
+    /// Emulator health over the last `window` frames (0 = the server's default).
+    pub async fn stats(&self, window: u32) -> Result<EmuStats> {
+        Ok(self
+            .client
+            .grpc()
+            .stats(pb::StatsRequest {
+                session_id: self.id.clone(),
+                window,
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Core diagnostics with `seq > since` and at least `min_level`. Pass the last entry's `seq`
+    /// as `since` to poll for new ones.
+    pub async fn logs(&self, since: u64, min_level: LogLevel) -> Result<Vec<LogEntry>> {
+        Ok(self
+            .client
+            .grpc()
+            .logs(pb::LogsRequest {
+                session_id: self.id.clone(),
+                since,
+                min_level: min_level as i32,
+            })
+            .await?
+            .into_inner()
+            .entries)
+    }
+
+    /// Stops before `cpu` executes the instruction at `addr`. `reads` are read on every hit and
+    /// sent with it. Hits arrive on [`Session::events`] and must be continued with
+    /// [`Session::continue_hit`]; [`Session::on_exec`] does both.
+    pub async fn break_add(&self, cpu: Cpu, addr: u32, reads: &[MemRange]) -> Result<HookId> {
+        let id = self
+            .client
+            .grpc()
+            .break_add(pb::BreakAddRequest {
+                session_id: self.id.clone(),
+                cpu: cpu as i32,
+                addr,
+                reads: reads.to_vec(),
+            })
+            .await?
+            .into_inner()
+            .id;
+        Ok(HookId {
+            id,
+            kind: HookKind::Breakpoint,
+        })
+    }
+
+    /// Stops after `cpu` stores to any of the `size` bytes from `addr`; see
+    /// [`Session::break_add`].
+    pub async fn watch_write_add(
+        &self,
+        cpu: Cpu,
+        addr: u32,
+        size: u32,
+        reads: &[MemRange],
+    ) -> Result<HookId> {
+        let id = self
+            .client
+            .grpc()
+            .watch_write_add(pb::WatchWriteAddRequest {
+                session_id: self.id.clone(),
+                cpu: cpu as i32,
+                addr,
+                size,
+                reads: reads.to_vec(),
+            })
+            .await?
+            .into_inner()
+            .id;
+        Ok(HookId {
+            id,
+            kind: HookKind::WriteWatchpoint,
+        })
+    }
+
+    /// Removes a breakpoint or watchpoint, and its handler if it has one.
+    pub async fn remove_hook(&self, hook: HookId) -> Result<()> {
+        self.hooks.handlers.lock().await.remove(&hook.id);
+        let request = pb::HookRequest {
+            session_id: self.id.clone(),
+            id: hook.id,
+        };
+        match hook.kind {
+            HookKind::Breakpoint => self.client.grpc().break_remove(request).await?,
+            HookKind::WriteWatchpoint => self.client.grpc().watch_write_remove(request).await?,
+        };
+        Ok(())
+    }
+
+    /// Registered breakpoints and watchpoints, oldest first.
+    pub async fn hooks(&self) -> Result<Vec<pb::Hook>> {
+        Ok(self
+            .client
+            .grpc()
+            .break_list(self.request())
+            .await?
+            .into_inner()
+            .hooks)
+    }
+
+    /// The session's event stream: hook hits and log entries from now on, starting with the hit
+    /// the emulator is stopped at, if any.
+    pub async fn events(&self) -> Result<Streaming<pb::Event>> {
+        Ok(self
+            .client
+            .grpc()
+            .events(self.request())
+            .await?
+            .into_inner())
+    }
+
+    /// Lets the emulator go on after a hit; call it once per hit event.
+    pub async fn continue_hit(&self) -> Result<()> {
+        self.client.grpc().r#continue(self.request()).await?;
+        Ok(())
+    }
+
+    /// Calls `handler` whenever `cpu` is about to execute `addr`, then continues. The emulator
+    /// stays stopped while the handler's future runs, so it can read memory and use the session.
+    ///
+    /// ```no_run
+    /// # async fn run(session: dust_client::Session) -> Result<(), dust_client::Error> {
+    /// use dust_client::{Cpu, MemRange};
+    /// let reads = [MemRange { addr: 0x0200_1000, len: 4 }];
+    /// session
+    ///     .on_exec(Cpu::Arm9, 0x0200_0000, &reads, |_emu, hit| async move {
+    ///         println!("r0 = {:#x}, data = {:?}", hit.regs.gprs[0], hit.reads[0]);
+    ///     })
+    ///     .await?;
+    /// session.cycle(60).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn on_exec<F, Fut>(
+        &self,
+        cpu: Cpu,
+        addr: u32,
+        reads: &[MemRange],
+        handler: F,
+    ) -> Result<HookId>
+    where
+        F: FnMut(Session, Hit) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.add_handled(self.break_add(cpu, addr, reads), handler)
+            .await
+    }
+
+    /// Calls `handler` after every store by `cpu` to the `size` bytes from `addr`, then
+    /// continues; see [`Session::on_exec`].
+    pub async fn on_write<F, Fut>(
+        &self,
+        cpu: Cpu,
+        addr: u32,
+        size: u32,
+        reads: &[MemRange],
+        handler: F,
+    ) -> Result<HookId>
+    where
+        F: FnMut(Session, Hit) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.add_handled(self.watch_write_add(cpu, addr, size, reads), handler)
+            .await
+    }
+
+    async fn add_handled<F, Fut>(
+        &self,
+        add: impl Future<Output = Result<HookId>>,
+        mut handler: F,
+    ) -> Result<HookId>
+    where
+        F: FnMut(Session, Hit) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.start_dispatcher().await?;
+        // Holding the lock until the handler is in makes the dispatcher wait for it if the hook
+        // fires right away.
+        let mut handlers = self.hooks.handlers.lock().await;
+        let hook = add.await?;
+        let handler: BoxedHandler = Box::new(move |session, hit| Box::pin(handler(session, hit)));
+        handlers.insert(hook.id, Arc::new(Mutex::new(handler)));
+        Ok(hook)
+    }
+
+    async fn start_dispatcher(&self) -> Result<()> {
+        let mut started = self.hooks.dispatcher_started.lock().await;
+        if *started {
+            return Ok(());
+        }
+        let mut events = self.events().await?;
+        // Handlers get a session that doesn't keep a launched server alive, so dropping the
+        // user's sessions still shuts it down and ends this task.
+        let session = Session {
+            client: self.client.clone(),
+            id: self.id.clone(),
+            _server: None,
+            hooks: Arc::clone(&self.hooks),
+        };
+        tokio::spawn(async move {
+            while let Ok(Some(event)) = events.message().await {
+                let Some(pb::event::Kind::HookHit(hit)) = event.kind else {
+                    continue;
+                };
+                // Hits of hooks without a handler are left to whoever added them.
+                let Some(handler) = session.hooks.handlers.lock().await.get(&hit.id).cloned()
+                else {
+                    continue;
+                };
+                let handled = (handler.lock().await)(session.clone(), hit.into());
+                handled.await;
+                if session.continue_hit().await.is_err() {
+                    break;
+                }
+            }
+            *session.hooks.dispatcher_started.lock().await = false;
+        });
+        *started = true;
+        Ok(())
+    }
+
     /// Ends the session on the server.
     pub async fn destroy(self) -> Result<()> {
         self.client.grpc().destroy_session(self.request()).await?;
         Ok(())
+    }
+}
+
+/// Input for one session in a [`Batch::step`]: held for exactly that step's frames.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Action {
+    pub buttons: Vec<Button>,
+    /// Bottom-screen pixel to touch.
+    pub touch: Option<(u32, u32)>,
+}
+
+impl Action {
+    pub fn buttons(buttons: &[Button]) -> Self {
+        Action {
+            buttons: buttons.to_vec(),
+            touch: None,
+        }
+    }
+
+    fn to_pb(&self) -> pb::Action {
+        pb::Action {
+            buttons: self.buttons.iter().map(|&button| button as i32).collect(),
+            touch: self.touch.map(|(x, y)| pb::TouchPoint { x, y }),
+            discrete: None,
+        }
+    }
+}
+
+/// What one session looks like after a [`Batch::step`].
+#[derive(Clone, Debug)]
+pub struct Observation {
+    pub status: Status,
+    /// Set when [`ObservationSpec::screen`] is.
+    pub screen: Option<Image>,
+    /// One entry per [`ObservationSpec::ram`] range.
+    pub ram: Vec<Vec<u8>>,
+}
+
+/// Several sessions on one server, stepped together with one `StepBatch` call: the server runs
+/// them concurrently, one thread each.
+///
+/// ```no_run
+/// # async fn run() -> Result<(), dust_client::Error> {
+/// use dust_client::{Action, Batch, Button};
+/// let batch = Batch::launch("game.nds", &Default::default(), 8).await?;
+/// let actions = vec![Action::buttons(&[Button::A]); batch.len()];
+/// let observations = batch.step(&actions, 4).await?;
+/// assert_eq!(observations[0].status.frame, 4);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct Batch {
+    client: Client,
+    sessions: Vec<Session>,
+    observation: ObservationSpec,
+}
+
+impl Batch {
+    /// Groups existing sessions; they must all be on `client`'s server.
+    pub fn new(client: Client, sessions: Vec<Session>) -> Self {
+        Batch {
+            client,
+            sessions,
+            observation: ObservationSpec::default(),
+        }
+    }
+
+    /// Creates `count` sessions with `rom` on `client`'s server.
+    pub async fn create(
+        client: &Client,
+        rom: impl AsRef<Path>,
+        opts: &SessionOptions,
+        count: usize,
+    ) -> Result<Self> {
+        let rom = rom.as_ref().to_owned();
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..count {
+            let (client, rom, opts) = (client.clone(), rom.clone(), opts.clone());
+            tasks.spawn(async move { (index, client.create_session(rom, &opts).await) });
+        }
+        let mut sessions: Vec<Option<Session>> = vec![None; count];
+        while let Some(joined) = tasks.join_next().await {
+            let (index, session) = joined.map_err(|err| Error::Io(io::Error::other(err)))?;
+            sessions[index] = Some(session?);
+        }
+        Ok(Batch::new(
+            client.clone(),
+            sessions.into_iter().map(Option::unwrap).collect(),
+        ))
+    }
+
+    /// Starts a `dust-headless` (see [`launch`]) hosting `count` sessions with `rom`; the server
+    /// is killed when the batch drops.
+    pub async fn launch(rom: impl AsRef<Path>, opts: &LaunchOptions, count: usize) -> Result<Self> {
+        let first = launch(rom.as_ref(), opts).await?;
+        let mut batch =
+            Batch::create(first.client(), rom, &opts.session, count.saturating_sub(1)).await?;
+        if count > 0 {
+            batch.sessions.insert(0, first);
+        }
+        Ok(batch)
+    }
+
+    /// Sets what [`Batch::step`] returns besides each session's status.
+    pub fn with_observation(mut self, observation: ObservationSpec) -> Self {
+        self.observation = observation;
+        self
+    }
+
+    pub fn sessions(&self) -> &[Session] {
+        &self.sessions
+    }
+
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    /// Steps every session `frames` frames (0 counts as 1), session `i` holding `actions[i]`;
+    /// returns the observations in session order. `actions` must have one entry per session.
+    pub async fn step(&self, actions: &[Action], frames: u32) -> Result<Vec<Observation>> {
+        if actions.len() != self.sessions.len() {
+            return Err(Error::Rpc(tonic::Status::invalid_argument(format!(
+                "{} actions for {} sessions",
+                actions.len(),
+                self.sessions.len()
+            ))));
+        }
+        let response = self
+            .client
+            .grpc()
+            .step_batch(pb::StepBatchRequest {
+                items: self
+                    .sessions
+                    .iter()
+                    .zip(actions)
+                    .map(|(session, action)| pb::BatchItem {
+                        session_id: session.id.clone(),
+                        action: Some(action.to_pb()),
+                        frames,
+                    })
+                    .collect(),
+                observation: Some(self.observation.clone()),
+            })
+            .await?
+            .into_inner();
+        Ok(response
+            .observations
+            .into_iter()
+            .map(|observation| Observation {
+                status: observation.status.unwrap_or_default().into(),
+                screen: observation.screen,
+                ram: observation.ram,
+            })
+            .collect())
+    }
+
+    /// Steps every session with the same action.
+    pub async fn step_all(&self, action: &Action, frames: u32) -> Result<Vec<Observation>> {
+        self.step(&vec![action.clone(); self.sessions.len()], frames)
+            .await
     }
 }

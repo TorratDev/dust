@@ -1,30 +1,21 @@
 //! Each session lives on its own thread: `Emu` is not `Send`, and sessions step concurrently.
 //!
-//! While a step is stopped at a hook hit with an `Events` subscriber, the session's hit handler
-//! keeps serving jobs from the same queue until a `Continue` job arrives, so clients can inspect
-//! and change the stopped emulator.
+//! On a breakpoint or watchpoint hit the thread sends the hit on the session's event channel and,
+//! while emulation stays stopped mid-frame, keeps running the jobs it receives (memory reads,
+//! hook changes, ...) until one of them requests `Continue`.
+//!
+//! Hosted sessions live on a thread their host runs (the desktop GUI's emulation thread), which
+//! polls for jobs with [`HostedPoller::run_pending`]; hits block that thread the same way.
 
-use crate::{hit_to_pb, pb};
-use dust_agent::{Session, SessionOptions};
-use std::{
-    path::PathBuf,
-    rc::Rc,
-    sync::mpsc::{self, RecvTimeoutError},
-    thread,
-    time::Duration,
-};
+use crate::pb;
+use dust_agent::{HitHandler, Session, SessionOptions};
+use std::{future::Future, ops::ControlFlow, path::PathBuf, rc::Rc, sync::mpsc, thread};
 use tokio::sync::{broadcast, oneshot};
 
-type Call = Box<dyn FnOnce(&mut Session) + Send>;
+type Job = Box<dyn FnOnce(&mut Session) + Send>;
 
-enum Job {
-    Call(Call),
-    /// Resumes after a hit; answers whether the session was stopped at one.
-    Continue(oneshot::Sender<bool>),
-}
-
-/// How often a stopped session checks that its `Events` subscribers are still there.
-const SUBSCRIBER_POLL: Duration = Duration::from_millis(100);
+/// Events buffered per subscriber before the slowest one starts missing them.
+const EVENT_CAPACITY: usize = 1024;
 
 #[derive(Debug)]
 pub enum CallError {
@@ -33,34 +24,67 @@ pub enum CallError {
 }
 
 /// Handle to a session's worker thread; dropping every clone stops the thread once its current
-/// job finishes.
+/// job finishes (or, at a hook hit, makes the running step fail).
 #[derive(Clone)]
 pub struct Worker {
     jobs: mpsc::Sender<Job>,
     events: broadcast::Sender<pb::Event>,
+    hosted: bool,
 }
 
-/// Serves jobs while stopped at a hit, until `Continue`, until nobody listens for events any more,
-/// or until the session is gone.
-fn wait_for_continue(
-    session: &mut Session,
-    jobs: &mpsc::Receiver<Job>,
-    events: &broadcast::Sender<pb::Event>,
-) {
-    loop {
-        match jobs.recv_timeout(SUBSCRIBER_POLL) {
-            Ok(Job::Call(call)) => call(session),
-            Ok(Job::Continue(reply)) => {
-                let _ = reply.send(true);
-                return;
+/// Sends hits as events and serves jobs until one requests `Continue`, or stops the step once the
+/// session's handles are all dropped.
+fn hit_handler(
+    jobs_rx: Rc<mpsc::Receiver<Job>>,
+    events: broadcast::Sender<pb::Event>,
+) -> HitHandler {
+    Box::new(move |session, hit| {
+        // No subscriber is fine: `Events` replays the current hit on subscribing.
+        let _ = events.send(crate::hit_event(hit));
+        while !session.take_continue() {
+            match jobs_rx.recv() {
+                Ok(job) => job(session),
+                Err(_) => return ControlFlow::Break(()),
             }
-            Err(RecvTimeoutError::Timeout) => {
-                if events.receiver_count() == 0 {
-                    return;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => return,
         }
+        ControlFlow::Continue(())
+    })
+}
+
+/// The host's end of a hosted session's job channel, to send to the host's thread.
+pub struct HostedJobs {
+    jobs: mpsc::Receiver<Job>,
+    events: broadcast::Sender<pb::Event>,
+}
+
+impl HostedJobs {
+    /// Sets the session's hit handler; call on the host's thread with the hosted session.
+    pub fn attach(self, session: &mut Session) -> HostedPoller {
+        let jobs = Rc::new(self.jobs);
+        session.set_hit_handler(Some(hit_handler(Rc::clone(&jobs), self.events)));
+        HostedPoller { jobs }
+    }
+}
+
+/// Runs a hosted session's jobs on the host's thread.
+pub struct HostedPoller {
+    jobs: Rc<mpsc::Receiver<Job>>,
+}
+
+impl HostedPoller {
+    /// Runs the queued jobs on `session`, stopping early after one requests a reset (see
+    /// [`Session::reset_requested`]) so the host can rebuild the emulator before the next job.
+    /// Returns whether any job ran.
+    pub fn run_pending(&self, session: &mut Session) -> bool {
+        let mut ran = false;
+        while !session.reset_requested() {
+            let Ok(job) = self.jobs.try_recv() else {
+                break;
+            };
+            job(session);
+            ran = true;
+        }
+        ran
     }
 }
 
@@ -72,9 +96,9 @@ impl Worker {
         opts: SessionOptions,
     ) -> Result<Self, dust_agent::Error> {
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
-        let (events_tx, _) = broadcast::channel(16);
+        let (events_tx, _) = broadcast::channel(EVENT_CAPACITY);
         let (ready_tx, ready_rx) = oneshot::channel();
-        let events = events_tx.clone();
+        let thread_events = events_tx.clone();
         thread::Builder::new()
             .name(format!("dust session {name}"))
             .spawn(move || {
@@ -88,26 +112,17 @@ impl Worker {
                         return;
                     }
                 };
+                session.subscribe_logs(Box::new({
+                    let events = thread_events.clone();
+                    move |entry| {
+                        let _ = events.send(crate::log_event(entry));
+                        true
+                    }
+                }));
                 let jobs_rx = Rc::new(jobs_rx);
-                let handler_jobs = Rc::clone(&jobs_rx);
-                session.set_hit_handler(Some(Box::new(move |session, hit| {
-                    if events.receiver_count() == 0 {
-                        return;
-                    }
-                    let event = pb::Event {
-                        kind: Some(pb::event::Kind::HookHit(hit_to_pb(hit))),
-                    };
-                    if events.send(event).is_ok() {
-                        wait_for_continue(session, &handler_jobs, &events);
-                    }
-                })));
+                session.set_hit_handler(Some(hit_handler(Rc::clone(&jobs_rx), thread_events)));
                 while let Ok(job) = jobs_rx.recv() {
-                    match job {
-                        Job::Call(call) => call(&mut session),
-                        Job::Continue(reply) => {
-                            let _ = reply.send(false);
-                        }
-                    }
+                    job(&mut session);
                 }
             })
             .expect("couldn't spawn session thread");
@@ -115,42 +130,64 @@ impl Worker {
             Ok(Ok(())) => Ok(Worker {
                 jobs: jobs_tx,
                 events: events_tx,
+                hosted: false,
             }),
             Ok(Err(err)) => Err(err),
             Err(_) => panic!("session thread exited during creation"),
         }
     }
 
-    /// Runs `f` on the session's thread and returns its result.
-    pub async fn call<R: Send + 'static>(
+    /// A worker for a session that lives on its host's thread; the host runs the jobs (see
+    /// [`HostedJobs::attach`]).
+    pub fn hosted() -> (Self, HostedJobs) {
+        let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+        let (events_tx, _) = broadcast::channel(EVENT_CAPACITY);
+        (
+            Worker {
+                jobs: jobs_tx,
+                events: events_tx.clone(),
+                hosted: true,
+            },
+            HostedJobs {
+                jobs: jobs_rx,
+                events: events_tx,
+            },
+        )
+    }
+
+    pub fn is_hosted(&self) -> bool {
+        self.hosted
+    }
+
+    /// Runs `f` on the session's thread and returns its result. The job is queued right away, and
+    /// the returned future doesn't keep the worker alive.
+    pub fn call<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Session) -> R + Send + 'static,
-    ) -> Result<R, CallError> {
+    ) -> impl Future<Output = Result<R, CallError>> + Send + 'static {
         let (tx, rx) = oneshot::channel();
-        self.jobs
-            .send(Job::Call(Box::new(move |session| {
-                let _ = tx.send(f(session));
-            })))
-            .map_err(|_| CallError::Stopped)?;
-        rx.await.map_err(|_| CallError::Stopped)
+        let sent = self.jobs.send(Box::new(move |session| {
+            let _ = tx.send(f(session));
+        }));
+        async move {
+            sent.map_err(|_| CallError::Stopped)?;
+            rx.await.map_err(|_| CallError::Stopped)
+        }
     }
 
-    /// Resumes the session if it is stopped at a hit; returns whether it was.
-    pub async fn continue_after_hit(&self) -> Result<bool, CallError> {
-        let (tx, rx) = oneshot::channel();
-        self.jobs
-            .send(Job::Continue(tx))
-            .map_err(|_| CallError::Stopped)?;
-        rx.await.map_err(|_| CallError::Stopped)
-    }
-
-    /// Releases a session stopped at a hit without waiting for the answer (used on destroy).
-    pub fn release_hit(&self) {
-        let (tx, _) = oneshot::channel();
-        let _ = self.jobs.send(Job::Continue(tx));
-    }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<pb::Event> {
-        self.events.subscribe()
+    /// Subscribes to hook hits and log entries, returning the hit the session is stopped at, if any. Both happen
+    /// on the session's thread, which sends the hits, so no hit is missed or seen twice.
+    pub fn subscribe(
+        &self,
+    ) -> impl Future<Output = Result<(broadcast::Receiver<pb::Event>, Option<pb::Event>), CallError>>
+           + Send
+           + 'static {
+        let events = self.events.clone();
+        self.call(move |session| {
+            (
+                events.subscribe(),
+                session.current_hit().map(crate::hit_event),
+            )
+        })
     }
 }

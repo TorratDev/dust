@@ -10,6 +10,10 @@ env:
   CARGO_TERM_COLOR: always
   BUILD_MODE: production
 
+# The deploy step pushes the built site to the `web-deploy` branch.
+permissions:
+  contents: write
+
 jobs:
   deploy:
     name: Deploy

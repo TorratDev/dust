@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [features]
-logging = ["slog", "slog-term", "slog-async", "slog-imgui"]
+logging = ["slog-term", "slog-async", "slog-imgui"]
 log = ["logging", "dust-core/log"]
 debug-views = [
     "imgui-memory-editor",
@@ -15,6 +15,7 @@ debug-views = [
     "dust-core/channel-audio-capture",
 ]
 gdb-server = ["gdb-protocol", "dust-core/debugger-hooks"]
+agent-server = ["dust-agent", "dust-agent-grpc", "tokio"]
 dldi = ["fatfs", "tempfile"]
 
 discord-presence = ["discord-rpc"]
@@ -76,7 +77,8 @@ serde_json = "1.0"
 discord-rpc = { git = "https://github.com/kelpsyberry/discord-rpc", optional = true }
 
 # Logging
-slog = { version = "2.7", optional = true }
+# Always needed: dust-core may log even without the `log` feature (see build.rs).
+slog = "2.7"
 slog-term = { version = "2.8", optional = true }
 slog-async = { version = "2.6", optional = true }
 slog-imgui = { git = "https://github.com/kelpsyberry/slog-imgui", features = ["async"], optional = true }
@@ -85,6 +87,11 @@ slog-imgui = { git = "https://github.com/kelpsyberry/slog-imgui", features = ["a
 imgui-memory-editor = { git = "https://github.com/kelpsyberry/imgui-memory-editor", optional = true }
 realfft = { version = "3.0", optional = true }
 gdb-protocol = { version = "0.1", optional = true }
+
+# Agent server
+dust-agent = { path = "../agent", optional = true }
+dust-agent-grpc = { path = "../agent-grpc", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.26"

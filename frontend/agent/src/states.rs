@@ -15,7 +15,7 @@
 //! In-memory states ([`Session::save_state_bytes`]) use the same layout, uncompressed and without the
 //! save, which is returned separately.
 
-use crate::{Error, Session};
+use crate::{session::Source, Error, Session};
 use dust_core::{
     ds_slot::spi::{eeprom_4k::Eeprom4k, eeprom_fram::EepromFram, flash::Flash, Spi},
     gpu::{Framebuffer, SCREEN_HEIGHT, SCREEN_WIDTH},
@@ -149,15 +149,18 @@ fn write_file(path: &Path, data: &[u8]) -> Result<(), Error> {
 }
 
 /// Builds the cartridge SPI device for a save of `len` bytes (dust's save types, by size).
-pub(crate) fn spi_for_save(contents: SaveContents) -> Result<Spi, Error> {
+pub(crate) fn spi_for_save(contents: SaveContents, logger: &slog::Logger) -> Result<Spi, Error> {
     let len = contents.len();
     let invalid = || Error::InvalidSave(format!("unsupported save size: {len} B"));
+    let logger = logger.new(slog::o!("ds_spi" => ""));
     Ok(match len {
-        0x200 => Eeprom4k::new(contents, None).map_err(|_| invalid())?.into(),
-        0x2000 | 0x1_0000 | 0x2_0000 => EepromFram::new(contents, None)
+        0x200 => Eeprom4k::new(contents, None, logger.clone())
             .map_err(|_| invalid())?
             .into(),
-        0x4_0000 | 0x8_0000 | 0x10_0000 => Flash::new(contents, [0; 20], false)
+        0x2000 | 0x1_0000 | 0x2_0000 => EepromFram::new(contents, None, logger.clone())
+            .map_err(|_| invalid())?
+            .into(),
+        0x4_0000 | 0x8_0000 | 0x10_0000 => Flash::new(contents, [0; 20], false, logger.clone())
             .map_err(|_| invalid())?
             .into(),
         _ => return Err(invalid()),
@@ -243,12 +246,15 @@ impl Session {
                 .spi
                 .reload_contents(SaveReloadContents::Existing(save));
         } else {
-            self.emu.ds_slot.spi = spi_for_save(SaveContents::Existing(save))?;
+            self.emu.ds_slot.spi = spi_for_save(SaveContents::Existing(save), &self.logger)?;
         }
         Ok(())
     }
 
     fn load_decoded(&mut self, state: Decoded<'_>, save: Option<&[u8]>) -> Result<(), Error> {
+        if self.current_hit().is_some() {
+            return Err(Error::StoppedAtHook);
+        }
         let save = save.or(state.save);
         // A failed load can leave the emulator half-loaded: keep what's needed to roll back.
         let backup = self.persistent_contents()?;
@@ -275,7 +281,9 @@ impl Session {
             ));
         }
 
-        self.state_replaced();
+        // Breakpoints and watchpoints aren't part of states; make sure the loaded emulator's bus
+        // still routes watched accesses through the checks.
+        self.hooks.install(&mut self.emu);
         if let Some(frame) = state.frame {
             self.frame = frame;
         }
@@ -343,8 +351,10 @@ impl Session {
     pub fn import_save(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
         let save = read_save_file(path.as_ref())?;
         // Validate the size before touching the emulator.
-        spi_for_save(SaveContents::New(save.len()))?;
-        self.inputs.save = Some(save.clone());
+        spi_for_save(SaveContents::New(save.len()), &self.logger)?;
+        if let Source::Owned(inputs) = &mut self.source {
+            inputs.save = Some(save.clone());
+        }
         self.put_save(save)
     }
 }

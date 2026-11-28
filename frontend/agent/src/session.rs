@@ -1,6 +1,10 @@
 use crate::{
-    breakpoints::{Hook, HookHit, HookKind, Hooks, MemRange},
+    breakpoints::Hooks,
     memory::{self, Cpu, Regs, WatchChange, Watches},
+    observe::{
+        self, Instruction, LogCapture, LogEntry, LogLevel, LogSubscriber, MemoryRegion, Stats,
+        StatsTracker, StatsTx,
+    },
     rtc, soft_renderer_3d, states, Keys,
 };
 use chrono::{DateTime, NaiveDateTime};
@@ -12,11 +16,15 @@ use dust_core::{
     flash::Flash,
     gpu::{engine_2d, engine_3d, Framebuffer},
     spi::firmware,
-    utils::schedule::RawTimestamp,
     utils::{zeroed_box, BoxedByteSlice, Bytes},
     Model, SaveContents,
 };
-use std::{fmt, fs, io, path::PathBuf};
+use std::{
+    fmt, fs, io,
+    path::PathBuf,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 /// Options for [`Session::new`].
 #[derive(Clone, Debug, Default)]
@@ -37,12 +45,16 @@ pub struct SessionOptions {
     pub save: Option<PathBuf>,
 }
 
-/// Who controls the emulator's input.
+/// Who controls the emulator's input: agent input comes from [`Session::hold`] and friends, human
+/// input from a host's [`Session::set_human_input`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Control {
+    /// Only agent input.
     #[default]
     Agent,
+    /// Only human input.
     Human,
+    /// Both: held buttons are merged, and an agent touch wins over a human one.
     Shared,
 }
 
@@ -61,17 +73,7 @@ pub struct StepResult {
     pub status: Status,
     /// Watched ranges that changed since the previous step (writes made in between included).
     pub changes: Vec<WatchChange>,
-    /// Breakpoint and watchpoint hits, in order (each was also passed to the hit handler).
-    pub hits: Vec<HookHit>,
 }
-
-/// Called by [`Session::step`] for every hook hit while the emulator is stopped on it; emulation
-/// resumes when it returns. It can read and write memory and registers, add or remove hooks, and
-/// reset or load a state (which ends the step), but not step.
-pub type HitHandler = Box<dyn FnMut(&mut Session, &HookHit)>;
-
-/// Cycles passed to `run_with_cycles`: never reached, so it only stops at frame ends and hooks.
-const RUN_FOREVER: RawTimestamp = 1 << 62;
 
 #[derive(Debug)]
 pub enum Error {
@@ -90,16 +92,23 @@ pub enum Error {
     },
     /// The emulated system powered off; reset the session to continue.
     Shutdown,
-    /// A bad memory/register/hook request (size, register index, watch or hook id).
+    /// A bad memory/register request (size, register index, watch id).
     InvalidArgument(String),
+    /// No breakpoint or watchpoint with this id.
+    NoSuchHook(u32),
+    InvalidHook(String),
+    /// Emulation can't be advanced or reset from a hook hit's handler; continue first.
+    StoppedAtHook,
+    /// Continue was requested while not stopped at a hook hit.
+    NotStopped,
+    /// The hit handler aborted the step; the emulator is left mid-frame.
+    Interrupted,
     /// A save state that can't be loaded.
     InvalidState(String),
     /// A cartridge save that can't be used (size, missing save).
     InvalidSave(String),
     /// The cartridge has no save memory to export.
     NoSave,
-    /// Stepping from inside the hit handler.
-    InHitHandler,
 }
 
 impl fmt::Display for Error {
@@ -115,14 +124,18 @@ impl fmt::Display for Error {
             }
             Error::Shutdown => f.write_str("the emulated system shut down"),
             Error::InvalidArgument(msg) => f.write_str(msg),
+            Error::NoSuchHook(id) => write!(f, "no breakpoint or watchpoint with id {id}"),
+            Error::InvalidHook(msg) => write!(f, "invalid hook: {msg}"),
+            Error::StoppedAtHook => {
+                f.write_str("stopped at a breakpoint or watchpoint; continue first")
+            }
+            Error::NotStopped => f.write_str("not stopped at a breakpoint or watchpoint"),
+            Error::Interrupted => f.write_str("the step was interrupted at a hook hit"),
             Error::InvalidState(msg) => write!(f, "invalid state: {msg}"),
             Error::InvalidSave(msg) => write!(f, "invalid save: {msg}"),
             Error::NoSave => f.write_str(
                 "the session has no cartridge save (create it with a save file or import one)",
             ),
-            Error::InHitHandler => {
-                f.write_str("can't step while stopped at a hook hit (continue first)")
-            }
         }
     }
 }
@@ -236,7 +249,12 @@ impl Inputs {
             .to_owned()
     }
 
-    fn build_emu(&self) -> Result<emu::Emu<Interpreter>, Error> {
+    fn build_emu(
+        &self,
+        logs: &LogCapture,
+        stats: &StatsTracker,
+    ) -> Result<emu::Emu<Interpreter>, Error> {
+        let logger = logs.logger();
         let firmware = match &self.firmware {
             Some(firmware) => boxed_slice(firmware, firmware.len()),
             None => firmware::default(self.model),
@@ -244,6 +262,7 @@ impl Inputs {
         let firmware = Flash::new(
             SaveContents::Existing(firmware),
             firmware::id_for_model(self.model),
+            logger.new(slog::o!("fw" => "")),
         )
         .map_err(|err| Error::InvalidFirmware(format!("{err:?}")))?;
 
@@ -254,8 +273,8 @@ impl Inputs {
         let renderer_2d = dust_soft_2d::sync::Renderer::new(Box::new(renderer_3d_rx));
 
         let spi = match &self.save {
-            Some(save) => states::spi_for_save(SaveContents::Existing(save.clone()))?,
-            None => ds_slot::spi::Empty::new().into(),
+            Some(save) => states::spi_for_save(SaveContents::Existing(save.clone()), &logger)?,
+            None => ds_slot::spi::Empty::new(logger.new(slog::o!("ds_spi" => "empty"))).into(),
         };
 
         let mut builder = emu::Builder::new(
@@ -266,8 +285,12 @@ impl Inputs {
             None,
             Box::new(rtc::Backend::new(self.rtc_base)),
             Box::new(renderer_2d) as Box<dyn engine_2d::Renderer>,
-            Box::new(renderer_3d_tx) as Box<dyn engine_3d::RendererTx>,
+            Box::new(StatsTx::new(
+                Box::new(renderer_3d_tx),
+                stats.shared_3d.clone(),
+            )) as Box<dyn engine_3d::RendererTx>,
             None,
+            logger,
         );
         builder.arm7_bios = boxed_bios(&self.arm7_bios);
         builder.arm9_bios = boxed_bios(&self.arm9_bios);
@@ -290,158 +313,173 @@ impl Inputs {
     }
 }
 
-/// One emulator instance, advanced only by [`Session::step`].
+/// Where the emulator comes from, and so how [`Session::reset`] rebuilds it.
+pub(crate) enum Source {
+    /// Built by the session from files loaded once.
+    Owned(Inputs),
+    /// Built and run by a host such as the desktop GUI (see [`Session::hosted`]); resets are done
+    /// by the host.
+    Hosted { reset_requested: bool },
+}
+
+/// One emulator instance, advanced only by [`Session::step`] (and, for hosted sessions, by the
+/// host's own frames).
 pub struct Session {
-    pub(crate) inputs: Inputs,
+    pub(crate) source: Source,
     pub(crate) emu: emu::Emu<Interpreter>,
     game_title: String,
     pub(crate) frame: u64,
     paused: bool,
-    control: Control,
+    pub(crate) control: Control,
     watches: Watches,
-    hooks: Hooks,
-    hit_handler: Option<HitHandler>,
-    in_hit_handler: bool,
-    /// Bumped whenever the emulator state is replaced (reset, state load), so a step interrupted
-    /// by a hit handler that did so ends there.
-    pub(crate) generation: u64,
     /// Agent input, applied before every frame (see `input.rs`).
     pub(crate) keys: Keys,
     pub(crate) touch: Option<[u16; 2]>,
+    /// Human input from a host (see `input.rs`); the touch position is in touchscreen units.
+    pub(crate) human_keys: Keys,
+    pub(crate) human_touch: Option<[u16; 2]>,
+    /// Breakpoints and watchpoints (see `breakpoints.rs`).
+    pub(crate) hooks: Hooks,
     /// Shown instead of the renderer's framebuffer until the next frame after loading a state.
     pub(crate) screen_override: Option<Box<Framebuffer>>,
+    /// Diagnostics of the emulator's components. Hosted sessions' emulators log to their host
+    /// instead, so this stays empty for them.
+    pub(crate) logs: LogCapture,
+    /// Root logger of the emulator's components.
+    pub(crate) logger: slog::Logger,
+    pub(crate) stats: StatsTracker,
 }
 
 impl Session {
     pub fn new(rom: impl Into<PathBuf>, opts: &SessionOptions) -> Result<Self, Error> {
         let inputs = Inputs::load(&rom.into(), opts)?;
-        let mut emu = inputs.build_emu()?;
-        let hooks = Hooks::new();
-        hooks.install(&mut emu);
-        Ok(Session {
-            game_title: inputs.game_title(),
-            inputs,
+        let logs = LogCapture::default();
+        let stats = StatsTracker::default();
+        let emu = inputs.build_emu(&logs, &stats)?;
+        let game_title = inputs.game_title();
+        Ok(Self::with_source(
+            Source::Owned(inputs),
             emu,
+            game_title,
+            logs,
+            stats,
+        ))
+    }
+
+    /// Wraps an emulator built and run by a host, such as the desktop GUI. The host runs its own
+    /// frames through [`Session::run_host_frame`], feeds human input with
+    /// [`Session::set_human_input`] and performs resets (see [`Session::reset_requested`]).
+    pub fn hosted(emu: emu::Emu<Interpreter>, game_title: String) -> Self {
+        Self::with_source(
+            Source::Hosted {
+                reset_requested: false,
+            },
+            emu,
+            game_title,
+            LogCapture::default(),
+            StatsTracker::default(),
+        )
+    }
+
+    fn with_source(
+        source: Source,
+        mut emu: emu::Emu<Interpreter>,
+        game_title: String,
+        logs: LogCapture,
+        stats: StatsTracker,
+    ) -> Self {
+        let mut hooks = Hooks::default();
+        hooks.install(&mut emu);
+        Session {
+            source,
+            emu,
+            game_title,
             frame: 0,
             paused: false,
             control: Control::default(),
             watches: Watches::default(),
-            hooks,
-            hit_handler: None,
-            in_hit_handler: false,
-            generation: 0,
             keys: Keys::empty(),
             touch: None,
+            human_keys: Keys::empty(),
+            human_touch: None,
+            hooks,
             screen_override: None,
-        })
+            logger: logs.logger(),
+            logs,
+            stats,
+        }
     }
 
     /// Emulates `frames` whole frames. Stepping works while paused: pausing only stops
-    /// free-running hosts (such as the desktop GUI) from advancing on their own.
-    ///
-    /// Breakpoint and watchpoint hits stop emulation mid-frame and call the hit handler; the step
-    /// ends early if the handler resets the session or loads a state.
+    /// free-running hosts (such as the desktop GUI) from advancing on their own. Breakpoint and
+    /// watchpoint hits call the hit handler mid-frame (see [`Session::set_hit_handler`]).
     pub fn step(&mut self, frames: u32) -> Result<StepResult, Error> {
-        if self.in_hit_handler {
-            return Err(Error::InHitHandler);
-        }
-        let generation = self.generation;
-        let mut hits = Vec::new();
-        'frames: for _ in 0..frames {
+        for _ in 0..frames {
             self.apply_input();
-            loop {
-                // Nothing stays stopped between runs: hits are handled before resuming.
-                self.emu.arm7.is_stopped = false;
-                self.emu.arm9.is_stopped = false;
-                // `run_with_cycles` (unlike `run`) resumes mid-frame without restarting the frame.
-                match self.emu.run_with_cycles(&mut [RUN_FOREVER; 2]) {
-                    RunOutput::FrameFinished => {
-                        self.frame += 1;
-                        self.screen_override = None;
-                        break;
-                    }
-                    RunOutput::Shutdown => return Err(Error::Shutdown),
-                    RunOutput::StoppedByDebugHook => {
-                        for hit in self.hooks.take_hits(&mut self.emu, self.frame) {
-                            self.call_hit_handler(&hit);
-                            hits.push(hit);
-                            if self.generation != generation {
-                                break 'frames;
-                            }
-                        }
-                    }
-                    RunOutput::CyclesOver(_) => {}
-                }
-            }
+            self.run_frame()?;
+            self.frame_finished();
         }
         Ok(StepResult {
             status: self.status(),
             changes: self.watches.changes(&mut self.emu),
-            hits,
         })
     }
 
-    fn call_hit_handler(&mut self, hit: &HookHit) {
-        let Some(mut handler) = self.hit_handler.take() else {
-            return;
-        };
-        self.in_hit_handler = true;
-        handler(self, hit);
-        self.in_hit_handler = false;
-        // The handler may have installed a new one.
-        if self.hit_handler.is_none() {
-            self.hit_handler = Some(handler);
+    fn frame_finished(&mut self) {
+        self.frame += 1;
+        self.screen_override = None;
+    }
+
+    /// Runs one frame of a hosted session's own loop, applying the merged agent and human input
+    /// first and handling hook hits like [`Session::step`].
+    pub fn run_host_frame(&mut self) -> Result<(), Error> {
+        self.apply_input();
+        self.run_frame()?;
+        self.frame_finished();
+        Ok(())
+    }
+
+    /// Like [`Session::run_host_frame`], with the host running the emulator itself (`run` is
+    /// called again after each stop at one of the session's hooks). Other outputs, such as stops
+    /// at the host's own debugger hooks, are returned as they are; a frame is counted when one
+    /// finishes.
+    pub fn run_host_frame_with(
+        &mut self,
+        mut run: impl FnMut(&mut emu::Emu<Interpreter>) -> RunOutput,
+    ) -> Result<RunOutput, Error> {
+        self.check_not_stopped()?;
+        self.apply_input();
+        self.logs.frame.store(self.frame, Ordering::Relaxed);
+        let mut emulation_time = Duration::ZERO;
+        loop {
+            let start = Instant::now();
+            let output = run(&mut self.emu);
+            emulation_time += start.elapsed();
+            match output {
+                RunOutput::StoppedByDebugHook if self.hooks.has_triggers() => {
+                    self.handle_stop()?;
+                }
+                RunOutput::FrameFinished => {
+                    self.stats.record_frame(emulation_time);
+                    self.frame_finished();
+                    return Ok(output);
+                }
+                _ => return Ok(output),
+            }
         }
     }
 
-    /// Sets the function called on every breakpoint/watchpoint hit (see [`HitHandler`]); without
-    /// one, hits are only returned by [`Session::step`].
-    pub fn set_hit_handler(&mut self, handler: Option<HitHandler>) {
-        self.hit_handler = handler;
+    pub fn control(&self) -> Control {
+        self.control
     }
 
-    /// Whether the emulator is stopped at a hook hit (only true inside the hit handler).
-    pub fn in_hit_handler(&self) -> bool {
-        self.in_hit_handler
+    /// Chooses whose input reaches the emulator (see [`Session::set_human_input`]).
+    pub fn set_control(&mut self, control: Control) {
+        self.control = control;
     }
 
-    /// Stops before `cpu` executes the instruction at `addr` (bit 0, the Thumb bit, is ignored).
-    /// `reads` are read on every hit and returned in [`HookHit::reads`].
-    pub fn break_add(&mut self, cpu: Cpu, addr: u32, reads: Vec<MemRange>) -> Result<u32, Error> {
-        self.hooks.add_breakpoint(&mut self.emu, cpu, addr, reads)
-    }
-
-    pub fn break_remove(&mut self, id: u32) -> Result<(), Error> {
-        self.hooks.remove(&mut self.emu, id, HookKind::Breakpoint)
-    }
-
-    /// Stops after any `cpu` store that writes one of the `size` bytes at `addr` (DMA and agent
-    /// writes don't trigger it).
-    pub fn watch_write_add(
-        &mut self,
-        cpu: Cpu,
-        addr: u32,
-        size: u32,
-        reads: Vec<MemRange>,
-    ) -> Result<u32, Error> {
-        self.hooks
-            .add_write_watchpoint(&mut self.emu, cpu, addr, size, reads)
-    }
-
-    pub fn watch_write_remove(&mut self, id: u32) -> Result<(), Error> {
-        self.hooks
-            .remove(&mut self.emu, id, HookKind::WriteWatchpoint)
-    }
-
-    /// Breakpoints and write watchpoints, in the order they were added.
-    pub fn hooks(&self) -> &[Hook] {
-        self.hooks.list()
-    }
-
-    /// Called after the emulator state was replaced in place (state load).
-    pub(crate) fn state_replaced(&mut self) {
-        self.generation += 1;
-        self.hooks.install(&mut self.emu);
+    pub fn is_paused(&self) -> bool {
+        self.paused
     }
 
     pub fn pause(&mut self) {
@@ -454,15 +492,92 @@ impl Session {
 
     /// Rebuilds the emulator from the same ROM and options (and the last imported save); the frame
     /// counter restarts at 0 and agent input is released.
+    ///
+    /// A hosted session only records the request (the frame counter and agent input are reset
+    /// right away); its host rebuilds the emulator with [`Session::rebuild`] before running
+    /// anything else.
     pub fn reset(&mut self) -> Result<(), Error> {
-        self.emu = self.inputs.build_emu()?;
-        self.hooks.install(&mut self.emu);
-        self.generation += 1;
+        if self.current_hit().is_some() {
+            return Err(Error::StoppedAtHook);
+        }
+        match &mut self.source {
+            Source::Owned(inputs) => {
+                self.emu = inputs.build_emu(&self.logs, &self.stats)?;
+                self.hooks.install(&mut self.emu);
+            }
+            Source::Hosted { reset_requested } => *reset_requested = true,
+        }
+        self.reset_state();
+        Ok(())
+    }
+
+    fn reset_state(&mut self) {
         self.frame = 0;
         self.keys = Keys::empty();
         self.touch = None;
         self.screen_override = None;
-        Ok(())
+    }
+
+    /// Whether [`Session::reset`] was called on a hosted session since its last rebuild.
+    pub fn reset_requested(&self) -> bool {
+        matches!(
+            self.source,
+            Source::Hosted {
+                reset_requested: true
+            }
+        )
+    }
+
+    /// Replaces the emulator with the one `rebuild` makes from it (a host's reset), then resets
+    /// the session like [`Session::reset`]. Watches, hooks, control and pause state are kept.
+    /// Returns `None`, dropping the session, if `rebuild` does.
+    pub fn rebuild(
+        self,
+        rebuild: impl FnOnce(emu::Emu<Interpreter>) -> Option<emu::Emu<Interpreter>>,
+    ) -> Option<Self> {
+        let Session {
+            mut source,
+            emu,
+            game_title,
+            frame,
+            paused,
+            control,
+            watches,
+            keys,
+            touch,
+            human_keys,
+            human_touch,
+            mut hooks,
+            screen_override,
+            logs,
+            logger,
+            stats,
+        } = self;
+        if let Source::Hosted { reset_requested } = &mut source {
+            *reset_requested = false;
+        }
+        let mut emu = rebuild(emu)?;
+        hooks.install(&mut emu);
+        let mut session = Session {
+            source,
+            emu,
+            game_title,
+            frame,
+            paused,
+            control,
+            watches,
+            keys,
+            touch,
+            human_keys,
+            human_touch,
+            hooks,
+            screen_override,
+            logs,
+            logger,
+            stats,
+        };
+        session.reset_state();
+        Some(session)
     }
 
     pub fn status(&self) -> Status {
@@ -507,7 +622,55 @@ impl Session {
         self.watches.remove(watch_id)
     }
 
+    /// The named memory regions [`Session::dump`] accepts.
+    pub fn memory_map(&self) -> Vec<MemoryRegion> {
+        observe::memory_map(&self.emu)
+    }
+
+    /// The contents of a region from [`Session::memory_map`].
+    pub fn dump(&mut self, region: &str) -> Result<Vec<u8>, Error> {
+        observe::dump(&mut self.emu, region)
+    }
+
+    /// Disassembles `count` instructions from `addr` (aligned down to the instruction size), as
+    /// `cpu` sees memory, like the desktop GUI's disassembly view.
+    pub fn disasm(
+        &mut self,
+        cpu: Cpu,
+        addr: u32,
+        count: u32,
+        thumb: bool,
+    ) -> Result<Vec<Instruction>, Error> {
+        observe::disasm(&mut self.emu, cpu, addr, count, thumb)
+    }
+
+    /// Emulator health over the last `window` frames (0 = [`observe::DEFAULT_STATS_WINDOW`]).
+    /// Hosted sessions report no 3D counts or dropped frames: their renderer is the host's.
+    pub fn stats(&self, window: u32) -> Stats {
+        self.stats.stats(&self.emu, window)
+    }
+
+    /// Captured core diagnostics (invalid I/O accesses, unimplemented features...) with
+    /// `seq > since` and at least `min_level`; the last [`observe::LOG_CAPACITY`] are kept.
+    pub fn logs(&self, since: u64, min_level: LogLevel) -> Vec<LogEntry> {
+        self.logs.entries(since, min_level)
+    }
+
+    /// Calls `subscriber` with every new log entry, from the session's thread, until it returns
+    /// `false`.
+    pub fn subscribe_logs(&self, subscriber: LogSubscriber) {
+        self.logs.subscribe(subscriber);
+    }
+
     pub fn emu(&mut self) -> &mut emu::Emu<Interpreter> {
         &mut self.emu
+    }
+
+    pub fn into_emu(self) -> emu::Emu<Interpreter> {
+        self.emu
+    }
+
+    pub fn emu_ref(&self) -> &emu::Emu<Interpreter> {
+        &self.emu
     }
 }

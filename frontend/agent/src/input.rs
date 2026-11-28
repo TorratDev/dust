@@ -1,7 +1,7 @@
 //! Agent input: held buttons and touch live in the [`Session`] and are applied as a full set
 //! before every emulated frame, bypassing the keyboard and the keymap.
 
-use crate::{Error, Session, StepResult};
+use crate::{Control, Error, Session, StepResult};
 pub use dust_core::emu::input::Keys;
 
 /// The lid switch (EXTKEYIN bit 7, bit 23 of the combined status). Unlike buttons, its bit is set
@@ -99,7 +99,6 @@ impl Session {
             return Ok(StepResult {
                 status: self.status(),
                 changes: Vec::new(),
-                hits: Vec::new(),
             });
         }
         let result = self.step(frames);
@@ -108,7 +107,7 @@ impl Session {
     }
 
     /// Runs `steps` in order; afterwards the held buttons and touch are back to what they were.
-    /// The watch changes and hook hits of every step are returned together.
+    /// The watch changes of every step are returned together.
     pub fn sequence(&mut self, steps: &[InputStep]) -> Result<StepResult, Error> {
         for step in steps {
             if let Some([x, y]) = step.touch {
@@ -116,16 +115,13 @@ impl Session {
             }
         }
         let (prev_keys, prev_touch) = (self.keys, self.touch);
-        let (mut changes, mut hits) = (Vec::new(), Vec::new());
+        let mut changes = Vec::new();
         let mut result = Ok(());
         for step in steps {
             self.keys = step.keys;
             self.touch = step.touch;
             match self.step(step.frames) {
-                Ok(step_result) => {
-                    changes.extend(step_result.changes);
-                    hits.extend(step_result.hits);
-                }
+                Ok(step_result) => changes.extend(step_result.changes),
                 Err(err) => {
                     result = Err(err);
                     break;
@@ -136,24 +132,42 @@ impl Session {
         result.map(|()| StepResult {
             status: self.status(),
             changes,
-            hits,
         })
     }
 
-    /// Makes the emulated input match the agent's: presses held buttons, releases the rest.
+    /// Sets the human input of a hosted session (such as the desktop GUI's keyboard), merged with
+    /// the agent's according to [`Session::control`]: the buttons held (the lid is agent-only) and
+    /// the touch position in touchscreen units (16 per pixel), as `Emu::set_touch_pos` takes it.
+    pub fn set_human_input(&mut self, keys: Keys, touch: Option<[u16; 2]>) {
+        self.human_keys = keys & Keys::all();
+        self.human_touch = touch;
+    }
+
+    /// Makes the emulated input match the agent's and/or the human's (see [`Control`]): presses
+    /// held buttons, releases the rest.
     pub(crate) fn apply_input(&mut self) {
+        // The touchscreen controller reports 12-bit positions: 16 units per pixel.
+        let agent_touch = self.touch.map(|[x, y]| [x * 16, y * 16]);
+        let (keys, touch) = match self.control {
+            Control::Agent => (self.keys, agent_touch),
+            Control::Human => (self.human_keys, self.human_touch),
+            Control::Shared => (
+                self.keys | self.human_keys,
+                agent_touch.or(self.human_touch),
+            ),
+        };
         // Press before releasing, so no key IRQ sees a transient all-released state.
-        self.emu.press_keys(self.keys & Keys::all());
-        self.emu.release_keys(Keys::all() - self.keys);
-        // The lid bit is set when closed, so "releasing" it closes the lid.
-        if self.keys.contains(LID_CLOSED) {
+        self.emu.press_keys(keys & Keys::all());
+        self.emu.release_keys(Keys::all() - keys);
+        // The lid bit is set when closed, so "releasing" it closes the lid. Only the agent can
+        // close it; in human control it stays open.
+        if keys.contains(LID_CLOSED) {
             self.emu.release_keys(LID_CLOSED);
         } else {
             self.emu.press_keys(LID_CLOSED);
         }
-        match self.touch {
-            // The touchscreen controller reports 12-bit positions: 16 units per pixel.
-            Some([x, y]) => self.emu.set_touch_pos([x * 16, y * 16]),
+        match touch {
+            Some(pos) => self.emu.set_touch_pos(pos),
             None => self.emu.end_touch(),
         }
     }

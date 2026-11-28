@@ -1,54 +1,63 @@
-//! Exec breakpoints and write watchpoints, on top of dust-core's debugger hooks.
+//! Breakpoints (exec hooks) and write watchpoints.
 //!
-//! A hit stops the emulator mid-frame, right before the breakpoint's instruction executes or right
-//! after the watched write. [`Session::step`] then calls the session's hit handler (see
-//! [`Session::set_hit_handler`]) with the emulator still stopped, and resumes once it returns; the
-//! hits are also returned in [`crate::StepResult::hits`].
+//! Hooks are registered on the [`Session`] and survive [`Session::reset`]. When one fires, the
+//! emulator stops mid-frame right after the instruction that triggered it (before the instruction
+//! at a breakpoint's address runs; after the store that hit a watchpoint) and the session's hit
+//! handler (see [`Session::set_hit_handler`]) is called once per hit, with the CPU registers and
+//! the results of the reads registered with the hook. Emulation goes on when the handler returns.
 //!
-//! Addresses are matched as the CPU issues them: main RAM mirrors are different addresses.
+//! The emulator side reuses dust-core's debugger hooks, as set up by the desktop GDB server
+//! (`frontend/desktop/src/emu/gdb_server.rs`).
 
 use crate::{
-    memory::{self, Cpu, Regs, MAX_LEN},
-    Error,
+    memory::{self, Cpu, Regs},
+    Error, Session,
 };
 use dust_core::{
     cpu::{
         debug::{
             BreakpointHook, MemWatchpointHook, MemWatchpointRwMask, MemWatchpointTriggerCause,
-            MWLT_BYTES_PER_ENTRY_SHIFT,
         },
         interpreter::Interpreter,
     },
-    emu::Emu,
+    emu::{self, RunOutput},
+    utils::schedule::RawTimestamp,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    ops::ControlFlow,
+    rc::Rc,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
-/// Most reads a single hook can register.
-pub const MAX_HOOK_READS: usize = 256;
+/// Largest write watchpoint, in bytes.
+pub const MAX_WATCH_SIZE: u32 = 0x1_0000;
+/// Largest total length of the reads registered with one hook, in bytes.
+pub const MAX_HOOK_READ_LEN: u32 = 0x10_0000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HookKind {
-    Breakpoint,
-    WriteWatchpoint,
-}
-
-/// A memory range read on every hit of a hook, so handlers don't need another round trip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemRange {
     pub addr: u32,
     pub len: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookKind {
+    Breakpoint,
+    WriteWatchpoint,
+}
+
+/// A registered breakpoint or write watchpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hook {
     pub id: u32,
     pub kind: HookKind,
     pub cpu: Cpu,
-    /// Instruction address for breakpoints, first watched byte for watchpoints.
     pub addr: u32,
-    /// Watched bytes; 0 for breakpoints.
+    /// Watched bytes for watchpoints; 0 for breakpoints.
     pub size: u32,
-    /// Read with the hook's CPU on every hit.
+    /// Read (in the hook's CPU address space) on every hit and sent with it.
     pub reads: Vec<MemRange>,
 }
 
@@ -57,199 +66,171 @@ pub struct HookHit {
     pub id: u32,
     pub kind: HookKind,
     pub cpu: Cpu,
-    /// Executed address for breakpoints; written address (aligned to the access size) for
-    /// watchpoints.
+    /// Executed address for breakpoints, written address for watchpoints.
     pub addr: u32,
-    /// Watchpoints: the value written by the access (1, 2 or 4 bytes, little-endian, as read
-    /// back right after the instruction). 0 for breakpoints.
+    /// Written value for watchpoints (little-endian, as wide as the store); 0 for breakpoints.
     pub value: u32,
-    /// Watchpoints: the access size in bytes. 0 for breakpoints.
-    pub size: u32,
-    /// The frame being emulated (frames finished so far).
+    /// Frames finished before the hit.
     pub frame: u64,
+    /// As [`Session::regs`] reports them: r15 reads ahead of the next instruction to execute.
     pub regs: Regs,
     /// Results of the hook's reads, in order.
     pub reads: Vec<Vec<u8>>,
 }
 
+/// Called on every hook hit; returning `ControlFlow::Break` aborts the running step with
+/// [`Error::Interrupted`].
+pub type HitHandler = Box<dyn FnMut(&mut Session, &HookHit) -> ControlFlow<()>>;
+
 #[derive(Clone, Copy, Debug)]
-enum RawHit {
-    Exec { cpu: Cpu, addr: u32 },
-    Write { cpu: Cpu, addr: u32, size: u8 },
+enum Trigger {
+    Exec { addr: u32 },
+    Write { addr: u32, size: u8 },
 }
 
 /// State shared with the closures installed in the emulator.
 #[derive(Default)]
 struct Shared {
-    pending: Vec<RawHit>,
-    /// Per CPU (ARM9, ARM7): a breakpoint address to let through once, so resuming at the
-    /// instruction a breakpoint stopped on executes it instead of stopping again.
-    skip_exec: [Option<u32>; 2],
+    /// Triggers since the last stop, per core.
+    triggers: [Vec<Trigger>; 2],
 }
 
-fn cpu_index(cpu: Cpu) -> usize {
-    match cpu {
-        Cpu::Arm9 => 0,
-        Cpu::Arm7 => 1,
-    }
-}
-
-/// Splits `[addr, addr + size)` into naturally aligned power-of-two chunks that fit in one
-/// watchpoint table entry.
-fn watch_chunks(addr: u32, size: u32) -> impl Iterator<Item = (u32, u8)> {
-    let max_chunk = 1u32 << MWLT_BYTES_PER_ENTRY_SHIFT;
-    let end = addr as u64 + size as u64;
-    let mut cur = addr as u64;
-    std::iter::from_fn(move || {
-        if cur >= end {
-            return None;
-        }
-        let align = if cur == 0 {
-            max_chunk
-        } else {
-            (1u32 << (cur as u32).trailing_zeros()).min(max_chunk)
-        };
-        let mut chunk = align;
-        while cur + chunk as u64 > end {
-            chunk >>= 1;
-        }
-        let item = (cur as u32, chunk as u8);
-        cur += chunk as u64;
-        Some(item)
-    })
-}
-
+#[derive(Default)]
 pub(crate) struct Hooks {
-    list: Vec<Hook>,
+    hooks: Vec<Hook>,
     next_id: u32,
     shared: Rc<RefCell<Shared>>,
+    handler: Option<HitHandler>,
+    /// The hit being handled, while the handler runs.
+    current: Option<HookHit>,
+    continue_requested: bool,
 }
 
-impl Hooks {
-    pub fn new() -> Self {
-        Hooks {
-            list: Vec::new(),
-            next_id: 0,
-            shared: Rc::default(),
-        }
-    }
-
-    pub fn list(&self) -> &[Hook] {
-        &self.list
-    }
-
-    /// Sets up a (new or rebuilt) emulator: installs the hook closures and every hook.
-    pub fn install(&self, emu: &mut Emu<Interpreter>) {
-        {
-            let mut shared = self.shared.borrow_mut();
-            shared.pending.clear();
-            shared.skip_exec = [None; 2];
-        }
-        for cpu in [Cpu::Arm9, Cpu::Arm7] {
-            let shared = Rc::clone(&self.shared);
-            let breakpoint_hook = BreakpointHook::new(Box::new(move |_emu, addr| {
-                let mut shared = shared.borrow_mut();
-                let skip = &mut shared.skip_exec[cpu_index(cpu)];
-                if *skip == Some(addr) {
-                    *skip = None;
-                    return false;
-                }
-                shared.pending.push(RawHit::Exec { cpu, addr });
+macro_rules! core_hooks {
+    ($emu: expr, $shared: expr, $core: ident, $cpu: expr) => {{
+        let shared = Rc::clone($shared);
+        $emu.$core
+            .set_breakpoint_hook(Some(BreakpointHook::new(Box::new(move |_emu, addr| {
+                shared.borrow_mut().triggers[$cpu as usize].push(Trigger::Exec { addr });
                 true
-            }));
-            let shared = Rc::clone(&self.shared);
-            let watchpoint_hook =
-                MemWatchpointHook::new(Box::new(move |_emu, addr, size, cause| {
+            }))));
+        let shared = Rc::clone($shared);
+        $emu.$core
+            .set_mem_watchpoint_hook(Some(MemWatchpointHook::new(Box::new(
+                move |_emu, addr, size, cause| {
                     if cause != MemWatchpointTriggerCause::Write {
                         return false;
                     }
-                    shared
-                        .borrow_mut()
-                        .pending
-                        .push(RawHit::Write { cpu, addr, size });
+                    shared.borrow_mut().triggers[$cpu as usize].push(Trigger::Write { addr, size });
                     true
-                }));
-            match cpu {
-                Cpu::Arm9 => {
-                    emu.arm9.set_breakpoint_hook(Some(breakpoint_hook));
-                    emu.arm9.set_mem_watchpoint_hook(Some(watchpoint_hook));
-                }
-                Cpu::Arm7 => {
-                    emu.arm7.set_breakpoint_hook(Some(breakpoint_hook));
-                    emu.arm7.set_mem_watchpoint_hook(Some(watchpoint_hook));
-                }
-            }
-        }
-        emu.arm9.clear_breakpoints();
-        emu.arm7.clear_breakpoints();
-        for hook in &self.list {
-            if hook.kind == HookKind::Breakpoint {
-                add_core_breakpoint(emu, hook.cpu, hook.addr);
-            }
-        }
-        for cpu in [Cpu::Arm9, Cpu::Arm7] {
-            self.reinstall_watchpoints(emu, cpu);
-        }
-    }
+                },
+            ))));
+    }};
+}
 
-    fn reinstall_watchpoints(&self, emu: &mut Emu<Interpreter>, cpu: Cpu) {
-        match cpu {
-            Cpu::Arm9 => emu.arm9.clear_mem_watchpoints(),
-            Cpu::Arm7 => emu.arm7.clear_mem_watchpoints(),
-        }
-        for hook in &self.list {
-            if hook.kind == HookKind::WriteWatchpoint && hook.cpu == cpu {
-                for (addr, size) in watch_chunks(hook.addr, hook.size) {
-                    match cpu {
-                        Cpu::Arm9 => {
-                            emu.arm9
-                                .add_mem_watchpoint(addr, size, MemWatchpointRwMask::WRITE)
-                        }
-                        Cpu::Arm7 => {
-                            emu.arm7
-                                .add_mem_watchpoint(addr, size, MemWatchpointRwMask::WRITE)
-                        }
-                    }
-                }
+fn read_bytes(emu: &mut emu::Emu<Interpreter>, cpu: Cpu, range: MemRange) -> Vec<u8> {
+    memory::read_unchecked(emu, cpu, range.addr, range.len)
+}
+
+/// Address of the instruction `cpu` executes next.
+fn next_pc(emu: &emu::Emu<Interpreter>, cpu: Cpu) -> u32 {
+    let regs = memory::regs(emu, cpu);
+    let thumb = regs.cpsr & 1 << 5 != 0;
+    regs.gprs[15].wrapping_sub(8 >> thumb as u8)
+}
+
+fn add_breakpoint(emu: &mut emu::Emu<Interpreter>, cpu: Cpu, addr: u32) {
+    match cpu {
+        Cpu::Arm9 => emu.arm9.add_breakpoint(addr),
+        Cpu::Arm7 => emu.arm7.add_breakpoint(addr),
+    }
+}
+
+fn watch_bytes(emu: &mut emu::Emu<Interpreter>, cpu: Cpu, addr: u32, size: u32, add: bool) {
+    for i in 0..size {
+        let addr = addr.wrapping_add(i);
+        match (cpu, add) {
+            (Cpu::Arm9, true) => emu
+                .arm9
+                .add_mem_watchpoint(addr, 1, MemWatchpointRwMask::WRITE),
+            (Cpu::Arm9, false) => {
+                emu.arm9
+                    .remove_mem_watchpoint(addr, 1, MemWatchpointRwMask::WRITE)
+            }
+            (Cpu::Arm7, true) => emu
+                .arm7
+                .add_mem_watchpoint(addr, 1, MemWatchpointRwMask::WRITE),
+            (Cpu::Arm7, false) => {
+                emu.arm7
+                    .remove_mem_watchpoint(addr, 1, MemWatchpointRwMask::WRITE)
             }
         }
     }
+}
 
-    fn check_reads(reads: &[MemRange]) -> Result<(), Error> {
-        if reads.len() > MAX_HOOK_READS {
-            return Err(Error::InvalidArgument(format!(
-                "a hook can read at most {MAX_HOOK_READS} ranges, not {}",
-                reads.len()
-            )));
+fn overlaps(start: u32, len: u32, other_start: u32, other_len: u32) -> bool {
+    let (start, other_start) = (start as u64, other_start as u64);
+    start < other_start + other_len as u64 && other_start < start + len as u64
+}
+
+fn check_reads(reads: &[MemRange]) -> Result<(), Error> {
+    let total: u64 = reads.iter().map(|range| range.len as u64).sum();
+    if total > MAX_HOOK_READ_LEN as u64 {
+        return Err(Error::InvalidHook(format!(
+            "reads total {total} B, more than {MAX_HOOK_READ_LEN} B"
+        )));
+    }
+    Ok(())
+}
+
+impl Hooks {
+    /// Installs the hook closures and every registered hook in a freshly built emulator.
+    pub(crate) fn install(&mut self, emu: &mut emu::Emu<Interpreter>) {
+        *self.shared.borrow_mut() = Shared::default();
+        core_hooks!(emu, &self.shared, arm9, Cpu::Arm9);
+        core_hooks!(emu, &self.shared, arm7, Cpu::Arm7);
+        for hook in &self.hooks {
+            match hook.kind {
+                HookKind::Breakpoint => add_breakpoint(emu, hook.cpu, hook.addr),
+                HookKind::WriteWatchpoint => watch_bytes(emu, hook.cpu, hook.addr, hook.size, true),
+            }
         }
-        let total: u64 = reads.iter().map(|range| range.len as u64).sum();
-        if total > MAX_LEN as u64 {
-            return Err(Error::InvalidArgument(format!(
-                "a hook's reads total {total} B, more than the {MAX_LEN} B limit"
-            )));
+    }
+
+    fn add(&mut self, hook: Hook) -> u32 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.hooks.push(Hook { id, ..hook });
+        id
+    }
+}
+
+impl Hooks {
+    /// Whether one of the session's hooks fired since the last stop was handled.
+    pub(crate) fn has_triggers(&self) -> bool {
+        self.shared
+            .borrow()
+            .triggers
+            .iter()
+            .any(|triggers| !triggers.is_empty())
+    }
+}
+
+impl Session {
+    pub(crate) fn check_not_stopped(&self) -> Result<(), Error> {
+        if self.hooks.current.is_some() {
+            return Err(Error::StoppedAtHook);
         }
         Ok(())
     }
 
-    fn push(&mut self, mut hook: Hook) -> u32 {
-        self.next_id += 1;
-        hook.id = self.next_id;
-        self.list.push(hook);
-        self.next_id
-    }
-
-    pub fn add_breakpoint(
-        &mut self,
-        emu: &mut Emu<Interpreter>,
-        cpu: Cpu,
-        addr: u32,
-        reads: Vec<MemRange>,
-    ) -> Result<u32, Error> {
-        Self::check_reads(&reads)?;
-        // Thumb code addresses (bit 0 set) name the same instruction.
+    /// Stops before `cpu` executes the instruction at `addr` (bit 0 is ignored, so Thumb addresses
+    /// may have it set). Returns the hook id.
+    pub fn break_add(&mut self, cpu: Cpu, addr: u32, reads: Vec<MemRange>) -> Result<u32, Error> {
+        check_reads(&reads)?;
         let addr = addr & !1;
-        add_core_breakpoint(emu, cpu, addr);
-        Ok(self.push(Hook {
+        add_breakpoint(&mut self.emu, cpu, addr);
+        Ok(self.hooks.add(Hook {
             id: 0,
             kind: HookKind::Breakpoint,
             cpu,
@@ -259,167 +240,247 @@ impl Hooks {
         }))
     }
 
-    pub fn add_write_watchpoint(
+    /// Stops after `cpu` (or a DMA transfer of its DMA controller) stores to any of the `size`
+    /// bytes from `addr`. Returns the hook id.
+    pub fn watch_write_add(
         &mut self,
-        emu: &mut Emu<Interpreter>,
         cpu: Cpu,
         addr: u32,
         size: u32,
         reads: Vec<MemRange>,
     ) -> Result<u32, Error> {
-        Self::check_reads(&reads)?;
-        if size == 0 || size > MAX_LEN {
-            return Err(Error::InvalidArgument(format!(
-                "watchpoint size must be 1-{MAX_LEN} B, not {size}"
+        if size == 0 || size > MAX_WATCH_SIZE {
+            return Err(Error::InvalidHook(format!(
+                "watchpoint size must be 1 to {MAX_WATCH_SIZE} B, got {size}"
             )));
         }
         if addr.checked_add(size - 1).is_none() {
-            return Err(Error::InvalidArgument(format!(
-                "watchpoint at {addr:#010x} with size {size} wraps around the address space"
-            )));
+            return Err(Error::InvalidHook(
+                "watchpoint range wraps around the address space".to_owned(),
+            ));
         }
-        let id = self.push(Hook {
+        check_reads(&reads)?;
+        watch_bytes(&mut self.emu, cpu, addr, size, true);
+        Ok(self.hooks.add(Hook {
             id: 0,
             kind: HookKind::WriteWatchpoint,
             cpu,
             addr,
             size,
             reads,
-        });
-        for (addr, size) in watch_chunks(addr, size) {
-            match cpu {
-                Cpu::Arm9 => emu
-                    .arm9
-                    .add_mem_watchpoint(addr, size, MemWatchpointRwMask::WRITE),
-                Cpu::Arm7 => emu
-                    .arm7
-                    .add_mem_watchpoint(addr, size, MemWatchpointRwMask::WRITE),
-            }
-        }
-        Ok(id)
+        }))
     }
 
-    pub fn remove(
-        &mut self,
-        emu: &mut Emu<Interpreter>,
-        id: u32,
-        kind: HookKind,
-    ) -> Result<(), Error> {
-        let Some(i) = self
-            .list
+    fn hook_remove(&mut self, id: u32, kind: HookKind) -> Result<(), Error> {
+        let i = self
+            .hooks
+            .hooks
             .iter()
             .position(|hook| hook.id == id && hook.kind == kind)
-        else {
-            let what = match kind {
-                HookKind::Breakpoint => "breakpoint",
-                HookKind::WriteWatchpoint => "write watchpoint",
-            };
-            return Err(Error::InvalidArgument(format!("no {what} with id {id}")));
+            .ok_or(Error::NoSuchHook(id))?;
+        let hook = self.hooks.hooks.remove(i);
+        let others = || {
+            self.hooks
+                .hooks
+                .iter()
+                .filter(|other| other.kind == kind && other.cpu == hook.cpu)
         };
-        let hook = self.list.remove(i);
         match kind {
             HookKind::Breakpoint => {
-                let still_used = self.list.iter().any(|other| {
-                    other.kind == HookKind::Breakpoint
-                        && other.cpu == hook.cpu
-                        && other.addr == hook.addr
-                });
-                if !still_used {
+                if !others().any(|other| other.addr == hook.addr) {
                     match hook.cpu {
-                        Cpu::Arm9 => emu.arm9.remove_breakpoint(hook.addr),
-                        Cpu::Arm7 => emu.arm7.remove_breakpoint(hook.addr),
+                        Cpu::Arm9 => self.emu.arm9.remove_breakpoint(hook.addr),
+                        Cpu::Arm7 => self.emu.arm7.remove_breakpoint(hook.addr),
                     }
                 }
             }
-            // The core's watchpoint table isn't reference counted: rebuild it from the rest.
-            HookKind::WriteWatchpoint => self.reinstall_watchpoints(emu, hook.cpu),
+            HookKind::WriteWatchpoint => {
+                // The emulator tracks watched bytes, not watchpoints: unwatch the range, then
+                // watch again what other watchpoints still cover.
+                let overlapping: Vec<_> = others()
+                    .filter(|other| overlaps(hook.addr, hook.size, other.addr, other.size))
+                    .map(|other| (other.addr, other.size))
+                    .collect();
+                watch_bytes(&mut self.emu, hook.cpu, hook.addr, hook.size, false);
+                for (addr, size) in overlapping {
+                    watch_bytes(&mut self.emu, hook.cpu, addr, size, true);
+                }
+            }
         }
         Ok(())
     }
 
-    /// Turns the raw hits recorded since the last call into [`HookHit`]s, and prepares the
-    /// emulator to resume: breakpoints that stopped a CPU are let through once.
-    pub fn take_hits(&mut self, emu: &mut Emu<Interpreter>, frame: u64) -> Vec<HookHit> {
-        let pending = std::mem::take(&mut self.shared.borrow_mut().pending);
-        let mut hits = Vec::new();
-        for raw in pending {
-            let (cpu, kind, addr, size) = match raw {
-                RawHit::Exec { cpu, addr } => {
-                    self.shared.borrow_mut().skip_exec[cpu_index(cpu)] = Some(addr);
-                    (cpu, HookKind::Breakpoint, addr, 0)
+    pub fn break_remove(&mut self, id: u32) -> Result<(), Error> {
+        self.hook_remove(id, HookKind::Breakpoint)
+    }
+
+    pub fn watch_write_remove(&mut self, id: u32) -> Result<(), Error> {
+        self.hook_remove(id, HookKind::WriteWatchpoint)
+    }
+
+    /// Registered breakpoints and watchpoints, oldest first.
+    pub fn hooks(&self) -> &[Hook] {
+        &self.hooks.hooks
+    }
+
+    /// Sets the function called on every hook hit. Without one, hits are ignored.
+    pub fn set_hit_handler(&mut self, handler: Option<HitHandler>) {
+        self.hooks.handler = handler;
+    }
+
+    /// The hit being handled, while the hit handler runs.
+    pub fn current_hit(&self) -> Option<&HookHit> {
+        self.hooks.current.as_ref()
+    }
+
+    /// Asks a waiting hit handler to let emulation go on (see [`Session::take_continue`]); fails
+    /// unless the session is stopped at a hit.
+    pub fn request_continue(&mut self) -> Result<(), Error> {
+        if self.hooks.current.is_none() {
+            return Err(Error::NotStopped);
+        }
+        self.hooks.continue_requested = true;
+        Ok(())
+    }
+
+    /// Whether [`Session::request_continue`] was called since the current hit started, clearing
+    /// the request.
+    pub fn take_continue(&mut self) -> bool {
+        std::mem::take(&mut self.hooks.continue_requested)
+    }
+
+    /// Emulates until the current frame finishes, handling hook hits on the way.
+    pub(crate) fn run_frame(&mut self) -> Result<(), Error> {
+        self.check_not_stopped()?;
+        self.logs.frame.store(self.frame, Ordering::Relaxed);
+        // Emulation time only: time stopped at hooks doesn't count towards the frame's stats.
+        let mut emulation_time = Duration::ZERO;
+        loop {
+            // Effectively unlimited cycles: unlike `Emu::run`, this resumes mid-frame correctly
+            // after a stop.
+            let mut cycles: [RawTimestamp; 2] = [1 << 60; 2];
+            let start = Instant::now();
+            let output = self.emu.run_with_cycles(&mut cycles);
+            emulation_time += start.elapsed();
+            match output {
+                RunOutput::FrameFinished => {
+                    self.stats.record_frame(emulation_time);
+                    return Ok(());
                 }
-                RawHit::Write { cpu, addr, size } => {
-                    (cpu, HookKind::WriteWatchpoint, addr, size as u32)
-                }
-            };
-            let value = if kind == HookKind::WriteWatchpoint {
-                let bytes = memory::read(emu, cpu, addr, size).unwrap_or_default();
-                let mut le = [0; 4];
-                le[..bytes.len().min(4)].copy_from_slice(&bytes[..bytes.len().min(4)]);
-                u32::from_le_bytes(le)
-            } else {
-                0
-            };
-            let regs = memory::regs(emu, cpu);
-            for hook in &self.list {
-                let matches = hook.cpu == cpu
-                    && hook.kind == kind
-                    && match kind {
-                        HookKind::Breakpoint => hook.addr == addr,
-                        HookKind::WriteWatchpoint => {
-                            (addr as u64) < hook.addr as u64 + hook.size as u64
-                                && (hook.addr as u64) < addr as u64 + size as u64
-                        }
-                    };
-                if !matches {
-                    continue;
-                }
-                let reads = hook
-                    .reads
-                    .iter()
-                    .map(|range| memory::read(emu, cpu, range.addr, range.len).unwrap_or_default())
-                    .collect();
-                hits.push(HookHit {
-                    id: hook.id,
-                    kind,
+                RunOutput::Shutdown => return Err(Error::Shutdown),
+                RunOutput::StoppedByDebugHook => self.handle_stop()?,
+                RunOutput::CyclesOver(_) => {}
+            }
+        }
+    }
+
+    fn hits_for(&mut self, cpu: Cpu, trigger: Trigger) -> Vec<HookHit> {
+        let regs = memory::regs(&self.emu, cpu);
+        let (kind, addr, value) = match trigger {
+            Trigger::Exec { addr } => (HookKind::Breakpoint, addr, 0),
+            Trigger::Write { addr, size } => {
+                // The store has completed by the time the emulator stops.
+                let bytes = read_bytes(
+                    &mut self.emu,
                     cpu,
-                    addr,
-                    value,
-                    size,
-                    frame,
-                    regs,
-                    reads,
-                });
+                    MemRange {
+                        addr,
+                        len: size as u32,
+                    },
+                );
+                let value = bytes
+                    .iter()
+                    .rev()
+                    .fold(0, |value, &byte| value << 8 | byte as u32);
+                (HookKind::WriteWatchpoint, addr, value)
+            }
+        };
+        let matching: Vec<_> = self
+            .hooks
+            .hooks
+            .iter()
+            .filter(|hook| {
+                hook.kind == kind
+                    && hook.cpu == cpu
+                    && match trigger {
+                        Trigger::Exec { addr } => hook.addr == addr,
+                        Trigger::Write { addr, size } => {
+                            overlaps(hook.addr, hook.size, addr, size as u32)
+                        }
+                    }
+            })
+            .map(|hook| (hook.id, hook.reads.clone()))
+            .collect();
+        matching
+            .into_iter()
+            .map(|(id, reads)| HookHit {
+                id,
+                kind,
+                cpu,
+                addr,
+                value,
+                frame: self.frame,
+                regs,
+                reads: reads
+                    .into_iter()
+                    .map(|range| read_bytes(&mut self.emu, cpu, range))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn handle_stop(&mut self) -> Result<(), Error> {
+        let mut hits = Vec::new();
+        let mut exec_addrs = [None; 2];
+        for cpu in [Cpu::Arm9, Cpu::Arm7] {
+            let triggers =
+                std::mem::take(&mut self.hooks.shared.borrow_mut().triggers[cpu as usize]);
+            for trigger in triggers {
+                if let Trigger::Exec { addr } = trigger {
+                    exec_addrs[cpu as usize] = Some(addr);
+                }
+                hits.extend(self.hits_for(cpu, trigger));
             }
         }
-        hits
-    }
-}
 
-fn add_core_breakpoint(emu: &mut Emu<Interpreter>, cpu: Cpu, addr: u32) {
-    match cpu {
-        Cpu::Arm9 => emu.arm9.add_breakpoint(addr),
-        Cpu::Arm7 => emu.arm7.add_breakpoint(addr),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chunks_cover_range() {
-        for (addr, size) in [(0, 1), (1, 7), (0x0200_0003, 70), (0xFFFF_FFF0, 16), (5, 3)] {
-            let chunks: Vec<_> = watch_chunks(addr, size).collect();
-            let mut next = addr as u64;
-            for &(chunk_addr, chunk_size) in &chunks {
-                assert_eq!(chunk_addr as u64, next);
-                assert!(chunk_size.is_power_of_two());
-                assert_eq!(chunk_addr % chunk_size as u32, 0);
-                assert!(chunk_size as u32 <= 1 << MWLT_BYTES_PER_ENTRY_SHIFT);
-                next += chunk_size as u64;
+        let mut result = Ok(());
+        if let Some(mut handler) = self.hooks.handler.take() {
+            for hit in hits {
+                self.hooks.current = Some(hit.clone());
+                self.hooks.continue_requested = false;
+                let flow = handler(self, &hit);
+                self.hooks.current = None;
+                self.hooks.continue_requested = false;
+                if flow.is_break() {
+                    result = Err(Error::Interrupted);
+                    break;
+                }
             }
-            assert_eq!(next, addr as u64 + size as u64);
+            // The handler may have set another one.
+            self.hooks.handler.get_or_insert(handler);
         }
+
+        // Resume the stopped cores; one stopped at a breakpoint skips the check of its next
+        // instruction so it doesn't hit the same breakpoint again, unless the handler moved the
+        // PC. The core clears the skip once any instruction runs, so an IRQ taken on resume
+        // can't eat a later hit.
+        let pcs = [next_pc(&self.emu, Cpu::Arm9), next_pc(&self.emu, Cpu::Arm7)];
+        for (cpu, is_stopped, skip) in [
+            (
+                Cpu::Arm9,
+                &mut self.emu.arm9.is_stopped,
+                &mut self.emu.arm9.skip_next_breakpoint,
+            ),
+            (
+                Cpu::Arm7,
+                &mut self.emu.arm7.is_stopped,
+                &mut self.emu.arm7.skip_next_breakpoint,
+            ),
+        ] {
+            if std::mem::take(is_stopped) {
+                *skip = exec_addrs[cpu as usize] == Some(pcs[cpu as usize]);
+            }
+        }
+        result
     }
 }
