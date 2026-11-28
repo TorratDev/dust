@@ -2,3 +2,4 @@
 /target
 /tests/roms
 /clients/rust/target
+/clients/mcp/target
