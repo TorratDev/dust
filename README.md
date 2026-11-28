@@ -82,6 +82,25 @@ DUST_HEADLESS=../../target/release/dust-headless \
     cargo run --release --example batch_bench -- ../../tests/roms/test.nds
 ```
 
+## MCP server (agent API)
+
+`clients/mcp` (`dust-mcp`) gives LLM agents one emulator session as MCP tools over stdio:
+`status`, `step`, `press`, `touch`, `read`, `write`, `regs`, `screenshot` (a PNG image), `save_state`,
+`load_state`, `stats`, `logs`, `disasm` and `request_help`. The emulator only advances during `step`,
+`press` and `touch`.
+
+```sh
+cargo build --release -p dust-headless
+cd clients/mcp && cargo build --release
+# Launch a local dust-headless with a new session:
+target/release/dust-mcp --rom game.nds --headless-bin ../../target/release/dust-headless
+# Or drive the desktop GUI's session (dust-desktop --agent-port 50051):
+target/release/dust-mcp --connect http://127.0.0.1:50051
+```
+
+For an MCP client config, use the `dust-mcp` binary as the command and these flags as its arguments;
+`npx @modelcontextprotocol/inspector target/release/dust-mcp --rom game.nds` lists the tools.
+
 ## Credits
 - Martin Korth, for summarizing resources on the DS on [GBATEK](https://problemkaputt.de/gbatek.htm)
 - [Arisotura](https://github.com/Arisotura), for her research on the system in melonDS, [test ROMs](https://github.com/Arisotura/arm7wrestler) and [corrections and additions to the info on GBATEK](https://melonds.kuribo64.net/board/thread.php?id=13), and for the game database used in this emulator
