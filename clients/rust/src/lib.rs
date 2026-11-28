@@ -18,8 +18,9 @@ pub mod pb {
 }
 
 pub use pb::{
-    Button, Control, Cpu, EmuStats, HookKind, Image, ImageFormat, Instruction, LogEntry, LogLevel,
-    MemRange, MemoryRegion, ObservationSpec, Regs, SaveFormat, StateBytes, WatchChange,
+    Button, Config, Control, ControlReturned, Cpu, EmuStats, HookKind, Image, ImageFormat,
+    Instruction, LogEntry, LogLevel, MemRange, MemoryRegion, ObservationSpec, Regs, SaveFormat,
+    StateBytes, WatchChange,
 };
 
 use pb::dust_agent_client::DustAgentClient;
@@ -550,6 +551,70 @@ impl Session {
             .await?
             .into_inner()
             .into())
+    }
+
+    /// Asks the human at the desktop GUI for help: saves a state, pauses, shows `reason` and gives
+    /// them control (agent input is ignored and stepping fails until they hand it back). Fails
+    /// with `FAILED_PRECONDITION` on sessions without a human (`dust-headless`).
+    pub async fn request_help(&self, reason: impl Into<String>) -> Result<()> {
+        self.client
+            .grpc()
+            .request_help(pb::RequestHelpRequest {
+                session_id: self.id.clone(),
+                reason: reason.into(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Waits until the human hands control back after [`Session::request_help`] (returns at once
+    /// if they already did).
+    pub async fn wait_for_control(&self) -> Result<ControlReturned> {
+        Ok(self
+            .client
+            .grpc()
+            .wait_for_control(self.request())
+            .await?
+            .into_inner())
+    }
+
+    /// Chooses whose input reaches the emulator: the agent's, the human's or both.
+    pub async fn set_control(&self, control: Control) -> Result<Status> {
+        Ok(self
+            .client
+            .grpc()
+            .set_control(pb::SetControlRequest {
+                session_id: self.id.clone(),
+                control: control as i32,
+            })
+            .await?
+            .into_inner()
+            .into())
+    }
+
+    /// The desktop GUI's settings (speed limit, audio sync, input map).
+    pub async fn config(&self) -> Result<Config> {
+        Ok(self
+            .client
+            .grpc()
+            .get_config(self.request())
+            .await?
+            .into_inner())
+    }
+
+    /// Applies and saves the desktop GUI's settings: all of `config` is applied, except that an
+    /// empty `input_map_json` keeps the current input map. Start from [`Session::config`] to
+    /// change a single setting. Returns the settings now in effect.
+    pub async fn set_config(&self, config: Config) -> Result<Config> {
+        Ok(self
+            .client
+            .grpc()
+            .set_config(pb::SetConfigRequest {
+                session_id: self.id.clone(),
+                config: Some(config),
+            })
+            .await?
+            .into_inner())
     }
 
     fn buttons_request(&self, buttons: &[Button]) -> pb::ButtonsRequest {

@@ -101,6 +101,21 @@ target/release/dust-mcp --connect http://127.0.0.1:50051
 For an MCP client config, use the `dust-mcp` binary as the command and these flags as its arguments;
 `npx @modelcontextprotocol/inspector target/release/dust-mcp --rom game.nds` lists the tools.
 
+## Human handoff (agent API)
+
+The desktop GUI can host an agent: build it with `--features agent-server` and start it with
+`--agent-port 50051` (optionally `--agent-control agent|human|shared`); its emulator is the session
+`gui`. When the agent is stuck it calls `RequestHelp(reason)`: the GUI saves a state, pauses and
+shows the reason, and the keyboard gets control (agent input is ignored and agent stepping fails).
+The human resumes, plays, then hands control back with the "Return control to agent" hotkey (F9
+by default, remappable in the input settings) or the banner's button. `WaitForControl` (and the
+`Events` stream) then returns `ControlReturned` with the frames played and save states from before
+and after. `SetControl` switches between agent, human and shared input at any time.
+
+`GetConfig`/`SetConfig` read and change the GUI's speed limit, audio sync and input map (the
+`input-map` JSON of `global_config.json`); changes apply live and are saved to the configuration
+file. `clients/rust/examples/handoff_gui.rs` walks through a handoff.
+
 ## Credits
 - Martin Korth, for summarizing resources on the DS on [GBATEK](https://problemkaputt.de/gbatek.htm)
 - [Arisotura](https://github.com/Arisotura), for her research on the system in melonDS, [test ROMs](https://github.com/Arisotura/arm7wrestler) and [corrections and additions to the info on GBATEK](https://melonds.kuribo64.net/board/thread.php?id=13), and for the game database used in this emulator

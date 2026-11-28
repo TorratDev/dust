@@ -16,3 +16,6 @@ tokio-stream = { version = "0.1", features = ["net", "sync"] }
 [build-dependencies]
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3.3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["time"] }

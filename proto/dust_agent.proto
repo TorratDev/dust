@@ -51,8 +51,8 @@ service DustAgent {
   rpc BreakList(SessionRequest) returns (HookList);
   rpc WatchWriteAdd(WatchWriteAddRequest) returns (HookId);
   rpc WatchWriteRemove(HookRequest) returns (Empty);
-  // Breakpoint/watchpoint hits, logs and control changes. After a hit the emulator waits for
-  // Continue. Control changes aren't sent yet.
+  // Breakpoint/watchpoint hits, logs and hand-backs after RequestHelp. After a hit the emulator
+  // waits for Continue.
   rpc Events(SessionRequest) returns (stream Event);
   rpc Continue(SessionRequest) returns (Empty);
 
@@ -91,12 +91,22 @@ service DustAgent {
   rpc ResetEpisode(ResetEpisodeRequest) returns (Observation);
 
   // --- Human handoff, control and settings ------------------------------------------------------
-  // Saves a state, pauses, shows `reason` and gives control to the human.
+  // These need a host with a human (the desktop GUI's session); other sessions fail with
+  // FAILED_PRECONDITION, except SetControl.
+  //
+  // Saves a state, pauses, shows `reason` and gives control to the human (control = human). Until
+  // they hand control back (the "return control to agent" hotkey, F9 by default, or the banner's
+  // button), agent input is ignored and Step/Press/Touch/Sequence/StepBatch fail with
+  // FAILED_PRECONDITION; the control mode from before the request is then restored.
   rpc RequestHelp(RequestHelpRequest) returns (Empty);
-  // Returns when the human hands control back.
+  // Returns when the human hands control back (at once if they already did since the last
+  // RequestHelp); also sent as an Events event.
   rpc WaitForControl(SessionRequest) returns (ControlReturned);
   rpc SetControl(SetControlRequest) returns (SessionStatus);
   rpc GetConfig(SessionRequest) returns (Config);
+  // Applies the whole Config (an empty input_map_json keeps the current map) and saves it to the
+  // GUI's configuration file; returns the settings now in effect. Invalid values fail with
+  // INVALID_ARGUMENT and change nothing.
   rpc SetConfig(SetConfigRequest) returns (Config);
 }
 
@@ -622,10 +632,13 @@ message SetControlRequest {
 }
 
 message Config {
-  // Unset = unlimited.
+  // Emulation speed relative to the DS's (1.0 = full speed); unset = unlimited.
   optional double framerate_ratio_limit = 1;
   bool sync_to_audio = 2;
-  // Same JSON as the input_map entry of dust's config file.
+  // Same JSON as the input-map entry of the GUI's global_config.json: {"keypad": {...},
+  // "hotkeys": {...}}, each mapping an identifier (e.g. "a", "start", "return-control-to-agent")
+  // to a trigger string as the GUI's input settings show it (e.g. "vX", "vShiftLeft | vShiftRight")
+  // or null. Missing entries keep their defaults.
   string input_map_json = 3;
 }
 

@@ -51,6 +51,15 @@ fn hit_handler(
     })
 }
 
+/// Sends hand-backs after a help request as events.
+fn control_returned_handler(
+    events: broadcast::Sender<pb::Event>,
+) -> dust_agent::ControlReturnedHandler {
+    Box::new(move |returned| {
+        let _ = events.send(crate::control_returned_event(returned));
+    })
+}
+
 /// The host's end of a hosted session's job channel, to send to the host's thread.
 pub struct HostedJobs {
     jobs: mpsc::Receiver<Job>,
@@ -61,6 +70,7 @@ impl HostedJobs {
     /// Sets the session's hit handler; call on the host's thread with the hosted session.
     pub fn attach(self, session: &mut Session) -> HostedPoller {
         let jobs = Rc::new(self.jobs);
+        session.set_control_returned_handler(Some(control_returned_handler(self.events.clone())));
         session.set_hit_handler(Some(hit_handler(Rc::clone(&jobs), self.events)));
         HostedPoller { jobs }
     }
@@ -173,6 +183,17 @@ impl Worker {
             sent.map_err(|_| CallError::Stopped)?;
             rx.await.map_err(|_| CallError::Stopped)
         }
+    }
+
+    /// Subscribes to the session's events and runs `f` on its thread in the same job, so no event
+    /// sent after `f` saw the session is missed.
+    pub fn call_subscribed<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Session) -> R + Send + 'static,
+    ) -> impl Future<Output = Result<(broadcast::Receiver<pb::Event>, R), CallError>> + Send + 'static
+    {
+        let events = self.events.clone();
+        self.call(move |session| (events.subscribe(), f(session)))
     }
 
     /// Subscribes to hook hits and log entries, returning the hit the session is stopped at, if any. Both happen

@@ -111,6 +111,9 @@ pub enum Message {
 
     #[cfg(feature = "agent-server")]
     UpdateAgentControl(agent_host::Control),
+    /// Ends the agent's help request, if any.
+    #[cfg(feature = "agent-server")]
+    ReturnControlToAgent,
 }
 
 pub enum Notification {
@@ -121,6 +124,19 @@ pub enum Notification {
     RtcTimeOffsetSecondsUpdated(i64),
     SavestateCreated(String, Savestate),
     SavestateFailed(String),
+
+    /// The agent asked for help (the reason); the human has control until they hand it back.
+    #[cfg(feature = "agent-server")]
+    AgentHelpRequested(String),
+    /// Control was handed back to the agent.
+    #[cfg(feature = "agent-server")]
+    AgentControlReturned,
+    /// The control mode changed through the agent API or a hand-back.
+    #[cfg(feature = "agent-server")]
+    AgentControlChanged(agent_host::Control),
+    /// An agent reads or changes the settings; the UI handles it and calls the reply.
+    #[cfg(feature = "agent-server")]
+    AgentConfig(agent_host::ConfigRequest, agent_host::ConfigReply),
 }
 
 #[cfg(feature = "debug-views")]
@@ -500,6 +516,8 @@ pub(super) fn run(
         emu,
         #[cfg(feature = "agent-server")]
         agent,
+        #[cfg(feature = "agent-server")]
+        to_ui.clone(),
     );
 
     const FRAME_BASE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
@@ -721,6 +739,13 @@ pub(super) fn run(
                     emu.set_control(control);
                 }
 
+                #[cfg(feature = "agent-server")]
+                Message::ReturnControlToAgent => {
+                    if emu.return_control() {
+                        notif!(Notification::AgentControlReturned);
+                    }
+                }
+
                 #[cfg(feature = "gdb-server")]
                 Message::ToggleGdbServer(addr) => {
                     let mut enabled = addr.is_some();
@@ -765,6 +790,15 @@ pub(super) fn run(
         // emulator is rebuilt below.
         reset_triggered |= emu.poll_agent();
         playing &= !emu.agent_paused();
+        #[cfg(feature = "agent-server")]
+        {
+            if let Some(reason) = emu.take_help_request() {
+                notif!(Notification::AgentHelpRequested(reason));
+            }
+            if let Some(control) = emu.take_control_change() {
+                notif!(Notification::AgentControlChanged(control));
+            }
+        }
 
         if reset_triggered {
             let rebuilt = emu.rebuild(|emu| {

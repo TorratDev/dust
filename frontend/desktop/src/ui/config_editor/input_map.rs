@@ -94,6 +94,7 @@ static ACTIONS: &[(Action, &str)] = &[
     (Action::ToggleFramerateLimit, "Toggle framerate limit"),
     (Action::ToggleSyncToAudio, "Toggle sync to audio"),
     (Action::ToggleFullWindowScreen, "Toggle full-window screen"),
+    (Action::ReturnControlToAgent, "Return control to agent"),
 ];
 
 type InputMap = config::Overridable<Map, GlobalMap, Map, ()>;
