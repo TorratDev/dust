@@ -13,6 +13,12 @@ mod session;
 mod soft_renderer_3d;
 mod states;
 
+/// The logger dust-core's `log` feature makes constructors take; sessions discard their logs.
+#[cfg(feature = "log")]
+pub(crate) fn logger() -> slog::Logger {
+    slog::Logger::root(slog::Discard, slog::o!())
+}
+
 pub use breakpoints::{
     HitHandler, Hook, HookHit, HookKind, MemRange, MAX_HOOK_READ_LEN, MAX_WATCH_SIZE,
 };

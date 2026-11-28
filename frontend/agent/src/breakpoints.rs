@@ -199,8 +199,19 @@ impl Hooks {
     }
 }
 
+impl Hooks {
+    /// Whether one of the session's hooks fired since the last stop was handled.
+    pub(crate) fn has_triggers(&self) -> bool {
+        self.shared
+            .borrow()
+            .triggers
+            .iter()
+            .any(|triggers| !triggers.is_empty())
+    }
+}
+
 impl Session {
-    fn check_not_stopped(&self) -> Result<(), Error> {
+    pub(crate) fn check_not_stopped(&self) -> Result<(), Error> {
         if self.hooks.current.is_some() {
             return Err(Error::StoppedAtHook);
         }
@@ -403,7 +414,7 @@ impl Session {
             .collect()
     }
 
-    fn handle_stop(&mut self) -> Result<(), Error> {
+    pub(crate) fn handle_stop(&mut self) -> Result<(), Error> {
         let mut hits = Vec::new();
         let mut exec_addrs = [None; 2];
         for cpu in [Cpu::Arm9, Cpu::Arm7] {
