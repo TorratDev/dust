@@ -53,6 +53,35 @@ This is an alias (see `.cargo/config.toml`) for `cargo build --release -p dust-d
 - `Stats`: emulation FPS and speed, frame time average/max, late frames, dropped 3D frames, total frames, the last 3D frame's polygon/vertex counts and RAM overflow, and the geometry FIFO level
 - `Logs` / `Events`: the core's diagnostics (the log window's contents), each with a sequence number, the frame it happened on, its level and the logging component (e.g. `cpu = "arm9"`). Entries carry a formatted message and that component only; there are no other structured fields. The agent's own memory reads and writes don't log.
 
+## Parallel sessions (agent API)
+
+One `dust-headless` hosts many sessions, each on its own thread; `StepBatch` (`dust_client::Batch`
+in the Rust client) steps them concurrently and returns every observation in one reply. Several
+`dust-headless` processes on different ports work side by side as well.
+
+Total emulated frames/s with `StepBatch` (10 frames per call, test ROM from
+`tools/fetch_test_rom.sh`, 4-core Xeon @ 2.30 GHz, release build):
+
+| Sessions | Frames/s (total) | Frames/s (per session) |
+|---:|---:|---:|
+| 1 | 2726 | 2726 |
+| 4 | 7805 | 1951 |
+| 8 | 8600 | 1075 |
+| 16 | 8790 | 549 |
+
+Sessions beyond the core count stay usable: each session's 3D render thread handshake spins
+briefly, then yields the CPU. With 32 free-running sessions on the same machine this raised the
+total from ~1,600 to ~9,700 frames/s (16 sessions: ~7,300 to ~9,700).
+
+To measure on your machine:
+
+```sh
+cargo build --release -p dust-headless
+cd clients/rust
+DUST_HEADLESS=../../target/release/dust-headless \
+    cargo run --release --example batch_bench -- ../../tests/roms/test.nds
+```
+
 ## Credits
 - Martin Korth, for summarizing resources on the DS on [GBATEK](https://problemkaputt.de/gbatek.htm)
 - [Arisotura](https://github.com/Arisotura), for her research on the system in melonDS, [test ROMs](https://github.com/Arisotura/arm7wrestler) and [corrections and additions to the info on GBATEK](https://melonds.kuribo64.net/board/thread.php?id=13), and for the game database used in this emulator

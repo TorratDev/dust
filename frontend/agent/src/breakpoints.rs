@@ -27,6 +27,7 @@ use std::{
     cell::RefCell,
     ops::ControlFlow,
     rc::Rc,
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -204,8 +205,19 @@ impl Hooks {
     }
 }
 
+impl Hooks {
+    /// Whether one of the session's hooks fired since the last stop was handled.
+    pub(crate) fn has_triggers(&self) -> bool {
+        self.shared
+            .borrow()
+            .triggers
+            .iter()
+            .any(|triggers| !triggers.is_empty())
+    }
+}
+
 impl Session {
-    fn check_not_stopped(&self) -> Result<(), Error> {
+    pub(crate) fn check_not_stopped(&self) -> Result<(), Error> {
         if self.hooks.current.is_some() {
             return Err(Error::StoppedAtHook);
         }
@@ -340,6 +352,7 @@ impl Session {
     /// Emulates until the current frame finishes, handling hook hits on the way.
     pub(crate) fn run_frame(&mut self) -> Result<(), Error> {
         self.check_not_stopped()?;
+        self.logs.frame.store(self.frame, Ordering::Relaxed);
         // Emulation time only: time stopped at hooks doesn't count towards the frame's stats.
         let mut emulation_time = Duration::ZERO;
         loop {
@@ -416,7 +429,7 @@ impl Session {
             .collect()
     }
 
-    fn handle_stop(&mut self) -> Result<(), Error> {
+    pub(crate) fn handle_stop(&mut self) -> Result<(), Error> {
         let mut hits = Vec::new();
         let mut exec_addrs = [None; 2];
         for cpu in [Cpu::Arm9, Cpu::Arm7] {

@@ -1,4 +1,6 @@
 //! tonic server for `proto/dust_agent.proto`: many sessions per process, one worker thread each.
+//! A host process (the desktop GUI) can also expose its own emulator as a session, see
+//! [`Registry::host`].
 
 mod worker;
 
@@ -18,7 +20,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 use tokio::net::TcpListener;
@@ -28,20 +30,55 @@ use tokio_stream::{
 };
 use tonic::{Request, Response, Status};
 use worker::{CallError, Worker};
+pub use worker::{HostedJobs, HostedPoller};
 
 /// Largest request or reply: save states (main RAM alone is 4 MiB) and big reads don't fit in
 /// gRPC's default 4 MiB.
 pub const MAX_MESSAGE_SIZE: usize = 64 << 20;
 
+type Sessions = Arc<Mutex<HashMap<String, Worker>>>;
+
 #[derive(Default)]
 pub struct AgentService {
-    sessions: Mutex<HashMap<String, Worker>>,
+    sessions: Sessions,
     next_id: AtomicU64,
+}
+
+/// A handle to a service's sessions, usable from outside the server (e.g. by the desktop GUI).
+#[derive(Clone)]
+pub struct Registry {
+    sessions: Sessions,
+}
+
+impl Registry {
+    /// Exposes a session that lives on the caller's thread under `session_id`, replacing any
+    /// session with that id. The caller polls the returned jobs with
+    /// [`HostedJobs::run_pending`]; calls fail with `ABORTED` once it drops them. Hosted sessions
+    /// can't be destroyed over the API.
+    pub fn host(&self, session_id: impl Into<String>) -> HostedJobs {
+        let (worker, jobs) = Worker::hosted();
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.into(), worker);
+        jobs
+    }
+
+    /// Removes a session; calls with its id then fail with `NOT_FOUND`.
+    pub fn remove(&self, session_id: &str) {
+        self.sessions.lock().unwrap().remove(session_id);
+    }
 }
 
 impl AgentService {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn registry(&self) -> Registry {
+        Registry {
+            sessions: Arc::clone(&self.sessions),
+        }
     }
 
     pub fn into_server(self) -> DustAgentServer<Self> {
@@ -77,8 +114,16 @@ fn stopped(_: CallError) -> Status {
 
 /// Serves the API on `listener` until the process exits.
 pub async fn serve(listener: TcpListener) -> Result<(), tonic::transport::Error> {
+    serve_service(listener, AgentService::new()).await
+}
+
+/// Like [`serve`], with a service created beforehand (to keep its [`AgentService::registry`]).
+pub async fn serve_service(
+    listener: TcpListener,
+    service: AgentService,
+) -> Result<(), tonic::transport::Error> {
     tonic::transport::Server::builder()
-        .add_service(AgentService::new().into_server())
+        .add_service(service.into_server())
         .serve_with_incoming(TcpListenerStream::new(listener).map(|stream| {
             // Small request/response exchanges (such as a hook hit and its Continue) otherwise
             // wait out Nagle's algorithm and delayed ACKs: about 40 ms each.
@@ -217,6 +262,7 @@ fn image_format_from_pb(format: i32) -> Result<ImageFormat, Status> {
     match pb::ImageFormat::try_from(format) {
         Ok(pb::ImageFormat::RawRgb) => Ok(ImageFormat::RawRgb),
         Ok(pb::ImageFormat::Png) => Ok(ImageFormat::Png),
+        Ok(pb::ImageFormat::RawGray) => Ok(ImageFormat::RawGray),
         Err(_) => Err(Status::invalid_argument(format!(
             "unknown image format {format}"
         ))),
@@ -300,6 +346,89 @@ fn log_entry_to_pb(entry: &LogEntry) -> pb::LogEntry {
     }
 }
 
+fn image_format_to_pb(format: ImageFormat) -> pb::ImageFormat {
+    match format {
+        ImageFormat::RawRgb => pb::ImageFormat::RawRgb,
+        ImageFormat::Png => pb::ImageFormat::Png,
+        ImageFormat::RawGray => pb::ImageFormat::RawGray,
+    }
+}
+
+/// A `BatchItem`, checked and converted before any session steps.
+struct BatchJob {
+    worker: Worker,
+    session_id: String,
+    step: InputStep,
+}
+
+fn batch_job(service: &AgentService, item: pb::BatchItem) -> Result<BatchJob, Status> {
+    let action = item.action.unwrap_or_default();
+    if action.discrete.is_some() {
+        return Err(Status::failed_precondition(format!(
+            "session {:?}: discrete actions need a loaded scenario (LoadScenario)",
+            item.session_id
+        )));
+    }
+    let touch = action
+        .touch
+        .map(|p| {
+            let (x, y) = (touch_coord(p.x), touch_coord(p.y));
+            if x >= dust_agent::TOUCH_WIDTH || y >= dust_agent::TOUCH_HEIGHT {
+                return Err(Status::invalid_argument(format!(
+                    "session {:?}: touch position ({}, {}) is outside the 256x192 screen",
+                    item.session_id, p.x, p.y
+                )));
+            }
+            Ok([x, y])
+        })
+        .transpose()?;
+    Ok(BatchJob {
+        worker: service.worker(&item.session_id)?,
+        step: InputStep {
+            keys: keys_from_pb(&action.buttons)?,
+            touch,
+            // Without a scenario the default frame skip is 1.
+            frames: item.frames.max(1),
+        },
+        session_id: item.session_id,
+    })
+}
+
+/// Steps one batch item and builds its observation; runs on the session's thread.
+fn step_and_observe(
+    session: &mut dust_agent::Session,
+    step: InputStep,
+    spec: &pb::ObservationSpec,
+) -> Result<pb::Observation, dust_agent::Error> {
+    let status = session.sequence(&[step])?.status;
+    let screen = if spec.screen {
+        let image = session.observe_screen(spec.grayscale, spec.downscale)?;
+        Some(pb::Image {
+            width: image.width,
+            height: image.height,
+            format: image_format_to_pb(image.format) as i32,
+            data: image.data,
+        })
+    } else {
+        None
+    };
+    let ram = spec
+        .ram
+        .iter()
+        .map(|range| session.read(dust_agent::Cpu::Arm9, range.addr, range.len))
+        .collect::<Result<_, _>>()?;
+    Ok(pb::Observation {
+        session_id: String::new(),
+        status: Some(status_to_pb(status)),
+        screen,
+        ram,
+        variables: Vec::new(),
+        reward: 0.0,
+        terminated: false,
+        truncated: false,
+    })
+}
+
 fn optional_path(path: String) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
@@ -371,11 +500,16 @@ service_impl! {
             request: Request<pb::SessionRequest>,
         ) -> Result<Response<pb::Empty>, Status> {
             let session_id = request.into_inner().session_id;
-            self.sessions
-                .lock()
-                .unwrap()
-                .remove(&session_id)
+            let mut sessions = self.sessions.lock().unwrap();
+            let worker = sessions
+                .get(&session_id)
                 .ok_or_else(|| Status::not_found(format!("no session with id {session_id:?}")))?;
+            if worker.is_hosted() {
+                return Err(Status::failed_precondition(format!(
+                    "session {session_id:?} belongs to its host (the GUI) and can't be destroyed"
+                )));
+            }
+            sessions.remove(&session_id);
             Ok(Response::new(pb::Empty {}))
         }
 
@@ -648,6 +782,80 @@ service_impl! {
                 format: request.format,
                 data: image.data,
             }))
+        }
+
+        async fn step_batch(
+            &self,
+            request: Request<pb::StepBatchRequest>,
+        ) -> Result<Response<pb::StepBatchResponse>, Status> {
+            let request = request.into_inner();
+            let spec = std::sync::Arc::new(request.observation.unwrap_or_default());
+            if spec.variables {
+                return Err(Status::failed_precondition(
+                    "observation variables need a loaded scenario (LoadScenario)",
+                ));
+            }
+            if spec.downscale > dust_agent::SCREENSHOT_WIDTH {
+                return Err(Status::invalid_argument(format!(
+                    "downscale {} is larger than the screen width",
+                    spec.downscale
+                )));
+            }
+            let mut seen = std::collections::HashSet::new();
+            let jobs = request
+                .items
+                .into_iter()
+                .map(|item| {
+                    if !seen.insert(item.session_id.clone()) {
+                        return Err(Status::invalid_argument(format!(
+                            "session {:?} appears more than once",
+                            item.session_id
+                        )));
+                    }
+                    batch_job(self, item)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            // Queue every session's step before waiting on any, so they all run at once.
+            let pending: Vec<_> = jobs
+                .into_iter()
+                .map(|job| {
+                    let spec = spec.clone();
+                    let reply = job
+                        .worker
+                        .call(move |session| step_and_observe(session, job.step, &spec));
+                    (job.session_id, reply)
+                })
+                .collect();
+            let mut observations = Vec::with_capacity(pending.len());
+            let mut first_error = None;
+            for (session_id, reply) in pending {
+                let result = match reply.await {
+                    Ok(Ok(observation)) => Ok(observation),
+                    Ok(Err(err)) => Err(agent_error(err)),
+                    Err(CallError::Stopped) => {
+                        Err(Status::aborted("the session's worker thread stopped"))
+                    }
+                };
+                match result {
+                    Ok(mut observation) => {
+                        observation.session_id = session_id;
+                        observations.push(observation);
+                    }
+                    Err(status) => {
+                        first_error.get_or_insert_with(|| {
+                            Status::new(
+                                status.code(),
+                                format!("session {session_id:?}: {}", status.message()),
+                            )
+                        });
+                    }
+                }
+            }
+            match first_error {
+                Some(status) => Err(status),
+                None => Ok(Response::new(pb::StepBatchResponse { observations })),
+            }
         }
 
         async fn save_state(
@@ -952,7 +1160,6 @@ service_impl! {
 
 
     // Parallel sessions and RL
-    step_batch(pb::StepBatchRequest) -> pb::StepBatchResponse;
     load_scenario(pb::LoadScenarioRequest) -> pb::Empty;
     reset_episode(pb::ResetEpisodeRequest) -> pb::Observation;
 
