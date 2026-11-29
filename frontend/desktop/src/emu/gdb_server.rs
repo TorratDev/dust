@@ -275,7 +275,7 @@ impl GdbServer {
             emu,
             (set_mem_watchpoint_hook, MemWatchpointHook<E>),
             [(arm7, Arm7), (arm9, Arm9)],
-            |core, stop_causes| move |_emu, addr, _size, cause| {
+            |core, stop_causes| move |_emu, addr, _size, cause, _value| {
                 stop_causes.borrow_mut().push(StopCause::CoreStopped(
                     CoreStopCause::MemWatchpoint(addr, cause),
                     core,

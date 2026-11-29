@@ -26,7 +26,7 @@ pub const MWLT_ENTRY_COUNT: u32 = 1 << (10 - MWLT_BYTES_PER_ENTRY_SHIFT);
 pub const MWLT_ENTRY_COUNT_MASK: u32 = MWLT_ENTRY_COUNT - 1;
 
 macro_rules! check_watchpoints {
-    ($emu: expr, $core: expr, $addr: ident, $align_mask: expr, $mask: expr, $cause: ident) => {
+    ($emu: expr, $core: expr, $addr: ident, $align_mask: expr, $mask: expr, $cause: ident, $value: expr) => {
         if let Some(hook) = &$core.debug.mem_watchpoint_hook {
             if let Some(leaf_table) = $core.debug.mem_watchpoints.0[($addr >> 21) as usize]
                 .as_ref()
@@ -46,6 +46,7 @@ macro_rules! check_watchpoints {
                             $addr & !$align_mask,
                             $align_mask + 1,
                             $crate::cpu::debug::MemWatchpointTriggerCause::$cause,
+                            $value,
                         )
                     }
                 {
@@ -187,8 +188,10 @@ pub type UndefHook<E> = Hook<dyn FnMut(&mut Emu<E>, u32, bool) -> bool>;
 pub type PrefetchAbortHook<E> = Hook<dyn FnMut(&mut Emu<E>) -> bool>;
 pub type DataAbortHook<E> = Hook<dyn FnMut(&mut Emu<E>, u32) -> bool>;
 pub type BreakpointHook<E> = Hook<dyn FnMut(&mut Emu<E>, u32) -> bool>;
+/// Called with the access's (aligned) address, size, cause and, for writes, the value being
+/// written (zero-extended; 0 for reads). The hook runs before the access completes.
 pub type MemWatchpointHook<E> =
-    Hook<dyn FnMut(&mut Emu<E>, u32, u8, MemWatchpointTriggerCause) -> bool>;
+    Hook<dyn FnMut(&mut Emu<E>, u32, u8, MemWatchpointTriggerCause, u32) -> bool>;
 
 pub(super) struct Arm7Data<E: Engine> {
     pub swi_hook: Option<SwiHook<E>>,

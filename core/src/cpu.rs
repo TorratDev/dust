@@ -84,6 +84,9 @@ pub trait CoreData {
             fn remove_breakpoint(&mut self, addr: u32, i: usize, breakpoints: &[u32]);
             #[cfg_attr(docsrs, doc(cfg(feature = "debugger-hooks")))]
             fn clear_breakpoints(&mut self);
+            /// Looks for the next breakpoint from the instruction that runs next, as after a jump.
+            #[cfg_attr(docsrs, doc(cfg(feature = "debugger-hooks")))]
+            fn refresh_next_breakpoint(&mut self, breakpoints: &[u32]);
             #[cfg_attr(docsrs, doc(cfg(feature = "debugger-hooks")))]
             fn set_breakpoint_hook(
                 &mut self,

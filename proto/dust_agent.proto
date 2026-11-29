@@ -48,15 +48,25 @@ service DustAgent {
   rpc Unwatch(UnwatchRequest) returns (Empty);
 
   // --- Breakpoints and watchpoints --------------------------------------------------------------
+  // Hooks fire for accesses by their CPU and its DMA controller (DMA writes fire write
+  // watchpoints), never for Read/Write. Main RAM (0x02000000-0x02FFFFFF) is matched through its
+  // mirrors; hits report the address the CPU issued. Other addresses are matched exactly.
   rpc BreakAdd(BreakAddRequest) returns (HookId);
   rpc BreakRemove(HookRequest) returns (Empty);
+  // Every breakpoint and watchpoint.
   rpc BreakList(SessionRequest) returns (HookList);
   rpc WatchWriteAdd(WatchWriteAddRequest) returns (HookId);
   rpc WatchWriteRemove(HookRequest) returns (Empty);
+  rpc WatchReadAdd(WatchWriteAddRequest) returns (HookId);
+  rpc WatchReadRemove(HookRequest) returns (Empty);
   // Breakpoint/watchpoint hits, logs and hand-backs after RequestHelp. After a hit the emulator
-  // waits for Continue.
+  // waits for Continue (or, with CreateSessionRequest.hit_timeout_ms, at most that long between
+  // calls). A new subscriber first gets the current hit, if any. Any number of subscribers may
+  // listen; when several may resume, pass the hit's seq to Continue.
   rpc Events(SessionRequest) returns (stream Event);
-  rpc Continue(SessionRequest) returns (Empty);
+  // Resumes the current hit. With seq, fails with FAILED_PRECONDITION unless the current hit is
+  // that one (so a listener can't resume a later hit it hasn't seen).
+  rpc Continue(ContinueRequest) returns (Empty);
 
   // --- Screen, save states and save files -------------------------------------------------------
   // The last finished frame; right after a state load, the frame stored in the state.
@@ -166,6 +176,9 @@ message CreateSessionRequest {
   // Optional cartridge save (raw .sav or DeSmuME .dsv); its size sets the save type. Without one
   // the cartridge has no save memory until ImportSave.
   string save_path = 6;
+  // When stopped at a hit, resume by itself after this long without any call on the session
+  // (e.g. the client went away without continuing); 0 = wait for Continue forever.
+  uint32 hit_timeout_ms = 7;
 }
 
 message CreateSessionResponse {
@@ -354,6 +367,13 @@ message HookRequest {
 enum HookKind {
   HOOK_KIND_BREAKPOINT = 0;
   HOOK_KIND_WRITE_WATCHPOINT = 1;
+  HOOK_KIND_READ_WATCHPOINT = 2;
+}
+
+message ContinueRequest {
+  string session_id = 1;
+  // HookHit.seq of the hit to resume.
+  optional uint64 seq = 2;
 }
 
 message Hook {
@@ -373,14 +393,20 @@ message HookHit {
   uint32 id = 1;
   HookKind kind = 2;
   Cpu cpu = 3;
-  // Executed address for breakpoints, written address for watchpoints.
+  // Executed address for breakpoints, accessed address for watchpoints (aligned to the access
+  // size, as the CPU issued it).
   uint32 addr = 4;
-  // Written value for watchpoints.
+  // Write watchpoints: the value stored (zero-extended, as wide as the store), captured from the
+  // store itself. Read watchpoints: memory right after the load. 0 for breakpoints.
   uint32 value = 5;
   uint64 frame = 6;
   Regs regs = 7;
   // Results of the hook's registered reads, in order.
   repeated bytes reads = 8;
+  // 1, 2, 3... for every hit of the session; pass to Continue.
+  uint64 seq = 9;
+  // Bytes accessed (1, 2 or 4); 0 for breakpoints.
+  uint32 size = 10;
 }
 
 message Event {

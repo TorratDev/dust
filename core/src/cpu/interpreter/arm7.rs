@@ -58,6 +58,8 @@ macro_rules! get_next_breakpoint {
                 } else {
                     i
                 }] & !$mask;
+        } else {
+            $emu.arm7.engine_data.next_breakpoint_addr = u32::MAX;
         }
     };
 }
@@ -412,11 +414,14 @@ impl CoreData for EngineData {
 
     #[inline]
     fn post_load(_emu: &mut Emu<Interpreter>) {
-        get_next_breakpoint!(
-            _emu,
-            reg!(_emu.arm7, 15),
-            1 | (!_emu.arm7.engine_data.regs.cpsr.thumb_state() as u32) << 1
-        );
+        // From the instruction that runs next (r15 reads 2 instructions ahead), so breakpoints at
+        // it and the one after it fire without waiting for a jump.
+        #[cfg(feature = "debugger-hooks")]
+        {
+            let thumb = _emu.arm7.engine_data.regs.cpsr.thumb_state();
+            let pc = reg!(_emu.arm7, 15).wrapping_sub(8 >> thumb as u8);
+            get_next_breakpoint!(_emu, pc, 1 | (!thumb as u32) << 1);
+        }
     }
 
     #[inline]
@@ -510,6 +515,16 @@ impl CoreData for EngineData {
             #[inline]
             fn clear_breakpoints(&mut self) {
                 self.next_breakpoint_addr = u32::MAX;
+            }
+
+            fn refresh_next_breakpoint(&mut self, breakpoints: &[u32]) {
+                let thumb = self.regs.cpsr.thumb_state();
+                let pc = self.regs.cur[15].wrapping_sub(8 >> thumb as u8);
+                let (Ok(i) | Err(i)) = breakpoints.binary_search(&pc);
+                self.next_breakpoint_addr = match breakpoints.get(i).or(breakpoints.first()) {
+                    Some(&addr) => addr & !(1 | (!thumb as u32) << 1),
+                    None => u32::MAX,
+                };
             }
 
             #[inline]
@@ -627,7 +642,7 @@ impl Arm7Data for EngineData {
                         .wrapping_sub(8 >> emu.arm7.engine_data.regs.cpsr.thumb_state() as u8);
                     let skip = core::mem::take(&mut emu.arm7.skip_next_breakpoint);
                     if emu.arm7.engine_data.next_breakpoint_addr == r15 {
-                        if !skip {
+                        if skip != Some(r15) {
                             if let Some(breakpoint_hook) = emu.arm7.breakpoint_hook().as_ref() {
                                 if unsafe { breakpoint_hook.get()(emu, r15) } {
                                     emu.arm7

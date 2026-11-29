@@ -81,7 +81,7 @@ pub fn read_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32) -> u8 {
         }
     } else {
         #[cfg(feature = "debugger-hooks")]
-        check_watchpoints!(emu, emu.arm9, addr, 0, 1, Read);
+        check_watchpoints!(emu, emu.arm9, addr, 0, 1, Read, 0);
         if !A::IS_DMA {
             check_tcm_read!(emu, addr, false, 0);
         }
@@ -111,7 +111,7 @@ pub fn read_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32) -> u16 {
         }
     } else {
         #[cfg(feature = "debugger-hooks")]
-        check_watchpoints!(emu, emu.arm9, addr, 1, 5, Read);
+        check_watchpoints!(emu, emu.arm9, addr, 1, 5, Read, 0);
         if !A::IS_DMA {
             check_tcm_read!(emu, addr, false, 1);
         }
@@ -143,7 +143,7 @@ pub fn read_32<A: AccessType, E: Engine, const CODE: bool>(emu: &mut Emu<E>, add
         }
     } else {
         #[cfg(feature = "debugger-hooks")]
-        check_watchpoints!(emu, emu.arm9, addr, 3, 0x55, Read);
+        check_watchpoints!(emu, emu.arm9, addr, 3, 0x55, Read, 0);
         if !A::IS_DMA {
             check_tcm_read!(emu, addr, CODE, 3);
         }
@@ -172,7 +172,7 @@ pub fn write_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u8)
     } else {
         emu.arm9.engine_data.invalidate_word(addr);
         #[cfg(feature = "debugger-hooks")]
-        check_watchpoints!(emu, emu.arm9, addr, 0, 2, Write);
+        check_watchpoints!(emu, emu.arm9, addr, 0, 2, Write, value as u32);
         if !A::IS_DMA {
             check_tcm_write!(emu, addr, value, 0);
         }
@@ -203,7 +203,7 @@ pub fn write_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u1
     } else {
         emu.arm9.engine_data.invalidate_word(addr);
         #[cfg(feature = "debugger-hooks")]
-        check_watchpoints!(emu, emu.arm9, addr, 1, 0xA, Write);
+        check_watchpoints!(emu, emu.arm9, addr, 1, 0xA, Write, value as u32);
         if !A::IS_DMA {
             check_tcm_write!(emu, addr, value, 1);
         }
@@ -234,7 +234,7 @@ pub fn write_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u3
     } else {
         emu.arm9.engine_data.invalidate_word(addr);
         #[cfg(feature = "debugger-hooks")]
-        check_watchpoints!(emu, emu.arm9, addr, 3, 0xAA, Write);
+        check_watchpoints!(emu, emu.arm9, addr, 3, 0xAA, Write, value);
         if !A::IS_DMA {
             check_tcm_write!(emu, addr, value, 3);
         }

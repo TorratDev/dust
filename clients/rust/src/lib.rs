@@ -124,6 +124,10 @@ pub struct SessionOptions {
     /// Cartridge save (raw `.sav` or DeSmuME `.dsv`); its size sets the save type. Without one
     /// the cartridge has no save memory until [`Session::import_save`].
     pub save: Option<PathBuf>,
+    /// When stopped at a breakpoint or watchpoint hit, resume by itself after this long without
+    /// any call on the session (the client went away without continuing). `None` waits for
+    /// [`Session::continue_hit`] forever.
+    pub hit_timeout: Option<Duration>,
 }
 
 /// One step of [`Session::sequence`]: hold exactly `buttons` (and touch `touch`, in bottom-screen
@@ -232,6 +236,9 @@ impl Client {
                 arm9_bios_path: optional_absolute(&opts.arm9_bios)?,
                 rtc_unix_time: opts.rtc_unix_time,
                 save_path: optional_absolute(&opts.save)?,
+                hit_timeout_ms: opts.hit_timeout.map_or(0, |timeout| {
+                    timeout.as_millis().clamp(1, u32::MAX as u128) as u32
+                }),
             })
             .await?
             .into_inner();
@@ -290,12 +297,18 @@ pub async fn launch(rom: impl AsRef<Path>, opts: &LaunchOptions) -> Result<Sessi
 /// A breakpoint or watchpoint hit. The emulator is stopped mid-frame until it is continued.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
+    /// 1, 2, 3... for every hit of the session; see [`Session::continue_hit_seq`].
+    pub seq: u64,
     pub id: u32,
     pub kind: HookKind,
     pub cpu: Cpu,
-    /// Executed address for breakpoints, written address for watchpoints.
+    /// Executed address for breakpoints, accessed address for watchpoints (as the CPU issued it;
+    /// hooks on main RAM also fire through its mirrors).
     pub addr: u32,
-    /// Written value for watchpoints (as wide as the store); 0 for breakpoints.
+    /// Bytes accessed (1, 2 or 4); 0 for breakpoints.
+    pub size: u32,
+    /// Write watchpoints: the value stored (as wide as the store). Read watchpoints: memory
+    /// right after the load. 0 for breakpoints.
     pub value: u32,
     /// Frames finished before the hit.
     pub frame: u64,
@@ -310,8 +323,10 @@ impl From<pb::HookHit> for Hit {
         Hit {
             kind: hit.kind(),
             cpu: hit.cpu(),
+            seq: hit.seq,
             id: hit.id,
             addr: hit.addr,
+            size: hit.size,
             value: hit.value,
             frame: hit.frame,
             regs: hit.regs.unwrap_or_default(),
@@ -335,6 +350,8 @@ type BoxedHandler = Box<dyn FnMut(Session, Hit) -> Pin<Box<dyn Future<Output = (
 struct Hooks {
     handlers: Mutex<HashMap<u32, Arc<Mutex<BoxedHandler>>>>,
     dispatcher_started: Mutex<bool>,
+    /// Errors the dispatcher ran into since the last [`Session::take_handler_errors`].
+    errors: std::sync::Mutex<Vec<Error>>,
 }
 
 /// One emulator instance on a server.
@@ -991,6 +1008,34 @@ impl Session {
         })
     }
 
+    /// Stops after `cpu` loads from any of the `size` bytes from `addr`; see
+    /// [`Session::break_add`].
+    pub async fn watch_read_add(
+        &self,
+        cpu: Cpu,
+        addr: u32,
+        size: u32,
+        reads: &[MemRange],
+    ) -> Result<HookId> {
+        let id = self
+            .client
+            .grpc()
+            .watch_read_add(pb::WatchWriteAddRequest {
+                session_id: self.id.clone(),
+                cpu: cpu as i32,
+                addr,
+                size,
+                reads: reads.to_vec(),
+            })
+            .await?
+            .into_inner()
+            .id;
+        Ok(HookId {
+            id,
+            kind: HookKind::ReadWatchpoint,
+        })
+    }
+
     /// Removes a breakpoint or watchpoint, and its handler if it has one.
     pub async fn remove_hook(&self, hook: HookId) -> Result<()> {
         self.hooks.handlers.lock().await.remove(&hook.id);
@@ -1001,6 +1046,7 @@ impl Session {
         match hook.kind {
             HookKind::Breakpoint => self.client.grpc().break_remove(request).await?,
             HookKind::WriteWatchpoint => self.client.grpc().watch_write_remove(request).await?,
+            HookKind::ReadWatchpoint => self.client.grpc().watch_read_remove(request).await?,
         };
         Ok(())
     }
@@ -1029,8 +1075,31 @@ impl Session {
 
     /// Lets the emulator go on after a hit; call it once per hit event.
     pub async fn continue_hit(&self) -> Result<()> {
-        self.client.grpc().r#continue(self.request()).await?;
+        self.continue_request(None).await
+    }
+
+    /// Like [`Session::continue_hit`], but fails (`FAILED_PRECONDITION`) unless the session is
+    /// stopped at hit `seq` ([`Hit::seq`]); use it when several listeners may resume hits.
+    pub async fn continue_hit_seq(&self, seq: u64) -> Result<()> {
+        self.continue_request(Some(seq)).await
+    }
+
+    async fn continue_request(&self, seq: Option<u64>) -> Result<()> {
+        self.client
+            .grpc()
+            .r#continue(pb::ContinueRequest {
+                session_id: self.id.clone(),
+                seq,
+            })
+            .await?;
         Ok(())
+    }
+
+    /// Errors the hit dispatcher of [`Session::on_exec`] and friends ran into since the last
+    /// call (the events stream failing, a `Continue` refused); the dispatcher stops at the first
+    /// one and starts again with the next `on_*` call.
+    pub fn take_handler_errors(&self) -> Vec<Error> {
+        std::mem::take(&mut self.hooks.errors.lock().unwrap())
     }
 
     /// Calls `handler` whenever `cpu` is about to execute `addr`, then continues. The emulator
@@ -1082,6 +1151,24 @@ impl Session {
             .await
     }
 
+    /// Calls `handler` after every load by `cpu` from the `size` bytes from `addr`, then
+    /// continues; see [`Session::on_exec`].
+    pub async fn on_read<F, Fut>(
+        &self,
+        cpu: Cpu,
+        addr: u32,
+        size: u32,
+        reads: &[MemRange],
+        handler: F,
+    ) -> Result<HookId>
+    where
+        F: FnMut(Session, Hit) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.add_handled(self.watch_read_add(cpu, addr, size, reads), handler)
+            .await
+    }
+
     async fn add_handled<F, Fut>(
         &self,
         add: impl Future<Output = Result<HookId>>,
@@ -1116,7 +1203,13 @@ impl Session {
             hooks: Arc::clone(&self.hooks),
         };
         tokio::spawn(async move {
-            while let Ok(Some(event)) = events.message().await {
+            let error = loop {
+                let event = match events.message().await {
+                    Ok(Some(event)) => event,
+                    // The session or server went away.
+                    Ok(None) => break None,
+                    Err(status) => break Some(Error::Rpc(status)),
+                };
                 let Some(pb::event::Kind::HookHit(hit)) = event.kind else {
                     continue;
                 };
@@ -1125,11 +1218,16 @@ impl Session {
                 else {
                     continue;
                 };
+                let seq = hit.seq;
                 let handled = (handler.lock().await)(session.clone(), hit.into());
                 handled.await;
-                if session.continue_hit().await.is_err() {
-                    break;
+                // Resume this hit only, so other listeners can't be raced into a later one.
+                if let Err(err) = session.continue_hit_seq(seq).await {
+                    break Some(err);
                 }
+            };
+            if let Some(error) = error {
+                session.hooks.errors.lock().unwrap().push(error);
             }
             *session.hooks.dispatcher_started.lock().await = false;
         });

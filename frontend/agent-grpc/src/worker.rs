@@ -16,6 +16,7 @@ use std::{
     rc::Rc,
     sync::{mpsc, Arc, Mutex},
     thread,
+    time::Duration,
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -44,18 +45,30 @@ pub struct Worker {
 
 /// Sends hits as events and serves jobs until one requests `Continue`, or stops the step once the
 /// session's handles are all dropped.
+///
+/// With a `timeout`, a hit also resumes once that long passes without any job (no client is
+/// driving the session any more, e.g. it went away without continuing).
 fn hit_handler(
     jobs_rx: Rc<mpsc::Receiver<Job>>,
     events: broadcast::Sender<pb::Event>,
+    timeout: Option<Duration>,
 ) -> HitHandler {
     Box::new(move |session, hit| {
         // No subscriber is fine: `Events` replays the current hit on subscribing.
         let _ = events.send(crate::hit_event(hit));
         while !session.take_continue() {
-            match jobs_rx.recv() {
-                Ok(job) => job(session),
-                Err(_) => return ControlFlow::Break(()),
-            }
+            let job = match timeout {
+                Some(timeout) => match jobs_rx.recv_timeout(timeout) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return ControlFlow::Break(()),
+                },
+                None => match jobs_rx.recv() {
+                    Ok(job) => job,
+                    Err(_) => return ControlFlow::Break(()),
+                },
+            };
+            job(session);
         }
         ControlFlow::Continue(())
     })
@@ -81,7 +94,7 @@ impl HostedJobs {
     pub fn attach(self, session: &mut Session) -> HostedPoller {
         let jobs = Rc::new(self.jobs);
         session.set_control_returned_handler(Some(control_returned_handler(self.events.clone())));
-        session.set_hit_handler(Some(hit_handler(Rc::clone(&jobs), self.events)));
+        session.set_hit_handler(Some(hit_handler(Rc::clone(&jobs), self.events, None)));
         HostedPoller { jobs }
     }
 }
@@ -114,6 +127,7 @@ impl Worker {
         name: String,
         rom: PathBuf,
         opts: SessionOptions,
+        hit_timeout: Option<Duration>,
     ) -> Result<Self, dust_agent::Error> {
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
         let (events_tx, _) = broadcast::channel(EVENT_CAPACITY);
@@ -140,7 +154,11 @@ impl Worker {
                     }
                 }));
                 let jobs_rx = Rc::new(jobs_rx);
-                session.set_hit_handler(Some(hit_handler(Rc::clone(&jobs_rx), thread_events)));
+                session.set_hit_handler(Some(hit_handler(
+                    Rc::clone(&jobs_rx),
+                    thread_events,
+                    hit_timeout,
+                )));
                 while let Ok(job) = jobs_rx.recv() {
                     job(&mut session);
                 }
