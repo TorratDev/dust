@@ -92,7 +92,7 @@ impl From<WbgModel> for Model {
 
 #[wasm_bindgen]
 pub struct EmuState {
-    #[cfg(feature = "log")]
+    #[cfg(core_log)]
     logger: slog::Logger,
     model: Model,
     emu: Option<Emu<Interpreter>>,
@@ -137,7 +137,7 @@ impl EmuState {
             renderer_2d,
             renderer_3d_tx,
             None,
-            #[cfg(feature = "log")]
+            #[cfg(core_log)]
             self.logger.clone(),
         );
 
@@ -204,6 +204,10 @@ pub fn create_emu_state(
 
     #[cfg(feature = "log")]
     let logger = slog::Logger::root(console_log::Console::new(), slog::o!());
+    // dust-core can have logging enabled by another crate in the same build (such as dust-agent)
+    // while this one doesn't log; its diagnostics are discarded then.
+    #[cfg(all(core_log, not(feature = "log")))]
+    let logger = slog::Logger::root(slog::Discard, slog::o!());
 
     let arm7_bios = arm7_bios_arr.map(|arr| {
         let mut buf = zeroed_box::<Bytes<{ arm7::BIOS_SIZE }>>();
@@ -251,7 +255,7 @@ pub fn create_emu_state(
                     } else {
                         (save_type, "database entry")
                     };
-                    #[cfg(feature = "log")]
+                    #[cfg(core_log)]
                     slog::error!(
                         logger,
                         "Unexpected save file size: expected {}, got {} B; respecting {}.",
@@ -270,7 +274,7 @@ pub fn create_emu_state(
             } else {
                 #[allow(clippy::unnecessary_lazy_evaluations)]
                 SaveType::from_save_len(save_contents.len()).unwrap_or_else(|| {
-                    #[cfg(feature = "log")]
+                    #[cfg(core_log)]
                     slog::error!(
                         logger,
                         "Unrecognized save file size ({} B) and no database entry found, \
@@ -283,7 +287,7 @@ pub fn create_emu_state(
         } else {
             #[allow(clippy::unnecessary_lazy_evaluations)]
             save_type.unwrap_or_else(|| {
-                #[cfg(feature = "log")]
+                #[cfg(core_log)]
                 slog::error!(
                     logger,
                     "No existing save file present and no database entry found, defaulting to an \
@@ -295,7 +299,7 @@ pub fn create_emu_state(
 
         if save_type == SaveType::None {
             ds_slot::spi::Empty::new(
-                #[cfg(feature = "log")]
+                #[cfg(core_log)]
                 logger.new(slog::o!("ds_spi" => "empty")),
             )
             .into()
@@ -319,7 +323,7 @@ pub fn create_emu_state(
                 SaveType::Eeprom4k => ds_slot::spi::eeprom_4k::Eeprom4k::new(
                     save_contents,
                     None,
-                    #[cfg(feature = "log")]
+                    #[cfg(core_log)]
                     logger.new(slog::o!("ds_spi" => "eeprom_4k")),
                 )
                 // NOTE: The save contents' size is ensured beforehand, this should never occur.
@@ -329,7 +333,7 @@ pub fn create_emu_state(
                     ds_slot::spi::eeprom_fram::EepromFram::new(
                         save_contents,
                         None,
-                        #[cfg(feature = "log")]
+                        #[cfg(core_log)]
                         logger.new(slog::o!("ds_spi" => "eeprom_fram")),
                     )
                     // NOTE: The save contents' size is ensured beforehand, this should never occur.
@@ -341,7 +345,7 @@ pub fn create_emu_state(
                         save_contents,
                         [0; 20],
                         has_ir,
-                        #[cfg(feature = "log")]
+                        #[cfg(core_log)]
                         logger.new(slog::o!("ds_spi" => if has_ir { "flash" } else { "flash_ir" })),
                     )
                     // NOTE: The save contents' size is ensured beforehand, this should never occur.
@@ -349,13 +353,13 @@ pub fn create_emu_state(
                     .into()
                 }
                 SaveType::Nand64m | SaveType::Nand128m | SaveType::Nand256m => {
-                    #[cfg(feature = "log")]
+                    #[cfg(core_log)]
                     slog::error!(
                         logger,
                         "TODO: NAND saves are currently unsupported, falling back to no save file."
                     );
                     ds_slot::spi::Empty::new(
-                        #[cfg(feature = "log")]
+                        #[cfg(core_log)]
                         logger.new(slog::o!("ds_spi" => "nand_todo")),
                     )
                     .into()
@@ -370,7 +374,7 @@ pub fn create_emu_state(
         Flash::new(
             SaveContents::Existing(firmware),
             firmware::id_for_model(model),
-            #[cfg(feature = "log")]
+            #[cfg(core_log)]
             logger.new(slog::o!("fw" => "")),
         )
         .expect("couldn't build firmware"),
@@ -382,7 +386,7 @@ pub fn create_emu_state(
         Box::new(dust_soft_2d::sync::Renderer::new(Box::new(rx_3d))),
         Box::new(tx_3d),
         None,
-        #[cfg(feature = "log")]
+        #[cfg(core_log)]
         logger.clone(),
     );
 
@@ -395,7 +399,7 @@ pub fn create_emu_state(
     let emu = build_emu(emu_builder, Interpreter);
 
     EmuState {
-        #[cfg(feature = "log")]
+        #[cfg(core_log)]
         logger,
         model,
         emu: Some(emu),

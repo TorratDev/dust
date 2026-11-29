@@ -203,7 +203,10 @@ pub fn read_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32) -> u8 {
                             slog::warn!(
                                 emu.arm7.logger,
                                 "Unknown IO read8 @ {:#05X}",
-                                addr & 0x007F_FFFF
+                                addr & 0x007F_FFFF;
+                                "addr" => format!("{addr:#010X}"),
+                                "size" => 1,
+                                "access" => "read",
                             );
                         }
                         0
@@ -214,7 +217,14 @@ pub fn read_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32) -> u8 {
             } else {
                 #[cfg(feature = "log")]
                 if !A::IS_DEBUG {
-                    slog::warn!(emu.arm7.logger, "Unknown read8 @ {:#010X}", addr);
+                    slog::warn!(
+                        emu.arm7.logger,
+                        "Unknown read8 @ {:#010X}",
+                        addr;
+                        "addr" => format!("{addr:#010X}"),
+                        "size" => 1,
+                        "access" => "read",
+                    );
                 }
                 0
             }
@@ -242,7 +252,14 @@ pub fn read_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32) -> u8 {
         _ => {
             #[cfg(feature = "log")]
             if !A::IS_DEBUG {
-                slog::warn!(emu.arm7.logger, "Unknown read8 @ {:#010X}", addr);
+                slog::warn!(
+                    emu.arm7.logger,
+                    "Unknown read8 @ {:#010X}",
+                    addr;
+                    "addr" => format!("{addr:#010X}"),
+                    "size" => 1,
+                    "access" => "read",
+                );
             }
             0
         }
@@ -422,7 +439,10 @@ pub fn read_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32) -> u16
                             slog::warn!(
                                 emu.arm7.logger,
                                 "Unknown IO read16 @ {:#05X}",
-                                addr & 0x007F_FFFE
+                                addr & 0x007F_FFFE;
+                                "addr" => format!("{addr:#010X}"),
+                                "size" => 2,
+                                "access" => "read",
                             );
                         }
                         0
@@ -433,7 +453,14 @@ pub fn read_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32) -> u16
             } else {
                 #[cfg(feature = "log")]
                 if !A::IS_DEBUG {
-                    slog::warn!(emu.arm7.logger, "Unknown read16 @ {:#010X}", addr);
+                    slog::warn!(
+                        emu.arm7.logger,
+                        "Unknown read16 @ {:#010X}",
+                        addr;
+                        "addr" => format!("{addr:#010X}"),
+                        "size" => 2,
+                        "access" => "read",
+                    );
                 }
                 0
             }
@@ -461,7 +488,14 @@ pub fn read_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32) -> u16
         _ => {
             #[cfg(feature = "log")]
             if !A::IS_DEBUG {
-                slog::warn!(emu.arm7.logger, "Unknown read16 @ {:#010X}", addr);
+                slog::warn!(
+                    emu.arm7.logger,
+                    "Unknown read16 @ {:#010X}",
+                    addr;
+                    "addr" => format!("{addr:#010X}"),
+                    "size" => 2,
+                    "access" => "read",
+                );
             }
             0
         }
@@ -648,7 +682,10 @@ pub fn read_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32) -> u32
                             slog::warn!(
                                 emu.arm7.logger,
                                 "Unknown IO read32 @ {:#05X}",
-                                addr & 0x007F_FFFC
+                                addr & 0x007F_FFFC;
+                                "addr" => format!("{addr:#010X}"),
+                                "size" => 4,
+                                "access" => "read",
                             );
                         }
                         0
@@ -659,7 +696,14 @@ pub fn read_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32) -> u32
             } else {
                 #[cfg(feature = "log")]
                 if !A::IS_DEBUG {
-                    slog::warn!(emu.arm7.logger, "Unknown read32 @ {:#010X}", addr);
+                    slog::warn!(
+                        emu.arm7.logger,
+                        "Unknown read32 @ {:#010X}",
+                        addr;
+                        "addr" => format!("{addr:#010X}"),
+                        "size" => 4,
+                        "access" => "read",
+                    );
                 }
                 0
             }
@@ -687,7 +731,14 @@ pub fn read_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32) -> u32
         _ => {
             #[cfg(feature = "log")]
             if !A::IS_DEBUG {
-                slog::warn!(emu.arm7.logger, "Unknown read32 @ {:#010X}", addr);
+                slog::warn!(
+                    emu.arm7.logger,
+                    "Unknown read32 @ {:#010X}",
+                    addr;
+                    "addr" => format!("{addr:#010X}"),
+                    "size" => 4,
+                    "access" => "read",
+                );
             }
             0
         }
@@ -898,7 +949,11 @@ pub fn write_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u8)
                                 emu.arm7.logger,
                                 "Unknown IO write8 @ {:#05X}: {:#04X}",
                                 addr & 0x007F_FFFF,
-                                value
+                                value;
+                                "addr" => format!("{addr:#010X}"),
+                                "size" => 1,
+                                "access" => "write",
+                                "value" => format!("{value:#04X}"),
                             );
                         }
                     }
@@ -912,7 +967,11 @@ pub fn write_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u8)
                         emu.arm7.logger,
                         "Unknown write8 @ {:#010X}: {:#04X}",
                         addr,
-                        value
+                        value;
+                        "addr" => format!("{addr:#010X}"),
+                        "size" => 1,
+                        "access" => "write",
+                        "value" => format!("{value:#04X}"),
                     );
                 }
             }
@@ -928,7 +987,11 @@ pub fn write_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u8)
                     emu.arm7.logger,
                     "Unknown write8 @ {:#010X}: {:#04X}",
                     addr,
-                    value
+                    value;
+                    "addr" => format!("{addr:#010X}"),
+                    "size" => 1,
+                    "access" => "write",
+                    "value" => format!("{value:#04X}"),
                 );
             }
         }
@@ -1248,7 +1311,11 @@ pub fn write_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32, value
                                 emu.arm7.logger,
                                 "Unknown IO write16 @ {:#05X}: {:#06X}",
                                 addr & 0x007F_FFFE,
-                                value
+                                value;
+                                "addr" => format!("{addr:#010X}"),
+                                "size" => 2,
+                                "access" => "write",
+                                "value" => format!("{value:#06X}"),
                             );
                         }
                     }
@@ -1262,7 +1329,11 @@ pub fn write_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32, value
                         emu.arm7.logger,
                         "Unknown write16 @ {:#010X}: {:#06X}",
                         addr,
-                        value
+                        value;
+                        "addr" => format!("{addr:#010X}"),
+                        "size" => 2,
+                        "access" => "write",
+                        "value" => format!("{value:#06X}"),
                     );
                 }
             }
@@ -1278,7 +1349,11 @@ pub fn write_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32, value
                     emu.arm7.logger,
                     "Unknown write16 @ {:#010X}: {:#06X}",
                     addr,
-                    value
+                    value;
+                    "addr" => format!("{addr:#010X}"),
+                    "size" => 2,
+                    "access" => "write",
+                    "value" => format!("{value:#06X}"),
                 );
             }
         }
@@ -1499,7 +1574,11 @@ pub fn write_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32, value
                                 emu.arm7.logger,
                                 "Unknown IO write32 @ {:#05X}: {:#010X}",
                                 addr & 0x007F_FFFC,
-                                value
+                                value;
+                                "addr" => format!("{addr:#010X}"),
+                                "size" => 4,
+                                "access" => "write",
+                                "value" => format!("{value:#010X}"),
                             );
                         }
                     }
@@ -1513,7 +1592,11 @@ pub fn write_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32, value
                         emu.arm7.logger,
                         "Unknown write32 @ {:#010X}: {:#010X}",
                         addr,
-                        value
+                        value;
+                        "addr" => format!("{addr:#010X}"),
+                        "size" => 4,
+                        "access" => "write",
+                        "value" => format!("{value:#010X}"),
                     );
                 }
             }
@@ -1529,7 +1612,11 @@ pub fn write_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32, value
                     emu.arm7.logger,
                     "Unknown write32 @ {:#010X}: {:#010X}",
                     addr,
-                    value
+                    value;
+                    "addr" => format!("{addr:#010X}"),
+                    "size" => 4,
+                    "access" => "write",
+                    "value" => format!("{value:#010X}"),
                 );
             }
         }

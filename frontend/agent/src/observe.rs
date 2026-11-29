@@ -293,9 +293,9 @@ pub struct Stats {
     /// Polygons and vertices in the last 3D frame the game swapped in.
     pub polygons: u32,
     pub vertices: u32,
-    /// The hardware's shared polygon/vertex RAM overflow flag (DISP3DCNT bit 13, sticky until
-    /// the game acknowledges it) as of the last swapped 3D frame, attributed to polygon RAM when
-    /// it was full (2048 polygons) and to vertex RAM otherwise.
+    /// Whether polygon RAM (2048 polygons) or vertex RAM (6144 vertices) ran out while the last
+    /// swapped 3D frame was being built, tracked per frame by the emulator (unlike the hardware's
+    /// shared DISP3DCNT bit 13, which is sticky until the game acknowledges it).
     pub polygon_ram_overflow: bool,
     pub vertex_ram_overflow: bool,
     /// Commands in the geometry FIFO right now (0-256, as GXSTAT reports it).
@@ -306,7 +306,6 @@ pub struct Stats {
 struct Frame3d {
     polygons: u32,
     vertices: u32,
-    overflow: bool,
 }
 
 #[derive(Default)]
@@ -341,7 +340,6 @@ impl RendererTx for StatsTx {
         self.shared.last.set(Frame3d {
             polygons: poly_ram.len() as u32,
             vertices: vert_ram.len() as u32,
-            overflow: state.control.poly_vert_ram_overflow(),
         });
         self.inner.swap_buffers(vert_ram, poly_ram, state);
     }
@@ -414,7 +412,7 @@ impl StatsTracker {
         };
         let fps = if avg_us == 0.0 { 0.0 } else { 1e6 / avg_us };
         let frame_3d = self.shared_3d.last.get();
-        let polygon_ram_overflow = frame_3d.overflow && frame_3d.polygons >= 2048;
+        let overflow = emu.gpu.engine_3d.swapped_frame_overflow();
         Stats {
             fps,
             speed_percent: fps / DS_FPS * 100.0,
@@ -425,8 +423,8 @@ impl StatsTracker {
             total_frames: self.total_frames,
             polygons: frame_3d.polygons,
             vertices: frame_3d.vertices,
-            polygon_ram_overflow,
-            vertex_ram_overflow: frame_3d.overflow && !polygon_ram_overflow,
+            polygon_ram_overflow: overflow.poly_ram,
+            vertex_ram_overflow: overflow.vert_ram,
             geometry_fifo_level: emu.gpu.engine_3d.gx_status().fifo_level() as u32,
         }
     }

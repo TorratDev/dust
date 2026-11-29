@@ -176,7 +176,12 @@ fn unmapped_io_write_is_logged() {
         .unwrap_or_else(|| panic!("not logged: {logs:#?}"));
     assert_eq!(entry.level, LogLevel::Warning);
     assert_eq!(entry.frame, 2);
-    assert_eq!(entry.fields.get("cpu").map(String::as_str), Some("arm9"));
+    let field = |key: &str| entry.fields.get(key).map(String::as_str);
+    assert_eq!(field("cpu"), Some("arm9"));
+    assert_eq!(field("addr"), Some("0x04000FF0"));
+    assert_eq!(field("size"), Some("4"));
+    assert_eq!(field("access"), Some("write"));
+    assert_eq!(field("value"), Some("0x12345678"));
 
     // `since` and `min_level` filter.
     assert!(session
@@ -184,4 +189,175 @@ fn unmapped_io_write_is_logged() {
         .iter()
         .all(|later| later.seq > entry.seq));
     assert!(session.logs(0, LogLevel::Error).is_empty());
+}
+
+// --- 3D stats ---------------------------------------------------------------------------------
+
+const POWCNT1: u32 = 0x0400_0304;
+const MTX_MODE: u32 = 0x0400_0440;
+const MTX_IDENTITY: u32 = 0x0400_0454;
+const COLOR: u32 = 0x0400_0480;
+const VTX_16: u32 = 0x0400_048C;
+const POLYGON_ATTR: u32 = 0x0400_04A4;
+const BEGIN_VTXS: u32 = 0x0400_0500;
+const END_VTXS: u32 = 0x0400_0504;
+const SWAP_BUFFERS: u32 = 0x0400_0540;
+const VIEWPORT: u32 = 0x0400_0580;
+
+/// Geometry commands as (port, value) writes, ending with SWAP_BUFFERS.
+struct Geometry(Vec<(u32, u32)>);
+
+impl Geometry {
+    fn new() -> Self {
+        Geometry(vec![
+            // 2D engine A, 3D rendering and geometry engines on.
+            (POWCNT1, 0x820F),
+            (VIEWPORT, 0xBFFF_0000),
+            (MTX_MODE, 0),
+            (MTX_IDENTITY, 0),
+            // Position and vector matrices.
+            (MTX_MODE, 2),
+            (MTX_IDENTITY, 0),
+            // Opaque, front and back faces drawn (nothing culled).
+            (POLYGON_ATTR, 0x001F_00C0),
+            (COLOR, 0x7FFF),
+        ])
+    }
+
+    /// Clip coordinates in 4.12 fixed point, z = 0, w = 1 (identity matrices).
+    fn vertex(&mut self, x: i16, y: i16) {
+        self.0
+            .push((VTX_16, (y as u16 as u32) << 16 | x as u16 as u32));
+        self.0.push((VTX_16, 0));
+    }
+
+    fn triangles(&mut self, count: u32) {
+        self.0.push((BEGIN_VTXS, 0));
+        for _ in 0..count {
+            self.vertex(-0x800, -0x800);
+            self.vertex(0x800, -0x800);
+            self.vertex(0, 0x800);
+        }
+        self.0.push((END_VTXS, 0));
+    }
+
+    fn quads(&mut self, count: u32) {
+        self.0.push((BEGIN_VTXS, 1));
+        for _ in 0..count {
+            self.vertex(-0x800, -0x800);
+            self.vertex(0x800, -0x800);
+            self.vertex(0x800, 0x800);
+            self.vertex(-0x800, 0x800);
+        }
+        self.0.push((END_VTXS, 0));
+    }
+
+    /// Makes the ARM9 perform the writes (as the emulated CPU, unlike the agent's debug writes),
+    /// then SWAP_BUFFERS, then spin.
+    fn submit(mut self, session: &mut Session) {
+        const CODE_ADDR: u32 = 0x0230_0000;
+        const TABLE_ADDR: u32 = 0x0231_0000;
+        let code: [u32; 5] = [
+            0xE8B2_0003, // loop: ldmia r2!, {r0, r1}
+            0xE350_0000, // cmp r0, #0
+            0x1580_1000, // strne r1, [r0]
+            0x1AFF_FFFB, // bne loop
+            0xEAFF_FFFE, // b .
+        ];
+        self.0.push((SWAP_BUFFERS, 0));
+        self.0.push((0, 0));
+        let words = |words: &mut dyn Iterator<Item = u32>| {
+            words.flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+        };
+        session
+            .write(Cpu::Arm9, CODE_ADDR, &words(&mut code.into_iter()))
+            .unwrap();
+        let table = words(&mut self.0.iter().flat_map(|&(port, value)| [port, value]));
+        session.write(Cpu::Arm9, TABLE_ADDR, &table).unwrap();
+        // System mode, ARM state, IRQs and FIQs disabled.
+        session.set_reg(Cpu::Arm9, memory::REG_CPSR, 0xDF).unwrap();
+        session.set_reg(Cpu::Arm9, 2, TABLE_ADDR).unwrap();
+        session
+            .set_reg(Cpu::Arm9, memory::REG_PC, CODE_ADDR)
+            .unwrap();
+    }
+}
+
+fn session_with_geometry(build: impl FnOnce(&mut Geometry)) -> Session {
+    let mut session = session();
+    session.step(2).unwrap();
+    let mut geometry = Geometry::new();
+    build(&mut geometry);
+    geometry.submit(&mut session);
+    // Enough for the largest command list to drain and the swap to happen at VBlank.
+    session.step(4).unwrap();
+    session
+}
+
+#[test]
+fn stats_count_3d_geometry() {
+    let mut session = session_with_geometry(|geometry| {
+        geometry.triangles(2);
+        geometry.quads(3);
+    });
+    let stats = session.stats(0);
+    assert_eq!(
+        (stats.polygons, stats.vertices),
+        (5, 2 * 3 + 3 * 4),
+        "{stats:?}"
+    );
+    assert!(!stats.polygon_ram_overflow && !stats.vertex_ram_overflow);
+    assert_eq!(stats.geometry_fifo_level, 0);
+
+    // The game stops swapping: every later frame repeats the last 3D frame.
+    let dropped = stats.dropped_frames;
+    session.step(10).unwrap();
+    let stats = session.stats(0);
+    assert_eq!(stats.dropped_frames, dropped + 10, "{stats:?}");
+    // The counts stay those of the last swapped frame.
+    assert_eq!((stats.polygons, stats.vertices), (5, 18));
+}
+
+#[test]
+fn stats_report_polygon_ram_overflow() {
+    // 2048 triangles fill polygon RAM (and exactly fill vertex RAM); the next one is dropped
+    // because polygon RAM is full.
+    let session = session_with_geometry(|geometry| geometry.triangles(2049));
+    let stats = session.stats(0);
+    assert_eq!((stats.polygons, stats.vertices), (2048, 6144), "{stats:?}");
+    assert!(
+        stats.polygon_ram_overflow && !stats.vertex_ram_overflow,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn stats_report_vertex_ram_overflow() {
+    // 1536 quads fill vertex RAM long before polygon RAM.
+    let mut session = session_with_geometry(|geometry| geometry.quads(1537));
+    let stats = session.stats(0);
+    assert_eq!((stats.polygons, stats.vertices), (1536, 6144), "{stats:?}");
+    assert!(
+        !stats.polygon_ram_overflow && stats.vertex_ram_overflow,
+        "{stats:?}"
+    );
+
+    // Per frame, unlike the hardware's flag (still set: the game didn't acknowledge it).
+    let mut geometry = Geometry::new();
+    geometry.triangles(1);
+    geometry.submit(&mut session);
+    session.step(2).unwrap();
+    assert!(session
+        .emu()
+        .gpu
+        .engine_3d
+        .rendering_state()
+        .control
+        .poly_vert_ram_overflow());
+    let stats = session.stats(0);
+    assert_eq!((stats.polygons, stats.vertices), (1, 3), "{stats:?}");
+    assert!(
+        !stats.polygon_ram_overflow && !stats.vertex_ram_overflow,
+        "{stats:?}"
+    );
 }
