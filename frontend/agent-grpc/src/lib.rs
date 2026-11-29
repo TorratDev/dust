@@ -9,8 +9,9 @@ pub mod pb {
 }
 
 use dust_agent::{
-    Control, Cpu, Hook, HookHit, HookKind, ImageFormat, InputStep, Keys, LogEntry, LogLevel,
-    MemRange, SaveFormat, SessionOptions, LID_CLOSED,
+    ConfigRequest, ConfigUpdate, Control, ControlReturned, Cpu, HandoffState, Hook, HookHit,
+    HookKind, HostConfig, ImageFormat, InputStep, Keys, LogEntry, LogLevel, MemRange, SaveFormat,
+    SessionOptions, LID_CLOSED,
 };
 use pb::dust_agent_server::{DustAgent, DustAgentServer};
 use std::{
@@ -23,7 +24,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::broadcast};
 use tokio_stream::{
     wrappers::{errors::BroadcastStreamRecvError, BroadcastStream, TcpListenerStream},
     Stream, StreamExt,
@@ -108,6 +109,35 @@ impl AgentService {
     }
 }
 
+impl AgentService {
+    /// Passes a settings request to the session's host and waits for its reply (from the host's
+    /// UI thread, without blocking the session's thread).
+    async fn config_request(
+        &self,
+        session_id: &str,
+        request: ConfigRequest,
+    ) -> Result<pb::Config, Status> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.call(session_id, move |session| {
+            session.config_request(
+                request,
+                Box::new(move |result| {
+                    let _ = reply_tx.send(result);
+                }),
+            )
+        })
+        .await?
+        .map_err(agent_error)?;
+        match reply_rx.await {
+            Ok(Ok(config)) => Ok(host_config_to_pb(config)),
+            Ok(Err(msg)) => Err(Status::invalid_argument(msg)),
+            Err(_) => Err(Status::aborted(
+                "the host stopped before handling the settings request",
+            )),
+        }
+    }
+}
+
 fn stopped(_: CallError) -> Status {
     Status::aborted("the session's worker thread stopped")
 }
@@ -154,12 +184,50 @@ fn status_to_pb(status: dust_agent::Status) -> pb::SessionStatus {
     }
 }
 
+fn control_from_pb(control: i32) -> Result<Control, Status> {
+    match pb::Control::try_from(control) {
+        Ok(pb::Control::Agent) => Ok(Control::Agent),
+        Ok(pb::Control::Human) => Ok(Control::Human),
+        Ok(pb::Control::Shared) => Ok(Control::Shared),
+        Err(_) => Err(Status::invalid_argument(format!(
+            "unknown control {control}"
+        ))),
+    }
+}
+
+fn control_returned_to_pb(returned: &ControlReturned) -> pb::ControlReturned {
+    pb::ControlReturned {
+        frames_played: returned.frames_played,
+        state_before: returned.state_before.clone(),
+        state_after: returned.state_after.clone(),
+    }
+}
+
+pub(crate) fn control_returned_event(returned: &ControlReturned) -> pb::Event {
+    pb::Event {
+        kind: Some(pb::event::Kind::ControlReturned(control_returned_to_pb(
+            returned,
+        ))),
+    }
+}
+
+fn host_config_to_pb(config: HostConfig) -> pb::Config {
+    pb::Config {
+        framerate_ratio_limit: config.framerate_ratio_limit,
+        sync_to_audio: config.sync_to_audio,
+        input_map_json: config.input_map_json,
+    }
+}
+
 fn agent_error(err: dust_agent::Error) -> Status {
     use dust_agent::Error;
     match err {
-        Error::Shutdown | Error::StoppedAtHook | Error::NotStopped => {
-            Status::failed_precondition(err.to_string())
-        }
+        Error::Shutdown
+        | Error::StoppedAtHook
+        | Error::NotStopped
+        | Error::NoHost
+        | Error::HumanHasControl
+        | Error::NoHelpRequest => Status::failed_precondition(err.to_string()),
         Error::NoSuchHook(_) => Status::not_found(err.to_string()),
         Error::Interrupted => Status::aborted(err.to_string()),
         Error::NoSave => Status::failed_precondition(err.to_string()),
@@ -1156,17 +1224,103 @@ service_impl! {
             .map_err(agent_error)?;
             Ok(Response::new(pb::Empty {}))
         }
+
+        async fn request_help(
+            &self,
+            request: Request<pb::RequestHelpRequest>,
+        ) -> Result<Response<pb::Empty>, Status> {
+            let request = request.into_inner();
+            let reason = request.reason;
+            self.call(&request.session_id, move |session| session.request_help(reason))
+                .await?
+                .map_err(agent_error)?;
+            Ok(Response::new(pb::Empty {}))
+        }
+
+        async fn wait_for_control(
+            &self,
+            request: Request<pb::SessionRequest>,
+        ) -> Result<Response<pb::ControlReturned>, Status> {
+            let session_id = request.into_inner().session_id;
+            loop {
+                let subscribed = self
+                    .worker(&session_id)?
+                    .call_subscribed(|session| session.handoff_state());
+                let (mut events, state) = subscribed.await.map_err(stopped)?;
+                match state {
+                    HandoffState::Idle => {
+                        return Err(Status::failed_precondition(
+                            "no help was requested (call RequestHelp first)",
+                        ))
+                    }
+                    HandoffState::Returned(returned) => {
+                        return Ok(Response::new(control_returned_to_pb(&returned)))
+                    }
+                    HandoffState::Waiting => {}
+                }
+                loop {
+                    match events.recv().await {
+                        Ok(pb::Event {
+                            kind: Some(pb::event::Kind::ControlReturned(returned)),
+                        }) => return Ok(Response::new(returned)),
+                        Ok(_) => {}
+                        // Missed events (e.g. a burst of logs): the session keeps the hand-back,
+                        // so check its state again.
+                        Err(broadcast::error::RecvError::Lagged(_)) => break,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return Err(Status::aborted(
+                                "the session was closed before control came back",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        async fn set_control(
+            &self,
+            request: Request<pb::SetControlRequest>,
+        ) -> Result<Response<pb::SessionStatus>, Status> {
+            let request = request.into_inner();
+            let control = control_from_pb(request.control)?;
+            let status = self
+                .call(&request.session_id, move |session| {
+                    session.set_control(control);
+                    session.status()
+                })
+                .await?;
+            Ok(Response::new(status_to_pb(status)))
+        }
+
+        async fn get_config(
+            &self,
+            request: Request<pb::SessionRequest>,
+        ) -> Result<Response<pb::Config>, Status> {
+            self.config_request(&request.into_inner().session_id, ConfigRequest::Get)
+                .await
+                .map(Response::new)
+        }
+
+        async fn set_config(
+            &self,
+            request: Request<pb::SetConfigRequest>,
+        ) -> Result<Response<pb::Config>, Status> {
+            let request = request.into_inner();
+            let update = ConfigUpdate {
+                framerate_ratio_limit: request
+                    .framerate_ratio_limit
+                    .map(|limit| (limit != 0.0).then_some(limit)),
+                sync_to_audio: request.sync_to_audio,
+                input_map_json: request.input_map_json,
+            };
+            self.config_request(&request.session_id, ConfigRequest::Set(update))
+                .await
+                .map(Response::new)
+        }
     }
 
 
     // Parallel sessions and RL
     load_scenario(pb::LoadScenarioRequest) -> pb::Empty;
     reset_episode(pb::ResetEpisodeRequest) -> pb::Observation;
-
-    // Human handoff, control and settings
-    request_help(pb::RequestHelpRequest) -> pb::Empty;
-    wait_for_control(pb::SessionRequest) -> pb::ControlReturned;
-    set_control(pb::SetControlRequest) -> pb::SessionStatus;
-    get_config(pb::SessionRequest) -> pb::Config;
-    set_config(pb::SetConfigRequest) -> pb::Config;
 }

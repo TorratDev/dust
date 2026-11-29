@@ -16,6 +16,8 @@ pub enum Action {
     ToggleFramerateLimit,
     ToggleSyncToAudio,
     ToggleFullWindowScreen,
+    /// Ends a help request from the agent (see `emu::agent_host`).
+    ReturnControlToAgent,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

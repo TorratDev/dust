@@ -235,6 +235,89 @@ pub struct UiState {
 struct AgentState {
     server: emu::agent_host::Server,
     control: emu::agent_host::Control,
+    /// The reason of the agent's pending help request, shown until the human hands control back.
+    help_reason: Option<String>,
+}
+
+#[cfg(feature = "agent-server")]
+impl AgentState {
+    /// The settings agents can read, as `GetConfig` returns them.
+    fn config(config: &config::Config) -> emu::agent_host::HostConfig {
+        use crate::config::Setting;
+
+        let (active, value) = config!(config, framerate_ratio_limit);
+        emu::agent_host::HostConfig {
+            framerate_ratio_limit: active.then_some(value as f64),
+            sync_to_audio: config!(config, sync_to_audio),
+            input_map_json: serde_json::to_string(config.input_map.inner().global())
+                .expect("couldn't serialize the input map"),
+        }
+    }
+
+    /// Applies an agent's `SetConfig` like the configuration editor would (only the settings
+    /// given), then saves the configuration files so the changes persist.
+    fn set_config(
+        config: &mut Config,
+        update: emu::agent_host::ConfigUpdate,
+    ) -> Result<emu::agent_host::HostConfig, String> {
+        use crate::config::Setting;
+
+        if let Some(Some(limit)) = update.framerate_ratio_limit {
+            if !(limit.is_finite() && limit > 0.0) {
+                return Err(format!(
+                    "framerate_ratio_limit must be positive, or 0 for no limit (got {limit})"
+                ));
+            }
+        }
+        let input_map = update
+            .input_map_json
+            .map(|json| {
+                serde_json::from_str::<input::Map>(&json)
+                    .map_err(|err| format!("invalid input_map_json: {err}"))
+            })
+            .transpose()?;
+
+        if let Some(limit) = update.framerate_ratio_limit {
+            let (_, value) = config!(config.config, framerate_ratio_limit);
+            set_config!(
+                config.config,
+                framerate_ratio_limit,
+                match limit {
+                    Some(limit) => (true, limit as f32),
+                    None => (false, value),
+                }
+            );
+        }
+        if let Some(sync_to_audio) = update.sync_to_audio {
+            set_config!(config.config, sync_to_audio, sync_to_audio);
+        }
+        if let Some(changes) = input_map {
+            config
+                .config
+                .input_map
+                .inner_mut()
+                .update_global(|map| map.0 = map.0.clone().merge(changes));
+        }
+
+        if let Some(path) = &config.global_path {
+            config::File {
+                contents: config.config.serialize_global(),
+                path: Some(path.clone()),
+            }
+            .write()
+            .map_err(|err| format!("the settings were applied but couldn't be saved: {err}"))?;
+        }
+        // Framerate and audio sync can be overridden per game; keep its file in sync too.
+        if let Some(path) = &config.game_path {
+            config::File {
+                contents: config.config.serialize_game(),
+                path: Some(path.clone()),
+            }
+            .write()
+            .map_err(|err| format!("the settings were applied but couldn't be saved: {err}"))?;
+        }
+        Ok(Self::config(&config.config))
+    }
 }
 
 /// Command-line arguments: `[--agent-port N] [--agent-control agent|human|shared] [ROM]`.
@@ -965,6 +1048,7 @@ pub fn main() {
                 Some(AgentState {
                     server,
                     control: args.agent_control,
+                    help_reason: None,
                 })
             }
             Err(err) => {
@@ -1117,6 +1201,12 @@ pub fn main() {
                     }
                     input::Action::ToggleFullWindowScreen => {
                         toggle_config!(config.config, full_window_screen)
+                    }
+                    input::Action::ReturnControlToAgent => {
+                        #[cfg(feature = "agent-server")]
+                        if let Some(emu) = &state.emu {
+                            emu.send_message(emu::Message::ReturnControlToAgent);
+                        }
                     }
                 }
             }
@@ -1357,6 +1447,42 @@ pub fn main() {
 
                             emu::Notification::SavestateFailed(name) => {
                                 state.savestate_editor.savestate_failed(name);
+                            }
+
+                            #[cfg(feature = "agent-server")]
+                            emu::Notification::AgentHelpRequested(reason) => {
+                                // The human resumes when ready.
+                                emu.playing = false;
+                                emu.shared_state.playing.store(false, Ordering::Relaxed);
+                                if let Some(agent) = &mut state.agent {
+                                    agent.help_reason = Some(reason);
+                                }
+                            }
+
+                            #[cfg(feature = "agent-server")]
+                            emu::Notification::AgentControlReturned => {
+                                if let Some(agent) = &mut state.agent {
+                                    agent.help_reason = None;
+                                }
+                            }
+
+                            #[cfg(feature = "agent-server")]
+                            emu::Notification::AgentControlChanged(control) => {
+                                if let Some(agent) = &mut state.agent {
+                                    agent.control = control;
+                                }
+                            }
+
+                            #[cfg(feature = "agent-server")]
+                            emu::Notification::AgentConfig(request, reply) => {
+                                reply(match request {
+                                    emu::agent_host::ConfigRequest::Get => {
+                                        Ok(AgentState::config(&config.config))
+                                    }
+                                    emu::agent_host::ConfigRequest::Set(new) => {
+                                        AgentState::set_config(config, new)
+                                    }
+                                });
                             }
                         }
                     }
@@ -1823,6 +1949,42 @@ pub fn main() {
                         );
                     });
             };
+
+            // Draw the agent's help request
+            #[cfg(feature = "agent-server")]
+            if let (Some(agent), Some(emu)) = (&state.agent, &state.emu) {
+                if let Some(reason) = &agent.help_reason {
+                    let hotkey = config!(config.config, &input_map)
+                        .hotkeys
+                        .get(&input::Action::ReturnControlToAgent)
+                        .cloned()
+                        .flatten();
+                    ui.window("Agent needs help")
+                        .position(
+                            [(window_size.width * 0.5) as f32, 40.0],
+                            imgui::Condition::Appearing,
+                        )
+                        .position_pivot([0.5, 0.0])
+                        .always_auto_resize(true)
+                        .collapsible(false)
+                        // Keep keyboard focus on the screen so the human can play right away.
+                        .focus_on_appearing(false)
+                        .build(|| {
+                            ui.text_wrapped(reason);
+                            ui.separator();
+                            ui.text(match &hotkey {
+                                Some(trigger) => format!(
+                                    "You have control. Press {} or click below to hand it back.",
+                                    trigger.label()
+                                ),
+                                None => "You have control. Click below to hand it back.".to_owned(),
+                            });
+                            if ui.button("Return control to agent") {
+                                emu.send_message(emu::Message::ReturnControlToAgent);
+                            }
+                        });
+                }
+            }
 
             // Process title bar changes
             state

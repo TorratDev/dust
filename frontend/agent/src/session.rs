@@ -1,5 +1,6 @@
 use crate::{
     breakpoints::Hooks,
+    handoff::Handoff,
     memory::{self, Cpu, Regs, WatchChange, Watches},
     observe::{
         self, Instruction, LogCapture, LogEntry, LogLevel, LogSubscriber, MemoryRegion, Stats,
@@ -109,6 +110,13 @@ pub enum Error {
     InvalidSave(String),
     /// The cartridge has no save memory to export.
     NoSave,
+    /// Human handoff and host settings need a host with a human, such as the desktop GUI.
+    NoHost,
+    /// A human has control after a help request; emulation can't be advanced by the agent until
+    /// they hand it back.
+    HumanHasControl,
+    /// Control can only be handed back after a help request.
+    NoHelpRequest,
 }
 
 impl fmt::Display for Error {
@@ -136,6 +144,13 @@ impl fmt::Display for Error {
             Error::NoSave => f.write_str(
                 "the session has no cartridge save (create it with a save file or import one)",
             ),
+            Error::NoHost => {
+                f.write_str("needs a host with a human at the keyboard (the desktop GUI's session)")
+            }
+            Error::HumanHasControl => f.write_str(
+                "a human has control after a help request; wait for them to hand it back",
+            ),
+            Error::NoHelpRequest => f.write_str("no help was requested"),
         }
     }
 }
@@ -348,6 +363,8 @@ pub struct Session {
     /// Root logger of the emulator's components.
     pub(crate) logger: slog::Logger,
     pub(crate) stats: StatsTracker,
+    /// Human handoff and host settings (see `handoff.rs`).
+    pub(crate) handoff: Handoff,
 }
 
 impl Session {
@@ -407,6 +424,7 @@ impl Session {
             logger: logs.logger(),
             logs,
             stats,
+            handoff: Handoff::default(),
         }
     }
 
@@ -414,6 +432,9 @@ impl Session {
     /// free-running hosts (such as the desktop GUI) from advancing on their own. Breakpoint and
     /// watchpoint hits call the hit handler mid-frame (see [`Session::set_hit_handler`]).
     pub fn step(&mut self, frames: u32) -> Result<StepResult, Error> {
+        if self.handoff.is_active() {
+            return Err(Error::HumanHasControl);
+        }
         for _ in 0..frames {
             self.apply_input();
             self.run_frame()?;
@@ -428,6 +449,7 @@ impl Session {
     fn frame_finished(&mut self) {
         self.frame += 1;
         self.screen_override = None;
+        self.handoff.frame_finished();
     }
 
     /// Runs one frame of a hosted session's own loop, applying the merged agent and human input
@@ -473,7 +495,9 @@ impl Session {
         self.control
     }
 
-    /// Chooses whose input reaches the emulator (see [`Session::set_human_input`]).
+    /// Chooses whose input reaches the emulator (see [`Session::set_human_input`]). During a help
+    /// request this changes the current mode only; handing control back restores the mode from
+    /// before the request.
     pub fn set_control(&mut self, control: Control) {
         self.control = control;
     }
@@ -552,6 +576,7 @@ impl Session {
             logs,
             logger,
             stats,
+            handoff,
         } = self;
         if let Source::Hosted { reset_requested } = &mut source {
             *reset_requested = false;
@@ -575,6 +600,7 @@ impl Session {
             logs,
             logger,
             stats,
+            handoff,
         };
         session.reset_state();
         Some(session)

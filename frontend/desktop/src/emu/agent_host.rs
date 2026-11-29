@@ -5,6 +5,11 @@
 //! are queued by the server thread and run on the emulation thread once per loop, like the GDB
 //! server's packets, and agent input is merged with the keyboard's according to the session's
 //! [`Control`] mode.
+//!
+//! Human handoff: an agent's `RequestHelp` is reported to the UI ([`Host::take_help_request`]),
+//! which pauses and shows the reason; the human hands control back with
+//! [`Host::return_control`]. Settings requests (`GetConfig`/`SetConfig`) are forwarded to the UI
+//! thread as notifications carrying their reply.
 
 use crate::input;
 use dust_core::{
@@ -18,7 +23,7 @@ pub use server::*;
 
 #[cfg(feature = "agent-server")]
 mod server {
-    pub use dust_agent::Control;
+    pub use dust_agent::{ConfigReply, ConfigRequest, ConfigUpdate, Control, HostConfig};
     use dust_agent_grpc::{AgentService, HostedJobs, Registry};
     use std::{io, net::SocketAddr, sync::mpsc, thread};
 
@@ -117,6 +122,9 @@ pub struct Host {
     human_keys: dust_core::emu::input::Keys,
     #[cfg(feature = "agent-server")]
     human_touch: Option<[u16; 2]>,
+    /// The control mode the UI was last told about.
+    #[cfg(feature = "agent-server")]
+    reported_control: Control,
 
     #[cfg(not(feature = "agent-server"))]
     emu: Emu<Interpreter>,
@@ -128,8 +136,13 @@ impl Host {
         Host { emu }
     }
 
+    /// Settings requests are sent to the UI through `to_ui`.
     #[cfg(feature = "agent-server")]
-    pub fn new(emu: Emu<Interpreter>, link: Option<Link>) -> Self {
+    pub fn new(
+        emu: Emu<Interpreter>,
+        link: Option<Link>,
+        to_ui: crossbeam_channel::Sender<super::Notification>,
+    ) -> Self {
         let (jobs, control, game_title) = match link {
             Some(link) => (Some(link.jobs), link.control, link.game_title),
             // Without a server, only the keyboard drives the emulator, as without the feature.
@@ -137,6 +150,10 @@ impl Host {
         };
         let mut session = dust_agent::Session::hosted(emu, game_title);
         session.set_control(control);
+        session.set_config_handler(Some(Box::new(move |request, reply| {
+            // If the UI is gone, the reply is dropped and the agent's call fails.
+            let _ = to_ui.send(super::Notification::AgentConfig(request, reply));
+        })));
         // Breakpoint hits block this thread, serving agent calls until one continues.
         let jobs = jobs.map(|jobs| jobs.attach(&mut session));
         Host {
@@ -144,6 +161,7 @@ impl Host {
             jobs,
             human_keys: dust_core::emu::input::Keys::empty(),
             human_touch: None,
+            reported_control: control,
         }
     }
 
@@ -195,9 +213,40 @@ impl Host {
         false
     }
 
+    /// Sets the control mode from the UI (which already knows about it).
     #[cfg(feature = "agent-server")]
     pub fn set_control(&mut self, control: Control) {
         self.session.set_control(control);
+        self.reported_control = control;
+    }
+
+    /// The control mode, if an agent call or a hand-back changed it since the last call.
+    #[cfg(feature = "agent-server")]
+    pub fn take_control_change(&mut self) -> Option<Control> {
+        let control = self.session.control();
+        (control != self.reported_control).then(|| {
+            self.reported_control = control;
+            control
+        })
+    }
+
+    /// The reason of a new help request from the agent, to show to the human.
+    #[cfg(feature = "agent-server")]
+    pub fn take_help_request(&mut self) -> Option<String> {
+        self.session.take_help_request()
+    }
+
+    /// Hands control back to the agent after a help request; returns whether one was pending.
+    #[cfg(feature = "agent-server")]
+    pub fn return_control(&mut self) -> bool {
+        match self.session.return_control() {
+            Ok(_) => true,
+            Err(dust_agent::Error::NoHelpRequest) => false,
+            Err(err) => {
+                eprintln!("Couldn't return control to the agent: {err}");
+                false
+            }
+        }
     }
 
     /// Runs one frame (applying the merged input first and handling agent breakpoints).
@@ -241,12 +290,14 @@ impl Host {
                 jobs,
                 human_keys,
                 human_touch,
+                reported_control,
             } = self;
             Some(Host {
                 session: session.rebuild(rebuild)?,
                 jobs,
                 human_keys,
                 human_touch,
+                reported_control,
             })
         }
         #[cfg(not(feature = "agent-server"))]

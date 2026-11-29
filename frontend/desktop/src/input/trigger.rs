@@ -60,45 +60,66 @@ impl Trigger {
     }
 }
 
+impl Trigger {
+    /// For people rather than the config file, e.g. `F9`, `ShiftLeft or ShiftRight`.
+    pub fn label(&self) -> String {
+        let mut result = String::new();
+        write_trigger(&mut result, self, false, true);
+        result
+    }
+}
+
+fn write_trigger(
+    result: &mut String,
+    trigger: &Trigger,
+    needs_parens_if_multiple: bool,
+    label: bool,
+) {
+    match trigger {
+        &Trigger::KeyCode(key_code) => {
+            if !label {
+                result.push('v');
+            }
+            result.push_str(<&str>::from(key_code));
+        }
+        &Trigger::ScanCode(scan_code) => {
+            let prefix = if label { "scan code " } else { "s" };
+            write!(result, "{prefix}{}", scan_code.to_string()).unwrap();
+        }
+        Trigger::Not(trigger) => {
+            result.push_str(if label { "not " } else { "!" });
+            write_trigger(result, trigger, true, label);
+        }
+        Trigger::Chain(op, triggers) => {
+            if needs_parens_if_multiple {
+                result.push('(');
+            }
+            let op_str = match (op, label) {
+                (Op::And, false) => " & ",
+                (Op::Or, false) => " | ",
+                (Op::Xor, false) => " ^ ",
+                (Op::And, true) => " and ",
+                (Op::Or, true) => " or ",
+                (Op::Xor, true) => " xor ",
+            };
+            for (i, trigger) in triggers.iter().enumerate() {
+                if i != 0 {
+                    result.push_str(op_str);
+                }
+                write_trigger(result, trigger, true, label);
+            }
+            if needs_parens_if_multiple {
+                result.push(')');
+            }
+        }
+    }
+}
+
 #[allow(clippy::to_string_trait_impl)]
 impl ToString for Trigger {
     fn to_string(&self) -> String {
-        fn write_trigger(result: &mut String, trigger: &Trigger, needs_parens_if_multiple: bool) {
-            match trigger {
-                &Trigger::KeyCode(key_code) => {
-                    write!(result, "v{}", <&str>::from(key_code)).unwrap();
-                }
-                &Trigger::ScanCode(scan_code) => {
-                    write!(result, "s{}", scan_code.to_string()).unwrap();
-                }
-                Trigger::Not(trigger) => {
-                    result.push('!');
-                    write_trigger(result, trigger, true);
-                }
-                Trigger::Chain(op, triggers) => {
-                    if needs_parens_if_multiple {
-                        result.push('(');
-                    }
-                    let op_str = match op {
-                        Op::And => " & ",
-                        Op::Or => " | ",
-                        Op::Xor => " ^ ",
-                    };
-                    for (i, trigger) in triggers.iter().enumerate() {
-                        if i != 0 {
-                            result.push_str(op_str);
-                        }
-                        write_trigger(result, trigger, true);
-                    }
-                    if needs_parens_if_multiple {
-                        result.push(')');
-                    }
-                }
-            }
-        }
-
         let mut result = String::new();
-        write_trigger(&mut result, self, false);
+        write_trigger(&mut result, self, false, false);
         result
     }
 }

@@ -18,8 +18,9 @@ pub mod pb {
 }
 
 pub use pb::{
-    Button, Control, Cpu, EmuStats, HookKind, Image, ImageFormat, Instruction, LogEntry, LogLevel,
-    MemRange, MemoryRegion, ObservationSpec, Regs, SaveFormat, StateBytes, WatchChange,
+    Button, Config, Control, ControlReturned, Cpu, EmuStats, HookKind, Image, ImageFormat,
+    Instruction, LogEntry, LogLevel, MemRange, MemoryRegion, ObservationSpec, Regs, SaveFormat,
+    StateBytes, WatchChange,
 };
 
 use pb::dust_agent_client::DustAgentClient;
@@ -170,6 +171,17 @@ fn optional_absolute(path: &Option<PathBuf>) -> Result<String> {
         .map(absolute)
         .transpose()
         .map(Option::unwrap_or_default)
+}
+
+/// Settings for [`Session::set_config`]; `None` fields keep their current values.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConfigUpdate {
+    /// Emulation speed relative to the DS's (1.0 = full speed); 0 removes the limit.
+    pub framerate_ratio_limit: Option<f64>,
+    pub sync_to_audio: Option<bool>,
+    /// Input map entries to change, in [`Config::input_map_json`]'s format, e.g.
+    /// `{"keypad": {"a": "vC"}}`; entries left out keep their triggers.
+    pub input_map_json: Option<String>,
 }
 
 /// A connection to a dust server.
@@ -550,6 +562,72 @@ impl Session {
             .await?
             .into_inner()
             .into())
+    }
+
+    /// Asks the human at the desktop GUI for help: saves a state, pauses, shows `reason` and gives
+    /// them control (agent input is ignored and stepping fails until they hand it back). Fails
+    /// with `FAILED_PRECONDITION` on sessions without a human (`dust-headless`).
+    pub async fn request_help(&self, reason: impl Into<String>) -> Result<()> {
+        self.client
+            .grpc()
+            .request_help(pb::RequestHelpRequest {
+                session_id: self.id.clone(),
+                reason: reason.into(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Waits until the human hands control back after [`Session::request_help`] (returns at once
+    /// if they already did).
+    pub async fn wait_for_control(&self) -> Result<ControlReturned> {
+        Ok(self
+            .client
+            .grpc()
+            .wait_for_control(self.request())
+            .await?
+            .into_inner())
+    }
+
+    /// Chooses whose input reaches the emulator: the agent's, the human's or both.
+    pub async fn set_control(&self, control: Control) -> Result<Status> {
+        Ok(self
+            .client
+            .grpc()
+            .set_control(pb::SetControlRequest {
+                session_id: self.id.clone(),
+                control: control as i32,
+            })
+            .await?
+            .into_inner()
+            .into())
+    }
+
+    /// The desktop GUI's settings (speed limit, audio sync, input map).
+    pub async fn config(&self) -> Result<Config> {
+        Ok(self
+            .client
+            .grpc()
+            .get_config(self.request())
+            .await?
+            .into_inner())
+    }
+
+    /// Changes and saves the desktop GUI's settings given in `update` (the others are kept), e.g.
+    /// `ConfigUpdate { sync_to_audio: Some(false), ..Default::default() }`. Returns the settings
+    /// now in effect.
+    pub async fn set_config(&self, update: ConfigUpdate) -> Result<Config> {
+        Ok(self
+            .client
+            .grpc()
+            .set_config(pb::SetConfigRequest {
+                session_id: self.id.clone(),
+                framerate_ratio_limit: update.framerate_ratio_limit,
+                sync_to_audio: update.sync_to_audio,
+                input_map_json: update.input_map_json,
+            })
+            .await?
+            .into_inner())
     }
 
     fn buttons_request(&self, buttons: &[Button]) -> pb::ButtonsRequest {
