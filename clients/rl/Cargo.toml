@@ -1,0 +1,25 @@
+[package]
+name = "dust-rl"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+description = "Reinforcement-learning environments (Env / VecEnv) over dust's gRPC control API"
+
+# Not part of dust's nightly workspace, like dust-client.
+[workspace]
+
+[features]
+# Builds the PPO example (`cargo run --release --example ppo --features ppo-example`).
+ppo-example = ["dep:burn"]
+
+[dependencies]
+dust-client = { path = "../rust" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tonic = "0.14"
+burn = { version = "0.22.1", default-features = false, features = ["std", "flex", "optim"], optional = true }
+
+[[example]]
+name = "ppo"
+required-features = ["ppo-example"]

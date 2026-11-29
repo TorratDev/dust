@@ -36,6 +36,7 @@ async fn identical_inputs_give_identical_ram_at_frame_600() {
         Action {
             buttons: vec![Button::B],
             touch: Some((100, 50)),
+            ..Default::default()
         },
     ];
     for step in 0..60 {

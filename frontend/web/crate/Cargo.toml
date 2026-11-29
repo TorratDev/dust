@@ -8,6 +8,9 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
+# This crate is wasm-only and never built in the same invocation as dust-agent, which always
+# enables `dust-core/log`. If it ever is, gate the logger arguments on `dust-core`'s reported log
+# state (`DEP_DUST_CORE_LOG`, see frontend/desktop/build.rs) instead of this feature.
 log = ["slog", "web-sys", "dust-core/log"]
 
 [dependencies]

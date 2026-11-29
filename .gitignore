@@ -3,3 +3,4 @@
 /tests/roms
 /clients/rust/target
 /clients/mcp/target
+/clients/rl/target

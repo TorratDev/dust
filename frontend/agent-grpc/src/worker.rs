@@ -8,8 +8,15 @@
 //! polls for jobs with [`HostedPoller::run_pending`]; hits block that thread the same way.
 
 use crate::pb;
-use dust_agent::{HitHandler, Session, SessionOptions};
-use std::{future::Future, ops::ControlFlow, path::PathBuf, rc::Rc, sync::mpsc, thread};
+use dust_agent::{HitHandler, Scenario, Session, SessionOptions};
+use std::{
+    future::Future,
+    ops::ControlFlow,
+    path::PathBuf,
+    rc::Rc,
+    sync::{mpsc, Arc, Mutex},
+    thread,
+};
 use tokio::sync::{broadcast, oneshot};
 
 type Job = Box<dyn FnOnce(&mut Session) + Send>;
@@ -30,6 +37,9 @@ pub struct Worker {
     jobs: mpsc::Sender<Job>,
     events: broadcast::Sender<pb::Event>,
     hosted: bool,
+    /// The session's loaded scenario, mirrored here so `StepBatch` can check discrete actions
+    /// before any session steps.
+    scenario: Arc<Mutex<Option<Arc<Scenario>>>>,
 }
 
 /// Sends hits as events and serves jobs until one requests `Continue`, or stops the step once the
@@ -141,6 +151,7 @@ impl Worker {
                 jobs: jobs_tx,
                 events: events_tx,
                 hosted: false,
+                scenario: Default::default(),
             }),
             Ok(Err(err)) => Err(err),
             Err(_) => panic!("session thread exited during creation"),
@@ -157,6 +168,7 @@ impl Worker {
                 jobs: jobs_tx,
                 events: events_tx.clone(),
                 hosted: true,
+                scenario: Default::default(),
             },
             HostedJobs {
                 jobs: jobs_rx,
@@ -167,6 +179,14 @@ impl Worker {
 
     pub fn is_hosted(&self) -> bool {
         self.hosted
+    }
+
+    pub fn scenario(&self) -> Option<Arc<Scenario>> {
+        self.scenario.lock().unwrap().clone()
+    }
+
+    pub fn set_scenario(&self, scenario: Arc<Scenario>) {
+        *self.scenario.lock().unwrap() = Some(scenario);
     }
 
     /// Runs `f` on the session's thread and returns its result. The job is queued right away, and

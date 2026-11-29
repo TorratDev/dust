@@ -61,21 +61,6 @@ async fn sessions_are_independent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn planned_rpcs_are_unimplemented() {
-    let session = launch().await;
-    let err = session
-        .client()
-        .grpc()
-        .load_scenario(pb::LoadScenarioRequest {
-            session_id: session.id().to_owned(),
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), tonic::Code::Unimplemented);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn settings_and_handoff_need_the_gui() {
     let session = launch().await;
     let err = session.config().await.unwrap_err();
