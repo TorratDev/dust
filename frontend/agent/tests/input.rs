@@ -120,6 +120,30 @@ fn control_mode_merges_human_and_agent_input() {
 }
 
 #[test]
+fn human_can_close_the_lid() {
+    let mut session = session();
+    session.set_human_input(LID_CLOSED, None);
+
+    // Agent control ignores the human's lid too.
+    session.step(1).unwrap();
+    assert_eq!(extkeyin(&mut session) & 1 << 7, 0, "lid open");
+
+    for control in [Control::Human, Control::Shared] {
+        session.set_control(control);
+        session.step(1).unwrap();
+        assert_eq!(
+            extkeyin(&mut session) & 1 << 7,
+            1 << 7,
+            "lid closed ({control:?})"
+        );
+    }
+
+    session.set_human_input(Keys::empty(), None);
+    session.step(1).unwrap();
+    assert_eq!(extkeyin(&mut session) & 1 << 7, 0, "lid open again");
+}
+
+#[test]
 fn hosted_session_counts_host_frames_and_defers_resets() {
     // Wrap an emulator built elsewhere, as the desktop GUI does with its own.
     let mut session = Session::hosted(session().into_emu(), "TEST".to_owned());

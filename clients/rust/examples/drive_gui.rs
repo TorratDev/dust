@@ -1,7 +1,7 @@
 //! Drives the desktop GUI's own session: start the GUI with the agent server on, e.g.
 //!
 //! ```text
-//! cargo run -p dust-desktop --features agent-server -- --agent-port 50051 tests/roms/test.nds
+//! cargo run -p dust-desktop -- --agent-port 50051 tests/roms/test.nds
 //! ```
 //!
 //! then run `cargo run --example drive_gui -- [ENDPOINT] [SCREENSHOT.png]` here (defaults:

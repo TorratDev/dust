@@ -85,6 +85,7 @@ static KEYS: &[(Keys, &str)] = &[
     (Keys::UP, "Up"),
     (Keys::DOWN, "Down"),
     (Keys::DEBUG, "Debug"),
+    (crate::input::LID_CLOSED, "Lid (closed while held)"),
 ];
 
 static ACTIONS: &[(Action, &str)] = &[

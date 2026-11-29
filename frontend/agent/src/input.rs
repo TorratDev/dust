@@ -136,11 +136,17 @@ impl Session {
     }
 
     /// Sets the human input of a hosted session (such as the desktop GUI's keyboard), merged with
-    /// the agent's according to [`Session::control`]: the buttons held (the lid is agent-only) and
-    /// the touch position in touchscreen units (16 per pixel), as `Emu::set_touch_pos` takes it.
+    /// the agent's according to [`Session::control`]: the buttons held (with [`LID_CLOSED`] while
+    /// the human holds the lid shut) and the touch position in touchscreen units (16 per pixel),
+    /// as `Emu::set_touch_pos` takes it.
     pub fn set_human_input(&mut self, keys: Keys, touch: Option<[u16; 2]>) {
-        self.human_keys = keys & Keys::all();
+        self.human_keys = keys & (Keys::all() | LID_CLOSED);
         self.human_touch = touch;
+    }
+
+    /// The human input last set with [`Session::set_human_input`].
+    pub fn human_input(&self) -> (Keys, Option<[u16; 2]>) {
+        (self.human_keys, self.human_touch)
     }
 
     /// Makes the emulated input match the agent's and/or the human's (see [`Control`]): presses
@@ -159,8 +165,8 @@ impl Session {
         // Press before releasing, so no key IRQ sees a transient all-released state.
         self.emu.press_keys(keys & Keys::all());
         self.emu.release_keys(Keys::all() - keys);
-        // The lid bit is set when closed, so "releasing" it closes the lid. Only the agent can
-        // close it; in human control it stays open.
+        // The lid bit is set when closed, so "releasing" it closes the lid. In shared control,
+        // it's closed while either the agent or the human holds it closed.
         if keys.contains(LID_CLOSED) {
             self.emu.release_keys(LID_CLOSED);
         } else {

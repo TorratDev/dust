@@ -29,13 +29,27 @@ use miniz_oxide::{
     deflate::{compress_to_vec, CompressionLevel},
     inflate::decompress_to_vec,
 };
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 const FRAMEBUFFER_LEN: usize = 2 * 4 * SCREEN_WIDTH * SCREEN_HEIGHT;
 const INFO_SAVE_LEN_MASK: u32 = 0x0FFF_FFFF;
 const INFO_HAS_FRAME: u32 = 1 << 29;
 const INFO_FB_IS_LE: u32 = 1 << 30;
 const INFO_HAS_SAVE: u32 = 1 << 31;
+
+/// A state file an agent saved or a state it loaded, for hosts that show states (the desktop
+/// savestate editor); see [`Session::take_state_events`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateEvent {
+    /// [`Session::save_state`] wrote this file.
+    Saved(PathBuf),
+    /// A state was loaded: from this file ([`Session::load_state`]), or from memory
+    /// ([`Session::load_state_bytes`]).
+    Loaded(Option<PathBuf>),
+}
 
 /// An in-memory save state, see [`Session::save_state_bytes`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,7 +319,15 @@ impl Session {
     /// replaces the cartridge save. On error the session is unchanged.
     pub fn load_state_bytes(&mut self, state: &[u8], save: Option<&[u8]>) -> Result<(), Error> {
         let state = decode(state)?;
-        self.load_decoded(state, save)
+        self.load_decoded(state, save)?;
+        self.record_state_event(StateEvent::Loaded(None));
+        Ok(())
+    }
+
+    /// The state files saved and states loaded since the last call (only recorded for hosted
+    /// sessions, whose hosts take them).
+    pub fn take_state_events(&mut self) -> Vec<StateEvent> {
+        std::mem::take(&mut self.state_events)
     }
 
     /// Writes a state file the desktop GUI can load too.
@@ -316,7 +338,15 @@ impl Session {
         write_file(
             path.as_ref(),
             &compress_to_vec(&data, CompressionLevel::BestSpeed as u8),
-        )
+        )?;
+        self.record_state_event(StateEvent::Saved(path.as_ref().to_owned()));
+        Ok(())
+    }
+
+    fn record_state_event(&mut self, event: StateEvent) {
+        if matches!(self.source, Source::Hosted { .. }) {
+            self.state_events.push(event);
+        }
     }
 
     /// Loads a state file written by [`Session::save_state`] or the desktop GUI. On error the
@@ -327,7 +357,9 @@ impl Session {
             invalid_state(format!("{} isn't a dust state file: {err}", path.display()))
         })?;
         let state = decode(&data)?;
-        self.load_decoded(state, None)
+        self.load_decoded(state, None)?;
+        self.record_state_event(StateEvent::Loaded(Some(path.to_owned())));
+        Ok(())
     }
 
     /// The cartridge save; `None` if the game has none.
