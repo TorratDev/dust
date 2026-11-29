@@ -173,6 +173,17 @@ fn optional_absolute(path: &Option<PathBuf>) -> Result<String> {
         .map(Option::unwrap_or_default)
 }
 
+/// Settings for [`Session::set_config`]; `None` fields keep their current values.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConfigUpdate {
+    /// Emulation speed relative to the DS's (1.0 = full speed); 0 removes the limit.
+    pub framerate_ratio_limit: Option<f64>,
+    pub sync_to_audio: Option<bool>,
+    /// Input map entries to change, in [`Config::input_map_json`]'s format, e.g.
+    /// `{"keypad": {"a": "vC"}}`; entries left out keep their triggers.
+    pub input_map_json: Option<String>,
+}
+
 /// A connection to a dust server.
 #[derive(Clone)]
 pub struct Client {
@@ -602,16 +613,18 @@ impl Session {
             .into_inner())
     }
 
-    /// Applies and saves the desktop GUI's settings: all of `config` is applied, except that an
-    /// empty `input_map_json` keeps the current input map. Start from [`Session::config`] to
-    /// change a single setting. Returns the settings now in effect.
-    pub async fn set_config(&self, config: Config) -> Result<Config> {
+    /// Changes and saves the desktop GUI's settings given in `update` (the others are kept), e.g.
+    /// `ConfigUpdate { sync_to_audio: Some(false), ..Default::default() }`. Returns the settings
+    /// now in effect.
+    pub async fn set_config(&self, update: ConfigUpdate) -> Result<Config> {
         Ok(self
             .client
             .grpc()
             .set_config(pb::SetConfigRequest {
                 session_id: self.id.clone(),
-                config: Some(config),
+                framerate_ratio_limit: update.framerate_ratio_limit,
+                sync_to_audio: update.sync_to_audio,
+                input_map_json: update.input_map_json,
             })
             .await?
             .into_inner())

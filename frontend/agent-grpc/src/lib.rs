@@ -9,8 +9,8 @@ pub mod pb {
 }
 
 use dust_agent::{
-    ConfigRequest, Control, ControlReturned, Cpu, HandoffState, Hook, HookHit, HookKind,
-    HostConfig, ImageFormat, InputStep, Keys, LogEntry, LogLevel, MemRange, SaveFormat,
+    ConfigRequest, ConfigUpdate, Control, ControlReturned, Cpu, HandoffState, Hook, HookHit,
+    HookKind, HostConfig, ImageFormat, InputStep, Keys, LogEntry, LogLevel, MemRange, SaveFormat,
     SessionOptions, LID_CLOSED,
 };
 use pb::dust_agent_server::{DustAgent, DustAgentServer};
@@ -1306,15 +1306,14 @@ service_impl! {
             request: Request<pb::SetConfigRequest>,
         ) -> Result<Response<pb::Config>, Status> {
             let request = request.into_inner();
-            let config = request
-                .config
-                .ok_or_else(|| Status::invalid_argument("config is required"))?;
-            let config = HostConfig {
-                framerate_ratio_limit: config.framerate_ratio_limit,
-                sync_to_audio: config.sync_to_audio,
-                input_map_json: config.input_map_json,
+            let update = ConfigUpdate {
+                framerate_ratio_limit: request
+                    .framerate_ratio_limit
+                    .map(|limit| (limit != 0.0).then_some(limit)),
+                sync_to_audio: request.sync_to_audio,
+                input_map_json: request.input_map_json,
             };
-            self.config_request(&request.session_id, ConfigRequest::Set(config))
+            self.config_request(&request.session_id, ConfigRequest::Set(update))
                 .await
                 .map(Response::new)
         }

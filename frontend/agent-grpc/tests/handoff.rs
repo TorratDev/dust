@@ -57,15 +57,21 @@ fn host(service: &AgentService) -> (mpsc::Sender<HostCommand>, mpsc::Receiver<St
             for (request, reply) in config_rx.try_iter() {
                 reply(match request {
                     ConfigRequest::Get => Ok(config.clone()),
-                    ConfigRequest::Set(new) if new.framerate_ratio_limit == Some(-1.0) => {
+                    ConfigRequest::Set(update)
+                        if update.framerate_ratio_limit == Some(Some(-1.0)) =>
+                    {
                         Err("framerate_ratio_limit must be positive".to_owned())
                     }
-                    ConfigRequest::Set(new) => {
-                        if !new.input_map_json.is_empty() {
-                            config.input_map_json = new.input_map_json;
+                    ConfigRequest::Set(update) => {
+                        if let Some(json) = update.input_map_json {
+                            config.input_map_json = json;
                         }
-                        config.framerate_ratio_limit = new.framerate_ratio_limit;
-                        config.sync_to_audio = new.sync_to_audio;
+                        if let Some(limit) = update.framerate_ratio_limit {
+                            config.framerate_ratio_limit = limit;
+                        }
+                        if let Some(sync_to_audio) = update.sync_to_audio {
+                            config.sync_to_audio = sync_to_audio;
+                        }
                         Ok(config.clone())
                     }
                 });
@@ -206,30 +212,37 @@ async fn config_round_trip_through_the_host() {
     assert_eq!(config.framerate_ratio_limit, Some(1.0));
     assert!(config.sync_to_audio);
 
-    let new = pb::Config {
-        framerate_ratio_limit: None,
-        sync_to_audio: false,
-        input_map_json: String::new(),
-    };
+    // Only the fields given change; 0 removes the speed limit.
     let applied = service
         .set_config(Request::new(pb::SetConfigRequest {
             session_id: GUI.to_owned(),
-            config: Some(new),
+            framerate_ratio_limit: Some(0.0),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(applied.framerate_ratio_limit, None);
+    assert!(applied.sync_to_audio);
+    assert_eq!(applied.input_map_json, config.input_map_json);
+
+    let applied = service
+        .set_config(Request::new(pb::SetConfigRequest {
+            session_id: GUI.to_owned(),
+            sync_to_audio: Some(false),
+            ..Default::default()
         }))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(applied.framerate_ratio_limit, None);
     assert!(!applied.sync_to_audio);
-    assert_eq!(applied.input_map_json, config.input_map_json);
 
     let err = service
         .set_config(Request::new(pb::SetConfigRequest {
             session_id: GUI.to_owned(),
-            config: Some(pb::Config {
-                framerate_ratio_limit: Some(-1.0),
-                ..applied
-            }),
+            framerate_ratio_limit: Some(-1.0),
+            ..Default::default()
         }))
         .await
         .unwrap_err();

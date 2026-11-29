@@ -254,43 +254,49 @@ impl AgentState {
         }
     }
 
-    /// Applies an agent's `SetConfig` like the configuration editor would, then saves the
-    /// configuration files so the changes persist.
+    /// Applies an agent's `SetConfig` like the configuration editor would (only the settings
+    /// given), then saves the configuration files so the changes persist.
     fn set_config(
         config: &mut Config,
-        new: emu::agent_host::HostConfig,
+        update: emu::agent_host::ConfigUpdate,
     ) -> Result<emu::agent_host::HostConfig, String> {
         use crate::config::Setting;
 
-        if let Some(limit) = new.framerate_ratio_limit {
+        if let Some(Some(limit)) = update.framerate_ratio_limit {
             if !(limit.is_finite() && limit > 0.0) {
                 return Err(format!(
-                    "framerate_ratio_limit must be positive (got {limit}); leave it unset for \
-                     no limit"
+                    "framerate_ratio_limit must be positive, or 0 for no limit (got {limit})"
                 ));
             }
         }
-        let input_map = if new.input_map_json.trim().is_empty() {
-            None
-        } else {
-            Some(
-                serde_json::from_str::<input::GlobalMap>(&new.input_map_json)
-                    .map_err(|err| format!("invalid input_map_json: {err}"))?,
-            )
-        };
+        let input_map = update
+            .input_map_json
+            .map(|json| {
+                serde_json::from_str::<input::Map>(&json)
+                    .map_err(|err| format!("invalid input_map_json: {err}"))
+            })
+            .transpose()?;
 
-        let (_, value) = config!(config.config, framerate_ratio_limit);
-        set_config!(
-            config.config,
-            framerate_ratio_limit,
-            match new.framerate_ratio_limit {
-                Some(limit) => (true, limit as f32),
-                None => (false, value),
-            }
-        );
-        set_config!(config.config, sync_to_audio, new.sync_to_audio);
-        if let Some(input_map) = input_map {
-            config.config.input_map.inner_mut().set_global(input_map);
+        if let Some(limit) = update.framerate_ratio_limit {
+            let (_, value) = config!(config.config, framerate_ratio_limit);
+            set_config!(
+                config.config,
+                framerate_ratio_limit,
+                match limit {
+                    Some(limit) => (true, limit as f32),
+                    None => (false, value),
+                }
+            );
+        }
+        if let Some(sync_to_audio) = update.sync_to_audio {
+            set_config!(config.config, sync_to_audio, sync_to_audio);
+        }
+        if let Some(changes) = input_map {
+            config
+                .config
+                .input_map
+                .inner_mut()
+                .update_global(|map| map.0 = map.0.clone().merge(changes));
         }
 
         if let Some(path) = &config.global_path {
@@ -1969,7 +1975,7 @@ pub fn main() {
                             ui.text(match &hotkey {
                                 Some(trigger) => format!(
                                     "You have control. Press {} or click below to hand it back.",
-                                    trigger.to_string()
+                                    trigger.label()
                                 ),
                                 None => "You have control. Click below to hand it back.".to_owned(),
                             });

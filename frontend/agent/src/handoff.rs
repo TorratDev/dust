@@ -42,10 +42,21 @@ pub struct HostConfig {
     pub input_map_json: String,
 }
 
+/// Settings to change; `None` fields keep their current values.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConfigUpdate {
+    /// `Some(None)` removes the limit.
+    pub framerate_ratio_limit: Option<Option<f64>>,
+    pub sync_to_audio: Option<bool>,
+    /// Input map entries to change (JSON, in [`HostConfig::input_map_json`]'s format); entries it
+    /// leaves out are kept.
+    pub input_map_json: Option<String>,
+}
+
 pub enum ConfigRequest {
     Get,
-    /// Applies and saves the settings (an empty `input_map_json` keeps the current map).
-    Set(HostConfig),
+    /// Applies and saves the given settings.
+    Set(ConfigUpdate),
 }
 
 /// Called once with the host's settings after the request was handled, or an error message for

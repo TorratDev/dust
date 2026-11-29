@@ -113,8 +113,9 @@ by default, remappable in the input settings) or the banner's button. `WaitForCo
 and after. `SetControl` switches between agent, human and shared input at any time.
 
 `GetConfig`/`SetConfig` read and change the GUI's speed limit, audio sync and input map (the
-`input-map` JSON of `global_config.json`); changes apply live and are saved to the configuration
-file. `clients/rust/examples/handoff_gui.rs` walks through a handoff.
+`input-map` JSON of `global_config.json`). `SetConfig` changes only the settings it's given (and
+only the input map entries listed, e.g. `{"keypad": {"a": "vC"}}`); changes apply live and are
+saved to the configuration file. `clients/rust/examples/handoff_gui.rs` walks through a handoff.
 
 ## Credits
 - Martin Korth, for summarizing resources on the DS on [GBATEK](https://problemkaputt.de/gbatek.htm)

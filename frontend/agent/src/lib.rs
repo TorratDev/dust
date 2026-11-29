@@ -19,8 +19,8 @@ pub use breakpoints::{
     HitHandler, Hook, HookHit, HookKind, MemRange, MAX_HOOK_READ_LEN, MAX_WATCH_SIZE,
 };
 pub use handoff::{
-    ConfigHandler, ConfigReply, ConfigRequest, ControlReturned, ControlReturnedHandler,
-    HandoffState, HostConfig,
+    ConfigHandler, ConfigReply, ConfigRequest, ConfigUpdate, ControlReturned,
+    ControlReturnedHandler, HandoffState, HostConfig,
 };
 pub use input::{keys_from_desmume_mask, InputStep, Keys, LID_CLOSED, TOUCH_HEIGHT, TOUCH_WIDTH};
 pub use memory::{Cpu, Regs, WatchChange};

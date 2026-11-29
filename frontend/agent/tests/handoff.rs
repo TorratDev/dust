@@ -4,7 +4,8 @@ mod common;
 
 use common::test_rom;
 use dust_agent::{
-    ConfigRequest, Control, Error, HandoffState, HostConfig, Keys, Session, SessionOptions,
+    ConfigRequest, ConfigUpdate, Control, Error, HandoffState, HostConfig, Keys, Session,
+    SessionOptions,
 };
 use dust_core::cpu::{arm9, bus::DebugCpuAccess};
 use std::{
@@ -141,8 +142,13 @@ fn config_requests_reach_the_host_handler() {
         let config = Arc::clone(&config);
         move |request, reply| {
             let mut config = config.lock().unwrap();
-            if let ConfigRequest::Set(new) = request {
-                *config = new;
+            if let ConfigRequest::Set(update) = request {
+                if let Some(limit) = update.framerate_ratio_limit {
+                    config.framerate_ratio_limit = limit;
+                }
+                if let Some(sync_to_audio) = update.sync_to_audio {
+                    config.sync_to_audio = sync_to_audio;
+                }
             }
             reply(Ok(config.clone()));
         }
@@ -153,14 +159,18 @@ fn config_requests_reach_the_host_handler() {
         let replies = Arc::clone(&replies);
         Box::new(move |result| replies.lock().unwrap().push(result)) as dust_agent::ConfigReply
     };
-    let new = HostConfig {
-        framerate_ratio_limit: None,
-        sync_to_audio: false,
-        input_map_json: String::new(),
+    let update = ConfigUpdate {
+        framerate_ratio_limit: Some(None),
+        ..Default::default()
     };
     session
-        .config_request(ConfigRequest::Set(new.clone()), reply())
+        .config_request(ConfigRequest::Set(update), reply())
         .unwrap();
+    let new = HostConfig {
+        framerate_ratio_limit: None,
+        sync_to_audio: true,
+        input_map_json: "{}".to_owned(),
+    };
     session.config_request(ConfigRequest::Get, reply()).unwrap();
     assert_eq!(*replies.lock().unwrap(), [Ok(new.clone()), Ok(new)]);
 }

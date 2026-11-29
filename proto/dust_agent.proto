@@ -104,9 +104,9 @@ service DustAgent {
   rpc WaitForControl(SessionRequest) returns (ControlReturned);
   rpc SetControl(SetControlRequest) returns (SessionStatus);
   rpc GetConfig(SessionRequest) returns (Config);
-  // Applies the whole Config (an empty input_map_json keeps the current map) and saves it to the
-  // GUI's configuration file; returns the settings now in effect. Invalid values fail with
-  // INVALID_ARGUMENT and change nothing.
+  // Changes the settings given (see SetConfigRequest) and saves them to the GUI's configuration
+  // file; returns the settings now in effect. Invalid values fail with INVALID_ARGUMENT and
+  // change nothing.
   rpc SetConfig(SetConfigRequest) returns (Config);
 }
 
@@ -642,7 +642,14 @@ message Config {
   string input_map_json = 3;
 }
 
+// Each unset field keeps its current value.
 message SetConfigRequest {
   string session_id = 1;
-  Config config = 2;
+  reserved 2;
+  // Emulation speed relative to the DS's (1.0 = full speed); 0 = unlimited.
+  optional double framerate_ratio_limit = 3;
+  optional bool sync_to_audio = 4;
+  // Entries to change, in Config.input_map_json's format (e.g. {"keypad": {"a": "vC"}});
+  // entries it leaves out keep their current triggers.
+  optional string input_map_json = 5;
 }

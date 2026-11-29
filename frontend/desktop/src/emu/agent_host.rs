@@ -23,7 +23,7 @@ pub use server::*;
 
 #[cfg(feature = "agent-server")]
 mod server {
-    pub use dust_agent::{ConfigReply, ConfigRequest, Control, HostConfig};
+    pub use dust_agent::{ConfigReply, ConfigRequest, ConfigUpdate, Control, HostConfig};
     use dust_agent_grpc::{AgentService, HostedJobs, Registry};
     use std::{io, net::SocketAddr, sync::mpsc, thread};
 

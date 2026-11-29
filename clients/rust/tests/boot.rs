@@ -66,12 +66,28 @@ async fn planned_rpcs_are_unimplemented() {
     let err = session
         .client()
         .grpc()
-        .get_config(pb::SessionRequest {
+        .load_scenario(pb::LoadScenarioRequest {
             session_id: session.id().to_owned(),
+            ..Default::default()
         })
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unimplemented);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_and_handoff_need_the_gui() {
+    let session = launch().await;
+    let err = session.config().await.unwrap_err();
+    assert!(
+        matches!(&err, dust_client::Error::Rpc(status) if status.code() == tonic::Code::FailedPrecondition),
+        "{err}"
+    );
+    let err = session.request_help("stuck").await.unwrap_err();
+    assert!(
+        matches!(&err, dust_client::Error::Rpc(status) if status.code() == tonic::Code::FailedPrecondition),
+        "{err}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
