@@ -29,7 +29,6 @@ use dust_core::{
         interpreter::Interpreter,
     },
     emu::{self, RunOutput},
-    utils::schedule::RawTimestamp,
 };
 use std::{
     cell::RefCell,
@@ -135,6 +134,8 @@ pub(crate) struct Hooks {
     hit_seq: u64,
     /// Main RAM mirror mask of the emulator the hooks are installed in.
     main_mem_mask: u32,
+    /// Hits at addresses none of the hooks watch, for the host (see `host.rs`).
+    pub(crate) foreign: Vec<crate::ForeignStop>,
 }
 
 macro_rules! core_hooks {
@@ -476,6 +477,13 @@ impl Session {
     }
 
     /// Sets the function called on every hook hit. Without one, hits are ignored.
+    /// Installs the session's hook closures and adds its breakpoints and watchpoints to the
+    /// emulator again, after a host's debugger cleared them (the desktop's GDB server does on
+    /// detaching).
+    pub fn restore_hooks(&mut self) {
+        self.hooks.install(&mut self.emu);
+    }
+
     pub fn set_hit_handler(&mut self, handler: Option<HitHandler>) {
         self.hooks.handler = handler;
     }
@@ -518,11 +526,10 @@ impl Session {
         // Emulation time only: time stopped at hooks doesn't count towards the frame's stats.
         let mut emulation_time = Duration::ZERO;
         loop {
-            // Effectively unlimited cycles: unlike `Emu::run`, this resumes mid-frame correctly
-            // after a stop.
-            let mut cycles: [RawTimestamp; 2] = [1 << 60; 2];
+            // Effectively unlimited cycles (unless a step host limits them): unlike `Emu::run`,
+            // this resumes mid-frame correctly after a stop.
             let start = Instant::now();
-            let output = self.emu.run_with_cycles(&mut cycles);
+            let output = self.host_run();
             emulation_time += start.elapsed();
             match output {
                 RunOutput::FrameFinished => {
@@ -530,8 +537,17 @@ impl Session {
                     return Ok(());
                 }
                 RunOutput::Shutdown => return Err(Error::Shutdown),
-                RunOutput::StoppedByDebugHook => self.handle_stop()?,
-                RunOutput::CyclesOver(_) => {}
+                RunOutput::StoppedByDebugHook => {
+                    let own = self.hooks.has_triggers();
+                    if own {
+                        self.handle_stop()?;
+                    }
+                    // A stop at the host debugger's own hooks.
+                    if !own || !self.hooks.foreign.is_empty() {
+                        self.host_stopped(output)?;
+                    }
+                }
+                RunOutput::CyclesOver(_) => self.host_stopped(output)?,
             }
         }
     }
@@ -606,6 +622,7 @@ impl Session {
     pub(crate) fn handle_stop(&mut self) -> Result<(), Error> {
         let mut hits = Vec::new();
         let mut exec_addrs = [None; 2];
+        let mut foreign = [false; 2];
         for cpu in [Cpu::Arm9, Cpu::Arm7] {
             let triggers =
                 std::mem::take(&mut self.hooks.shared.borrow_mut().triggers[cpu as usize]);
@@ -613,7 +630,25 @@ impl Session {
                 if let Trigger::Exec { addr } = trigger {
                     exec_addrs[cpu as usize] = Some(addr);
                 }
-                hits.extend(self.hits_for(cpu, trigger));
+                let trigger_hits = self.hits_for(cpu, trigger);
+                if trigger_hits.is_empty() {
+                    // Added to the emulator by the host's debugger, not by this session.
+                    foreign[cpu as usize] = true;
+                    let (kind, addr, size) = match trigger {
+                        Trigger::Exec { addr } => (HookKind::Breakpoint, addr, 0),
+                        Trigger::Write { addr, size, .. } => {
+                            (HookKind::WriteWatchpoint, addr, size)
+                        }
+                        Trigger::Read { addr, size } => (HookKind::ReadWatchpoint, addr, size),
+                    };
+                    self.hooks.foreign.push(crate::ForeignStop {
+                        cpu,
+                        kind,
+                        addr,
+                        size,
+                    });
+                }
+                hits.extend(trigger_hits);
             }
         }
 
@@ -634,11 +669,12 @@ impl Session {
             self.hooks.handler.get_or_insert(handler);
         }
 
-        // Resume the stopped cores; one stopped at a breakpoint skips the check of its next
-        // instruction if it's still at that address, so it doesn't hit the same breakpoint
-        // again, unless the handler moved the PC. The core clears the skip once any instruction
-        // runs, so if an IRQ is taken on resume the handler's breakpoints still fire, and the
-        // breakpoint fires again once the CPU returns to it.
+        // Resume the stopped cores (except those at a foreign hook, which the host resumes); one
+        // stopped at a breakpoint skips the check of its next instruction if it's still at that
+        // address, so it doesn't hit the same breakpoint again, unless the handler moved the PC.
+        // The core clears the skip once any instruction runs, so if an IRQ is taken on resume the
+        // handler's breakpoints still fire, and the breakpoint fires again once the CPU returns to
+        // it.
         let pcs = [next_pc(&self.emu, Cpu::Arm9), next_pc(&self.emu, Cpu::Arm7)];
         for (cpu, is_stopped, skip) in [
             (
@@ -652,7 +688,8 @@ impl Session {
                 &mut self.emu.arm7.skip_next_breakpoint,
             ),
         ] {
-            if std::mem::take(is_stopped) {
+            if *is_stopped {
+                *is_stopped = foreign[cpu as usize];
                 let pc = pcs[cpu as usize];
                 *skip = (exec_addrs[cpu as usize] == Some(pc)).then_some(pc);
             }

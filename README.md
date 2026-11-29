@@ -124,9 +124,20 @@ For an MCP client config, use the `dust-mcp` binary as the command and these fla
 
 ## Human handoff (agent API)
 
-The desktop GUI can host an agent: build it with `--features agent-server` and start it with
-`--agent-port 50051` (optionally `--agent-control agent|human|shared`); its emulator is the session
-`gui`. When the agent is stuck it calls `RequestHelp(reason)`: the GUI saves a state, pauses and
+The desktop GUI can host an agent (the `agent-server` feature, on by default): start the server
+from Debug > Start agent server, have it start on launch (Config > Agent server, which also sets
+its address and initial control mode), or pass `--agent-port 50051` (optionally
+`--agent-control agent|human|shared`, and `--agent-host ADDR` to bind to an address other than
+the configured one, `127.0.0.1` by default). Its emulator is the session `gui`, titled from the ROM
+header; stopping the server while a game runs hands the game back to the keyboard. Agent steps run
+a frame at a time in the window, at the GUI's speed limit (turn it off with `SetConfig` to step as
+fast as possible), with keyboard input reaching the game in between in shared control; stopping
+the game cancels a running step. The lid can be bound to a key too ("Lid", held to keep it
+closed). State files the agent saves in the game's savestate directory show up in the Savestates
+menu, which marks the one it loaded last. With the GDB server on as well (`gdb-server` feature), its
+breakpoints and watchpoints also stop agent steps, which wait until GDB continues.
+
+When the agent is stuck it calls `RequestHelp(reason)`: the GUI saves a state, pauses and
 shows the reason, and the keyboard gets control (agent input is ignored and agent stepping fails).
 The human resumes, plays, then hands control back with the "Return control to agent" hotkey (F9
 by default, remappable in the input settings) or the banner's button. `WaitForControl` (and the

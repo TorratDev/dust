@@ -160,6 +160,9 @@ pub struct GdbServer {
     just_connected: bool,
     sw_breakpoints: Rc<RefCell<HashMap<u32, (u32, u32)>>>,
     stop_causes: Rc<RefCell<StopCauses>>,
+    /// Set by [`GdbServer::detach`], which clears every breakpoint and watchpoint in the emulator
+    /// (with the agent server, the agent session's too, which it then has to add again).
+    pub detached: bool,
 }
 
 macro_rules! set_hook {
@@ -198,7 +201,13 @@ impl GdbServer {
                 queue: VecDeque::new(),
                 cores: [None, None],
             })),
+            detached: false,
         })
+    }
+
+    #[cfg(all(test, feature = "agent-server"))]
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.server.local_addr().unwrap()
     }
 
     #[inline]
@@ -257,6 +266,12 @@ impl GdbServer {
             }
         );
 
+        // With the agent server, the agent session owns the breakpoint and watchpoint hooks; it
+        // passes on the hits it doesn't own (see `GdbServer::foreign_stop`).
+        if cfg!(feature = "agent-server") {
+            return;
+        }
+
         set_hook!(
             self,
             emu,
@@ -287,6 +302,7 @@ impl GdbServer {
 
     pub fn detach<E: cpu::Engine>(&mut self, emu: &mut Emu<E>) {
         self.server.close();
+        self.detached = true;
         self.c_thread = ThreadId::Arm7;
         self.g_thread = ThreadId::Arm7;
         self.is_running = [true; 2];
@@ -303,8 +319,12 @@ impl GdbServer {
 
         emu.arm7.set_swi_hook(None);
         emu.arm7.set_undef_hook(None);
-        emu.arm7.set_breakpoint_hook(None);
-        emu.arm7.set_mem_watchpoint_hook(None);
+        if !cfg!(feature = "agent-server") {
+            emu.arm7.set_breakpoint_hook(None);
+            emu.arm7.set_mem_watchpoint_hook(None);
+            emu.arm9.set_breakpoint_hook(None);
+            emu.arm9.set_mem_watchpoint_hook(None);
+        }
         emu.arm7.clear_breakpoints();
         emu.arm7.clear_mem_watchpoints();
         emu.arm7.is_stopped = false;
@@ -313,8 +333,6 @@ impl GdbServer {
         emu.arm9.set_undef_hook(None);
         emu.arm9.set_prefetch_abort_hook(None);
         emu.arm9.set_data_abort_hook(None);
-        emu.arm9.set_breakpoint_hook(None);
-        emu.arm9.set_mem_watchpoint_hook(None);
         emu.arm9.clear_breakpoints();
         emu.arm9.clear_mem_watchpoints();
         emu.arm9.is_stopped = false;
@@ -486,6 +504,40 @@ impl GdbServer {
         let mut data = b"Stop:".to_vec();
         self.encode_stop_reply(stop_cause, &mut data);
         self.send_notif(data)
+    }
+
+    /// A breakpoint or watchpoint hit the agent session passed on (it doesn't own the address):
+    /// reported like one of this server's own hooks. Without a connected debugger, the stopped
+    /// CPU is resumed.
+    #[cfg(feature = "agent-server")]
+    pub fn foreign_stop<E: cpu::Engine>(
+        &mut self,
+        emu: &mut Emu<E>,
+        stop: dust_agent::ForeignStop,
+    ) {
+        let core = match stop.cpu {
+            dust_agent::Cpu::Arm7 => Core::Arm7,
+            dust_agent::Cpu::Arm9 => Core::Arm9,
+        };
+        if !self.server.is_running() {
+            match core {
+                Core::Arm7 => emu.arm7.is_stopped = false,
+                Core::Arm9 => emu.arm9.is_stopped = false,
+            }
+            return;
+        }
+        let cause = match stop.kind {
+            dust_agent::HookKind::Breakpoint => CoreStopCause::HwBreakpoint,
+            dust_agent::HookKind::WriteWatchpoint => {
+                CoreStopCause::MemWatchpoint(stop.addr, MemWatchpointCause::Write)
+            }
+            dust_agent::HookKind::ReadWatchpoint => {
+                CoreStopCause::MemWatchpoint(stop.addr, MemWatchpointCause::Read)
+            }
+        };
+        self.stop_causes
+            .borrow_mut()
+            .push(StopCause::CoreStopped(cause, core));
     }
 
     pub fn emu_shutdown(&mut self) {

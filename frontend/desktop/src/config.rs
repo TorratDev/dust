@@ -390,6 +390,15 @@ impl TitleBarMode {
     }
 }
 
+/// Whose input reaches the emulator while the agent server is on (see `emu::agent_host`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentControlMode {
+    Shared,
+    Agent,
+    Human,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GameIconMode {
@@ -437,6 +446,9 @@ def_config! {
             screen_integer_scale: bool = false,
             reset_on_save_slot_switch: bool = true,
             gdb_server_addr: SocketAddr = ([127_u8, 0, 0, 1], 12345_u16).into(),
+            agent_server_on_launch: bool = false,
+            agent_server_addr: SocketAddr = ([127_u8, 0, 0, 1], 50051_u16).into(),
+            agent_control: AgentControlMode = AgentControlMode::Shared,
         }
         overridable {
             ds_slot_rom_in_memory_max_size: u32 = 32 * 1024 * 1024, Some(32 * 1024 * 1024), None,

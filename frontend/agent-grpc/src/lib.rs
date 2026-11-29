@@ -231,7 +231,7 @@ fn agent_error(err: dust_agent::Error) -> Status {
         | Error::NoHelpRequest
         | Error::NoScenario => Status::failed_precondition(err.to_string()),
         Error::NoSuchHook(_) => Status::not_found(err.to_string()),
-        Error::Interrupted => Status::aborted(err.to_string()),
+        Error::Interrupted | Error::Cancelled => Status::aborted(err.to_string()),
         Error::NoSave => Status::failed_precondition(err.to_string()),
         _ => Status::invalid_argument(err.to_string()),
     }

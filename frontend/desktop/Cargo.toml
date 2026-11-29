@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [features]
+default = ["agent-server"]
 logging = ["slog-term", "slog-async", "slog-imgui"]
 log = ["logging", "dust-core/log"]
 debug-views = [
@@ -91,9 +92,14 @@ gdb-protocol = { version = "0.1", optional = true }
 # Agent server
 dust-agent = { path = "../agent", optional = true }
 dust-agent-grpc = { path = "../agent-grpc", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.26"
 objc = "0.2"
 tempfile = "3.10"
+
+[dev-dependencies]
+# Tests of the GUI's agent host (`emu/agent_host.rs`), calling the API in-process.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tonic = "0.14"

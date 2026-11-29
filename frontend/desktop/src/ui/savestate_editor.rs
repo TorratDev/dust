@@ -253,6 +253,8 @@ pub(super) struct Editor {
     dir_path: Option<PathBuf>,
     entries: Vec<Entry>,
     editing_i: Option<usize>,
+    /// The entry loaded last, and whether an agent loaded it (rather than "Apply").
+    last_loaded: Option<(String, bool)>,
 }
 
 impl Editor {
@@ -261,6 +263,67 @@ impl Editor {
             dir_path: None,
             entries: Vec::new(),
             editing_i: None,
+            last_loaded: None,
+        }
+    }
+
+    /// The name of the entry for the state file at `path`, if it's in this game's directory.
+    #[cfg(feature = "agent-server")]
+    fn entry_name(&self, path: &Path) -> Option<String> {
+        let dir_path = fs::canonicalize(self.dir_path.as_ref()?).ok()?;
+        if path.extension() != Some("state".as_ref())
+            || fs::canonicalize(path.parent()?).ok()? != dir_path
+        {
+            return None;
+        }
+        Some(path.file_stem()?.to_str()?.to_owned())
+    }
+
+    /// The agent saved state files or loaded states: files saved in this game's savestate
+    /// directory show up (or are refreshed), and the entry the agent loaded is marked.
+    #[cfg(feature = "agent-server")]
+    pub fn agent_state_events(
+        &mut self,
+        events: Vec<emu::agent_host::StateEvent>,
+        window: &Window,
+    ) {
+        use emu::agent_host::StateEvent;
+        for event in events {
+            match event {
+                StateEvent::Saved(path) => {
+                    let Some(name) = self.entry_name(&path) else {
+                        continue;
+                    };
+                    let savestate = match Savestate::load(&path, window) {
+                        Ok(savestate) => savestate,
+                        Err(err) => {
+                            warning!(
+                                "Missing savestate",
+                                "Couldn't load the agent's savestate at {path:?}: {err}"
+                            );
+                            continue;
+                        }
+                    };
+                    match self.entries.iter_mut().find(|entry| entry.name == name) {
+                        Some(entry) => {
+                            let prev =
+                                mem::replace(&mut entry.kind, EntryKind::Savestate(savestate));
+                            if let EntryKind::Savestate(prev) = prev {
+                                window.imgui_gfx.remove_texture(prev.texture_id);
+                            }
+                        }
+                        None => self.entries.push(Entry {
+                            name,
+                            kind: EntryKind::Savestate(savestate),
+                        }),
+                    }
+                }
+                StateEvent::Loaded(path) => {
+                    self.last_loaded = path
+                        .and_then(|path| self.entry_name(&path))
+                        .map(|name| (name, true));
+                }
+            }
         }
     }
 
@@ -271,6 +334,7 @@ impl Editor {
             return;
         }
         self.dir_path = new_dir_path;
+        self.last_loaded = None;
 
         for entry in self.entries.drain(..) {
             if let EntryKind::Savestate(savestate) = entry.kind {
@@ -495,6 +559,7 @@ impl Editor {
 
                     if let Some(_table) = ui.begin_table_with_flags("", 2, TableFlags::NO_CLIP) {
                         let mut remove = None;
+                        let mut apply = None;
 
                         for (i, entry) in self.entries.iter_mut().enumerate() {
                             let _id = ui.push_id_usize(i);
@@ -515,7 +580,20 @@ impl Editor {
                                 let _wrap_pos = ui.push_text_wrap_pos_with_pos(
                                     ui.cursor_pos()[0] + image_width - frame_padding[0],
                                 );
-                                ui.text(&entry.name);
+                                match &self.last_loaded {
+                                    Some((name, by_agent)) if *name == entry.name => {
+                                        ui.text(format!(
+                                            "{} ({})",
+                                            entry.name,
+                                            if *by_agent {
+                                                "loaded by agent"
+                                            } else {
+                                                "loaded"
+                                            }
+                                        ));
+                                    }
+                                    _ => ui.text(&entry.name),
+                                }
                             };
 
                             if let EntryKind::Savestate(savestate) = &mut entry.kind {
@@ -584,6 +662,7 @@ impl Editor {
                                         emu_state.as_ref().unwrap().send_message(
                                             emu::Message::ApplySavestate(savestate.emu_savestate()),
                                         );
+                                        apply = Some(i);
                                     }
                                 }
 
@@ -683,6 +762,10 @@ impl Editor {
                                     kind: EntryKind::InProgress,
                                 })
                             }
+                        }
+
+                        if let Some(i) = apply {
+                            self.last_loaded = Some((self.entries[i].name.clone(), false));
                         }
 
                         if let Some(i) = remove {

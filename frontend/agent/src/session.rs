@@ -111,6 +111,8 @@ pub enum Error {
     },
     /// The hit handler aborted the step; the emulator is left mid-frame.
     Interrupted,
+    /// The host cancelled the step (see [`crate::StepHost`]), e.g. because its game was stopped.
+    Cancelled,
     /// A save state that can't be loaded.
     InvalidState(String),
     /// A cartridge save that can't be used (size, missing save).
@@ -154,6 +156,7 @@ impl fmt::Display for Error {
                 "hit {requested} isn't the current one (stopped at hit {current})"
             ),
             Error::Interrupted => f.write_str("the step was interrupted at a hook hit"),
+            Error::Cancelled => f.write_str("the host cancelled the step"),
             Error::InvalidState(msg) => write!(f, "invalid state: {msg}"),
             Error::InvalidSave(msg) => write!(f, "invalid save: {msg}"),
             Error::NoSave => f.write_str(
@@ -384,6 +387,10 @@ pub struct Session {
     pub(crate) handoff: Handoff,
     /// The loaded RL scenario and its episode (see `scenario.rs`).
     pub(crate) scenario: Option<ScenarioState>,
+    /// Runs and shows agent steps (see `host.rs`).
+    pub(crate) step_host: Option<Box<dyn crate::StepHost>>,
+    /// State files saved and states loaded, for a host (see `states.rs`).
+    pub(crate) state_events: Vec<crate::StateEvent>,
 }
 
 impl Session {
@@ -405,7 +412,11 @@ impl Session {
     /// Wraps an emulator built and run by a host, such as the desktop GUI. The host runs its own
     /// frames through [`Session::run_host_frame`], feeds human input with
     /// [`Session::set_human_input`] and performs resets (see [`Session::reset_requested`]).
-    pub fn hosted(emu: emu::Emu<Interpreter>, game_title: String) -> Self {
+    ///
+    /// The game title is read from the ROM header, as for [`Session::new`]; `fallback_title`
+    /// (such as the ROM's file name) is used when there's no ROM or its header has no title.
+    pub fn hosted(emu: emu::Emu<Interpreter>, fallback_title: String) -> Self {
+        let game_title = rom_header_title(&emu).unwrap_or(fallback_title);
         Self::with_source(
             Source::Hosted {
                 reset_requested: false,
@@ -445,6 +456,8 @@ impl Session {
             stats,
             handoff: Handoff::default(),
             scenario: None,
+            step_host: None,
+            state_events: Vec::new(),
         }
     }
 
@@ -459,6 +472,7 @@ impl Session {
             self.apply_input();
             self.run_frame()?;
             self.frame_finished();
+            self.host_frame_finished()?;
         }
         Ok(StepResult {
             status: self.status(),
@@ -500,6 +514,10 @@ impl Session {
             match output {
                 RunOutput::StoppedByDebugHook if self.hooks.has_triggers() => {
                     self.handle_stop()?;
+                    // The host's own breakpoints and watchpoints: see `take_foreign_stops`.
+                    if !self.hooks.foreign.is_empty() {
+                        return Ok(output);
+                    }
                 }
                 RunOutput::FrameFinished => {
                     self.stats.record_frame(emulation_time);
@@ -598,6 +616,8 @@ impl Session {
             stats,
             handoff,
             scenario,
+            step_host,
+            state_events,
         } = self;
         if let Source::Hosted { reset_requested } = &mut source {
             *reset_requested = false;
@@ -623,6 +643,8 @@ impl Session {
             stats,
             handoff,
             scenario,
+            step_host,
+            state_events,
         };
         session.reset_state();
         Some(session)
@@ -721,4 +743,16 @@ impl Session {
     pub fn emu_ref(&self) -> &emu::Emu<Interpreter> {
         &self.emu
     }
+}
+
+/// The trimmed game title in the header of `emu`'s ROM, if it has a ROM and the title isn't empty.
+fn rom_header_title(emu: &emu::Emu<Interpreter>) -> Option<String> {
+    let contents = emu.ds_slot.rom.contents()?;
+    if contents.len() < 0x170 {
+        return None;
+    }
+    let mut header_bytes = Bytes::new([0; 0x170]);
+    contents.read_header(&mut header_bytes);
+    let title = Header::new(&header_bytes).game_title()?.trim().to_owned();
+    (!title.is_empty()).then_some(title)
 }

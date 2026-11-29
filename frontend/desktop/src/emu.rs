@@ -3,7 +3,7 @@ pub mod agent_host;
 mod dldi;
 pub mod ds_slot_rom;
 #[cfg(feature = "gdb-server")]
-mod gdb_server;
+pub(crate) mod gdb_server;
 mod rtc;
 pub mod soft_renderer_3d;
 
@@ -34,16 +34,134 @@ use std::net::SocketAddr;
 #[cfg(feature = "xq-audio")]
 use std::num::NonZeroU32;
 use std::{
+    cell::RefCell,
+    collections::VecDeque,
     fs::{self, File},
     hint,
     io::{self, Read},
     path::PathBuf,
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::{Duration, Instant},
 };
+
+const FRAME_BASE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+const FPS_CALC_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Where emulated frames go: the UI's triple buffer, paced to the framerate limit. The emulation
+/// loop and agent steps (which show their frames as they run, see `agent_host`) share it.
+pub struct Output {
+    frame_tx: Option<triple_buffer::Sender<FrameData>>,
+    pub renderer_2d_is_accel: bool,
+    /// Time between frames while playing; `None` without a framerate limit.
+    pub frame_interval: Option<Duration>,
+    last_frame_time: Instant,
+    frames_since_last_fps_calc: u32,
+    last_fps_calc_time: Instant,
+    fps: f32,
+    /// Frames sent to the UI so far.
+    pub presented: u64,
+}
+
+impl Output {
+    pub fn new(
+        frame_tx: triple_buffer::Sender<FrameData>,
+        renderer_2d_is_accel: bool,
+        frame_interval: Option<Duration>,
+    ) -> Self {
+        let now = Instant::now();
+        Output {
+            frame_tx: Some(frame_tx),
+            renderer_2d_is_accel,
+            frame_interval,
+            last_frame_time: now,
+            frames_since_last_fps_calc: 0,
+            last_fps_calc_time: now,
+            fps: 0.0,
+            presented: 0,
+        }
+    }
+
+    /// The frame being filled in, to send with [`Output::finish_frame`].
+    pub fn frame(&mut self) -> &mut FrameData {
+        self.frame_tx.as_mut().unwrap().current()
+    }
+
+    /// Fills in a frame with `framebuffer` (unless the 2D renderer draws to the window itself) and
+    /// sends it.
+    #[cfg(feature = "agent-server")]
+    pub fn present(&mut self, framebuffer: &Framebuffer) {
+        if !self.renderer_2d_is_accel {
+            self.frame().fb.copy_from_slice(framebuffer);
+        }
+        self.finish_frame();
+    }
+
+    pub fn finish_frame(&mut self) {
+        self.presented += 1;
+        self.frames_since_last_fps_calc += 1;
+        let now = Instant::now();
+        let elapsed = now - self.last_fps_calc_time;
+        if elapsed >= FPS_CALC_INTERVAL {
+            self.fps = (self.frames_since_last_fps_calc as f64 / elapsed.as_secs_f64()) as f32;
+            self.last_fps_calc_time = now;
+            self.frames_since_last_fps_calc = 0;
+        }
+        let fps = self.fps;
+        let frame_tx = self.frame_tx.as_mut().unwrap();
+        frame_tx.current().fps = fps;
+        frame_tx.finish();
+    }
+
+    /// Waits until the next frame is due, `interval` after the last one (`None`: right away).
+    /// `wait` does the bulk of the waiting, without `output` borrowed (it may run agent steps,
+    /// which present frames); if it returns `true` (it had something to do), the wait ends early
+    /// and this returns `true`.
+    pub fn pace(
+        output: &RefCell<Self>,
+        interval: Option<Duration>,
+        wait: impl FnOnce(Duration) -> bool,
+    ) -> bool {
+        let Some(interval) = interval else {
+            return false;
+        };
+        let wait_interval = {
+            let mut output = output.borrow_mut();
+            let now = Instant::now();
+            let elapsed = now - output.last_frame_time;
+            if elapsed >= interval {
+                output.last_frame_time = now;
+                return false;
+            }
+            output.last_frame_time += interval;
+            (interval - elapsed).saturating_sub(Duration::from_millis(1))
+        };
+        if wait(wait_interval) {
+            output.borrow_mut().last_frame_time = Instant::now();
+            return true;
+        }
+        let deadline = output.borrow().last_frame_time;
+        while Instant::now() < deadline {
+            hint::spin_loop();
+        }
+        false
+    }
+
+    fn take_frame_tx(&mut self) -> triple_buffer::Sender<FrameData> {
+        self.frame_tx.take().unwrap()
+    }
+}
+
+/// Sleeps for the given time; never has anything else to do.
+pub fn sleep(interval: Duration) -> bool {
+    if !interval.is_zero() {
+        std::thread::sleep(interval);
+    }
+    false
+}
 
 pub struct SharedState {
     // UI to emu
@@ -114,6 +232,9 @@ pub enum Message {
     /// Ends the agent's help request, if any.
     #[cfg(feature = "agent-server")]
     ReturnControlToAgent,
+    /// The agent server was started (with the link to serve) or stopped while the game runs.
+    #[cfg(feature = "agent-server")]
+    LinkAgent(Option<agent_host::Link>),
 }
 
 pub enum Notification {
@@ -137,6 +258,9 @@ pub enum Notification {
     /// An agent reads or changes the settings; the UI handles it and calls the reply.
     #[cfg(feature = "agent-server")]
     AgentConfig(agent_host::ConfigRequest, agent_host::ConfigReply),
+    /// The agent saved state files or loaded states (for the savestate editor).
+    #[cfg(feature = "agent-server")]
+    AgentStates(Vec<agent_host::StateEvent>),
 }
 
 #[cfg(feature = "debug-views")]
@@ -390,6 +514,9 @@ pub struct LaunchData {
     /// Exposes the emulator to the GUI's agent server, when it's on.
     #[cfg(feature = "agent-server")]
     pub agent: Option<agent_host::Link>,
+    /// The game's title (the ROM's file name), for the agent session when the ROM header has none.
+    #[cfg(feature = "agent-server")]
+    pub game_title: String,
 
     #[cfg(feature = "logging")]
     pub logger: slog::Logger,
@@ -415,7 +542,7 @@ pub(super) fn run(
 
         audio_tx_data,
         mic_rx,
-        mut frame_tx,
+        frame_tx,
 
         framerate_ratio_limit,
         paused_framerate_limit,
@@ -429,12 +556,14 @@ pub(super) fn run(
 
         mut rtc_time_offset_seconds,
 
-        mut renderer_2d_is_accel,
+        renderer_2d_is_accel,
         renderer_2d,
         renderer_3d_tx,
 
         #[cfg(feature = "agent-server")]
         agent,
+        #[cfg(feature = "agent-server")]
+        game_title,
 
         #[cfg(feature = "logging")]
         logger,
@@ -512,32 +641,42 @@ pub(super) fn run(
     let Some(emu) = build_emu(emu_builder, Interpreter) else {
         return frame_tx;
     };
+    let output = Rc::new(RefCell::new(Output::new(
+        frame_tx,
+        renderer_2d_is_accel,
+        framerate_ratio_limit.map(|value| FRAME_BASE_INTERVAL.div_f32(value)),
+    )));
+    // Messages an agent step took from the channel to look for input and stops; handled first.
+    let deferred_messages = Rc::new(RefCell::new(VecDeque::new()));
+    #[cfg(feature = "gdb-server")]
+    let gdb_server: Rc<RefCell<Option<gdb_server::GdbServer>>> = Rc::new(RefCell::new(None));
+
     let mut emu = Host::new(
         emu,
+        #[cfg(feature = "agent-server")]
+        game_title,
         #[cfg(feature = "agent-server")]
         agent,
         #[cfg(feature = "agent-server")]
         to_ui.clone(),
+        #[cfg(feature = "agent-server")]
+        agent_host::GuiStepHost {
+            output: Rc::clone(&output),
+            from_ui: from_ui.clone(),
+            deferred_messages: Rc::clone(&deferred_messages),
+            stopping: false,
+            #[cfg(feature = "gdb-server")]
+            gdb_server: Rc::clone(&gdb_server),
+        },
     );
 
-    const FRAME_BASE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
-    let mut frame_interval = framerate_ratio_limit.map(|value| FRAME_BASE_INTERVAL.div_f32(value));
     let mut paused_frame_interval = Duration::from_secs(1).div_f32(paused_framerate_limit);
-    let mut last_frame_time = Instant::now();
-
-    const FPS_CALC_INTERVAL: Duration = Duration::from_secs(1);
-    let mut frames_since_last_fps_calc = 0;
-    let mut last_fps_calc_time = last_frame_time;
-    let mut fps = 0.0;
 
     let mut save_interval = Duration::from_secs_f32(save_interval_ms);
-    let mut last_save_flush_time = last_frame_time;
+    let mut last_save_flush_time = Instant::now();
 
     #[cfg(feature = "debug-views")]
     let mut debug_views = debug_views::EmuState::new();
-
-    #[cfg(feature = "gdb-server")]
-    let mut gdb_server = None;
 
     macro_rules! save {
         () => {
@@ -558,7 +697,8 @@ pub(super) fn run(
     'run_loop: loop {
         let mut reset_triggered = false;
 
-        for message in from_ui.try_iter() {
+        let deferred: Vec<_> = deferred_messages.borrow_mut().drain(..).collect();
+        for message in deferred.into_iter().chain(from_ui.try_iter()) {
             match message {
                 Message::UpdateInput(changes) => {
                     emu.update_input(changes);
@@ -596,7 +736,7 @@ pub(super) fn run(
                                     None
                                 },
                                 framebuffer: unsafe {
-                                    if renderer_2d_is_accel {
+                                    if output.borrow().renderer_2d_is_accel {
                                         // TODO: Capture the framebuffer on the UI thread
                                         Box::new_zeroed().assume_init()
                                     } else {
@@ -688,14 +828,15 @@ pub(super) fn run(
                     renderer_2d,
                     renderer_3d_tx,
                 } => {
-                    renderer_2d_is_accel = new_renderer_2d_is_accel;
+                    output.borrow_mut().renderer_2d_is_accel = new_renderer_2d_is_accel;
                     let emu = &mut *emu;
                     emu.gpu.engine_3d.set_renderer_tx(renderer_3d_tx);
                     emu.gpu.set_renderer_2d(renderer_2d, &mut emu.arm9);
                 }
 
                 Message::UpdateFramerateLimit(value) => {
-                    frame_interval = value.map(|value| FRAME_BASE_INTERVAL.div_f32(value));
+                    output.borrow_mut().frame_interval =
+                        value.map(|value| FRAME_BASE_INTERVAL.div_f32(value));
                 }
 
                 Message::UpdatePausedFramerateLimit(value) => {
@@ -746,8 +887,14 @@ pub(super) fn run(
                     }
                 }
 
+                #[cfg(feature = "agent-server")]
+                Message::LinkAgent(link) => {
+                    emu.set_link(link);
+                }
+
                 #[cfg(feature = "gdb-server")]
                 Message::ToggleGdbServer(addr) => {
+                    let mut gdb_server = gdb_server.borrow_mut();
                     let mut enabled = addr.is_some();
                     if gdb_server.is_some() != enabled {
                         if let Some(addr) = addr {
@@ -757,7 +904,7 @@ pub(super) fn run(
                                 logger.new(slog::o!("gdb" => "")),
                             ) {
                                 Ok(server) => {
-                                    gdb_server = Some(server);
+                                    *gdb_server = Some(server);
                                 }
                                 Err(err) => {
                                     error!(
@@ -769,6 +916,7 @@ pub(super) fn run(
                             }
                         } else {
                             gdb_server.take().unwrap().detach(&mut *emu);
+                            emu.restore_agent_hooks();
                         }
                         shared_state
                             .gdb_server_active
@@ -781,9 +929,12 @@ pub(super) fn run(
         let mut playing = true;
 
         #[cfg(feature = "gdb-server")]
-        if let Some(gdb_server) = &mut gdb_server {
+        if let Some(gdb_server) = &mut *gdb_server.borrow_mut() {
             reset_triggered |= gdb_server.poll(&mut *emu) == gdb_server::EmuControlFlow::Reset;
             playing &= gdb_server.is_running();
+            if std::mem::take(&mut gdb_server.detached) {
+                emu.restore_agent_hooks();
+            }
         }
 
         // Agent calls run here, between frames; one that resets stops the polling until the
@@ -797,6 +948,10 @@ pub(super) fn run(
             }
             if let Some(control) = emu.take_control_change() {
                 notif!(Notification::AgentControlChanged(control));
+            }
+            let state_events = emu.take_state_events();
+            if !state_events.is_empty() {
+                notif!(Notification::AgentStates(state_events));
             }
         }
 
@@ -841,13 +996,11 @@ pub(super) fn run(
             if let Some(rebuilt) = rebuilt {
                 emu = rebuilt;
             } else {
-                return frame_tx;
+                return output.borrow_mut().take_frame_tx();
             };
         }
 
         playing &= shared_state.playing.load(Ordering::Relaxed);
-
-        let frame = frame_tx.current();
 
         if playing {
             #[cfg(not(feature = "gdb-server"))]
@@ -855,19 +1008,27 @@ pub(super) fn run(
             #[cfg(feature = "gdb-server")]
             let run_output = emu.run_frame_with(|emu| {
                 let mut run_forever = [0; 2];
-                emu.run_with_cycles(if let Some(gdb_server) = &mut gdb_server {
+                emu.run_with_cycles(if let Some(gdb_server) = &mut *gdb_server.borrow_mut() {
                     &mut gdb_server.remaining_step_cycles
                 } else {
                     &mut run_forever
                 })
             });
+            // Hits at the GDB server's breakpoints and watchpoints, which the agent session's
+            // hooks catch.
+            #[cfg(all(feature = "gdb-server", feature = "agent-server"))]
+            for stop in emu.take_foreign_stops() {
+                if let Some(gdb_server) = &mut *gdb_server.borrow_mut() {
+                    gdb_server.foreign_stop(&mut *emu, stop);
+                }
+            }
             match run_output {
                 RunOutput::FrameFinished => {}
                 RunOutput::Shutdown => {
                     notif!(Notification::Stopped);
                     playing = false;
                     #[cfg(feature = "gdb-server")]
-                    if let Some(gdb_server) = &mut gdb_server {
+                    if let Some(gdb_server) = &mut *gdb_server.borrow_mut() {
                         gdb_server.emu_shutdown();
                     }
                 }
@@ -877,36 +1038,26 @@ pub(super) fn run(
                 RunOutput::StoppedByDebugHook => {}
                 #[cfg(core_debugger_hooks)]
                 #[allow(unused_variables)]
-                RunOutput::CyclesOver(core_mask) =>
-                {
+                RunOutput::CyclesOver(core_mask) => {
                     #[cfg(feature = "gdb-server")]
-                    if let Some(gdb_server) = &mut gdb_server {
+                    if let Some(gdb_server) = &mut *gdb_server.borrow_mut() {
                         gdb_server.cycles_over(&mut *emu, core_mask);
                     }
                 }
             }
         }
 
-        if !renderer_2d_is_accel {
-            frame
-                .fb
-                .copy_from_slice(emu.gpu.renderer_2d().framebuffer());
+        {
+            let mut output = output.borrow_mut();
+            let renderer_2d_is_accel = output.renderer_2d_is_accel;
+            let frame = output.frame();
+            if !renderer_2d_is_accel {
+                frame.fb.copy_from_slice(emu.framebuffer());
+            }
+            #[cfg(feature = "debug-views")]
+            debug_views.update(&mut *emu, &mut frame.debug, &to_ui);
+            output.finish_frame();
         }
-
-        #[cfg(feature = "debug-views")]
-        debug_views.update(&mut *emu, &mut frame.debug, &to_ui);
-
-        frames_since_last_fps_calc += 1;
-        let now = Instant::now();
-        let elapsed = now - last_fps_calc_time;
-        if elapsed >= FPS_CALC_INTERVAL {
-            fps = (frames_since_last_fps_calc as f64 / elapsed.as_secs_f64()) as f32;
-            last_fps_calc_time = now;
-            frames_since_last_fps_calc = 0;
-        }
-        frame.fps = fps;
-
-        frame_tx.finish();
 
         let now = Instant::now();
         if now - last_save_flush_time >= save_interval {
@@ -928,30 +1079,27 @@ pub(super) fn run(
             ));
         }
 
-        if let Some(frame_interval) = if playing {
-            frame_interval
+        let interval = if playing {
+            output.borrow().frame_interval
         } else {
             Some(paused_frame_interval)
-        } {
-            let now = Instant::now();
-            let elapsed = now - last_frame_time;
-            if elapsed < frame_interval {
-                last_frame_time += frame_interval;
-                let sleep_interval =
-                    (frame_interval - elapsed).saturating_sub(Duration::from_millis(1));
-                if !sleep_interval.is_zero() {
-                    std::thread::sleep(sleep_interval);
-                }
-                while Instant::now() < last_frame_time {
-                    hint::spin_loop();
-                }
+        };
+        let woke = Output::pace(&output, interval, |wait| {
+            if playing {
+                sleep(wait)
             } else {
-                last_frame_time = now;
+                // While paused, agent calls are answered as they arrive; after one, the loop runs
+                // again right away to show its effects (and run any reset it asked for).
+                emu.wait_for_agent(wait)
             }
+        });
+        if woke {
+            continue 'run_loop;
         }
     }
 
     save!();
 
+    let frame_tx = output.borrow_mut().take_frame_tx();
     frame_tx
 }

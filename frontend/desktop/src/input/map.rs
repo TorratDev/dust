@@ -27,6 +27,7 @@ static KEY_IDENTS: &[(Keys, &str)] = &[
     (Keys::UP, "up"),
     (Keys::DOWN, "down"),
     (Keys::DEBUG, "debug"),
+    (super::LID_CLOSED, "lid"),
 ];
 
 static ACTION_IDENTS: &[(Action, &str)] = &[
@@ -90,6 +91,7 @@ fn default_keypad_map() -> HashMap<Keys, Option<Trigger>> {
             Some(Trigger::KeyCode(KeyCode::ArrowDown.into())),
         ),
         (Keys::DEBUG, None),
+        (super::LID_CLOSED, None),
     ]
     .into_iter()
     .collect()

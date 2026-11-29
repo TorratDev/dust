@@ -119,6 +119,29 @@ impl HostedPoller {
         }
         ran
     }
+
+    /// Like [`HostedPoller::run_pending`], but if no job is queued, waits up to `timeout` for one
+    /// first (a paused host can then answer calls right away instead of at its next loop).
+    pub fn run_pending_or_wait(&self, session: &mut Session, timeout: Duration) -> bool {
+        if session.reset_requested() {
+            return false;
+        }
+        if self.run_pending(session) {
+            return true;
+        }
+        let job = match self.jobs.recv_timeout(timeout) {
+            Ok(job) => job,
+            Err(mpsc::RecvTimeoutError::Timeout) => return false,
+            // The session was removed: no call will come, but the host still expects the wait.
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(timeout);
+                return false;
+            }
+        };
+        job(session);
+        self.run_pending(session);
+        true
+    }
 }
 
 impl Worker {

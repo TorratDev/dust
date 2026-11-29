@@ -320,13 +320,18 @@ impl AgentState {
     }
 }
 
-/// Command-line arguments: `[--agent-port N] [--agent-control agent|human|shared] [ROM]`.
+/// Command-line arguments:
+/// `[--agent-port N] [--agent-host ADDR] [--agent-control agent|human|shared] [ROM]`.
 struct Args {
     rom_path: Option<std::ffi::OsString>,
+    /// Starts the agent server at this port (overriding the configured start on launch).
     #[cfg(feature = "agent-server")]
     agent_port: Option<u16>,
+    /// The address the agent server binds to, instead of the configured one.
     #[cfg(feature = "agent-server")]
-    agent_control: emu::agent_host::Control,
+    agent_host: Option<std::net::IpAddr>,
+    #[cfg(feature = "agent-server")]
+    agent_control: Option<emu::agent_host::Control>,
 }
 
 impl Args {
@@ -338,7 +343,9 @@ impl Args {
             #[cfg(feature = "agent-server")]
             agent_port: None,
             #[cfg(feature = "agent-server")]
-            agent_control: emu::agent_host::Control::Shared,
+            agent_host: None,
+            #[cfg(feature = "agent-server")]
+            agent_control: None,
         };
         let mut iter = env::args_os().skip(1);
         while let Some(arg) = iter.next() {
@@ -348,7 +355,10 @@ impl Args {
                     Some((name, value)) => (name.to_owned(), Some(value.into())),
                     None => (arg.to_string_lossy().into_owned(), None),
                 };
-                if matches!(name.as_str(), "--agent-port" | "--agent-control") {
+                if matches!(
+                    name.as_str(),
+                    "--agent-port" | "--agent-host" | "--agent-control"
+                ) {
                     let value = inline_value.or_else(|| iter.next()).unwrap_or_default();
                     let value = value.to_string_lossy();
                     if name == "--agent-port" {
@@ -356,9 +366,17 @@ impl Args {
                             Ok(port) => args.agent_port = Some(port),
                             Err(_) => eprintln!("Ignoring invalid --agent-port value {value:?}"),
                         }
+                    } else if name == "--agent-host" {
+                        match value.parse() {
+                            Ok(host) => args.agent_host = Some(host),
+                            Err(_) => eprintln!(
+                                "Ignoring invalid --agent-host value {value:?} (expected an IP \
+                                 address)"
+                            ),
+                        }
                     } else {
                         match emu::agent_host::parse_control(&value) {
-                            Some(control) => args.agent_control = control,
+                            Some(control) => args.agent_control = Some(control),
                             None => eprintln!(
                                 "Ignoring invalid --agent-control value {value:?} (expected \
                                  agent, human or shared)"
@@ -378,7 +396,112 @@ impl Args {
 
 static ALLOWED_ROM_EXTENSIONS: &[&str] = &["nds", "bin"];
 
+#[cfg(feature = "agent-server")]
+fn agent_control_from_config(mode: config::AgentControlMode) -> emu::agent_host::Control {
+    use emu::agent_host::Control;
+    match mode {
+        config::AgentControlMode::Shared => Control::Shared,
+        config::AgentControlMode::Agent => Control::Agent,
+        config::AgentControlMode::Human => Control::Human,
+    }
+}
+
+/// Starts the agent server, reporting failures to the user.
+#[cfg(feature = "agent-server")]
+fn start_agent_server(
+    addr: std::net::SocketAddr,
+    control: emu::agent_host::Control,
+) -> Option<AgentState> {
+    match emu::agent_host::Server::start(addr) {
+        Ok(server) => {
+            // Like dust-headless, so scripts can find the port when it's 0.
+            println!("dust agent server listening on {}", server.addr());
+            Some(AgentState {
+                server,
+                control,
+                help_reason: None,
+            })
+        }
+        Err(err) => {
+            error!(
+                "Agent server not started",
+                "Couldn't start the agent server on {addr}: {err}"
+            );
+            None
+        }
+    }
+}
+
 impl UiState {
+    /// Starts the agent server from the menu; a running game is exposed right away (switching to
+    /// the soft renderers agents take screenshots from).
+    #[cfg(feature = "agent-server")]
+    fn start_agent_server(&mut self, config: &config::Config, window: &window::Window) {
+        if self.agent.is_some() {
+            return;
+        }
+        let control = agent_control_from_config(config!(config, agent_control));
+        let Some(agent) = start_agent_server(config!(config, agent_server_addr), control) else {
+            return;
+        };
+        if let Some(emu) = &self.emu {
+            emu.send_message(emu::Message::LinkAgent(Some(agent.server.link(control))));
+        }
+        self.agent = Some(agent);
+        self.set_force_soft_renderer(true, config, window);
+    }
+
+    /// Stops the agent server; the running game goes back to keyboard-only input.
+    #[cfg(feature = "agent-server")]
+    fn stop_agent_server(&mut self, config: &config::Config, window: &window::Window) {
+        let Some(agent) = self.agent.take() else {
+            return;
+        };
+        // Unlink first: an agent breakpoint stop blocks the emulation thread until the session's
+        // job channel closes.
+        agent.server.unlink();
+        if let Some(emu) = &self.emu {
+            emu.send_message(emu::Message::LinkAgent(None));
+        }
+        agent.server.stop();
+        self.set_force_soft_renderer(false, config, window);
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn set_force_soft_renderer(
+        &mut self,
+        value: bool,
+        config: &config::Config,
+        window: &window::Window,
+    ) {
+        if self.force_soft_renderer != value {
+            self.force_soft_renderer = value;
+            self.update_renderers(config, window);
+        }
+    }
+
+    /// Recreates the running emulator's renderers from the configuration.
+    #[cfg(feature = "agent-server")]
+    fn update_renderers(&mut self, config: &config::Config, window: &window::Window) {
+        let Some(emu) = &mut self.emu else {
+            return;
+        };
+        let (renderer_2d_is_accel, renderer_2d, renderer_3d_tx, renderer_2d_data, renderer_3d_data) =
+            Self::create_renderers(
+                window,
+                config,
+                &mut self.fb_texture,
+                self.force_soft_renderer,
+            );
+        emu.renderer_2d = renderer_2d_data;
+        emu.renderer_3d = renderer_3d_data;
+        emu.send_message(emu::Message::UpdateRenderers {
+            renderer_2d_is_accel,
+            renderer_2d,
+            renderer_3d_tx,
+        });
+    }
+
     fn play_pause(&mut self) {
         if let Some(emu) = &mut self.emu {
             emu.playing = !emu.playing;
@@ -800,7 +923,9 @@ impl UiState {
             agent: self
                 .agent
                 .as_ref()
-                .map(|agent| agent.server.link(agent.control, title.clone())),
+                .map(|agent| agent.server.link(agent.control)),
+            #[cfg(feature = "agent-server")]
+            game_title: title.clone(),
 
             #[cfg(feature = "logging")]
             logger,
@@ -1038,28 +1163,24 @@ pub fn main() {
 
     let args = Args::parse();
 
+    // `--agent-port` starts the server whatever the configuration says; the other options
+    // override the configured address and control mode.
     #[cfg(feature = "agent-server")]
-    let agent = args.agent_port.and_then(|port| {
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        match emu::agent_host::Server::start(addr) {
-            Ok(server) => {
-                // Like dust-headless, so scripts can find the port when it's 0.
-                println!("dust agent server listening on {}", server.addr());
-                Some(AgentState {
-                    server,
-                    control: args.agent_control,
-                    help_reason: None,
-                })
-            }
-            Err(err) => {
-                error!(
-                    "Agent server not started",
-                    "Couldn't start the agent server on {addr}: {err}"
-                );
-                None
-            }
+    let agent = {
+        let mut addr = config!(config.config, agent_server_addr);
+        if let Some(host) = args.agent_host {
+            addr.set_ip(host);
         }
-    });
+        if let Some(port) = args.agent_port {
+            addr.set_port(port);
+        }
+        let control = args
+            .agent_control
+            .unwrap_or_else(|| agent_control_from_config(config!(config.config, agent_control)));
+        (args.agent_port.is_some() || config!(config.config, agent_server_on_launch))
+            .then(|| start_agent_server(addr, control))
+            .flatten()
+    };
 
     #[cfg(feature = "logging")]
     let log = Log::new(&config.config);
@@ -1474,6 +1595,11 @@ pub fn main() {
                             }
 
                             #[cfg(feature = "agent-server")]
+                            emu::Notification::AgentStates(events) => {
+                                state.savestate_editor.agent_state_events(events, window);
+                            }
+
+                            #[cfg(feature = "agent-server")]
                             emu::Notification::AgentConfig(request, reply) => {
                                 reply(match request {
                                     emu::agent_host::ConfigRequest::Get => {
@@ -1508,6 +1634,8 @@ pub fn main() {
             if ui.is_key_pressed(imgui::Key::Escape) && !ui.is_any_item_focused() {
                 state.title_menu_bar.toggle_menu_bar(&config.config);
             }
+            #[cfg(feature = "agent-server")]
+            let mut toggle_agent_server = false;
             if state.title_menu_bar.menu_bar_is_visible() {
                 window.main_menu_bar(ui, |window| {
                     macro_rules! icon {
@@ -1760,6 +1888,19 @@ pub fn main() {
                             }}
 
                             #[cfg(feature = "agent-server")]
+                            section! {{
+                                if ui
+                                    .menu_item(if state.agent.is_some() {
+                                        "Stop agent server"
+                                    } else {
+                                        "Start agent server"
+                                    })
+                                {
+                                    toggle_agent_server = true;
+                                }
+                            }}
+
+                            #[cfg(feature = "agent-server")]
                             if let Some(agent) = &mut state.agent {
                                 section! {{
                                     use emu::agent_host::Control;
@@ -1832,6 +1973,14 @@ pub fn main() {
                         &config.config,
                     );
                 });
+            }
+            #[cfg(feature = "agent-server")]
+            if toggle_agent_server {
+                if state.agent.is_some() {
+                    state.stop_agent_server(&config.config, window);
+                } else {
+                    state.start_agent_server(&config.config, window);
+                }
             }
 
             // Draw log

@@ -171,6 +171,11 @@ pub struct Server {
 }
 
 impl Server {
+    #[cfg(all(test, feature = "agent-server"))]
+    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.listener.local_addr()
+    }
+
     pub fn new(addr: impl ToSocketAddrs) -> Result<Self, gdb_protocol::Error> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
@@ -208,7 +213,9 @@ impl Server {
         }
 
         if let Ok((reader, writer)) = self.listener.accept().and_then(|(stream, _)| {
-            // stream.set_nonblocking(true)?;
+            // Accepted sockets don't inherit the listener's non-blocking mode on every platform
+            // (on Linux they don't), and polling must never wait for the debugger.
+            stream.set_nonblocking(true)?;
             Ok((BufReader::new(stream.try_clone()?), stream))
         }) {
             self.state = State::Running(RunningState {
