@@ -227,7 +227,8 @@ fn agent_error(err: dust_agent::Error) -> Status {
         | Error::NotStopped
         | Error::NoHost
         | Error::HumanHasControl
-        | Error::NoHelpRequest => Status::failed_precondition(err.to_string()),
+        | Error::NoHelpRequest
+        | Error::NoScenario => Status::failed_precondition(err.to_string()),
         Error::NoSuchHook(_) => Status::not_found(err.to_string()),
         Error::Interrupted => Status::aborted(err.to_string()),
         Error::NoSave => Status::failed_precondition(err.to_string()),
@@ -430,36 +431,66 @@ struct BatchJob {
 }
 
 fn batch_job(service: &AgentService, item: pb::BatchItem) -> Result<BatchJob, Status> {
+    let worker = service.worker(&item.session_id)?;
+    let scenario = worker.scenario();
     let action = item.action.unwrap_or_default();
-    if action.discrete.is_some() {
-        return Err(Status::failed_precondition(format!(
-            "session {:?}: discrete actions need a loaded scenario (LoadScenario)",
-            item.session_id
-        )));
-    }
-    let touch = action
-        .touch
-        .map(|p| {
-            let (x, y) = (touch_coord(p.x), touch_coord(p.y));
-            if x >= dust_agent::TOUCH_WIDTH || y >= dust_agent::TOUCH_HEIGHT {
-                return Err(Status::invalid_argument(format!(
-                    "session {:?}: touch position ({}, {}) is outside the 256x192 screen",
-                    item.session_id, p.x, p.y
+    let keys = match action.discrete {
+        Some(index) => {
+            let Some(scenario) = &scenario else {
+                return Err(Status::failed_precondition(format!(
+                    "session {:?}: discrete actions need a loaded scenario (LoadScenario)",
+                    item.session_id
                 )));
-            }
-            Ok([x, y])
-        })
-        .transpose()?;
+            };
+            *scenario.actions.get(index as usize).ok_or_else(|| {
+                Status::invalid_argument(format!(
+                    "session {:?}: discrete action {index} is out of range (the scenario has {})",
+                    item.session_id,
+                    scenario.actions.len()
+                ))
+            })?
+        }
+        None => keys_from_pb(&action.buttons)?,
+    };
+    let touch = match action.discrete {
+        Some(_) => None,
+        None => action
+            .touch
+            .map(|p| {
+                let (x, y) = (touch_coord(p.x), touch_coord(p.y));
+                if x >= dust_agent::TOUCH_WIDTH || y >= dust_agent::TOUCH_HEIGHT {
+                    return Err(Status::invalid_argument(format!(
+                        "session {:?}: touch position ({}, {}) is outside the 256x192 screen",
+                        item.session_id, p.x, p.y
+                    )));
+                }
+                Ok([x, y])
+            })
+            .transpose()?,
+    };
+    let frames = match item.frames {
+        0 => scenario.as_ref().map_or(1, |scenario| scenario.frame_skip),
+        frames => frames,
+    };
     Ok(BatchJob {
-        worker: service.worker(&item.session_id)?,
+        worker,
         step: InputStep {
-            keys: keys_from_pb(&action.buttons)?,
+            keys,
             touch,
-            // Without a scenario the default frame skip is 1.
-            frames: item.frames.max(1),
+            frames,
         },
         session_id: item.session_id,
     })
+}
+
+fn check_observation_spec(spec: &pb::ObservationSpec) -> Result<(), Status> {
+    if spec.downscale > dust_agent::SCREENSHOT_WIDTH {
+        return Err(Status::invalid_argument(format!(
+            "downscale {} is larger than the screen width",
+            spec.downscale
+        )));
+    }
+    Ok(())
 }
 
 /// Steps one batch item and builds its observation; runs on the session's thread.
@@ -468,7 +499,23 @@ fn step_and_observe(
     step: InputStep,
     spec: &pb::ObservationSpec,
 ) -> Result<pb::Observation, dust_agent::Error> {
-    let status = session.sequence(&[step])?.status;
+    session.sequence(&[step])?;
+    let transition = match session.scenario() {
+        Some(_) => Some(session.scenario_step()?),
+        None => None,
+    };
+    observe(session, spec, transition)
+}
+
+/// Builds an observation of the session's current state; `transition` is the scenario's.
+fn observe(
+    session: &mut dust_agent::Session,
+    spec: &pb::ObservationSpec,
+    transition: Option<dust_agent::Transition>,
+) -> Result<pb::Observation, dust_agent::Error> {
+    if spec.variables && transition.is_none() {
+        return Err(dust_agent::Error::NoScenario);
+    }
     let screen = if spec.screen {
         let image = session.observe_screen(spec.grayscale, spec.downscale)?;
         Some(pb::Image {
@@ -485,15 +532,25 @@ fn step_and_observe(
         .iter()
         .map(|range| session.read(dust_agent::Cpu::Arm9, range.addr, range.len))
         .collect::<Result<_, _>>()?;
-    Ok(pb::Observation {
-        session_id: String::new(),
-        status: Some(status_to_pb(status)),
-        screen,
-        ram,
+    let transition = transition.unwrap_or(dust_agent::Transition {
         variables: Vec::new(),
         reward: 0.0,
         terminated: false,
         truncated: false,
+    });
+    Ok(pb::Observation {
+        session_id: String::new(),
+        status: Some(status_to_pb(session.status())),
+        screen,
+        ram,
+        variables: if spec.variables {
+            transition.variables
+        } else {
+            Vec::new()
+        },
+        reward: transition.reward,
+        terminated: transition.terminated,
+        truncated: transition.truncated,
     })
 }
 
@@ -858,17 +915,7 @@ service_impl! {
         ) -> Result<Response<pb::StepBatchResponse>, Status> {
             let request = request.into_inner();
             let spec = std::sync::Arc::new(request.observation.unwrap_or_default());
-            if spec.variables {
-                return Err(Status::failed_precondition(
-                    "observation variables need a loaded scenario (LoadScenario)",
-                ));
-            }
-            if spec.downscale > dust_agent::SCREENSHOT_WIDTH {
-                return Err(Status::invalid_argument(format!(
-                    "downscale {} is larger than the screen width",
-                    spec.downscale
-                )));
-            }
+            check_observation_spec(&spec)?;
             let mut seen = std::collections::HashSet::new();
             let jobs = request
                 .items
@@ -880,7 +927,15 @@ service_impl! {
                             item.session_id
                         )));
                     }
-                    batch_job(self, item)
+                    let job = batch_job(self, item)?;
+                    if spec.variables && job.worker.scenario().is_none() {
+                        return Err(Status::failed_precondition(format!(
+                            "session {:?}: observation variables need a loaded scenario \
+                             (LoadScenario)",
+                            job.session_id
+                        )));
+                    }
+                    Ok(job)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
 
@@ -924,6 +979,59 @@ service_impl! {
                 Some(status) => Err(status),
                 None => Ok(Response::new(pb::StepBatchResponse { observations })),
             }
+        }
+
+        async fn load_scenario(
+            &self,
+            request: Request<pb::LoadScenarioRequest>,
+        ) -> Result<Response<pb::ScenarioInfo>, Status> {
+            let request = request.into_inner();
+            let (data_path, scenario_path) = (
+                required_path(request.data_path)?,
+                required_path(request.scenario_path)?,
+            );
+            let worker = self.worker(&request.session_id)?;
+            let scenario = tokio::task::spawn_blocking(move || {
+                dust_agent::Scenario::load(&data_path, &scenario_path)
+            })
+            .await
+            .map_err(|err| Status::internal(err.to_string()))?
+            .map_err(agent_error)?;
+            let scenario = Arc::new(scenario);
+            let info = pb::ScenarioInfo {
+                variables: scenario.variable_names(),
+                actions: scenario.actions.len() as u32,
+                frame_skip: scenario.frame_skip,
+                start_states: scenario.start_states.len() as u32,
+                max_episode_frames: scenario.max_episode_frames.unwrap_or(0),
+            };
+            let shared = scenario.clone();
+            worker
+                .call(move |session| session.load_scenario(shared))
+                .await
+                .map_err(stopped)?
+                .map_err(agent_error)?;
+            worker.set_scenario(scenario);
+            Ok(Response::new(info))
+        }
+
+        async fn reset_episode(
+            &self,
+            request: Request<pb::ResetEpisodeRequest>,
+        ) -> Result<Response<pb::Observation>, Status> {
+            let request = request.into_inner();
+            let spec = request.observation.unwrap_or_default();
+            check_observation_spec(&spec)?;
+            let seed = request.seed;
+            let mut observation = self
+                .call(&request.session_id, move |session| {
+                    let transition = session.reset_episode(seed)?;
+                    observe(session, &spec, Some(transition))
+                })
+                .await?
+                .map_err(agent_error)?;
+            observation.session_id = request.session_id;
+            Ok(Response::new(observation))
         }
 
         async fn save_state(
@@ -1319,8 +1427,4 @@ service_impl! {
         }
     }
 
-
-    // Parallel sessions and RL
-    load_scenario(pb::LoadScenarioRequest) -> pb::Empty;
-    reset_episode(pb::ResetEpisodeRequest) -> pb::Observation;
 }

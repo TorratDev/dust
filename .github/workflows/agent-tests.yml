@@ -1,0 +1,79 @@
+name: Agent tests
+
+# dust-agent (Session API), the gRPC server through dust-headless, and the MIT clients
+# (dust-client, dust-mcp, dust-rl) against a release dust-headless and the generated test ROM.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Agent tests
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install stable toolchain
+      uses: dtolnay/rust-toolchain@v1
+      with:
+          toolchain: stable
+          components: clippy
+
+    - name: Install Rust 1.97 (clients)
+      run: rustup toolchain install 1.97 --profile minimal --component clippy
+
+    - name: Cache Cargo registry
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry
+        enableCrossOsArchive: true
+
+    - name: Install ALSA
+      run: |
+        sudo apt-get update
+        sudo apt-get install libasound2-dev
+
+    - name: Generate the test ROM
+      run: tools/fetch_test_rom.sh
+
+    - name: Test dust-agent
+      run: cargo test --package dust-agent
+
+    # The desktop together with the agent crates: feature unification turns on `debugger-hooks`
+    # and `log` in dust-core, which the desktop alone never builds with.
+    - name: Check dust-desktop with dust-agent
+      run: >
+        cargo check
+        --package dust-desktop --package dust-agent --package dust-agent-grpc
+        --no-default-features --features=dust-desktop/agent-server
+
+    - name: Build dust-headless (release)
+      run: cargo build --release --package dust-headless
+
+    - name: Test dust-client
+      working-directory: clients/rust
+      run: cargo test -- --nocapture
+
+    - name: Test dust-mcp
+      working-directory: clients/mcp
+      run: cargo test
+
+    - name: Test dust-rl
+      working-directory: clients/rl
+      run: |
+        cargo test
+        cargo clippy --all-targets -- -D warnings
+
+    - name: PPO example (10k steps on the test ROM)
+      working-directory: clients/rl
+      run: cargo run --release --example ppo --features ppo-example -- --steps 10000

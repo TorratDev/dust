@@ -117,6 +117,31 @@ and after. `SetControl` switches between agent, human and shared input at any ti
 only the input map entries listed, e.g. `{"keypad": {"a": "vC"}}`); changes apply live and are
 saved to the configuration file. `clients/rust/examples/handoff_gui.rs` walks through a handoff.
 
+## Reinforcement learning (agent API)
+
+A scenario defines an RL task from game RAM, gym-retro style: `games/<id>/data.json` names RAM
+variables (`{"info": {"score": {"address": "0x02001000", "type": "<u4"}}}`) and `scenario.json`
+sets the reward (weighted change of variables per step), done conditions, start states (one
+picked at random per reset), the discrete action set (button combinations) and `frame_skip`; the
+full format is in `frontend/agent/src/scenario.rs`. `LoadScenario` loads it into a session; dust
+then computes reward and done in the session after each `StepBatch` step and returns them with the
+observation, and `ResetEpisode` starts an episode.
+
+`clients/rl` (`dust-rl`, MIT, stable Rust) wraps this as `Env` (`reset() -> Obs`,
+`step(action) -> Step { obs, reward, terminated, truncated, info }`) and `VecEnv` (many sessions in
+one `StepBatch`, finished episodes reset automatically). Observations are the screens (optionally
+grayscale and downscaled), RAM bytes or the variables vector. `examples/ppo.rs` is a minimal PPO
+with `burn`, an example rather than a framework:
+
+```sh
+cargo build --release -p dust-headless
+cd clients/rl
+cargo run --release --example ppo --features ppo-example -- --steps 10000
+# or: -- --rom game.nds --data games/x/data.json --scenario games/x/scenario.json
+```
+
+The agent learns only what the reward says: a careless scenario gives an agent that games it.
+
 ## Credits
 - Martin Korth, for summarizing resources on the DS on [GBATEK](https://problemkaputt.de/gbatek.htm)
 - [Arisotura](https://github.com/Arisotura), for her research on the system in melonDS, [test ROMs](https://github.com/Arisotura/arm7wrestler) and [corrections and additions to the info on GBATEK](https://melonds.kuribo64.net/board/thread.php?id=13), and for the game database used in this emulator

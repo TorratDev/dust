@@ -1025,6 +1025,8 @@ dependencies = [
  "dust-soft-3d",
  "miniz_oxide",
  "png",
+ "serde",
+ "serde_json",
  "slog",
 ]
 

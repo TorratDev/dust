@@ -20,7 +20,7 @@ pub mod pb {
 pub use pb::{
     Button, Config, Control, ControlReturned, Cpu, EmuStats, HookKind, Image, ImageFormat,
     Instruction, LogEntry, LogLevel, MemRange, MemoryRegion, ObservationSpec, Regs, SaveFormat,
-    StateBytes, WatchChange,
+    ScenarioInfo, StateBytes, WatchChange,
 };
 
 use pb::dust_agent_client::DustAgentClient;
@@ -796,6 +796,46 @@ impl Session {
             .into())
     }
 
+    /// Loads an RL scenario: `data` is `games/<id>/data.json` (named RAM variables), `scenario`
+    /// is `scenario.json` (rewards, done conditions, start states, actions, frame skip); both are
+    /// read by the server. See `frontend/agent/src/scenario.rs` for the format.
+    pub async fn load_scenario(
+        &self,
+        data: impl AsRef<Path>,
+        scenario: impl AsRef<Path>,
+    ) -> Result<ScenarioInfo> {
+        Ok(self
+            .client
+            .grpc()
+            .load_scenario(pb::LoadScenarioRequest {
+                session_id: self.id.clone(),
+                data_path: absolute(data.as_ref())?,
+                scenario_path: absolute(scenario.as_ref())?,
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Starts an episode of the loaded scenario from one of its start states (`seed` reseeds the
+    /// random choice) and returns the first observation.
+    pub async fn reset_episode(
+        &self,
+        observation: &ObservationSpec,
+        seed: Option<u64>,
+    ) -> Result<Observation> {
+        Ok(self
+            .client
+            .grpc()
+            .reset_episode(pb::ResetEpisodeRequest {
+                session_id: self.id.clone(),
+                observation: Some(observation.clone()),
+                seed,
+            })
+            .await?
+            .into_inner()
+            .into())
+    }
+
     /// Writes the cartridge save as a raw `.sav` or a DeSmuME `.dsv` on the server.
     pub async fn export_save(&self, path: impl AsRef<Path>, format: SaveFormat) -> Result<()> {
         self.client
@@ -1110,13 +1150,23 @@ pub struct Action {
     pub buttons: Vec<Button>,
     /// Bottom-screen pixel to touch.
     pub touch: Option<(u32, u32)>,
+    /// Index into the loaded scenario's action set; replaces `buttons` and `touch` when set.
+    pub discrete: Option<u32>,
 }
 
 impl Action {
     pub fn buttons(buttons: &[Button]) -> Self {
         Action {
             buttons: buttons.to_vec(),
-            touch: None,
+            ..Default::default()
+        }
+    }
+
+    /// One of the loaded scenario's discrete actions (see [`Session::load_scenario`]).
+    pub fn discrete(index: u32) -> Self {
+        Action {
+            discrete: Some(index),
+            ..Default::default()
         }
     }
 
@@ -1124,12 +1174,12 @@ impl Action {
         pb::Action {
             buttons: self.buttons.iter().map(|&button| button as i32).collect(),
             touch: self.touch.map(|(x, y)| pb::TouchPoint { x, y }),
-            discrete: None,
+            discrete: self.discrete,
         }
     }
 }
 
-/// What one session looks like after a [`Batch::step`].
+/// What one session looks like after a [`Batch::step`] or [`Session::reset_episode`].
 #[derive(Clone, Debug)]
 pub struct Observation {
     pub status: Status,
@@ -1137,6 +1187,29 @@ pub struct Observation {
     pub screen: Option<Image>,
     /// One entry per [`ObservationSpec::ram`] range.
     pub ram: Vec<Vec<u8>>,
+    /// The scenario's variables, with [`ObservationSpec::variables`] (order:
+    /// [`ScenarioInfo::variables`]).
+    pub variables: Vec<f64>,
+    /// With a scenario: the weighted change of its variables since the previous observation.
+    pub reward: f64,
+    /// With a scenario: its done conditions hold.
+    pub terminated: bool,
+    /// With a scenario: the episode reached `max_episode_frames`.
+    pub truncated: bool,
+}
+
+impl From<pb::Observation> for Observation {
+    fn from(observation: pb::Observation) -> Self {
+        Observation {
+            status: observation.status.unwrap_or_default().into(),
+            screen: observation.screen,
+            ram: observation.ram,
+            variables: observation.variables,
+            reward: observation.reward,
+            terminated: observation.terminated,
+            truncated: observation.truncated,
+        }
+    }
 }
 
 /// Several sessions on one server, stepped together with one `StepBatch` call: the server runs
@@ -1223,7 +1296,13 @@ impl Batch {
         self.sessions.is_empty()
     }
 
-    /// Steps every session `frames` frames (0 counts as 1), session `i` holding `actions[i]`;
+    /// The observation spec [`Batch::step`] uses.
+    pub fn observation(&self) -> &ObservationSpec {
+        &self.observation
+    }
+
+    /// Steps every session `frames` frames (0 = the scenario's frame skip, or 1 without a
+    /// scenario), session `i` holding `actions[i]`;
     /// returns the observations in session order. `actions` must have one entry per session.
     pub async fn step(&self, actions: &[Action], frames: u32) -> Result<Vec<Observation>> {
         if actions.len() != self.sessions.len() {
@@ -1254,11 +1333,7 @@ impl Batch {
         Ok(response
             .observations
             .into_iter()
-            .map(|observation| Observation {
-                status: observation.status.unwrap_or_default().into(),
-                screen: observation.screen,
-                ram: observation.ram,
-            })
+            .map(Observation::from)
             .collect())
     }
 

@@ -6,7 +6,9 @@ use crate::{
         self, Instruction, LogCapture, LogEntry, LogLevel, LogSubscriber, MemoryRegion, Stats,
         StatsTracker, StatsTx,
     },
-    rtc, soft_renderer_3d, states, Keys,
+    rtc,
+    scenario::ScenarioState,
+    soft_renderer_3d, states, Keys,
 };
 use chrono::{DateTime, NaiveDateTime};
 use dust_core::{
@@ -117,6 +119,10 @@ pub enum Error {
     HumanHasControl,
     /// Control can only be handed back after a help request.
     NoHelpRequest,
+    /// A scenario file that can't be used.
+    InvalidScenario(String),
+    /// Needs a loaded scenario (see [`Session::load_scenario`]).
+    NoScenario,
 }
 
 impl fmt::Display for Error {
@@ -151,6 +157,8 @@ impl fmt::Display for Error {
                 "a human has control after a help request; wait for them to hand it back",
             ),
             Error::NoHelpRequest => f.write_str("no help was requested"),
+            Error::InvalidScenario(msg) => write!(f, "invalid scenario: {msg}"),
+            Error::NoScenario => f.write_str("needs a loaded scenario (LoadScenario)"),
         }
     }
 }
@@ -365,6 +373,8 @@ pub struct Session {
     pub(crate) stats: StatsTracker,
     /// Human handoff and host settings (see `handoff.rs`).
     pub(crate) handoff: Handoff,
+    /// The loaded RL scenario and its episode (see `scenario.rs`).
+    pub(crate) scenario: Option<ScenarioState>,
 }
 
 impl Session {
@@ -425,6 +435,7 @@ impl Session {
             logs,
             stats,
             handoff: Handoff::default(),
+            scenario: None,
         }
     }
 
@@ -577,6 +588,7 @@ impl Session {
             logger,
             stats,
             handoff,
+            scenario,
         } = self;
         if let Source::Hosted { reset_requested } = &mut source {
             *reset_requested = false;
@@ -601,6 +613,7 @@ impl Session {
             logger,
             stats,
             handoff,
+            scenario,
         };
         session.reset_state();
         Some(session)
