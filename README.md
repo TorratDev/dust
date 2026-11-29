@@ -51,7 +51,7 @@ This is an alias (see `.cargo/config.toml`) for `cargo build --release -p dust-d
 - `MemoryMap` / `Dump`: named regions (`main_ram`, `shared_wram`, `arm7_wram`, `vram_a`-`vram_i`, `palettes`, `oam`, `arm9_io`, `arm7_io`) and their contents
 - `Disasm`: the disassembly view's output for any address, CPU and ARM/Thumb state
 - `Stats`: emulation FPS and speed, frame time average/max, late frames, dropped 3D frames, total frames, the last 3D frame's polygon/vertex counts and RAM overflow, and the geometry FIFO level
-- `Logs` / `Events`: the core's diagnostics (the log window's contents), each with a sequence number, the frame it happened on, its level and the logging component (e.g. `cpu = "arm9"`). Entries carry a formatted message and that component only; there are no other structured fields. The agent's own memory reads and writes don't log.
+- `Logs` / `Events`: the core's diagnostics (the log window's contents), each with a sequence number, the frame it happened on, its level and the logging component (e.g. `cpu = "arm9"`). Unmapped bus accesses also carry `addr`, `size`, `access` and (for writes) `value` fields; other entries only have their details in the message. The agent's own memory reads and writes don't log.
 
 ## Parallel sessions (agent API)
 

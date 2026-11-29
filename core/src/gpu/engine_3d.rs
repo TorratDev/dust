@@ -20,7 +20,7 @@ use crate::{
         store_slice, Fifo, Savestate,
     },
 };
-use core::mem::{replace, transmute, MaybeUninit};
+use core::mem::{replace, take, transmute, MaybeUninit};
 use matrix::{Matrix, MatrixBuffer};
 use vertex::Vertex;
 
@@ -225,6 +225,15 @@ pub struct RenderingState {
     pub tex_pal_dirty: u8,
 }
 
+/// Which of the 3D engine's RAMs rejected a polygon or vertex during a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RamOverflow {
+    /// Polygon RAM was full (2048 polygons), so vertices were dropped.
+    pub poly_ram: bool,
+    /// Vertex RAM didn't have room for a polygon's vertices (6144 vertices), so it was dropped.
+    pub vert_ram: bool,
+}
+
 #[derive(Savestate)]
 #[load(in_place_only)]
 pub struct Engine3d {
@@ -308,6 +317,13 @@ pub struct Engine3d {
     )]
     #[store(with = "store_slice(&mut poly_ram[..*poly_ram_level as usize], save)?")]
     poly_ram: Box<[Polygon; 2048]>,
+
+    // Unlike DISP3DCNT bit 13, which is shared by both RAMs and sticky until acknowledged, these
+    // say which limit was hit, per frame. Diagnostics only: not part of savestates.
+    #[savestate(skip)]
+    cur_frame_overflow: RamOverflow,
+    #[savestate(skip)]
+    swapped_frame_overflow: RamOverflow,
 
     rendering_state: RenderingState,
 }
@@ -500,6 +516,9 @@ impl Engine3d {
             vert_ram: unsafe { Box::new_zeroed().assume_init() },
             poly_ram: unsafe { Box::new_zeroed().assume_init() },
 
+            cur_frame_overflow: RamOverflow::default(),
+            swapped_frame_overflow: RamOverflow::default(),
+
             rendering_state: RenderingState {
                 control: RenderingControl(0),
                 w_buffering: false,
@@ -580,6 +599,12 @@ impl Engine3d {
 
     pub fn poly_ram(&self) -> &[Polygon; 2048] {
         &self.poly_ram
+    }
+
+    /// Which RAM overflowed while the last frame swapped in with `SWAP_BUFFERS` was being built.
+    #[inline]
+    pub fn swapped_frame_overflow(&self) -> RamOverflow {
+        self.swapped_frame_overflow
     }
 
     #[inline]
@@ -877,6 +902,7 @@ impl Engine3d {
             self.rendering_state
                 .control
                 .set_poly_vert_ram_overflow(true);
+            self.cur_frame_overflow.poly_ram = true;
             return;
         }
 
@@ -1116,6 +1142,7 @@ impl Engine3d {
             self.rendering_state
                 .control
                 .set_poly_vert_ram_overflow(true);
+            self.cur_frame_overflow.vert_ram = true;
             self.connect_to_last_strip_prim = false;
             return;
         }
@@ -1396,6 +1423,7 @@ impl Engine3d {
             emu.gpu.engine_3d.swap_buffers_attrs.w_buffering();
         emu.gpu.engine_3d.vert_ram_level = 0;
         emu.gpu.engine_3d.poly_ram_level = 0;
+        emu.gpu.engine_3d.swapped_frame_overflow = take(&mut emu.gpu.engine_3d.cur_frame_overflow);
         Self::process_next_command(emu);
     }
 

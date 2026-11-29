@@ -545,9 +545,9 @@ message EmuStats {
   // The last 3D frame the game swapped in.
   uint32 polygons = 8;
   uint32 vertices = 9;
-  // The hardware's shared overflow flag (DISP3DCNT bit 13, sticky until acknowledged), attributed
-  // to polygon RAM when it was full (2048 polygons), vertex RAM otherwise. This is a heuristic:
-  // the hardware doesn't say which limit was hit.
+  // Whether polygon RAM (2048 polygons) or vertex RAM (6144 vertices) ran out while the last
+  // swapped-in 3D frame was being built. The emulator tracks each limit per frame; the hardware
+  // only has one shared flag (DISP3DCNT bit 13), sticky until the game acknowledges it.
   bool polygon_ram_overflow = 10;
   bool vertex_ram_overflow = 11;
   // Commands in the geometry FIFO now (0-256).
@@ -571,9 +571,10 @@ message LogEntry {
   LogLevel level = 3;
   string message = 4;
   // The logging component, e.g. cpu = "arm9", gpu, spi, ds_rom = "normal" (keys without a value
-  // map to ""), plus any per-message key-values. The core's log calls don't pass key-values
-  // today: addresses, values and sizes are only in `message` (e.g. "Unknown IO write32 @ 0xFF0:
-  // 0x0000CAFE"); filter on message text.
+  // map to ""), plus per-message key-values. Unmapped bus accesses ("Unknown IO write32 @ 0xFF0:
+  // 0x0000CAFE", "Unknown read16 @ ...") carry addr (the full bus address, "0x04000FF0"), size
+  // (bytes: "1", "2" or "4"), access ("read" or "write") and, for writes, value ("0x0000CAFE").
+  // Other diagnostics only have their details in `message`.
   map<string, string> fields = 5;
 }
 
