@@ -49,12 +49,13 @@ pub struct Arm7<E: Engine> {
     #[cfg(feature = "debugger-hooks")]
     #[savestate(skip)]
     pub(crate) was_stopped_by_debug_hook: bool,
-    /// Skips the breakpoint check of the next instruction executed, whatever its address; set it
-    /// to resume from a breakpoint stop without hitting the same breakpoint again. Cleared as
-    /// soon as an instruction runs, so an exception taken first doesn't eat a later hit.
+    /// Skips the breakpoint check of the next instruction executed if it's at this address; set
+    /// it to resume from a breakpoint stop without hitting the same breakpoint again. Cleared as
+    /// soon as any instruction runs, so if an exception is taken first (an IRQ on resume), the
+    /// handler's breakpoints still fire, and the breakpoint fires again when the CPU comes back.
     #[cfg(feature = "debugger-hooks")]
     #[savestate(skip)]
-    pub skip_next_breakpoint: bool,
+    pub skip_next_breakpoint: Option<u32>,
 }
 
 impl<E: Engine> Arm7<E> {
@@ -128,7 +129,7 @@ impl<E: Engine> Arm7<E> {
             #[cfg(feature = "debugger-hooks")]
             was_stopped_by_debug_hook: false,
             #[cfg(feature = "debugger-hooks")]
-            skip_next_breakpoint: false,
+            skip_next_breakpoint: None,
         }
     }
 
@@ -224,6 +225,15 @@ impl<E: Engine> Arm7<E> {
             pub fn clear_breakpoints(&mut self) {
                 self.debug.breakpoints.clear();
                 self.engine_data.clear_breakpoints();
+            }
+
+            /// Makes the core look for the next breakpoint from the instruction that runs next.
+            /// Breakpoints added while the CPU is past them, or kept across a state load, are
+            /// otherwise only found after the next jump.
+            #[cfg_attr(docsrs, doc(cfg(feature = "debugger-hooks")))]
+            #[inline]
+            pub fn refresh_next_breakpoint(&mut self) {
+                self.engine_data.refresh_next_breakpoint(&self.debug.breakpoints);
             }
 
             #[cfg_attr(docsrs, doc(cfg(feature = "debugger-hooks")))]

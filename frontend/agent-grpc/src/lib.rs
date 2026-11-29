@@ -225,6 +225,7 @@ fn agent_error(err: dust_agent::Error) -> Status {
         Error::Shutdown
         | Error::StoppedAtHook
         | Error::NotStopped
+        | Error::NotCurrentHit { .. }
         | Error::NoHost
         | Error::HumanHasControl
         | Error::NoHelpRequest
@@ -255,6 +256,7 @@ fn hook_kind_to_pb(kind: HookKind) -> pb::HookKind {
     match kind {
         HookKind::Breakpoint => pb::HookKind::Breakpoint,
         HookKind::WriteWatchpoint => pb::HookKind::WriteWatchpoint,
+        HookKind::ReadWatchpoint => pb::HookKind::ReadWatchpoint,
     }
 }
 
@@ -300,6 +302,8 @@ pub(crate) fn hit_event(hit: &HookHit) -> pb::Event {
                 cpsr: hit.regs.cpsr,
             }),
             reads: hit.reads.clone(),
+            seq: hit.seq,
+            size: hit.size,
         })),
     }
 }
@@ -603,8 +607,15 @@ service_impl! {
                 save: optional_path(request.save_path),
             };
             let session_id = (self.next_id.fetch_add(1, Ordering::Relaxed) + 1).to_string();
-            let worker = Worker::spawn(session_id.clone(), request.rom_path.into(), opts)
-                .await
+            let hit_timeout = (request.hit_timeout_ms != 0)
+                .then(|| std::time::Duration::from_millis(request.hit_timeout_ms.into()));
+            let worker = Worker::spawn(
+                session_id.clone(),
+                request.rom_path.into(),
+                opts,
+                hit_timeout,
+            )
+            .await
                 .map_err(agent_error)?;
             let status = worker
                 .call(|session| session.status())
@@ -1306,6 +1317,38 @@ service_impl! {
             Ok(Response::new(pb::Empty {}))
         }
 
+        async fn watch_read_add(
+            &self,
+            request: Request<pb::WatchWriteAddRequest>,
+        ) -> Result<Response<pb::HookId>, Status> {
+            let request = request.into_inner();
+            let (cpu, addr, size, reads) = (
+                cpu_from_pb(request.cpu)?,
+                request.addr,
+                request.size,
+                ranges_from_pb(request.reads),
+            );
+            let id = self
+                .call(&request.session_id, move |session| {
+                    session.watch_read_add(cpu, addr, size, reads)
+                })
+                .await?
+                .map_err(agent_error)?;
+            Ok(Response::new(pb::HookId { id }))
+        }
+
+        async fn watch_read_remove(
+            &self,
+            request: Request<pb::HookRequest>,
+        ) -> Result<Response<pb::Empty>, Status> {
+            let request = request.into_inner();
+            let id = request.id;
+            self.call(&request.session_id, move |session| session.watch_read_remove(id))
+                .await?
+                .map_err(agent_error)?;
+            Ok(Response::new(pb::Empty {}))
+        }
+
         async fn events(
             &self,
             request: Request<pb::SessionRequest>,
@@ -1323,10 +1366,12 @@ service_impl! {
 
         async fn r#continue(
             &self,
-            request: Request<pb::SessionRequest>,
+            request: Request<pb::ContinueRequest>,
         ) -> Result<Response<pb::Empty>, Status> {
-            self.call(&request.into_inner().session_id, |session| {
-                session.request_continue()
+            let request = request.into_inner();
+            let seq = request.seq;
+            self.call(&request.session_id, move |session| {
+                session.request_continue(seq)
             })
             .await?
             .map_err(agent_error)?;

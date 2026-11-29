@@ -82,6 +82,27 @@ DUST_HEADLESS=../../target/release/dust-headless \
     cargo run --release --example batch_bench -- ../../tests/roms/test.nds
 ```
 
+## Breakpoints and watchpoints (agent API)
+
+`BreakAdd`, `WatchWriteAdd` and `WatchReadAdd` stop the emulator mid-frame (before the instruction
+at a breakpoint runs, after the access that hit a watchpoint) and send a `HookHit` on `Events`;
+`Continue` resumes it. In the Rust client, `on_exec`, `on_write` and `on_read` run an async handler
+per hit and continue by themselves.
+
+- Hooks fire for accesses by their CPU and its DMA controller (DMA writes fire write watchpoints),
+  never for the agent's own `Read`/`Write`.
+- Main RAM is matched through its mirrors: a hook at `0x02001000` also fires for `0x02401000`.
+  Hits report the address the CPU issued.
+- Write hits carry the value the store wrote, captured from the store itself. Read hits carry the
+  memory contents right after the load.
+- Every hit has a `seq`. `Continue` with a `seq` only resumes that hit, so several `Events`
+  listeners can't resume each other's hits. The client's dispatcher does this, and reports its
+  errors through `Session::take_handler_errors`.
+- `CreateSession`'s `hit_timeout_ms` resumes a stopped session by itself when no call reaches it
+  for that long (a client that went away without continuing). By default a hit waits forever.
+- There is no Python client: the API is gRPC, so any language with gRPC support can use
+  `proto/dust_agent.proto` directly.
+
 ## MCP server (agent API)
 
 `clients/mcp` (`dust-mcp`) gives LLM agents one emulator session as MCP tools over stdio:

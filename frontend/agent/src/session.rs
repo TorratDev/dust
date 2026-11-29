@@ -104,6 +104,11 @@ pub enum Error {
     StoppedAtHook,
     /// Continue was requested while not stopped at a hook hit.
     NotStopped,
+    /// Continue named a hit that isn't the current one.
+    NotCurrentHit {
+        requested: u64,
+        current: u64,
+    },
     /// The hit handler aborted the step; the emulator is left mid-frame.
     Interrupted,
     /// A save state that can't be loaded.
@@ -144,6 +149,10 @@ impl fmt::Display for Error {
                 f.write_str("stopped at a breakpoint or watchpoint; continue first")
             }
             Error::NotStopped => f.write_str("not stopped at a breakpoint or watchpoint"),
+            Error::NotCurrentHit { requested, current } => write!(
+                f,
+                "hit {requested} isn't the current one (stopped at hit {current})"
+            ),
             Error::Interrupted => f.write_str("the step was interrupted at a hook hit"),
             Error::InvalidState(msg) => write!(f, "invalid state: {msg}"),
             Error::InvalidSave(msg) => write!(f, "invalid save: {msg}"),

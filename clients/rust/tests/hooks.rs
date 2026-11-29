@@ -259,3 +259,176 @@ async fn hit_round_trip_time() {
         start.elapsed().as_secs_f64() * 1e6 / 60.0
     );
 }
+
+/// `ldr r0, =0x02001000` loads this literal pool word once.
+const LITERAL: u32 = 0x0200_0020;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_watchpoint_fires_on_load() {
+    let session = launch().await;
+    let (hits, handler) = recorder();
+    let hook = session
+        .on_read(Cpu::Arm9, LITERAL, 4, &[], handler)
+        .await
+        .unwrap();
+    assert_eq!(hook.kind, HookKind::ReadWatchpoint);
+    session.cycle(2).await.unwrap();
+    {
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(
+            (hits[0].kind, hits[0].addr, hits[0].size, hits[0].value),
+            (HookKind::ReadWatchpoint, LITERAL, 4, STORE_ADDR)
+        );
+        assert_eq!(hits[0].seq, 1);
+    }
+    let listed = session.hooks().await.unwrap();
+    assert_eq!(listed[0].kind(), HookKind::ReadWatchpoint);
+    session.remove_hook(hook).await.unwrap();
+    assert!(session.hooks().await.unwrap().is_empty());
+}
+
+/// Handlers share their session's dispatcher: they can add and remove hooks, handlers included.
+#[tokio::test(flavor = "multi_thread")]
+async fn handlers_add_and_remove_hooks() {
+    let session = launch().await;
+    let spin_hits = Arc::new(Mutex::new(0));
+    let spin_hits_ = Arc::clone(&spin_hits);
+    session
+        .on_exec(Cpu::Arm9, ARM9_STORE, &[], move |session, _hit| {
+            let spin_hits = Arc::clone(&spin_hits_);
+            async move {
+                // Every loop iteration hits this one; it removes itself on its third hit.
+                let own_hook = Arc::new(Mutex::new(None));
+                let own_hook_ = Arc::clone(&own_hook);
+                let hook = session
+                    .on_exec(Cpu::Arm9, ARM9_SPIN, &[], move |session, _hit| {
+                        let (spin_hits, own_hook) =
+                            (Arc::clone(&spin_hits), Arc::clone(&own_hook_));
+                        async move {
+                            let count = {
+                                let mut hits = spin_hits.lock().unwrap();
+                                *hits += 1;
+                                *hits
+                            };
+                            if count == 3 {
+                                let hook = own_hook.lock().unwrap().unwrap();
+                                session.remove_hook(hook).await.unwrap();
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+                *own_hook.lock().unwrap() = Some(hook);
+            }
+        })
+        .await
+        .unwrap();
+    session.cycle(3).await.unwrap();
+    assert_eq!(*spin_hits.lock().unwrap(), 3);
+    assert!(session.take_handler_errors().is_empty());
+    // Only the store breakpoint is left.
+    assert_eq!(session.hooks().await.unwrap().len(), 1);
+}
+
+/// Continue with a hit's seq only resumes that hit; a second listener that resumes first makes
+/// the dispatcher's own Continue fail, which it reports instead of resuming a later hit.
+#[tokio::test(flavor = "multi_thread")]
+async fn continue_by_seq_protects_hits() {
+    let session = launch().await;
+    let hook = session.break_add(Cpu::Arm9, ARM9_SPIN, &[]).await.unwrap();
+    let mut events = session.events().await.unwrap();
+    let stepping = tokio::spawn({
+        let session = session.clone();
+        async move { session.cycle(1).await }
+    });
+    let first = loop {
+        if let Some(pb::event::Kind::HookHit(hit)) = events.message().await.unwrap().unwrap().kind {
+            break hit;
+        }
+    };
+    assert_eq!(first.id, hook.id);
+    let err = session.continue_hit_seq(first.seq + 1).await.unwrap_err();
+    assert!(
+        matches!(&err, dust_client::Error::Rpc(status) if status.code() == tonic::Code::FailedPrecondition),
+        "{err}"
+    );
+    session.continue_hit_seq(first.seq).await.unwrap();
+    // Drain the rest of the frame's hits.
+    session.remove_hook(hook).await.unwrap();
+    session.continue_hit().await.unwrap();
+    stepping.await.unwrap().unwrap();
+
+    // A slow handler loses its hit to a faster listener (on a fresh stream, without the first
+    // part's leftover events).
+    drop(events);
+    let mut events = session.events().await.unwrap();
+    session
+        .on_exec(Cpu::Arm9, ARM9_SPIN, &[], move |_session, _hit| {
+            tokio::time::sleep(std::time::Duration::from_millis(200))
+        })
+        .await
+        .unwrap();
+    let stepping = tokio::spawn({
+        let session = session.clone();
+        async move { session.cycle(1).await }
+    });
+    let hit = loop {
+        if let Some(pb::event::Kind::HookHit(hit)) = events.message().await.unwrap().unwrap().kind {
+            break hit;
+        }
+    };
+    session.continue_hit_seq(hit.seq).await.unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let errors = loop {
+        let errors = session.take_handler_errors();
+        if !errors.is_empty() || Instant::now() > deadline {
+            break errors;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    // Nobody resumes the hits the slow handler now leaves; clean up through the raw stream.
+    for hook in session.hooks().await.unwrap() {
+        session
+            .client()
+            .grpc()
+            .break_remove(pb::HookRequest {
+                session_id: session.id().to_owned(),
+                id: hook.id,
+            })
+            .await
+            .unwrap();
+    }
+    while !stepping.is_finished() {
+        let _ = session.continue_hit().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    stepping.await.unwrap().unwrap();
+}
+
+/// With a hit timeout, a hit nobody continues resumes by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn unattended_hits_resume_after_the_timeout() {
+    let first = launch().await;
+    let session = first
+        .client()
+        .create_session(
+            common::test_rom(),
+            &dust_client::SessionOptions {
+                hit_timeout: Some(std::time::Duration::from_millis(50)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    session.break_add(Cpu::Arm9, ARM9_STORE, &[]).await.unwrap();
+    let start = Instant::now();
+    assert_eq!(session.cycle(2).await.unwrap().frame, 2);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(50)
+            && elapsed < std::time::Duration::from_secs(5),
+        "{elapsed:?}"
+    );
+}
