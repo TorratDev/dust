@@ -125,8 +125,9 @@ For an MCP client config, use the `dust-mcp` binary as the command and these fla
 ## Human handoff (agent API)
 
 The desktop GUI can host an agent: build it with `--features agent-server` and start it with
-`--agent-port 50051` (optionally `--agent-control agent|human|shared`); its emulator is the session
-`gui`. When the agent is stuck it calls `RequestHelp(reason)`: the GUI saves a state, pauses and
+`--agent-port 50051` (optionally `--agent-control agent|human|shared`, and `--agent-host ADDR` to
+bind to an address other than `127.0.0.1`); its emulator is the session `gui`, titled from the ROM
+header. When the agent is stuck it calls `RequestHelp(reason)`: the GUI saves a state, pauses and
 shows the reason, and the keyboard gets control (agent input is ignored and agent stepping fails).
 The human resumes, plays, then hands control back with the "Return control to agent" hotkey (F9
 by default, remappable in the input settings) or the banner's button. `WaitForControl` (and the

@@ -405,7 +405,11 @@ impl Session {
     /// Wraps an emulator built and run by a host, such as the desktop GUI. The host runs its own
     /// frames through [`Session::run_host_frame`], feeds human input with
     /// [`Session::set_human_input`] and performs resets (see [`Session::reset_requested`]).
-    pub fn hosted(emu: emu::Emu<Interpreter>, game_title: String) -> Self {
+    ///
+    /// The game title is read from the ROM header, as for [`Session::new`]; `fallback_title`
+    /// (such as the ROM's file name) is used when there's no ROM or its header has no title.
+    pub fn hosted(emu: emu::Emu<Interpreter>, fallback_title: String) -> Self {
+        let game_title = rom_header_title(&emu).unwrap_or(fallback_title);
         Self::with_source(
             Source::Hosted {
                 reset_requested: false,
@@ -721,4 +725,16 @@ impl Session {
     pub fn emu_ref(&self) -> &emu::Emu<Interpreter> {
         &self.emu
     }
+}
+
+/// The trimmed game title in the header of `emu`'s ROM, if it has a ROM and the title isn't empty.
+fn rom_header_title(emu: &emu::Emu<Interpreter>) -> Option<String> {
+    let contents = emu.ds_slot.rom.contents()?;
+    if contents.len() < 0x170 {
+        return None;
+    }
+    let mut header_bytes = Bytes::new([0; 0x170]);
+    contents.read_header(&mut header_bytes);
+    let title = Header::new(&header_bytes).game_title()?.trim().to_owned();
+    (!title.is_empty()).then_some(title)
 }

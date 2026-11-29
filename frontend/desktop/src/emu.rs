@@ -888,9 +888,7 @@ pub(super) fn run(
         }
 
         if !renderer_2d_is_accel {
-            frame
-                .fb
-                .copy_from_slice(emu.gpu.renderer_2d().framebuffer());
+            frame.fb.copy_from_slice(emu.framebuffer());
         }
 
         #[cfg(feature = "debug-views")]
@@ -939,7 +937,14 @@ pub(super) fn run(
                 last_frame_time += frame_interval;
                 let sleep_interval =
                     (frame_interval - elapsed).saturating_sub(Duration::from_millis(1));
-                if !sleep_interval.is_zero() {
+                if !playing {
+                    // While paused, agent calls are answered as they arrive; after one, the loop
+                    // runs again right away to show its effects (and run any reset it asked for).
+                    if emu.wait_for_agent(sleep_interval) {
+                        last_frame_time = Instant::now();
+                        continue 'run_loop;
+                    }
+                } else if !sleep_interval.is_zero() {
                     std::thread::sleep(sleep_interval);
                 }
                 while Instant::now() < last_frame_time {

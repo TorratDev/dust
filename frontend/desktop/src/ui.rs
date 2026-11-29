@@ -320,11 +320,15 @@ impl AgentState {
     }
 }
 
-/// Command-line arguments: `[--agent-port N] [--agent-control agent|human|shared] [ROM]`.
+/// Command-line arguments:
+/// `[--agent-port N] [--agent-host ADDR] [--agent-control agent|human|shared] [ROM]`.
 struct Args {
     rom_path: Option<std::ffi::OsString>,
     #[cfg(feature = "agent-server")]
     agent_port: Option<u16>,
+    /// The address the agent server binds to (`127.0.0.1` by default).
+    #[cfg(feature = "agent-server")]
+    agent_host: std::net::IpAddr,
     #[cfg(feature = "agent-server")]
     agent_control: emu::agent_host::Control,
 }
@@ -338,6 +342,8 @@ impl Args {
             #[cfg(feature = "agent-server")]
             agent_port: None,
             #[cfg(feature = "agent-server")]
+            agent_host: std::net::Ipv4Addr::LOCALHOST.into(),
+            #[cfg(feature = "agent-server")]
             agent_control: emu::agent_host::Control::Shared,
         };
         let mut iter = env::args_os().skip(1);
@@ -348,13 +354,24 @@ impl Args {
                     Some((name, value)) => (name.to_owned(), Some(value.into())),
                     None => (arg.to_string_lossy().into_owned(), None),
                 };
-                if matches!(name.as_str(), "--agent-port" | "--agent-control") {
+                if matches!(
+                    name.as_str(),
+                    "--agent-port" | "--agent-host" | "--agent-control"
+                ) {
                     let value = inline_value.or_else(|| iter.next()).unwrap_or_default();
                     let value = value.to_string_lossy();
                     if name == "--agent-port" {
                         match value.parse() {
                             Ok(port) => args.agent_port = Some(port),
                             Err(_) => eprintln!("Ignoring invalid --agent-port value {value:?}"),
+                        }
+                    } else if name == "--agent-host" {
+                        match value.parse() {
+                            Ok(host) => args.agent_host = host,
+                            Err(_) => eprintln!(
+                                "Ignoring invalid --agent-host value {value:?} (expected an IP \
+                                 address)"
+                            ),
                         }
                     } else {
                         match emu::agent_host::parse_control(&value) {
@@ -1040,7 +1057,7 @@ pub fn main() {
 
     #[cfg(feature = "agent-server")]
     let agent = args.agent_port.and_then(|port| {
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let addr = std::net::SocketAddr::new(args.agent_host, port);
         match emu::agent_host::Server::start(addr) {
             Ok(server) => {
                 // Like dust-headless, so scripts can find the port when it's 0.

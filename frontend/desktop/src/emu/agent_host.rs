@@ -205,6 +205,27 @@ impl Host {
         false
     }
 
+    /// While the emulator is paused, waits up to `timeout` for an agent call and runs it (and any
+    /// queued after it), so calls are answered without waiting for the paused loop's next
+    /// iteration; returns whether one ran. Without agent calls to wait for, sleeps for `timeout`.
+    pub fn wait_for_agent(&mut self, timeout: std::time::Duration) -> bool {
+        #[cfg(feature = "agent-server")]
+        if let Some(jobs) = &self.jobs {
+            return jobs.run_pending_or_wait(&mut self.session, timeout);
+        }
+        std::thread::sleep(timeout);
+        false
+    }
+
+    /// The screen to show: the last finished frame, or right after an agent loaded a state, the
+    /// frame stored in it.
+    pub fn framebuffer(&self) -> &dust_core::gpu::Framebuffer {
+        #[cfg(feature = "agent-server")]
+        return self.session.framebuffer();
+        #[cfg(not(feature = "agent-server"))]
+        self.emu.gpu.renderer_2d().framebuffer()
+    }
+
     /// Whether an agent paused the emulator.
     pub fn agent_paused(&self) -> bool {
         #[cfg(feature = "agent-server")]
