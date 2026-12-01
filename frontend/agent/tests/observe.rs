@@ -361,3 +361,67 @@ fn stats_report_vertex_ram_overflow() {
         "{stats:?}"
     );
 }
+
+#[test]
+fn arm9_dtcm_reads_and_writes_bypass_main_ram_mirror() {
+    let mut session = session();
+    // Put a distinct sentinel in main RAM at the 0x027E_0000 mirror (0x023E_0000).
+    let main_sentinel = 0xDEAD_BEEFu32.to_le_bytes();
+    session.write(Cpu::Arm9, 0x023E_0000, &main_sentinel).unwrap();
+    session.write(Cpu::Arm9, 0x023E_0004, &main_sentinel).unwrap();
+
+    // Configure ARM9 DTCM at 0x027E_0000 (16 KiB, size_shift=5 -> 0x027E_000A), enable DTCM
+    // (cp15 c1 bit 16), store r1 to [0x027E_0000], then loop loading [0x027E_0004] into r2.
+    const CODE_ADDR: u32 = 0x0230_0000;
+    let code: [u32; 9] = [
+        0xE59F_001C, // ldr r0, [pc, #28]  -> 0x027E_000A
+        0xEE09_0F11, // mcr p15, 0, r0, c9, c1, 0 (DTCM region)
+        0xEE11_0F10, // mrc p15, 0, r0, c1, c0, 0 (control)
+        0xE380_0801, // orr r0, r0, #0x10000 (DTCM enable)
+        0xE3C0_0802, // bic r0, r0, #0x20000 (clear DTCM load mode)
+        0xEE01_0F10, // mcr p15, 0, r0, c1, c0, 0
+        0xE583_1000, // str r1, [r3]       -> [0x027E_0000] = r1
+        0xE593_2004, // ldr r2, [r3, #4]   -> r2 = [0x027E_0004]
+        0xEAFF_FFFD, // b -1 (loop on ldr r2)
+    ];
+    let mut bytes = code
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect::<Vec<_>>();
+    bytes.extend_from_slice(&0x027E_000Au32.to_le_bytes());
+    session.write(Cpu::Arm9, CODE_ADDR, &bytes).unwrap();
+    session.set_reg(Cpu::Arm9, memory::REG_CPSR, 0xDF).unwrap();
+    session.set_reg(Cpu::Arm9, 1, 0x1357_9BDF).unwrap();
+    session.set_reg(Cpu::Arm9, 3, 0x027E_0000).unwrap();
+    session
+        .set_reg(Cpu::Arm9, memory::REG_PC, CODE_ADDR)
+        .unwrap();
+    session.step(1).unwrap();
+
+    // ARM9 debug read at 0x027E_0000 must see DTCM, not the main-RAM mirror.
+    assert_eq!(
+        session.read(Cpu::Arm9, 0x027E_0000, 4).unwrap(),
+        0x1357_9BDFu32.to_le_bytes()
+    );
+    // Main RAM mirror at 0x023E_0000 is untouched, and ARM7 still sees main RAM at 0x027E_0000.
+    assert_eq!(
+        session.read(Cpu::Arm9, 0x023E_0000, 4).unwrap(),
+        main_sentinel
+    );
+    assert_eq!(
+        session.read(Cpu::Arm7, 0x027E_0000, 4).unwrap(),
+        main_sentinel
+    );
+
+    // ARM9 debug write at 0x027E_0004 must land in DTCM so ARM9 reads it into r2, without
+    // modifying the main-RAM mirror.
+    session
+        .write(Cpu::Arm9, 0x027E_0004, &0xCAFE_BABEu32.to_le_bytes())
+        .unwrap();
+    session.step(1).unwrap();
+    assert_eq!(session.regs(Cpu::Arm9).gprs[2], 0xCAFE_BABE);
+    assert_eq!(
+        session.read(Cpu::Arm9, 0x023E_0004, 4).unwrap(),
+        main_sentinel
+    );
+}

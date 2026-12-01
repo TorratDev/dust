@@ -120,7 +120,33 @@ fn main_ram_ptr(emu: &Emu<Interpreter>, addr: u32) -> *mut u8 {
     }
 }
 
+fn in_arm9_dtcm(emu: &Emu<Interpreter>, cpu: Cpu, addr: u32, is_write: bool) -> bool {
+    if !matches!(cpu, Cpu::Arm9) {
+        return false;
+    }
+    let ctrl = emu.arm9.cp15.control();
+    if !ctrl.dtcm_enabled() || (!is_write && ctrl.dtcm_load_mode()) {
+        return false;
+    }
+    let (start, end) = emu.arm9.cp15.dtcm_bounds();
+    addr >= start && addr <= end
+}
+
+fn dtcm_ptr(emu: &Emu<Interpreter>, addr: u32) -> *mut u8 {
+    // In bounds: DTCM is 16 KiB (0x4000 B) and mirrored across its configured region.
+    unsafe {
+        emu.arm9
+            .cp15
+            .dtcm()
+            .as_mut_ptr()
+            .add((addr & 0x3FFF) as usize)
+    }
+}
+
 fn read_8(emu: &mut Emu<Interpreter>, cpu: Cpu, addr: u32) -> u8 {
+    if in_arm9_dtcm(emu, cpu, addr, false) {
+        return unsafe { dtcm_ptr(emu, addr).read() };
+    }
     if is_main_ram(addr) {
         return unsafe { main_ram_ptr(emu, addr).read() };
     }
@@ -131,6 +157,9 @@ fn read_8(emu: &mut Emu<Interpreter>, cpu: Cpu, addr: u32) -> u8 {
 }
 
 fn write_8(emu: &mut Emu<Interpreter>, cpu: Cpu, addr: u32, value: u8) {
+    if in_arm9_dtcm(emu, cpu, addr, true) {
+        return unsafe { dtcm_ptr(emu, addr).write(value) };
+    }
     if is_main_ram(addr) {
         return unsafe { main_ram_ptr(emu, addr).write(value) };
     }
@@ -179,7 +208,9 @@ pub(crate) fn write_value(
     size: u32,
 ) -> Result<(), Error> {
     match (size, cpu) {
-        _ if is_main_ram(addr) && matches!(size, 1 | 2 | 4) => {
+        _ if (in_arm9_dtcm(emu, cpu, addr, true) || is_main_ram(addr))
+            && matches!(size, 1 | 2 | 4) =>
+        {
             write(emu, cpu, addr, &value.to_le_bytes()[..size as usize])?
         }
         (1, _) => write_8(emu, cpu, addr, value as u8),
