@@ -66,6 +66,7 @@ export class Input {
     public controls: HTMLElement;
     private pauseButtonContainer: HTMLElement;
     private pauseButton: HTMLButtonElement;
+    private turboButtonContainer: HTMLElement;
 
     private touch_!: boolean;
     public touchControls?: TouchControls;
@@ -92,6 +93,7 @@ export class Input {
         this.pauseButton = this.pauseButtonContainer.getElementsByTagName(
             "button"
         )[0] as HTMLButtonElement;
+        this.turboButtonContainer = document.getElementById("btn-turbo")!;
 
         this.mouseDownCallback = this.mouseDown.bind(this);
         this.mouseMoveCallback = this.mouseMove.bind(this);
@@ -180,7 +182,11 @@ export class Input {
     }
 
     touchStart(e: TouchEvent) {
-        if (!this.pauseButtonContainer.contains(e.target as Node)) {
+        const target = e.target as Node;
+        if (
+            !this.pauseButtonContainer.contains(target) &&
+            !this.turboButtonContainer.contains(target)
+        ) {
             e.preventDefault();
         }
         for (let i = 0; i < e.changedTouches.length; ++i) {

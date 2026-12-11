@@ -59,6 +59,7 @@ pub struct Output {
     /// Time between frames while playing; `None` without a framerate limit.
     pub frame_interval: Option<Duration>,
     last_frame_time: Instant,
+    last_present_time: Instant,
     frames_since_last_fps_calc: u32,
     last_fps_calc_time: Instant,
     fps: f32,
@@ -78,6 +79,7 @@ impl Output {
             renderer_2d_is_accel,
             frame_interval,
             last_frame_time: now,
+            last_present_time: now,
             frames_since_last_fps_calc: 0,
             last_fps_calc_time: now,
             fps: 0.0,
@@ -100,10 +102,28 @@ impl Output {
         self.finish_frame();
     }
 
+    pub fn should_present(&self) -> bool {
+        self.frame_interval
+            .is_some_and(|interval| interval >= FRAME_BASE_INTERVAL)
+            || self.last_present_time.elapsed() >= FRAME_BASE_INTERVAL
+    }
+
+    pub fn record_skipped_frame(&mut self) {
+        self.frames_since_last_fps_calc += 1;
+        let now = Instant::now();
+        let elapsed = now - self.last_fps_calc_time;
+        if elapsed >= FPS_CALC_INTERVAL {
+            self.fps = (self.frames_since_last_fps_calc as f64 / elapsed.as_secs_f64()) as f32;
+            self.last_fps_calc_time = now;
+            self.frames_since_last_fps_calc = 0;
+        }
+    }
+
     pub fn finish_frame(&mut self) {
         self.presented += 1;
         self.frames_since_last_fps_calc += 1;
         let now = Instant::now();
+        self.last_present_time = now;
         let elapsed = now - self.last_fps_calc_time;
         if elapsed >= FPS_CALC_INTERVAL {
             self.fps = (self.frames_since_last_fps_calc as f64 / elapsed.as_secs_f64()) as f32;
@@ -213,6 +233,7 @@ pub enum Message {
     UpdatePausedFramerateLimit(f32),
 
     UpdateSyncToAudio(bool),
+    UpdateAudioMuted(bool),
     UpdateAudioSampleChunkSize(u16),
     #[cfg(feature = "xq-audio")]
     UpdateAudioCustomSampleRate(Option<NonZeroU32>),
@@ -499,6 +520,7 @@ pub struct LaunchData {
     pub paused_framerate_limit: f32,
 
     pub sync_to_audio: bool,
+    pub audio_muted: bool,
     pub audio_sample_chunk_size: u16,
     #[cfg(feature = "xq-audio")]
     pub audio_custom_sample_rate: Option<NonZeroU32>,
@@ -548,6 +570,7 @@ pub(super) fn run(
         paused_framerate_limit,
 
         mut sync_to_audio,
+        mut audio_muted,
         audio_sample_chunk_size,
         #[cfg(feature = "xq-audio")]
         audio_custom_sample_rate,
@@ -602,14 +625,20 @@ pub(super) fn run(
         &logger,
     );
 
+    let audio_backend = |muted: bool, sync: bool| -> Box<dyn dust_core::audio::Backend> {
+        if !muted {
+            if let Some(data) = &audio_tx_data {
+                return Box::new(audio::output::Sender::new(data, sync));
+            }
+        }
+        Box::new(DummyAudioBackend)
+    };
+
     let mut emu_builder = emu::Builder::new(
         firmware_flash,
         ds_slot_rom,
         ds_slot_spi,
-        match &audio_tx_data {
-            Some(data) => Box::new(audio::output::Sender::new(data, sync_to_audio)),
-            None => Box::new(DummyAudioBackend),
-        },
+        audio_backend(audio_muted, sync_to_audio),
         mic_rx.map(|mic_rx| Box::new(mic_rx) as Box<dyn spi::tsc::MicBackend>),
         Box::new(rtc::Backend::new(rtc_time_offset_seconds)),
         renderer_2d,
@@ -845,10 +874,12 @@ pub(super) fn run(
 
                 Message::UpdateSyncToAudio(value) => {
                     sync_to_audio = value;
-                    if let Some(data) = &audio_tx_data {
-                        emu.audio.backend =
-                            Box::new(audio::output::Sender::new(data, sync_to_audio));
-                    }
+                    emu.audio.backend = audio_backend(audio_muted, sync_to_audio);
+                }
+
+                Message::UpdateAudioMuted(value) => {
+                    audio_muted = value;
+                    emu.audio.backend = audio_backend(audio_muted, sync_to_audio);
                 }
 
                 Message::UpdateAudioSampleChunkSize(value) => {
@@ -1049,14 +1080,18 @@ pub(super) fn run(
 
         {
             let mut output = output.borrow_mut();
-            let renderer_2d_is_accel = output.renderer_2d_is_accel;
-            let frame = output.frame();
-            if !renderer_2d_is_accel {
-                frame.fb.copy_from_slice(emu.framebuffer());
+            if !playing || output.should_present() {
+                let renderer_2d_is_accel = output.renderer_2d_is_accel;
+                let frame = output.frame();
+                if !renderer_2d_is_accel {
+                    frame.fb.copy_from_slice(emu.framebuffer());
+                }
+                #[cfg(feature = "debug-views")]
+                debug_views.update(&mut *emu, &mut frame.debug, &to_ui);
+                output.finish_frame();
+            } else {
+                output.record_skipped_frame();
             }
-            #[cfg(feature = "debug-views")]
-            debug_views.update(&mut *emu, &mut frame.debug, &to_ui);
-            output.finish_frame();
         }
 
         let now = Instant::now();

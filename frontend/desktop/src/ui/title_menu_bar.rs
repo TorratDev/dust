@@ -2,7 +2,7 @@ use super::{window::Window, EmuState};
 #[cfg(target_os = "macos")]
 use crate::config::TitleBarMode;
 use crate::{
-    config::{Config, GameIconMode},
+    config::{Config, FastForwardSpeed, GameIconMode},
     emu::ds_slot_rom::DsSlotRom,
     utils::icon_data_to_rgba8,
 };
@@ -29,6 +29,7 @@ bitflags::bitflags! {
 pub struct TitleMenuBarState {
     fps_fixed: Option<u64>,
     menu_bar_is_visible: bool,
+    fast_forward: Option<FastForwardSpeed>,
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     game_icon_rgba8_pixels: Option<Box<[u8; 32 * 32 * 4]>>,
@@ -49,6 +50,7 @@ impl TitleMenuBarState {
         TitleMenuBarState {
             fps_fixed: None,
             menu_bar_is_visible: true,
+            fast_forward: None,
 
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             game_icon_rgba8_pixels: None,
@@ -93,6 +95,9 @@ impl TitleMenuBarState {
                     let _ = write!(buffer, "{:.01} FPS", fps_fixed as f32 / 10.0);
                 }
             }
+            if let Some(speed) = self.fast_forward {
+                let _ = write!(buffer, " [FF {}]", speed.label());
+            }
         } else if components.contains(TitleComponents::GAME_TITLE) {
             if needs_separator {
                 buffer.push_str(" - ");
@@ -130,6 +135,7 @@ impl TitleMenuBarState {
 
     pub fn stop_game(&mut self, config: &Config, _window: &Window) {
         self.menu_bar_is_visible = true;
+        self.fast_forward = None;
 
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
@@ -145,6 +151,19 @@ impl TitleMenuBarState {
 
     pub fn update_fps(&mut self, fps: f32) {
         self.fps_fixed = Some((fps * 10.0).round() as u64);
+    }
+
+    pub fn set_fast_forward(
+        &mut self,
+        fast_forward: Option<FastForwardSpeed>,
+        emu: &Option<EmuState>,
+        config: &Config,
+        window: &Window,
+    ) {
+        if fast_forward != self.fast_forward {
+            self.fast_forward = fast_forward;
+            self.update_system_title_bar(emu, config, window);
+        }
     }
 
     pub fn menu_bar_is_visible(&self) -> bool {

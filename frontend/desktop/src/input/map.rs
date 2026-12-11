@@ -40,6 +40,7 @@ static ACTION_IDENTS: &[(Action, &str)] = &[
     ),
     (Action::ToggleSyncToAudio, "toggle-sync-to-audio"),
     (Action::ToggleFramerateLimit, "toggle-framerate-limit"),
+    (Action::FastForwardHold, "fast-forward-hold"),
     (Action::ReturnControlToAgent, "return-control-to-agent"),
 ];
 
@@ -105,6 +106,10 @@ fn default_hotkey_map() -> HashMap<Action, Option<Trigger>> {
         (Action::ToggleFullWindowScreen, None),
         (Action::ToggleSyncToAudio, None),
         (Action::ToggleFramerateLimit, None),
+        (
+            Action::FastForwardHold,
+            Some(Trigger::KeyCode(KeyCode::Space.into())),
+        ),
         (
             Action::ReturnControlToAgent,
             Some(Trigger::KeyCode(KeyCode::F9.into())),

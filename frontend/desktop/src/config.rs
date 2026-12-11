@@ -436,6 +436,32 @@ fn set_opt_nonzero_u32(
 //       emulator is restarted); the untracked ones simply don't need to run any update processing
 //       code.
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FastForwardSpeed {
+    X2,
+    X4,
+    Max,
+}
+
+impl FastForwardSpeed {
+    pub fn ratio(self) -> Option<f32> {
+        match self {
+            FastForwardSpeed::X2 => Some(2.0),
+            FastForwardSpeed::X4 => Some(4.0),
+            FastForwardSpeed::Max => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FastForwardSpeed::X2 => "2x",
+            FastForwardSpeed::X4 => "4x",
+            FastForwardSpeed::Max => "Max FPS",
+        }
+    }
+}
+
 def_config! {
     Global, Game, Config,
     untracked {
@@ -478,9 +504,7 @@ def_config! {
         global {
             title_bar_mode: TitleBarMode = TitleBarMode::System,
             game_icon_mode: GameIconMode = GameIconMode::Game,
-            game_db_path: Option<HomePathBuf> = Some(
-                HomePathBuf(base_dirs().data.join("game_db.json"))
-            ),
+            game_db_path: Option<HomePathBuf> = None,
             logging_kind: LoggingKind = LoggingKind::Imgui,
             save_dir_path: HomePathBuf = HomePathBuf(base_dirs().data.join("saves")),
             savestate_dir_path: HomePathBuf = HomePathBuf(base_dirs().data.join("states")),
@@ -493,6 +517,10 @@ def_config! {
             discord_presence_enabled: bool = true, Some(true), None,
                 resolve resolve_option, set set_option,
             framerate_ratio_limit: (bool, f32) = (true, 1.0), Some((true, 1.0)), None,
+                resolve resolve_option, set set_option,
+            fast_forward_speed: FastForwardSpeed = FastForwardSpeed::Max, Some(FastForwardSpeed::Max), None,
+                resolve resolve_option, set set_option,
+            fast_forward_mute_audio: bool = true, Some(true), None,
                 resolve resolve_option, set set_option,
             paused_framerate_limit: f32 = 10.0, Some(10.0), None,
                 resolve resolve_option, set set_option,

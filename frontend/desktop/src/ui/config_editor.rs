@@ -124,7 +124,8 @@ use crate::config::TitleBarMode;
 use crate::{
     audio,
     config::{
-        self, saves, GameIconMode, ModelConfig, Renderer2dKind, Renderer3dKind, Setting as _,
+        self, saves, FastForwardSpeed, GameIconMode, ModelConfig, Renderer2dKind, Renderer3dKind,
+        Setting as _,
     },
     ui::{
         utils::{
@@ -662,6 +663,8 @@ impl SavesSettings {
 
 struct EmulationSettings {
     framerate_ratio_limit: setting::Overridable<setting::BoolAndValueSlider<f32>>,
+    fast_forward_speed: setting::Overridable<setting::Combo<FastForwardSpeed>>,
+    fast_forward_mute_audio: setting::Overridable<setting::Bool>,
     paused_framerate_limit: setting::Overridable<setting::Slider<f32>>,
     sync_to_audio: setting::Overridable<setting::Bool>,
     pause_on_launch: setting::Overridable<setting::Bool>,
@@ -686,6 +689,17 @@ impl EmulationSettings {
                 "%.02f%%",
                 100.0
             ),
+            fast_forward_speed: overridable!(
+                fast_forward_speed,
+                combo,
+                &[
+                    FastForwardSpeed::X2,
+                    FastForwardSpeed::X4,
+                    FastForwardSpeed::Max,
+                ],
+                |speed| speed.label().into()
+            ),
+            fast_forward_mute_audio: overridable!(fast_forward_mute_audio, bool),
             paused_framerate_limit: overridable!(
                 paused_framerate_limit,
                 slider,
@@ -1770,6 +1784,19 @@ with the Imgui title bar mode)
                                          running, as a percentage of the console's native \
                                          framerate (~60 FPS). I.e., 200% will run emulation at \
                                          120 FPS, or 2x native speed.",
+                                    ),
+                                    (
+                                        fast_forward_speed,
+                                        "Fast-forward speed",
+                                        "The target speed when fast-forward (Space) is enabled: \
+                                         2x (120 FPS), 4x (240 FPS), or Max FPS (unlimited).",
+                                    ),
+                                    (
+                                        fast_forward_mute_audio,
+                                        "Mute audio in fast-forward",
+                                        "Whether to mute audio output while fast-forward (turbo) \
+                                         is active to avoid audio crackling and reduce CPU \
+                                         overhead.",
                                     ),
                                     (
                                         paused_framerate_limit,

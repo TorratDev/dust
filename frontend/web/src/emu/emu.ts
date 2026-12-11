@@ -29,9 +29,7 @@ class FpsLimiter {
 
         clearTimeout(this.timeoutId);
         this.timeout = limit === null ? 0 : 1000 / limit;
-        this.expectedTimeoutTime = limit
-            ? (this.expectedTimeoutTime || performance.now()) + this.timeout
-            : 0;
+        this.expectedTimeoutTime = limit ? performance.now() + this.timeout : 0;
         this.timeoutId = setTimeout(
             this.handleTimeoutCallback,
             Math.max(0, this.expectedTimeoutTime - performance.now())
@@ -51,7 +49,7 @@ class FpsLimiter {
                 this.expectedTimeoutTime - now
             );
         } else {
-            setTimeout(this.handleTimeoutCallback, 0);
+            this.timeoutId = setTimeout(this.handleTimeoutCallback, 0);
         }
     }
 }
@@ -60,21 +58,58 @@ class FpsLimiter {
     const wasm = await import("../../pkg");
     await wasm.default();
     let playing = false;
+    let fastForwarding = false;
     let fpsLimiter = new FpsLimiter(60, frame);
     let emu: wasm.EmuState | undefined;
 
     let lastSave = performance.now();
+    let nextCappedFrameTime = 0;
 
     function frame() {
         if (!playing) return;
-        const buffer = emu!.run_frame();
-        sendMessage(
-            {
-                type: EmuToUi.MessageType.RenderFrame,
-                buffer,
-            },
-            [buffer.buffer]
-        );
+        const limit = fpsLimiter.limit;
+        let lastBuffer: Uint32Array | undefined;
+
+        if (limit === null || limit > 60) {
+            const start = performance.now();
+            const budgetMs = 12;
+            const maxFrames = 16;
+
+            if (limit === null) {
+                for (let i = 0; i < maxFrames; i++) {
+                    lastBuffer = emu!.run_frame();
+                    if (performance.now() - start >= budgetMs) {
+                        break;
+                    }
+                }
+            } else {
+                const interval = 1000 / limit;
+                if (nextCappedFrameTime === 0 || start - nextCappedFrameTime > interval * maxFrames) {
+                    nextCappedFrameTime = start;
+                }
+                for (let i = 0; i < maxFrames; i++) {
+                    lastBuffer = emu!.run_frame();
+                    nextCappedFrameTime += interval;
+                    const now = performance.now();
+                    if (now < nextCappedFrameTime || now - start >= budgetMs) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            nextCappedFrameTime = 0;
+            lastBuffer = emu!.run_frame();
+        }
+
+        if (lastBuffer) {
+            sendMessage(
+                {
+                    type: EmuToUi.MessageType.RenderFrame,
+                    buffer: lastBuffer,
+                },
+                [lastBuffer.buffer]
+            );
+        }
         const now = performance.now();
         if (now - lastSave >= 1000) {
             lastSave = now;
@@ -101,6 +136,7 @@ class FpsLimiter {
                     message.hasIR,
                     wasm.WbgModel.Lite,
                     (l: Float32Array, r: Float32Array) => {
+                        if (fastForwarding) return;
                         sendMessage(
                             {
                                 type: EmuToUi.MessageType.PlayAudioChunk,
@@ -174,7 +210,9 @@ class FpsLimiter {
             }
 
             case UiToEmu.MessageType.UpdateFramerateLimit: {
-                fpsLimiter.limit = message.value ? 60.0 : null;
+                fastForwarding = message.limit === null || message.limit > 60;
+                nextCappedFrameTime = 0;
+                fpsLimiter.limit = message.limit;
                 break;
             }
         }
