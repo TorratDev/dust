@@ -4,10 +4,11 @@ use crate::{
     utils::Savestate,
 };
 
+#[repr(C)]
 #[derive(Clone, Debug, Savestate)]
 pub struct Regs {
     pub cur: [u32; 16],
-    pub(super) cpsr: Psr,
+    pub(crate) cpsr: Psr,
     is_in_priv_mode: bool,
     has_spsr: bool,
     pub spsr: Psr,
@@ -46,15 +47,15 @@ impl Regs {
         spsr_und: Psr::from_raw(0x10),
     };
 
-    pub(super) fn r0_3(&self) -> [u32; 4] {
+    pub(crate) fn r0_3(&self) -> [u32; 4] {
         [self.cur[0], self.cur[1], self.cur[2], self.cur[3]]
     }
 
-    pub(super) fn set_r0_3(&mut self, values: [u32; 4]) {
+    pub(crate) fn set_r0_3(&mut self, values: [u32; 4]) {
         self.cur[..4].copy_from_slice(&values);
     }
 
-    pub(super) fn to_engine_regs(&self) -> EngineRegs {
+    pub(crate) fn to_engine_regs(&self) -> EngineRegs {
         EngineRegs {
             gprs: self.cur,
             spsr: self.spsr,
@@ -73,7 +74,7 @@ impl Regs {
         }
     }
 
-    pub(super) fn set_from_engine_regs(&mut self, regs: &EngineRegs) {
+    pub(crate) fn set_from_engine_regs(&mut self, regs: &EngineRegs) {
         self.cur = regs.gprs;
         self.spsr = regs.spsr;
         self.r8_14_fiq = regs.r8_14_fiq;
@@ -105,7 +106,7 @@ impl Regs {
         self.has_spsr
     }
 
-    pub(super) fn update_mode<const REG_BANK_ONLY: bool>(
+    pub(crate) fn update_mode<const REG_BANK_ONLY: bool>(
         &mut self,
         prev_mode: Mode,
         new_mode: Mode,

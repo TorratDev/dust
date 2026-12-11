@@ -749,6 +749,10 @@ pub fn read_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32) -> u32
 #[allow(clippy::single_match)]
 pub fn write_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u8) {
     emu.arm7.engine_data.invalidate_word(addr);
+    #[cfg(feature = "bft-w")]
+    if matches!(addr >> 24, 0x02 | 0x03) {
+        emu.arm9.engine_data.invalidate_word(addr);
+    }
     #[cfg(feature = "debugger-hooks")]
     check_watchpoints!(emu, emu.arm7, addr, 0, 2, Write, value as u32);
     match addr >> 24 {
@@ -1002,6 +1006,10 @@ pub fn write_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u8)
 #[allow(clippy::single_match)]
 pub fn write_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32, value: u16) {
     emu.arm7.engine_data.invalidate_word(addr);
+    #[cfg(feature = "bft-w")]
+    if matches!(addr >> 24, 0x02 | 0x03) {
+        emu.arm9.engine_data.invalidate_word(addr);
+    }
     #[cfg(feature = "debugger-hooks")]
     check_watchpoints!(emu, emu.arm7, addr, 1, 0xA, Write, value as u32);
     addr &= !1;
@@ -1364,6 +1372,10 @@ pub fn write_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32, value
 #[allow(clippy::single_match)]
 pub fn write_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, mut addr: u32, value: u32) {
     emu.arm7.engine_data.invalidate_word(addr);
+    #[cfg(feature = "bft-w")]
+    if matches!(addr >> 24, 0x02 | 0x03) {
+        emu.arm9.engine_data.invalidate_word(addr);
+    }
     #[cfg(feature = "debugger-hooks")]
     check_watchpoints!(emu, emu.arm7, addr, 3, 0xAA, Write, value);
     addr &= !3;

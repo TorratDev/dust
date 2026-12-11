@@ -171,6 +171,10 @@ pub fn write_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u8)
         }
     } else {
         emu.arm9.engine_data.invalidate_word(addr);
+        #[cfg(feature = "bft-w")]
+        if matches!(addr >> 24, 0x02 | 0x03) {
+            emu.arm7.engine_data.invalidate_word(addr);
+        }
         #[cfg(feature = "debugger-hooks")]
         check_watchpoints!(emu, emu.arm9, addr, 0, 2, Write, value as u32);
         if !A::IS_DMA {
@@ -202,6 +206,10 @@ pub fn write_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u1
         }
     } else {
         emu.arm9.engine_data.invalidate_word(addr);
+        #[cfg(feature = "bft-w")]
+        if matches!(addr >> 24, 0x02 | 0x03) {
+            emu.arm7.engine_data.invalidate_word(addr);
+        }
         #[cfg(feature = "debugger-hooks")]
         check_watchpoints!(emu, emu.arm9, addr, 1, 0xA, Write, value as u32);
         if !A::IS_DMA {
@@ -233,6 +241,10 @@ pub fn write_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u3
         }
     } else {
         emu.arm9.engine_data.invalidate_word(addr);
+        #[cfg(feature = "bft-w")]
+        if matches!(addr >> 24, 0x02 | 0x03) {
+            emu.arm7.engine_data.invalidate_word(addr);
+        }
         #[cfg(feature = "debugger-hooks")]
         check_watchpoints!(emu, emu.arm9, addr, 3, 0xAA, Write, value);
         if !A::IS_DMA {
