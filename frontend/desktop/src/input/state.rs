@@ -182,14 +182,15 @@ impl State {
     ) -> (Vec<Action>, Option<Changes>) {
         let mut actions = Vec::new();
         for (&action, trigger) in &map.hotkeys {
-            if let Some(trigger) = trigger {
-                if trigger.activated(&self.pressed_keys) {
-                    if self.pressed_hotkeys.insert(action) {
-                        actions.push(action);
-                    }
-                } else {
-                    self.pressed_hotkeys.remove(&action);
+            if trigger
+                .as_ref()
+                .is_some_and(|trigger| trigger.activated(&self.pressed_keys))
+            {
+                if self.pressed_hotkeys.insert(action) {
+                    actions.push(action);
                 }
+            } else {
+                self.pressed_hotkeys.remove(&action);
             }
         }
 
@@ -226,5 +227,39 @@ impl State {
                 None
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::trigger::Trigger;
+    use winit::keyboard::KeyCode;
+
+    #[test]
+    fn fast_forward_hotkey_fires_once_per_press() {
+        let mut state = State::new();
+        let mut map = Map::empty();
+        map.hotkeys.insert(
+            Action::FastForwardHold,
+            Some(Trigger::KeyCode(KeyCode::Space.into())),
+        );
+
+        state.pressed_keys.insert(PressedKey::KeyCode(KeyCode::Space.into()));
+        let (actions, _) = state.drain_changes(&map, false);
+        assert_eq!(actions, vec![Action::FastForwardHold]);
+
+        // Holding Space does not re-trigger on subsequent frames.
+        let (actions, _) = state.drain_changes(&map, false);
+        assert!(actions.is_empty());
+
+        // Releasing and pressing again fires another toggle event.
+        state.pressed_keys.remove(&PressedKey::KeyCode(KeyCode::Space.into()));
+        let (actions, _) = state.drain_changes(&map, false);
+        assert!(actions.is_empty());
+
+        state.pressed_keys.insert(PressedKey::KeyCode(KeyCode::Space.into()));
+        let (actions, _) = state.drain_changes(&map, false);
+        assert_eq!(actions, vec![Action::FastForwardHold]);
     }
 }

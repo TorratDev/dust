@@ -94,7 +94,8 @@
     border-radius: 1em;
 }
 
-#btn-pause {
+#btn-pause,
+#btn-turbo {
     width: 2em;
     height: 2em;
     border-radius: 100%;
@@ -104,12 +105,28 @@
     }
 }
 
+#btn-turbo {
+    top: 0.5em;
+    right: 3em;
+
+    &.active {
+        background-color: rgb(100, 180, 90);
+    }
+}
+
 #controls:not(.touch) #btn-pause {
     // The touch control layout overrides these in the style attribute, so !important is needed;
     // maybe that class should handle cleaning its own styles up, though.
     left: unset !important;
     top: 0.5em !important;
     right: 0.5em !important;
+    transform: none !important;
+}
+
+#controls:not(.touch) #btn-turbo {
+    left: unset !important;
+    top: 0.5em !important;
+    right: 3em !important;
     transform: none !important;
 }
 

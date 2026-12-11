@@ -93,6 +93,7 @@ static ACTIONS: &[(Action, &str)] = &[
     (Action::Reset, "Reset"),
     (Action::Stop, "Stop"),
     (Action::ToggleFramerateLimit, "Toggle framerate limit"),
+    (Action::FastForwardHold, "Fast-forward (toggle)"),
     (Action::ToggleSyncToAudio, "Toggle sync to audio"),
     (Action::ToggleFullWindowScreen, "Toggle full-window screen"),
     (Action::ReturnControlToAgent, "Return control to agent"),

@@ -208,6 +208,7 @@ pub struct UiState {
     screen_focused: bool,
 
     input: input::State,
+    fast_forward_active: bool,
 
     config_editor: Option<ConfigEditor>,
 
@@ -229,6 +230,33 @@ pub struct UiState {
     agent: Option<AgentState>,
     /// Agents take screenshots from the soft 2D renderer's framebuffer.
     force_soft_renderer: bool,
+}
+
+fn find_default_game_db_path() -> Option<PathBuf> {
+    let candidates = [
+        Some(base_dirs().data.join("game_db.json")),
+        Some(PathBuf::from("game_db.json")),
+        env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("game_db.json"))),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+fn effective_speed_settings(
+    config: &config::Config,
+    fast_forward: bool,
+) -> (Option<f32>, bool, bool) {
+    if fast_forward {
+        (
+            config!(config, fast_forward_speed).ratio(),
+            false,
+            config!(config, fast_forward_mute_audio),
+        )
+    } else {
+        let (active, ratio) = config!(config, framerate_ratio_limit);
+        (active.then_some(ratio), config!(config, sync_to_audio), false)
+    }
 }
 
 #[cfg(feature = "agent-server")]
@@ -782,10 +810,18 @@ impl UiState {
             let save_type = self
                 .game_db
                 .get(|| {
-                    config!(config.config, game_db_path)
-                        .as_ref()
-                        .and_then(|path| match game_db::Database::read_from_file(&path.0) {
-                            Ok(db) => Some(db),
+                    let configured_path = config!(config.config, game_db_path);
+                    let configured = configured_path.as_ref().map(|p| &p.0);
+                    let default_legacy_path = base_dirs().data.join("game_db.json");
+                    let path_to_load = match configured {
+                        Some(path) => match game_db::Database::read_from_file(path) {
+                            Ok(db) => return Some(db),
+                            Err(game_db::Error::Io(err))
+                                if err.kind() == io::ErrorKind::NotFound
+                                    && *path == default_legacy_path =>
+                            {
+                                find_default_game_db_path()
+                            }
                             Err(err) => {
                                 match err {
                                     game_db::Error::Io(err) => {
@@ -793,25 +829,43 @@ impl UiState {
                                             warning!(
                                                 "Missing game database",
                                                 "The game database was not found at `{}`.",
-                                                path.0.display()
+                                                path.display()
                                             );
                                         } else {
                                             config_error!(
                                                 "Couldn't read game database at `{}`: {err}",
-                                                path.0.display()
+                                                path.display()
                                             );
                                         }
                                     }
                                     game_db::Error::Json(err) => {
                                         config_error!(
                                             "Couldn't load game database at `{}`: {err}",
-                                            path.0.display()
+                                            path.display()
                                         );
                                     }
                                 }
-                                None
+                                return None;
                             }
-                        })
+                        },
+                        None => find_default_game_db_path(),
+                    };
+                    path_to_load.and_then(|path| match game_db::Database::read_from_file(&path) {
+                        Ok(db) => Some(db),
+                        Err(err) => {
+                            match err {
+                                game_db::Error::Io(err) => config_error!(
+                                    "Couldn't read game database at `{}`: {err}",
+                                    path.display()
+                                ),
+                                game_db::Error::Json(err) => config_error!(
+                                    "Couldn't load game database at `{}`: {err}",
+                                    path.display()
+                                ),
+                            };
+                            None
+                        }
+                    })
                 })
                 .as_ref()
                 .and_then(|db| db.lookup(game_code))
@@ -875,6 +929,9 @@ impl UiState {
                 self.force_soft_renderer,
             );
 
+        let (framerate_ratio_limit, sync_to_audio, audio_muted) =
+            effective_speed_settings(&config.config, self.fast_forward_active);
+
         let launch_data = emu::LaunchData {
             sys_files: launch_config.sys_files,
             ds_slot,
@@ -900,13 +957,11 @@ impl UiState {
             mic_rx,
             frame_tx,
 
-            framerate_ratio_limit: {
-                let (active, value) = config!(config.config, framerate_ratio_limit);
-                active.then_some(value)
-            },
+            framerate_ratio_limit,
             paused_framerate_limit: config!(config.config, paused_framerate_limit),
 
-            sync_to_audio: config!(config.config, sync_to_audio),
+            sync_to_audio,
+            audio_muted,
             audio_sample_chunk_size: config!(config.config, audio_sample_chunk_size),
             #[cfg(feature = "xq-audio")]
             audio_custom_sample_rate: config!(config.config, audio_custom_sample_rate),
@@ -991,6 +1046,7 @@ impl UiState {
     }
 
     fn stop(&mut self, config: &mut Config, window: &mut window::Window) {
+        self.fast_forward_active = false;
         self.stop_emu(config, window);
 
         self.savestate_editor
@@ -1188,7 +1244,7 @@ pub fn main() {
     let mut window_builder = pollster::block_on(window::Builder::new(
         "Dust",
         wgpu::Features::empty(),
-        window::AdapterSelection::Auto(wgpu::PowerPreference::LowPower),
+        window::AdapterSelection::Auto(wgpu::PowerPreference::HighPerformance),
         config.config.window_size,
         window::SrgbMode::None,
         #[cfg(target_os = "macos")]
@@ -1235,6 +1291,7 @@ pub fn main() {
                 screen_focused: true,
 
                 input: input::State::new(),
+                fast_forward_active: false,
 
                 config_editor: None,
 
@@ -1306,6 +1363,7 @@ pub fn main() {
             );
 
             // Process input actions
+            let mut fast_forward_changed = false;
             for action in input_actions {
                 match action {
                     input::Action::PlayPause => state.play_pause(),
@@ -1316,6 +1374,10 @@ pub fn main() {
                     input::Action::ToggleFramerateLimit => {
                         let (active, value) = config!(config.config, framerate_ratio_limit);
                         set_config!(config.config, framerate_ratio_limit, (!active, value));
+                    }
+                    input::Action::FastForwardHold => {
+                        state.fast_forward_active = !state.fast_forward_active;
+                        fast_forward_changed = true;
                     }
                     input::Action::ToggleSyncToAudio => {
                         toggle_config!(config.config, sync_to_audio)
@@ -1365,13 +1427,25 @@ pub fn main() {
                     state.game_db.invalidate();
                 }
 
+                let ff_speed = config!(config.config, fast_forward_speed);
+                state.title_menu_bar.set_fast_forward(
+                    state.fast_forward_active.then_some(ff_speed),
+                    &state.emu,
+                    &config.config,
+                    window,
+                );
+
                 if let Some(emu) = &mut state.emu {
-                    if let Some((active, value)) =
-                        config_changed_value!(config.config, framerate_ratio_limit)
-                    {
-                        emu.send_message(emu::Message::UpdateFramerateLimit(
-                            active.then_some(value),
-                        ));
+                    let framerate_limit_changed =
+                        config_changed!(config.config, framerate_ratio_limit);
+                    let ff_speed_changed = config_changed!(config.config, fast_forward_speed);
+                    let sync_to_audio_changed = config_changed!(config.config, sync_to_audio);
+                    let ff_mute_changed = config_changed!(config.config, fast_forward_mute_audio);
+                    let (effective_limit, effective_sync, effective_muted) =
+                        effective_speed_settings(&config.config, state.fast_forward_active);
+
+                    if fast_forward_changed || framerate_limit_changed || ff_speed_changed {
+                        emu.send_message(emu::Message::UpdateFramerateLimit(effective_limit));
                     }
 
                     if let Some(value) =
@@ -1406,8 +1480,11 @@ pub fn main() {
                         emu.send_message(emu::Message::UpdateRtcTimeOffsetSeconds(value));
                     }
 
-                    if let Some(value) = config_changed_value!(config.config, sync_to_audio) {
-                        emu.send_message(emu::Message::UpdateSyncToAudio(value));
+                    if fast_forward_changed || sync_to_audio_changed {
+                        emu.send_message(emu::Message::UpdateSyncToAudio(effective_sync));
+                    }
+                    if fast_forward_changed || ff_mute_changed {
+                        emu.send_message(emu::Message::UpdateAudioMuted(effective_muted));
                     }
 
                     if let Some(value) =
@@ -1822,6 +1899,22 @@ pub fn main() {
                                 set_config!(config.config, framerate_ratio_limit, (active, value));
                             }
                         }
+                        ui.menu("\u{f04e} Fast-forward speed", || {
+                            let current = config!(config.config, fast_forward_speed);
+                            for speed in [
+                                config::FastForwardSpeed::X2,
+                                config::FastForwardSpeed::X4,
+                                config::FastForwardSpeed::Max,
+                            ] {
+                                if ui
+                                    .menu_item_config(speed.label())
+                                    .selected(current == speed)
+                                    .build()
+                                {
+                                    set_config!(config.config, fast_forward_speed, speed);
+                                }
+                            }
+                        });
                         draw_config_toggle!(sync_to_audio, "\u{f026} Sync to audio");
                     });
 
@@ -2195,4 +2288,45 @@ pub fn main() {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_speed_settings;
+    use crate::config::{Config, FastForwardSpeed, Global};
+
+    #[test]
+    fn effective_speed_settings_respects_fast_forward_and_sync_to_audio() {
+        let mut config = Config::from_global(&Global::default());
+        set_config!(config, framerate_ratio_limit, (true, 1.0));
+        set_config!(config, fast_forward_speed, FastForwardSpeed::Max);
+        set_config!(config, fast_forward_mute_audio, true);
+        set_config!(config, sync_to_audio, true);
+
+        assert_eq!(
+            effective_speed_settings(&config, false),
+            (Some(1.0), true, false)
+        );
+        assert_eq!(
+            effective_speed_settings(&config, true),
+            (None, false, true)
+        );
+
+        set_config!(config, fast_forward_speed, FastForwardSpeed::X2);
+        assert_eq!(
+            effective_speed_settings(&config, true),
+            (Some(2.0), false, true)
+        );
+
+        set_config!(config, fast_forward_speed, FastForwardSpeed::X4);
+        set_config!(config, fast_forward_mute_audio, false);
+        assert_eq!(
+            effective_speed_settings(&config, true),
+            (Some(4.0), false, false)
+        );
+        assert_eq!(
+            effective_speed_settings(&config, false),
+            (Some(1.0), true, false)
+        );
+    }
 }

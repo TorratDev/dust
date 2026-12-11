@@ -19,7 +19,14 @@ export class Ui {
     private resetButton: HTMLButtonElement;
 
     private limitFramerateCheckbox: HTMLInputElement;
+    private fastForwardCheckbox: HTMLInputElement;
+    private fastForwardSpeedSelect: HTMLSelectElement;
+    private turboButtonContainer: HTMLElement;
+    private turboButton: HTMLButtonElement;
     private touchControlsCheckbox: HTMLInputElement;
+
+    private fastForwardToggled: boolean = false;
+    private fastForwardMultiplier: number = 0;
 
     private files: Files;
     private bios7?: Uint8Array;
@@ -82,6 +89,16 @@ export class Ui {
         this.limitFramerateCheckbox = document.getElementById(
             "toggle-framerate-limit"
         ) as HTMLInputElement;
+        this.fastForwardCheckbox = document.getElementById(
+            "toggle-fast-forward"
+        ) as HTMLInputElement;
+        this.fastForwardSpeedSelect = document.getElementById(
+            "fast-forward-speed"
+        ) as HTMLSelectElement;
+        this.turboButtonContainer = document.getElementById("btn-turbo")!;
+        this.turboButton = this.turboButtonContainer.getElementsByTagName(
+            "button"
+        )[0] as HTMLButtonElement;
         this.touchControlsCheckbox = document.getElementById(
             "toggle-touch-controls"
         ) as HTMLInputElement;
@@ -125,7 +142,41 @@ export class Ui {
         this.resetButton.addEventListener("click", this.reset.bind(this));
 
         this.limitFramerateCheckbox.addEventListener("change", (e) => {
-            this.setFramerateLimit(this.limitFramerateCheckbox.checked);
+            this.updateEffectiveFramerateLimit();
+        });
+        this.fastForwardCheckbox.addEventListener("change", () => {
+            this.fastForwardToggled = this.fastForwardCheckbox.checked;
+            this.updateEffectiveFramerateLimit();
+        });
+        this.fastForwardSpeedSelect.addEventListener("change", () => {
+            this.fastForwardMultiplier = Number(
+                this.fastForwardSpeedSelect.value
+            );
+            this.updateEffectiveFramerateLimit();
+        });
+        this.turboButton.addEventListener("click", () => {
+            if (!this.worker) return;
+            this.fastForwardToggled = !this.fastForwardToggled;
+            this.updateEffectiveFramerateLimit();
+        });
+
+        window.addEventListener("keydown", (e) => {
+            const target = e.target as HTMLElement | null;
+            if (
+                !this.playing ||
+                target?.tagName === "INPUT" ||
+                target?.tagName === "SELECT" ||
+                target?.tagName === "TEXTAREA"
+            ) {
+                return;
+            }
+            if (e.code === "Space") {
+                e.preventDefault();
+                if (!e.repeat) {
+                    this.fastForwardToggled = !this.fastForwardToggled;
+                    this.updateEffectiveFramerateLimit();
+                }
+            }
         });
 
         this.touchControlsCheckbox.checked = touch;
@@ -243,6 +294,9 @@ export class Ui {
         this.resetButton.disabled = false;
         this.limitFramerateCheckbox.disabled = false;
         this.limitFramerateCheckbox.checked = true;
+        this.fastForwardCheckbox.disabled = false;
+        this.fastForwardToggled = false;
+        this.updateEffectiveFramerateLimit();
 
         const romFilenameExtStart = this.nextRomFilename!.lastIndexOf(".");
         this.gameTitle =
@@ -409,6 +463,9 @@ export class Ui {
         this.stopButton.disabled = true;
         this.resetButton.disabled = true;
         this.limitFramerateCheckbox.disabled = true;
+        this.fastForwardCheckbox.disabled = true;
+        this.fastForwardToggled = false;
+        this.updateEffectiveFramerateLimit();
 
         this.sendMessage({
             type: UiToEmu.MessageType.Stop,
@@ -459,10 +516,22 @@ export class Ui {
         });
     }
 
-    setFramerateLimit(value: boolean) {
+    updateEffectiveFramerateLimit() {
+        const active = this.fastForwardToggled;
+        this.fastForwardCheckbox.checked = this.fastForwardToggled;
+        this.turboButtonContainer.classList.toggle("active", active);
+        if (!this.worker) return;
+
+        const limit = active
+            ? this.fastForwardMultiplier === 0
+                ? null
+                : 60 * this.fastForwardMultiplier
+            : this.limitFramerateCheckbox.checked
+            ? 60
+            : null;
         this.sendMessage({
             type: UiToEmu.MessageType.UpdateFramerateLimit,
-            value,
+            limit,
         });
     }
 

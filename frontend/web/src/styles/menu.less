@@ -203,6 +203,19 @@
         .menu-button-disabled();
     }
 
+    .entry-contents.select {
+        border: none;
+        font-size: 0.85em;
+        cursor: pointer;
+        text-align: center;
+        .themed(color, entry-label-color);
+
+        option {
+            .themed(background-color, menu-bg-color);
+            .themed(color, menu-color);
+        }
+    }
+
     .save {
         display: flex;
         flex-wrap: wrap;

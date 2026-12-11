@@ -74,6 +74,12 @@
                     <span class="fas fa-pause" title="Pause"></span>
                 </button>
             </div>
+            <div id="btn-turbo" class="button-control">
+                <div class="interaction touch"></div>
+                <button>
+                    <span class="fas fa-forward" title="Fast-forward (Space)"></span>
+                </button>
+            </div>
         </div>
     </main>
     <div id="menu-container">
@@ -139,6 +145,15 @@
                     <span class="entry-label">Limit framerate</span>
                     <div class="entry-contents toggle"><input disabled type="checkbox" autocomplete="off"
                             id="toggle-framerate-limit" /><label for="toggle-framerate-limit"></label></div>
+                    <span class="entry-label">Fast-forward (Turbo)</span>
+                    <div class="entry-contents toggle"><input disabled type="checkbox" autocomplete="off"
+                            id="toggle-fast-forward" /><label for="toggle-fast-forward"></label></div>
+                    <span class="entry-label">Fast-forward speed</span>
+                    <select autocomplete="off" class="entry-contents select" id="fast-forward-speed">
+                        <option value="2">2x</option>
+                        <option value="4">4x</option>
+                        <option value="0" selected>Max FPS</option>
+                    </select>
                 </section>
                 <section class="group">
                     <h1 class="group-label">

@@ -81,8 +81,13 @@ export namespace UiToEmu {
     }
 
     export interface UpdateFlagMessage {
-        type: MessageType.UpdatePlaying | MessageType.UpdateFramerateLimit;
+        type: MessageType.UpdatePlaying;
         value: boolean;
+    }
+
+    export interface UpdateFramerateLimitMessage {
+        type: MessageType.UpdateFramerateLimit;
+        limit: number | null;
     }
 
     export type Message =
@@ -90,7 +95,8 @@ export namespace UiToEmu {
         | RawMessage
         | LoadSaveMessage
         | UpdateInputMessage
-        | UpdateFlagMessage;
+        | UpdateFlagMessage
+        | UpdateFramerateLimitMessage;
 }
 
 export namespace EmuToUi {

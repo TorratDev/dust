@@ -19,6 +19,7 @@ pub enum Action {
     Reset,
     Stop,
     ToggleFramerateLimit,
+    FastForwardHold,
     ToggleSyncToAudio,
     ToggleFullWindowScreen,
     /// Ends a help request from the agent (see `emu::agent_host`).

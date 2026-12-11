@@ -173,11 +173,12 @@ impl GfxSurface {
         .expect("couldn't create surface");
 
         let size = window.inner_size();
+        let capabilities = surface.get_capabilities(&gfx.adapter);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: {
-                let formats = surface.get_capabilities(&gfx.adapter).formats;
-                let preferred = formats
+                let preferred = capabilities
+                    .formats
                     .first()
                     .expect("couldn't get surface preferred format");
                 if srgb_mode == SrgbMode::Srgb {
@@ -188,10 +189,17 @@ impl GfxSurface {
             },
             width: size.width,
             height: size.height,
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: if capabilities
+                .present_modes
+                .contains(&wgpu::PresentMode::Mailbox)
+            {
+                wgpu::PresentMode::Mailbox
+            } else {
+                wgpu::PresentMode::AutoVsync
+            },
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: Vec::new(),
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&gfx.device, &config);
 
