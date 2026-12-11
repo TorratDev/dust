@@ -48,7 +48,7 @@ pub struct Arm9<E: Engine> {
     bios: OwnedBytesCellPtr<BIOS_BUFFER_SIZE>,
     pub schedule: Schedule,
     #[savestate(skip)]
-    bus_ptrs: Box<bus::ptrs::Ptrs>,
+    pub(crate) bus_ptrs: Box<bus::ptrs::Ptrs>,
     #[savestate(skip)]
     bus_timings: Box<bus::timings::Timings>,
     pub cp15: Cp15,

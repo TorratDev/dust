@@ -196,7 +196,7 @@ pub struct Cp15 {
     #[savestate(skip)]
     pub(in super::super) perm_map: Box<PermMap>,
     #[savestate(skip)]
-    pub(super) ptrs: Box<Ptrs>,
+    pub(crate) ptrs: Box<Ptrs>,
     #[savestate(skip)]
     pub(in super::super) timings: Box<Timings>,
 }

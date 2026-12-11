@@ -14,7 +14,15 @@ log = ["slog"]
 bft-r = []
 bft-w = []
 
-jit = ["bft-w"]
+jit = [
+    "bft-w",
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+    "dep:arm-decoder",
+]
 
 pu-checks = []
 
@@ -39,6 +47,12 @@ bitflags = "2.6"
 cfg-if = "1.0"
 slog = { version = "2.7", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
+cranelift-codegen = { version = "0.116", optional = true }
+cranelift-frontend = { version = "0.116", optional = true }
+cranelift-jit = { version = "0.116", optional = true }
+cranelift-module = { version = "0.116", optional = true }
+cranelift-native = { version = "0.116", optional = true }
+arm-decoder = { git = "https://github.com/kelpsyberry/arm-decoder", optional = true }
 
 [build-dependencies]
 arm-decoder = { git = "https://github.com/kelpsyberry/arm-decoder" }

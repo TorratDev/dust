@@ -1,5 +1,5 @@
 mod regs;
-pub use regs::Regs;
+pub(crate) use regs::Regs;
 mod alu_utils;
 mod common;
 
