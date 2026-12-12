@@ -1,4 +1,4 @@
-mod cache;
+pub mod cache;
 mod compiler;
 mod helpers;
 mod state;

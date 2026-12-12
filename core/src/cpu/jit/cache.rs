@@ -18,6 +18,7 @@ pub struct CompiledBlock {
 
 pub struct BlockCache {
     is_arm9: bool,
+    max_cached_blocks: usize,
     module: Option<JITModule>,
     blocks: HashMap<u32, CompiledBlock>,
     page_blocks: HashMap<u32, Vec<u32>>,
@@ -35,6 +36,7 @@ impl BlockCache {
     pub fn new(is_arm9: bool) -> Self {
         BlockCache {
             is_arm9,
+            max_cached_blocks: MAX_CACHED_BLOCKS,
             module: None,
             blocks: HashMap::new(),
             page_blocks: HashMap::new(),
@@ -43,28 +45,59 @@ impl BlockCache {
         }
     }
 
+    pub fn set_max_cached_blocks(&mut self, max: usize) {
+        self.max_cached_blocks = max.max(1);
+    }
+
     #[inline]
     pub fn pack_key(pc: u32, thumb: bool) -> u32 {
         (pc & !1) | (thumb as u32)
     }
 
-    pub fn ensure_module(&mut self) -> &mut JITModule {
-        if self.module.is_none() {
-            let mut flag_builder = settings::builder();
-            flag_builder.set("opt_level", "speed").unwrap();
-            flag_builder.set("use_colocated_libcalls", "false").unwrap();
-            flag_builder.set("is_pic", "false").unwrap();
-
-            let isa_builder =
-                cranelift_native::builder().expect("host architecture not supported by Cranelift");
-            let isa = isa_builder
-                .finish(settings::Flags::new(flag_builder))
-                .expect("failed to build Cranelift ISA");
-
-            let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-            helpers::register_symbols(&mut builder);
-            self.module = Some(JITModule::new(builder));
+    /// Initializes the Cranelift JIT module if not yet created, returning an error instead of
+    /// panicking if the host/target does not support JIT compilation or executable mapping.
+    pub fn try_init(&mut self) -> Result<(), String> {
+        if self.module.is_some() {
+            return Ok(());
         }
+
+        let mut flag_builder = settings::builder();
+        #[cfg(target_os = "android")]
+        {
+            // Fast compilation avoids frame hitches on budget ARM64 cores; PIC is required on Android.
+            flag_builder
+                .set("opt_level", "none")
+                .map_err(|e| e.to_string())?;
+            flag_builder
+                .set("is_pic", "true")
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            flag_builder
+                .set("opt_level", "speed")
+                .map_err(|e| e.to_string())?;
+            flag_builder
+                .set("is_pic", "false")
+                .map_err(|e| e.to_string())?;
+        }
+        flag_builder
+            .set("use_colocated_libcalls", "false")
+            .map_err(|e| e.to_string())?;
+
+        let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
+        let isa = isa_builder
+            .finish(settings::Flags::new(flag_builder))
+            .map_err(|e| e.to_string())?;
+
+        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        helpers::register_symbols(&mut builder);
+        self.module = Some(JITModule::new(builder));
+        Ok(())
+    }
+
+    pub fn ensure_module(&mut self) -> &mut JITModule {
+        self.try_init().expect("failed to build Cranelift ISA");
         self.module.as_mut().unwrap()
     }
 
@@ -86,7 +119,7 @@ impl BlockCache {
     }
 
     pub fn should_flush(&self) -> bool {
-        self.blocks.len() >= MAX_CACHED_BLOCKS
+        self.blocks.len() >= self.max_cached_blocks
     }
 
     pub fn flush_all(&mut self) {

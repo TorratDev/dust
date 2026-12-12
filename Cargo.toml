@@ -14,7 +14,7 @@ members = [
     "frontend/agent-grpc",
     "frontend/headless",
 ]
-exclude = ["clients/rust"]
+exclude = ["clients/rust", "frontend/android/rust"]
 resolver = "2"
 
 [profile.release]
