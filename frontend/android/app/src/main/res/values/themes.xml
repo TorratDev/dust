@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.DustAndroid" parent="android:Theme.Material.NoActionBar" />
+</resources>
