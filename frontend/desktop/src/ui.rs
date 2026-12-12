@@ -1385,6 +1385,12 @@ pub fn main() {
                     input::Action::ToggleFullWindowScreen => {
                         toggle_config!(config.config, full_window_screen)
                     }
+                    input::Action::QuickSave => {
+                        state.savestate_editor.quick_save(&config.config, &state.emu);
+                    }
+                    input::Action::QuickLoad => {
+                        state.savestate_editor.quick_load(&state.emu);
+                    }
                     input::Action::ReturnControlToAgent => {
                         #[cfg(feature = "agent-server")]
                         if let Some(emu) = &state.emu {

@@ -22,6 +22,8 @@ pub enum Action {
     FastForwardHold,
     ToggleSyncToAudio,
     ToggleFullWindowScreen,
+    QuickSave,
+    QuickLoad,
     /// Ends a help request from the agent (see `emu::agent_host`).
     ReturnControlToAgent,
 }

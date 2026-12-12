@@ -41,6 +41,8 @@ static ACTION_IDENTS: &[(Action, &str)] = &[
     (Action::ToggleSyncToAudio, "toggle-sync-to-audio"),
     (Action::ToggleFramerateLimit, "toggle-framerate-limit"),
     (Action::FastForwardHold, "fast-forward-hold"),
+    (Action::QuickSave, "quick-save"),
+    (Action::QuickLoad, "quick-load"),
     (Action::ReturnControlToAgent, "return-control-to-agent"),
 ];
 
@@ -109,6 +111,14 @@ fn default_hotkey_map() -> HashMap<Action, Option<Trigger>> {
         (
             Action::FastForwardHold,
             Some(Trigger::KeyCode(KeyCode::Space.into())),
+        ),
+        (
+            Action::QuickSave,
+            Some(Trigger::KeyCode(KeyCode::F2.into())),
+        ),
+        (
+            Action::QuickLoad,
+            Some(Trigger::KeyCode(KeyCode::F4.into())),
         ),
         (
             Action::ReturnControlToAgent,
@@ -283,5 +293,54 @@ impl<'de> Deserialize<'de> for GlobalMap {
         Ok(GlobalMap(
             Map::default().merge(Map::deserialize(deserializer)?),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_hotkeys_include_quick_save_and_load() {
+        let map = Map::default();
+        assert_eq!(
+            map.hotkeys.get(&Action::QuickSave),
+            Some(&Some(Trigger::KeyCode(KeyCode::F2.into())))
+        );
+        assert_eq!(
+            map.hotkeys.get(&Action::QuickLoad),
+            Some(&Some(Trigger::KeyCode(KeyCode::F4.into())))
+        );
+    }
+
+    #[test]
+    fn map_round_trips_quick_save_and_load() {
+        let map = Map::default();
+        let json = serde_json::to_string(&map).expect("serialize Map");
+        assert!(json.contains("\"quick-save\""));
+        assert!(json.contains("\"quick-load\""));
+
+        let decoded: Map = serde_json::from_str(&json).expect("deserialize Map");
+        assert_eq!(
+            decoded.hotkeys.get(&Action::QuickSave),
+            Some(&Some(Trigger::KeyCode(KeyCode::F2.into())))
+        );
+        assert_eq!(
+            decoded.hotkeys.get(&Action::QuickLoad),
+            Some(&Some(Trigger::KeyCode(KeyCode::F4.into())))
+        );
+    }
+
+    #[test]
+    fn legacy_global_map_inherits_quick_save_and_load_defaults() {
+        let global: GlobalMap = serde_json::from_str("{}").expect("deserialize empty GlobalMap");
+        assert_eq!(
+            global.0.hotkeys.get(&Action::QuickSave),
+            Some(&Some(Trigger::KeyCode(KeyCode::F2.into())))
+        );
+        assert_eq!(
+            global.0.hotkeys.get(&Action::QuickLoad),
+            Some(&Some(Trigger::KeyCode(KeyCode::F4.into())))
+        );
     }
 }
