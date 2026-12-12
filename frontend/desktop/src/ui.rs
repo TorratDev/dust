@@ -570,6 +570,7 @@ impl UiState {
         path: &Path,
         config: &mut Config,
         window: &mut window::Window,
+        savestate_name: Option<&str>,
     ) {
         let Some(game_title) = path.file_stem().and_then(|path| path.to_str()) else {
             error!("Invalid ROM path", "Invalid ROM path provided: {path:?}");
@@ -625,6 +626,9 @@ impl UiState {
                     Some((ds_slot_rom, path)),
                     window,
                 );
+                if let Some(name) = savestate_name {
+                    self.savestate_editor.apply_by_name(name, &self.emu);
+                }
                 config.game_path = game_config.path;
                 config.config.record_recent_game(path);
                 save_global_config(config);
@@ -1350,7 +1354,7 @@ pub fn main() {
             }
 
             if let Some(rom_path) = &args.rom_path {
-                state.load_from_rom_path(Path::new(&rom_path), &mut config, window);
+                state.load_from_rom_path(Path::new(&rom_path), &mut config, window, None);
             }
 
             (config, state)
@@ -1364,7 +1368,7 @@ pub fn main() {
                     WindowEvent::HoveredFileCancelled => state.start_hub.set_hovered_file(false),
                     WindowEvent::DroppedFile(path) => {
                         state.start_hub.set_hovered_file(false);
-                        state.load_from_rom_path(path, config, window);
+                        state.load_from_rom_path(path, config, window, None);
                     }
                     _ => {}
                 }
@@ -1803,7 +1807,7 @@ pub fn main() {
                                 .add_filter("NDS ROM file", ALLOWED_ROM_EXTENSIONS)
                                 .pick_file()
                             {
-                                state.load_from_rom_path(&path, config, window);
+                                state.load_from_rom_path(&path, config, window, None);
                             }
                         }
 
@@ -2243,14 +2247,25 @@ pub fn main() {
                 ) {
                     match hub_action {
                         StartHubAction::LaunchRom(path) => {
-                            state.load_from_rom_path(&path, config, window);
+                            state.load_from_rom_path(&path, config, window, None);
+                        }
+                        StartHubAction::ResumeSavestate {
+                            rom_path,
+                            savestate_name,
+                        } => {
+                            state.load_from_rom_path(
+                                &rom_path,
+                                config,
+                                window,
+                                Some(&savestate_name),
+                            );
                         }
                         StartHubAction::OpenRomDialog => {
                             if let Some(path) = FileDialog::new()
                                 .add_filter("NDS ROM file", ALLOWED_ROM_EXTENSIONS)
                                 .pick_file()
                             {
-                                state.load_from_rom_path(&path, config, window);
+                                state.load_from_rom_path(&path, config, window, None);
                             }
                         }
                         StartHubAction::BootFirmware => {

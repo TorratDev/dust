@@ -14,6 +14,10 @@ use std::path::PathBuf;
 
 pub enum StartHubAction {
     LaunchRom(PathBuf),
+    ResumeSavestate {
+        rom_path: PathBuf,
+        savestate_name: String,
+    },
     OpenRomDialog,
     BootFirmware,
     OpenSettings,
@@ -350,6 +354,7 @@ impl StartHub {
                     let _card_pad = ui.push_style_var(StyleVar::WindowPadding([16.0, 14.0]));
 
                     ui.set_cursor_pos([start_x, ui.cursor_pos()[1]]);
+                    let mut hero_right_clicked = false;
                     ui.child_window("##hero_card")
                         .size([hub_width, 108.0])
                         .border(true)
@@ -436,7 +441,19 @@ impl StartHub {
                                     action = Some(StartHubAction::LaunchRom(hero.path.clone()));
                                 }
                             });
+
+                            if ui.is_window_hovered()
+                                && ui.is_mouse_clicked(imgui::MouseButton::Right)
+                            {
+                                hero_right_clicked = true;
+                            }
                         });
+
+                    if hero_right_clicked {
+                        self.selected_index = 0;
+                        self.context_menu_index = Some(0);
+                        ui.open_popup("##recent_ctx");
+                    }
 
                     ui.dummy([0.0, 14.0]);
                 }
@@ -539,20 +556,6 @@ impl StartHub {
                         }
                     }
 
-                    ui.popup("##recent_ctx", || {
-                        if let Some(idx) = self.context_menu_index {
-                            if let Some(entry) = self.entries.get(idx) {
-                                if ui.menu_item_config("Play").enabled(entry.exists).build() {
-                                    action = Some(StartHubAction::LaunchRom(entry.path.clone()));
-                                }
-                                if ui.menu_item("Remove from recent") {
-                                    action =
-                                        Some(StartHubAction::RemoveRecent(entry.path.clone()));
-                                }
-                            }
-                        }
-                    });
-
                     ui.dummy([0.0, 16.0]);
                 } else if self.entries.is_empty() {
                     let _card_bg = ui.push_style_color(StyleColor::ChildBg, CARD_COLOR);
@@ -576,6 +579,31 @@ impl StartHub {
                         });
                     ui.dummy([0.0, 16.0]);
                 }
+
+                ui.popup("##recent_ctx", || {
+                    if let Some(idx) = self.context_menu_index {
+                        if let Some(entry) = self.entries.get(idx) {
+                            if ui.menu_item_config("Play").enabled(entry.exists).build() {
+                                action = Some(StartHubAction::LaunchRom(entry.path.clone()));
+                            }
+                            if let Some(name) = &entry.latest_savestate_name {
+                                if ui
+                                    .menu_item_config(format!("Load savestate ({name})"))
+                                    .enabled(entry.exists)
+                                    .build()
+                                {
+                                    action = Some(StartHubAction::ResumeSavestate {
+                                        rom_path: entry.path.clone(),
+                                        savestate_name: name.clone(),
+                                    });
+                                }
+                            }
+                            if ui.menu_item("Remove from recent") {
+                                action = Some(StartHubAction::RemoveRecent(entry.path.clone()));
+                            }
+                        }
+                    }
+                });
 
                 // Bottom Action Row
                 {
