@@ -103,7 +103,9 @@ impl Savestate {
             .add_texture(imgui_wgpu::Texture::Owned(texture))
     }
 
-    fn load(path: &Path, window: &Window) -> Result<Self, SavestateError> {
+    fn read_info_and_framebuffer(
+        path: &Path,
+    ) -> Result<(Vec<u8>, SavestateInfo, Box<Framebuffer>), SavestateError> {
         let compressed_contents = fs::read(path)?;
         let mut contents = decompress_to_vec(&compressed_contents)?;
 
@@ -141,6 +143,12 @@ impl Savestate {
             contents.truncate(start_pos);
             buffer
         };
+
+        Ok((contents, info, framebuffer))
+    }
+
+    fn load(path: &Path, window: &Window) -> Result<Self, SavestateError> {
+        let (mut contents, info, framebuffer) = Self::read_info_and_framebuffer(path)?;
 
         let save = if info.has_save() {
             let save_len = info.save_len() as usize;
@@ -788,4 +796,44 @@ impl Editor {
             self.editing_i = None;
         }
     }
+}
+
+pub(super) fn load_preview_texture(path: &Path, window: &Window) -> Option<TextureId> {
+    let (_, _, framebuffer) = Savestate::read_info_and_framebuffer(path).ok()?;
+    Some(Savestate::create_texture(window, &framebuffer))
+}
+
+pub(super) fn scan_game_savestates(
+    savestate_dir: &Path,
+    game_title: &str,
+) -> (usize, Option<(String, PathBuf)>) {
+    let game_dir = savestate_dir.join(game_title);
+    let Ok(entries) = fs::read_dir(&game_dir) else {
+        return (0, None);
+    };
+
+    let mut count = 0;
+    let mut latest: Option<(SystemTime, String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension() != Some("state".as_ref()) {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        count += 1;
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if latest
+            .as_ref()
+            .is_none_or(|(best_time, _, _)| modified > *best_time)
+        {
+            latest = Some((modified, stem.to_owned(), path));
+        }
+    }
+
+    (count, latest.map(|(_, stem, path)| (stem, path)))
 }

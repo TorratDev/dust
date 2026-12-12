@@ -285,6 +285,8 @@ pub struct ImGuiState {
     pub normal_font: imgui::FontId,
     pub mono_font: imgui::FontId,
     pub large_icon_font: imgui::FontId,
+    pub title_font: imgui::FontId,
+    pub heading_font: imgui::FontId,
 }
 
 impl ImGuiState {
@@ -342,7 +344,7 @@ impl ImGuiState {
                 data: fa_solid_data,
                 size_pixels: (16.0 * scale_factor).round() as f32,
                 config: Some(imgui::FontConfig {
-                    glyph_ranges: fa_solid_glyph_ranges,
+                    glyph_ranges: fa_solid_glyph_ranges.clone(),
                     glyph_min_advance_x: (20.0 * scale_factor).round() as f32,
                     glyph_offset: [0.0, 2.0],
                     oversample_h: 2,
@@ -381,11 +383,55 @@ impl ImGuiState {
                 ..Default::default()
             }),
         }]);
+        let title_font = imgui.fonts().add_font(&[
+            imgui::FontSource::TtfData {
+                data: open_sans_data,
+                size_pixels: (28.0 * scale_factor).round() as f32,
+                config: Some(imgui::FontConfig {
+                    oversample_h: 2,
+                    ..Default::default()
+                }),
+            },
+            imgui::FontSource::TtfData {
+                data: fa_solid_data,
+                size_pixels: (28.0 * scale_factor).round() as f32,
+                config: Some(imgui::FontConfig {
+                    glyph_ranges: fa_solid_glyph_ranges.clone(),
+                    glyph_min_advance_x: (32.0 * scale_factor).round() as f32,
+                    glyph_offset: [0.0, 2.0],
+                    oversample_h: 2,
+                    ..Default::default()
+                }),
+            },
+        ]);
+        let heading_font = imgui.fonts().add_font(&[
+            imgui::FontSource::TtfData {
+                data: open_sans_data,
+                size_pixels: (18.0 * scale_factor).round() as f32,
+                config: Some(imgui::FontConfig {
+                    oversample_h: 2,
+                    ..Default::default()
+                }),
+            },
+            imgui::FontSource::TtfData {
+                data: fa_solid_data,
+                size_pixels: (18.0 * scale_factor).round() as f32,
+                config: Some(imgui::FontConfig {
+                    glyph_ranges: fa_solid_glyph_ranges,
+                    glyph_min_advance_x: (22.0 * scale_factor).round() as f32,
+                    glyph_offset: [0.0, 2.0],
+                    oversample_h: 2,
+                    ..Default::default()
+                }),
+            },
+        ]);
 
         ImGuiState {
             normal_font,
             mono_font,
             large_icon_font,
+            title_font,
+            heading_font,
         }
     }
 }
