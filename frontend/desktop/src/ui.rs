@@ -6,6 +6,8 @@ mod save_slot_editor;
 use save_slot_editor::Editor as SaveSlotEditor;
 mod savestate_editor;
 use savestate_editor::Editor as SavestateEditor;
+mod start_hub;
+use start_hub::{StartHub, StartHubAction};
 mod title_menu_bar;
 use title_menu_bar::TitleMenuBarState;
 
@@ -214,6 +216,7 @@ pub struct UiState {
 
     save_slot_editor: SaveSlotEditor,
     savestate_editor: SavestateEditor,
+    start_hub: StartHub,
 
     audio_channel: Option<audio::output::Channel>,
 
@@ -230,6 +233,21 @@ pub struct UiState {
     agent: Option<AgentState>,
     /// Agents take screenshots from the soft 2D renderer's framebuffer.
     force_soft_renderer: bool,
+}
+
+fn save_global_config(config: &Config) {
+    if let Some(path) = &config.global_path {
+        let global_config = config::File {
+            contents: config.config.serialize_global(),
+            path: Some(path.clone()),
+        };
+        if let Err(err) = global_config.write() {
+            error!(
+                "Global configuration error",
+                "Couldn't save global configuration: {err}"
+            );
+        }
+    }
 }
 
 fn find_default_game_db_path() -> Option<PathBuf> {
@@ -608,6 +626,9 @@ impl UiState {
                     window,
                 );
                 config.game_path = game_config.path;
+                config.config.record_recent_game(path);
+                save_global_config(config);
+                self.start_hub.mark_dirty();
             }
 
             Err(errors) => {
@@ -1086,6 +1107,7 @@ impl UiState {
 
         self.fb_texture.set_owned(window);
         self.fb_texture.clear(window);
+        self.start_hub.mark_dirty();
     }
 
     fn playing(&self) -> bool {
@@ -1297,6 +1319,7 @@ pub fn main() {
 
                 save_slot_editor: SaveSlotEditor::new(),
                 savestate_editor: SavestateEditor::new(),
+                start_hub: StartHub::new(),
 
                 audio_channel,
 
@@ -1335,12 +1358,16 @@ pub fn main() {
         |window, (config, state), event| {
             use winit::event::{Event, WindowEvent};
 
-            if let Event::WindowEvent {
-                event: WindowEvent::DroppedFile(path),
-                ..
-            } = event
-            {
-                state.load_from_rom_path(path, config, window);
+            if let Event::WindowEvent { event, .. } = event {
+                match event {
+                    WindowEvent::HoveredFile(_) => state.start_hub.set_hovered_file(true),
+                    WindowEvent::HoveredFileCancelled => state.start_hub.set_hovered_file(false),
+                    WindowEvent::DroppedFile(path) => {
+                        state.start_hub.set_hovered_file(false);
+                        state.load_from_rom_path(path, config, window);
+                    }
+                    _ => {}
+                }
             }
 
             state
@@ -2099,7 +2126,7 @@ pub fn main() {
                 }
             }
 
-            // Draw screen
+            // Draw screen or Start Hub
             if let Some(emu) = &mut state.emu {
                 match &emu.renderer_2d {
                     Renderer2dData::Soft => {}
@@ -2109,94 +2136,146 @@ pub fn main() {
                         }
                     }
                 }
+
+                let window_size = window.inner_size();
+                let screen_integer_scale = config!(config.config, screen_integer_scale);
+                let screen_rot = (config!(config.config, screen_rot) as f32).to_radians();
+                if config!(config.config, full_window_screen) {
+                    let (center, points) = scale_to_fit_rotated(
+                        [SCREEN_WIDTH as f32, (2 * SCREEN_HEIGHT) as f32],
+                        screen_integer_scale,
+                        screen_rot,
+                        window_size.into(),
+                    );
+                    ui.get_background_draw_list()
+                        .add_image_quad(
+                            state.fb_texture.id(),
+                            points[0],
+                            points[1],
+                            points[2],
+                            points[3],
+                        )
+                        .build();
+                    state.screen_focused =
+                        !ui.is_window_focused_with_flags(imgui::WindowFocusedFlags::ANY_WINDOW);
+                    state
+                        .input
+                        .set_touchscreen_bounds_from_points(center, &points, screen_rot);
+                } else {
+                    let _window_padding =
+                        ui.push_style_var(imgui::StyleVar::WindowPadding([0.0; 2]));
+                    let title_bar_height =
+                        style!(ui, frame_padding)[1] * 2.0 + ui.current_font_size();
+                    const DEFAULT_SCALE: f32 = 2.0;
+                    state.screen_focused = false;
+                    ui.window("Screen")
+                        .size(
+                            [
+                                SCREEN_WIDTH as f32 * DEFAULT_SCALE,
+                                (SCREEN_HEIGHT * 2) as f32 * DEFAULT_SCALE + title_bar_height,
+                            ],
+                            imgui::Condition::FirstUseEver,
+                        )
+                        .position(
+                            [
+                                (window_size.width * 0.5) as f32,
+                                (window_size.height * 0.5) as f32,
+                            ],
+                            imgui::Condition::FirstUseEver,
+                        )
+                        .position_pivot([0.5; 2])
+                        .build(|| {
+                            let (center, points) = scale_to_fit_rotated(
+                                [SCREEN_WIDTH as f32, (2 * SCREEN_HEIGHT) as f32],
+                                screen_integer_scale,
+                                screen_rot,
+                                ui.content_region_avail(),
+                            );
+                            let mut min = [f32::INFINITY; 2];
+                            for point in &points {
+                                min[0] = min[0].min(point[0]);
+                                min[1] = min[1].min(point[1]);
+                            }
+                            ui.dummy([0, 1].map(|i| {
+                                (points[0][i] - points[2][i])
+                                    .abs()
+                                    .max((points[1][i] - points[3][i]).abs())
+                            }));
+                            let window_pos = ui.window_pos();
+                            let content_region_min = ui.window_content_region_min();
+                            let upper_left = [
+                                window_pos[0] + content_region_min[0],
+                                window_pos[1] + content_region_min[1],
+                            ];
+                            let abs_points = points.map(|point| add2(point, upper_left));
+                            ui.get_window_draw_list()
+                                .add_image_quad(
+                                    state.fb_texture.id(),
+                                    abs_points[0],
+                                    abs_points[1],
+                                    abs_points[2],
+                                    abs_points[3],
+                                )
+                                .build();
+                            state.screen_focused = ui.is_window_focused();
+                            state.input.set_touchscreen_bounds_from_points(
+                                [center[0] + upper_left[0], center[1] + upper_left[1]],
+                                &abs_points,
+                                screen_rot,
+                            );
+                        });
+                }
+            } else {
+                state.screen_focused = false;
+                let game_db_available = config!(config.config, &game_db_path)
+                    .as_ref()
+                    .is_some_and(|p| p.0.is_file())
+                    || find_default_game_db_path().is_some();
+                let keyboard_nav_enabled =
+                    state.config_editor.is_none() && !ui.is_any_item_active();
+                if let Some(hub_action) = state.start_hub.draw(
+                    ui,
+                    window,
+                    &config.config,
+                    game_db_available,
+                    keyboard_nav_enabled,
+                    state.title_menu_bar.menu_bar_is_visible(),
+                ) {
+                    match hub_action {
+                        StartHubAction::LaunchRom(path) => {
+                            state.load_from_rom_path(&path, config, window);
+                        }
+                        StartHubAction::OpenRomDialog => {
+                            if let Some(path) = FileDialog::new()
+                                .add_filter("NDS ROM file", ALLOWED_ROM_EXTENSIONS)
+                                .pick_file()
+                            {
+                                state.load_from_rom_path(&path, config, window);
+                            }
+                        }
+                        StartHubAction::BootFirmware => {
+                            state.load_firmware(config, window);
+                        }
+                        StartHubAction::OpenSettings => {
+                            if state.config_editor.is_none() {
+                                state.config_editor = Some(ConfigEditor::new());
+                            }
+                        }
+                        StartHubAction::RemoveRecent(path) => {
+                            config.config.remove_recent_game(&path);
+                            save_global_config(config);
+                            state.start_hub.mark_dirty();
+                        }
+                        StartHubAction::ClearRecents => {
+                            config.config.clear_recent_games();
+                            save_global_config(config);
+                            state.start_hub.mark_dirty();
+                        }
+                    }
+                }
             }
 
             let window_size = window.inner_size();
-            let screen_integer_scale = config!(config.config, screen_integer_scale);
-            let screen_rot = (config!(config.config, screen_rot) as f32).to_radians();
-            if config!(config.config, full_window_screen) {
-                let (center, points) = scale_to_fit_rotated(
-                    [SCREEN_WIDTH as f32, (2 * SCREEN_HEIGHT) as f32],
-                    screen_integer_scale,
-                    screen_rot,
-                    window_size.into(),
-                );
-                ui.get_background_draw_list()
-                    .add_image_quad(
-                        state.fb_texture.id(),
-                        points[0],
-                        points[1],
-                        points[2],
-                        points[3],
-                    )
-                    .build();
-                state.screen_focused =
-                    !ui.is_window_focused_with_flags(imgui::WindowFocusedFlags::ANY_WINDOW);
-                state
-                    .input
-                    .set_touchscreen_bounds_from_points(center, &points, screen_rot);
-            } else {
-                let _window_padding = ui.push_style_var(imgui::StyleVar::WindowPadding([0.0; 2]));
-                let title_bar_height = style!(ui, frame_padding)[1] * 2.0 + ui.current_font_size();
-                const DEFAULT_SCALE: f32 = 2.0;
-                state.screen_focused = false;
-                ui.window("Screen")
-                    .size(
-                        [
-                            SCREEN_WIDTH as f32 * DEFAULT_SCALE,
-                            (SCREEN_HEIGHT * 2) as f32 * DEFAULT_SCALE + title_bar_height,
-                        ],
-                        imgui::Condition::FirstUseEver,
-                    )
-                    .position(
-                        [
-                            (window_size.width * 0.5) as f32,
-                            (window_size.height * 0.5) as f32,
-                        ],
-                        imgui::Condition::FirstUseEver,
-                    )
-                    .position_pivot([0.5; 2])
-                    .build(|| {
-                        let (center, points) = scale_to_fit_rotated(
-                            [SCREEN_WIDTH as f32, (2 * SCREEN_HEIGHT) as f32],
-                            screen_integer_scale,
-                            screen_rot,
-                            ui.content_region_avail(),
-                        );
-                        let mut min = [f32::INFINITY; 2];
-                        for point in &points {
-                            min[0] = min[0].min(point[0]);
-                            min[1] = min[1].min(point[1]);
-                        }
-                        ui.dummy([0, 1].map(|i| {
-                            (points[0][i] - points[2][i])
-                                .abs()
-                                .max((points[1][i] - points[3][i]).abs())
-                        }));
-                        let window_pos = ui.window_pos();
-                        let content_region_min = ui.window_content_region_min();
-                        let upper_left = [
-                            window_pos[0] + content_region_min[0],
-                            window_pos[1] + content_region_min[1],
-                        ];
-                        let abs_points = points.map(|point| add2(point, upper_left));
-                        ui.get_window_draw_list()
-                            .add_image_quad(
-                                state.fb_texture.id(),
-                                abs_points[0],
-                                abs_points[1],
-                                abs_points[2],
-                                abs_points[3],
-                            )
-                            .build();
-                        state.screen_focused = ui.is_window_focused();
-                        state.input.set_touchscreen_bounds_from_points(
-                            [center[0] + upper_left[0], center[1] + upper_left[1]],
-                            &abs_points,
-                            screen_rot,
-                        );
-                    });
-            };
 
             // Draw the agent's help request
             #[cfg(feature = "agent-server")]
@@ -2277,21 +2356,10 @@ pub fn main() {
         },
         move |mut window, (mut config, mut state)| {
             state.stop_emu(&mut config, &mut window);
+            state.start_hub.cleanup(&window);
 
             config.config.window_size = window.inner_size().into();
-
-            if let Some(path) = config.global_path {
-                let global_config = config::File {
-                    contents: config.config.serialize_global(),
-                    path: Some(path),
-                };
-                if let Err(err) = global_config.write() {
-                    error!(
-                        "Global configuration error",
-                        "Couldn't save global configuration: {err}"
-                    );
-                }
-            }
+            save_global_config(&config);
         },
     );
 }

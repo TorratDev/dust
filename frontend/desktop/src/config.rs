@@ -563,7 +563,18 @@ def_config! {
     }
     ui {
         window_size: (u32, u32) = (1300, 800),
+        recent_games: Vec<RecentGame> = Vec::new(),
     }
+}
+
+pub const MAX_RECENT_GAMES: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RecentGame {
+    pub path: HomePathBuf,
+    #[serde(default)]
+    pub last_played_unix: i64,
 }
 
 impl Config {
@@ -571,6 +582,40 @@ impl Config {
         config!(self, &save_path_config)
             .as_ref()
             .and_then(|config| config.path(&config!(self, &save_dir_path).0, game_title))
+    }
+
+    pub fn record_recent_game(&mut self, path: &Path) {
+        self.record_recent_game_at(path, chrono::Utc::now().timestamp());
+    }
+
+    pub fn record_recent_game_at(&mut self, path: &Path, last_played_unix: i64) {
+        let normalized = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.recent_games.retain(|entry| {
+            let entry_norm =
+                fs::canonicalize(&entry.path.0).unwrap_or_else(|_| entry.path.0.clone());
+            entry_norm != normalized && entry.path.0 != path
+        });
+        self.recent_games.insert(
+            0,
+            RecentGame {
+                path: HomePathBuf(normalized),
+                last_played_unix,
+            },
+        );
+        self.recent_games.truncate(MAX_RECENT_GAMES);
+    }
+
+    pub fn remove_recent_game(&mut self, path: &Path) {
+        let normalized = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.recent_games.retain(|entry| {
+            let entry_norm =
+                fs::canonicalize(&entry.path.0).unwrap_or_else(|_| entry.path.0.clone());
+            entry_norm != normalized && entry.path.0 != path
+        });
+    }
+
+    pub fn clear_recent_games(&mut self) {
+        self.recent_games.clear();
     }
 }
 
@@ -875,5 +920,52 @@ impl Launch {
             },
             warnings,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, Global, MAX_RECENT_GAMES};
+    use std::path::PathBuf;
+
+    #[test]
+    fn recent_games_record_dedup_cap_remove_and_clear() {
+        let mut config = Config::from_global(&Global::default());
+        for i in 0..(MAX_RECENT_GAMES + 3) {
+            config.record_recent_game_at(&PathBuf::from(format!("game_{i}.nds")), 100 + i as i64);
+        }
+        assert_eq!(config.recent_games.len(), MAX_RECENT_GAMES);
+        assert_eq!(
+            config.recent_games[0].path.0,
+            PathBuf::from(format!("game_{}.nds", MAX_RECENT_GAMES + 2))
+        );
+
+        // Re-recording an existing entry moves it to index 0 without duplicating
+        let existing = PathBuf::from("game_5.nds");
+        config.record_recent_game_at(&existing, 999);
+        assert_eq!(config.recent_games.len(), MAX_RECENT_GAMES);
+        assert_eq!(config.recent_games[0].path.0, existing);
+        assert_eq!(config.recent_games[0].last_played_unix, 999);
+
+        config.remove_recent_game(&existing);
+        assert!(!config.recent_games.iter().any(|g| g.path.0 == existing));
+
+        config.clear_recent_games();
+        assert!(config.recent_games.is_empty());
+    }
+
+    #[test]
+    fn global_config_deserializes_without_recent_games() {
+        let json = r#"{"window-size": [1280, 720]}"#;
+        let global: Global = serde_json::from_str(json).expect("valid global config");
+        assert_eq!(global.window_size, (1280, 720));
+        assert!(global.recent_games.is_empty());
+
+        let mut config = Config::from_global(&global);
+        config.record_recent_game_at(&PathBuf::from("test.nds"), 12345);
+        let serialized = serde_json::to_string(&config.serialize_global()).unwrap();
+        let round_tripped: Global = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round_tripped.recent_games.len(), 1);
+        assert_eq!(round_tripped.recent_games[0].last_played_unix, 12345);
     }
 }
