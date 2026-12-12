@@ -96,6 +96,8 @@ static ACTIONS: &[(Action, &str)] = &[
     (Action::FastForwardHold, "Fast-forward (toggle)"),
     (Action::ToggleSyncToAudio, "Toggle sync to audio"),
     (Action::ToggleFullWindowScreen, "Toggle full-window screen"),
+    (Action::QuickSave, "Quick save"),
+    (Action::QuickLoad, "Quick load"),
     (Action::ReturnControlToAgent, "Return control to agent"),
 ];
 

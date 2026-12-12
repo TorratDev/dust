@@ -257,12 +257,78 @@ impl Savestate {
     }
 }
 
+const AUTO_QUICK_SLOT_NAME: &str = "quicksave";
+const MANUAL_SLOTS: [&str; 9] = [
+    "slot-1", "slot-2", "slot-3", "slot-4", "slot-5", "slot-6", "slot-7", "slot-8", "slot-9",
+];
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+enum QuickSlot {
+    #[default]
+    Auto,
+    Manual(String),
+}
+
+impl QuickSlot {
+    fn name(&self) -> &str {
+        match self {
+            QuickSlot::Auto => AUTO_QUICK_SLOT_NAME,
+            QuickSlot::Manual(name) => name.as_str(),
+        }
+    }
+
+    fn display_label(&self) -> String {
+        match self {
+            QuickSlot::Auto => format!("Auto ({AUTO_QUICK_SLOT_NAME})"),
+            QuickSlot::Manual(name) => {
+                if let Some(index) = MANUAL_SLOTS.iter().position(|slot| *slot == name) {
+                    format!("Slot {}", index + 1)
+                } else {
+                    format!("Manual ({name})")
+                }
+            }
+        }
+    }
+
+    fn is_standard_slot(&self) -> bool {
+        match self {
+            QuickSlot::Auto => true,
+            QuickSlot::Manual(name) => MANUAL_SLOTS.contains(&name.as_str()),
+        }
+    }
+}
+
+fn entry_display_label(
+    name: &str,
+    quick_slot_name: &str,
+    last_loaded: &Option<(String, bool)>,
+) -> String {
+    let is_quick = name == quick_slot_name;
+    match last_loaded {
+        Some((loaded_name, by_agent)) if loaded_name == name => {
+            let loaded_label = if *by_agent {
+                "loaded by agent"
+            } else {
+                "loaded"
+            };
+            if is_quick {
+                format!("{name} [quick] ({loaded_label})")
+            } else {
+                format!("{name} ({loaded_label})")
+            }
+        }
+        _ if is_quick => format!("{name} [quick]"),
+        _ => name.to_owned(),
+    }
+}
+
 pub(super) struct Editor {
     dir_path: Option<PathBuf>,
     entries: Vec<Entry>,
     editing_i: Option<usize>,
     /// The entry loaded last, and whether an agent loaded it (rather than "Apply").
     last_loaded: Option<(String, bool)>,
+    quick_slot: QuickSlot,
 }
 
 impl Editor {
@@ -272,6 +338,7 @@ impl Editor {
             entries: Vec::new(),
             editing_i: None,
             last_loaded: None,
+            quick_slot: QuickSlot::Auto,
         }
     }
 
@@ -343,6 +410,9 @@ impl Editor {
         }
         self.dir_path = new_dir_path;
         self.last_loaded = None;
+        if !self.quick_slot.is_standard_slot() {
+            self.quick_slot = QuickSlot::Auto;
+        }
 
         for entry in self.entries.drain(..) {
             if let EntryKind::Savestate(savestate) = entry.kind {
@@ -393,6 +463,49 @@ impl Editor {
         }
     }
 
+    pub fn quick_save(&mut self, config: &Config, emu_state: &Option<EmuState>) {
+        if self.dir_path.is_none() {
+            return;
+        }
+        let Some(emu) = emu_state.as_ref() else {
+            return;
+        };
+        let name = self.quick_slot.name().to_owned();
+        emu.send_message(emu::Message::CreateSavestate {
+            name: name.clone(),
+            include_save: config!(config, include_save_in_savestates),
+        });
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.name == name) {
+            if matches!(entry.kind, EntryKind::Failed) {
+                entry.kind = EntryKind::InProgress;
+            }
+        } else {
+            self.entries.push(Entry {
+                name,
+                kind: EntryKind::InProgress,
+            });
+        }
+    }
+
+    pub fn quick_load(&mut self, emu_state: &Option<EmuState>) -> bool {
+        if self.dir_path.is_none() {
+            return false;
+        }
+        let Some(emu) = emu_state.as_ref() else {
+            return false;
+        };
+        let slot_name = self.quick_slot.name().to_owned();
+        let Some(entry) = self.entries.iter().find(|e| e.name == slot_name) else {
+            return false;
+        };
+        let EntryKind::Savestate(savestate) = &entry.kind else {
+            return false;
+        };
+        emu.send_message(emu::Message::ApplySavestate(savestate.emu_savestate()));
+        self.last_loaded = Some((slot_name, false));
+        true
+    }
+
     pub fn savestate_created(&mut self, name: String, savestate: emu::Savestate, window: &Window) {
         if let Some(dir_path) = &self.dir_path {
             if let Ok(savestate) = Savestate::create(
@@ -403,13 +516,16 @@ impl Editor {
                 dir_path,
                 window,
             ) {
-                if let Some(entry) = self.entries.iter_mut().find(|e| {
-                    matches!(e, Entry {
-                    name: entry_name,
-                    kind: EntryKind::InProgress
-                } if *entry_name == name)
-                }) {
-                    entry.kind = EntryKind::Savestate(savestate);
+                if let Some(entry) = self.entries.iter_mut().find(|e| e.name == name) {
+                    let prev = mem::replace(&mut entry.kind, EntryKind::Savestate(savestate));
+                    if let EntryKind::Savestate(prev) = prev {
+                        window.imgui_gfx.remove_texture(prev.texture_id);
+                    }
+                } else {
+                    self.entries.push(Entry {
+                        name,
+                        kind: EntryKind::Savestate(savestate),
+                    });
                 }
             } else {
                 self.savestate_failed(name);
@@ -453,8 +569,12 @@ impl Editor {
 
             let mut text_heights = Vec::with_capacity((self.entries.len() + 1) >> 1);
             {
-                let text_height =
-                    |entry: &Entry| ui.calc_text_size_with_opts(&entry.name, false, image_width)[1];
+                let quick_slot_name = self.quick_slot.name();
+                let text_height = |entry: &Entry| {
+                    let label =
+                        entry_display_label(&entry.name, quick_slot_name, &self.last_loaded);
+                    ui.calc_text_size_with_opts(&label, false, image_width)[1]
+                };
                 let (chunks, last) = self.entries.as_chunks::<2>();
                 for [a, b] in chunks {
                     text_heights.push(text_height(a).max(text_height(b)));
@@ -478,14 +598,82 @@ impl Editor {
                 0.0
             };
 
+            let grid_width = if self.entries.is_empty() {
+                cell_width
+            } else {
+                (cell_width + cell_padding[0]) * 2.0 + scrollbar_size
+            };
+
+            let mut trigger_quick_save = false;
+            let mut trigger_quick_load = false;
+            {
+                let custom_entries: Vec<String> = self
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        matches!(entry.kind, EntryKind::Savestate(_))
+                            && entry.name != AUTO_QUICK_SLOT_NAME
+                            && !MANUAL_SLOTS.contains(&entry.name.as_str())
+                    })
+                    .map(|entry| entry.name.clone())
+                    .collect();
+
+                ui.set_next_item_width((grid_width - ui.calc_text_size("Quick slot")[0] - item_spacing[0]).max(120.0));
+                if let Some(_combo) = ui.begin_combo("Quick slot", self.quick_slot.display_label()) {
+                    if ui
+                        .selectable_config(format!("Auto ({AUTO_QUICK_SLOT_NAME})"))
+                        .selected(self.quick_slot == QuickSlot::Auto)
+                        .build()
+                    {
+                        self.quick_slot = QuickSlot::Auto;
+                    }
+                    for (idx, slot) in MANUAL_SLOTS.iter().enumerate() {
+                        let candidate = QuickSlot::Manual((*slot).to_owned());
+                        if ui
+                            .selectable_config(format!("Slot {}", idx + 1))
+                            .selected(self.quick_slot == candidate)
+                            .build()
+                        {
+                            self.quick_slot = candidate;
+                        }
+                    }
+                    if !custom_entries.is_empty() {
+                        ui.separator();
+                        for name in custom_entries {
+                            let candidate = QuickSlot::Manual(name.clone());
+                            if ui
+                                .selectable_config(&name)
+                                .selected(self.quick_slot == candidate)
+                                .build()
+                            {
+                                self.quick_slot = candidate;
+                            }
+                        }
+                    }
+                }
+
+                let can_quick_load = self.entries.iter().any(|entry| {
+                    entry.name == self.quick_slot.name()
+                        && matches!(entry.kind, EntryKind::Savestate(_))
+                });
+                let button_width = (grid_width - item_spacing[0]) * 0.5;
+                if ui.button_with_size("\u{f0c7} Quick Save", [button_width, 0.0]) {
+                    trigger_quick_save = true;
+                }
+                ui.same_line();
+                {
+                    let _disabled = ui.begin_disabled(!can_quick_load);
+                    if ui.button_with_size("\u{f2ea} Quick Load", [button_width, 0.0]) {
+                        trigger_quick_load = true;
+                    }
+                }
+                ui.separator();
+            }
+
             ui.child_window("savestates")
                 .movable(false)
                 .size([
-                    if self.entries.is_empty() {
-                        cell_width
-                    } else {
-                        (cell_width + cell_padding[0]) * 2.0 + scrollbar_size
-                    },
+                    grid_width,
                     {
                         let cell_base_height_with_padding =
                             cell_base_height + cell_padding[1] * 2.0;
@@ -569,6 +757,7 @@ impl Editor {
                         let mut remove = None;
                         let mut apply = None;
 
+                        let quick_slot_name = self.quick_slot.name().to_owned();
                         for (i, entry) in self.entries.iter_mut().enumerate() {
                             let _id = ui.push_id_usize(i);
 
@@ -588,20 +777,12 @@ impl Editor {
                                 let _wrap_pos = ui.push_text_wrap_pos_with_pos(
                                     ui.cursor_pos()[0] + image_width - frame_padding[0],
                                 );
-                                match &self.last_loaded {
-                                    Some((name, by_agent)) if *name == entry.name => {
-                                        ui.text(format!(
-                                            "{} ({})",
-                                            entry.name,
-                                            if *by_agent {
-                                                "loaded by agent"
-                                            } else {
-                                                "loaded"
-                                            }
-                                        ));
-                                    }
-                                    _ => ui.text(&entry.name),
-                                }
+                                let label = entry_display_label(
+                                    &entry.name,
+                                    &quick_slot_name,
+                                    &self.last_loaded,
+                                );
+                                ui.text(label);
                             };
 
                             if let EntryKind::Savestate(savestate) = &mut entry.kind {
@@ -693,13 +874,16 @@ impl Editor {
                                         let prev_name = mem::replace(&mut entry.name, buffer);
                                         if savestate
                                             .rename(
-                                                prev_name,
+                                                prev_name.clone(),
                                                 &entry.name,
                                                 self.dir_path.as_ref().unwrap(),
                                             )
                                             .is_err()
                                         {
                                             entry.kind = EntryKind::Failed;
+                                        } else if self.quick_slot == QuickSlot::Manual(prev_name) {
+                                            self.quick_slot =
+                                                QuickSlot::Manual(entry.name.clone());
                                         }
                                     }
                                 } else {
@@ -790,6 +974,12 @@ impl Editor {
                         }
                     }
                 });
+
+            if trigger_quick_save {
+                self.quick_save(config, emu_state);
+            } else if trigger_quick_load {
+                self.quick_load(emu_state);
+            }
         });
 
         if !shown {
@@ -836,4 +1026,27 @@ pub(super) fn scan_game_savestates(
     }
 
     (count, latest.map(|(_, stem, path)| (stem, path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_slot_names_and_labels() {
+        let auto = QuickSlot::Auto;
+        assert_eq!(auto.name(), "quicksave");
+        assert_eq!(auto.display_label(), "Auto (quicksave)");
+        assert!(auto.is_standard_slot());
+
+        let slot_3 = QuickSlot::Manual("slot-3".to_owned());
+        assert_eq!(slot_3.name(), "slot-3");
+        assert_eq!(slot_3.display_label(), "Slot 3");
+        assert!(slot_3.is_standard_slot());
+
+        let custom = QuickSlot::Manual("boss-fight".to_owned());
+        assert_eq!(custom.name(), "boss-fight");
+        assert_eq!(custom.display_label(), "Manual (boss-fight)");
+        assert!(!custom.is_standard_slot());
+    }
 }
