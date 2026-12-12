@@ -794,6 +794,11 @@ pub(super) fn run(
                                 .spi
                                 .reload_contents(SaveReloadContents::Existing(save));
                         }
+                    } else {
+                        warning!(
+                            "Savestate error",
+                            "Couldn't apply savestate (it may be incompatible with the current configuration or emulator version)."
+                        );
                     }
                 }
 

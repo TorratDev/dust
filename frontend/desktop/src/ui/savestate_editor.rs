@@ -487,23 +487,27 @@ impl Editor {
         }
     }
 
-    pub fn quick_load(&mut self, emu_state: &Option<EmuState>) -> bool {
+    pub fn apply_by_name(&mut self, name: &str, emu_state: &Option<EmuState>) -> bool {
         if self.dir_path.is_none() {
             return false;
         }
         let Some(emu) = emu_state.as_ref() else {
             return false;
         };
-        let slot_name = self.quick_slot.name().to_owned();
-        let Some(entry) = self.entries.iter().find(|e| e.name == slot_name) else {
+        let Some(entry) = self.entries.iter().find(|e| e.name == name) else {
             return false;
         };
         let EntryKind::Savestate(savestate) = &entry.kind else {
             return false;
         };
         emu.send_message(emu::Message::ApplySavestate(savestate.emu_savestate()));
-        self.last_loaded = Some((slot_name, false));
+        self.last_loaded = Some((name.to_owned(), false));
         true
+    }
+
+    pub fn quick_load(&mut self, emu_state: &Option<EmuState>) -> bool {
+        let slot_name = self.quick_slot.name().to_owned();
+        self.apply_by_name(&slot_name, emu_state)
     }
 
     pub fn savestate_created(&mut self, name: String, savestate: emu::Savestate, window: &Window) {
@@ -993,12 +997,8 @@ pub(super) fn load_preview_texture(path: &Path, window: &Window) -> Option<Textu
     Some(Savestate::create_texture(window, &framebuffer))
 }
 
-pub(super) fn scan_game_savestates(
-    savestate_dir: &Path,
-    game_title: &str,
-) -> (usize, Option<(String, PathBuf)>) {
-    let game_dir = savestate_dir.join(game_title);
-    let Ok(entries) = fs::read_dir(&game_dir) else {
+fn scan_savestate_dir(game_dir: &Path) -> (usize, Option<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(game_dir) else {
         return (0, None);
     };
 
@@ -1028,6 +1028,13 @@ pub(super) fn scan_game_savestates(
     (count, latest.map(|(_, stem, path)| (stem, path)))
 }
 
+pub(super) fn scan_game_savestates(
+    savestate_dir: &Path,
+    game_title: &str,
+) -> (usize, Option<(String, PathBuf)>) {
+    scan_savestate_dir(&savestate_dir.join(game_title))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,5 +1055,29 @@ mod tests {
         assert_eq!(custom.name(), "boss-fight");
         assert_eq!(custom.display_label(), "Manual (boss-fight)");
         assert!(!custom.is_standard_slot());
+    }
+
+    #[test]
+    fn scan_savestate_dir_picks_latest_state_file() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "dust_savestate_scan_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        fs::write(temp_dir.join("notes.txt"), b"ignore").unwrap();
+        fs::write(temp_dir.join("older.state"), b"old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(temp_dir.join("quicksave.state"), b"new").unwrap();
+        fs::write(temp_dir.join("backup.sav"), b"ignore").unwrap();
+
+        let (count, latest) = scan_savestate_dir(&temp_dir);
+        assert_eq!(count, 2);
+        let (name, path) = latest.expect("expected latest savestate");
+        assert_eq!(name, "quicksave");
+        assert_eq!(path, temp_dir.join("quicksave.state"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
