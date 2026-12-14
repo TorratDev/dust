@@ -419,7 +419,7 @@ pub unsafe fn render_scanline_bg_affine<
 
     let pos = data.affine_bg_pos(bg_index);
     let pos_incr = {
-        let value = data.affine_bg_pos(bg_index);
+        let value = data.affine_bg_x_incr(bg_index);
         [value[0] as i64, value[1] as i64]
     };
     let mut x = _mm256_add_epi64(
@@ -476,12 +476,15 @@ pub unsafe fn render_scanline_bg_affine<
             );
         }
 
-        let tile_addrs = _mm256_add_epi64(
-            map_base,
-            _mm256_or_si256(
-                _mm256_srlv_epi64(_mm256_and_si256(y, pos_map_mask), pos_y_to_map_y_shift),
-                _mm256_srli_epi64::<11>(_mm256_and_si256(x, pos_map_mask)),
+        let tile_addrs = _mm256_and_si256(
+            _mm256_add_epi64(
+                map_base,
+                _mm256_or_si256(
+                    _mm256_srlv_epi64(_mm256_and_si256(y, pos_map_mask), pos_y_to_map_y_shift),
+                    _mm256_srli_epi64::<11>(_mm256_and_si256(x, pos_map_mask)),
+                ),
             ),
+            addr_mask,
         );
         let tiles = _mm256_mask_i64gather_epi64::<1>(
             zero,
@@ -560,7 +563,7 @@ pub unsafe fn render_scanline_bg_large<
 
     let pos = data.affine_bg_pos(AffineBgIndex::new(0));
     let pos_incr = {
-        let value = data.affine_bg_pos(AffineBgIndex::new(0));
+        let value = data.affine_bg_x_incr(AffineBgIndex::new(0));
         [value[0] as i64, value[1] as i64]
     };
     let mut x = _mm256_add_epi64(

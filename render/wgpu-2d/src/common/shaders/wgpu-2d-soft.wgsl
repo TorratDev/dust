@@ -94,12 +94,13 @@ fn fs_main(
 
     var blended_rgb = top_rgb;
     if (pixel.r & (1u << 23u)) != 0u && bot_matches {
-        blended_rgb = blend(top_rgb, bot_rgb, pixel_3d.a, 1.0 - pixel_3d.a);
+        let alpha_3d = f32(pixel_3d_alpha + 1u) * (1.0 / 32.0);
+        blended_rgb = blend(top_rgb, bot_rgb, alpha_3d, 1.0 - alpha_3d);
     } else if (pixel.r & (1u << 24u)) != 0u && bot_matches {
         var coeff_a: f32;
         var coeff_b: f32;
         if (pixel.r & (1u << 25u)) != 0u {
-            coeff_a = f32((pixel.r >> 18u) & 0xFu) * (1.0 / 16.0);
+            coeff_a = f32((pixel.r >> 18u) & 0x1Fu) * (1.0 / 16.0);
             coeff_b = 1.0 - coeff_a;
         } else {
             coeff_a = blend_coeff_a;

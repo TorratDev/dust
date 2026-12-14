@@ -97,7 +97,7 @@ fn fs_main(
         var coeff_a: f32;
         var coeff_b: f32;
         if (pixel.r & (1u << 25u)) != 0u {
-            coeff_a = f32((pixel.r >> 18u) & 0xFu) * (1.0 / 16.0);
+            coeff_a = f32((pixel.r >> 18u) & 0x1Fu) * (1.0 / 16.0);
             coeff_b = 1.0 - coeff_a;
         } else {
             coeff_a = blend_coeff_a;
