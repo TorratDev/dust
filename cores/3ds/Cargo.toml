@@ -1,0 +1,16 @@
+[package]
+name = "dust-3ds"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+emu-api = { path = "../../common/emu-api" }
+horizon-hle = { path = "../../common/horizon-hle" }
+arm-jit = { path = "../../common/arm-jit" }
+pica200-wgpu = { path = "../../render/pica200-wgpu" }
+cranelift-codegen = "0.116"
+cranelift-frontend = "0.116"
+cranelift-module = "0.116"
+bitflags = "2.6"
+ahash = "0.8"

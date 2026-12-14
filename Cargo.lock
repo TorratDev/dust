@@ -1175,6 +1175,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dust-3ds"
+version = "0.0.0"
+dependencies = [
+ "ahash",
+ "arm-jit",
+ "bitflags 2.10.0",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-module",
+ "emu-api",
+ "horizon-hle",
+ "pica200-wgpu",
+]
+
+[[package]]
 name = "dust-agent"
 version = "0.0.0"
 dependencies = [
@@ -1234,6 +1249,7 @@ dependencies = [
  "crossbeam-channel",
  "directories",
  "discord-rpc",
+ "dust-3ds",
  "dust-agent",
  "dust-agent-grpc",
  "dust-core",
@@ -2993,6 +3009,15 @@ dependencies = [
  "fixedbitset",
  "hashbrown 0.15.5",
  "indexmap",
+]
+
+[[package]]
+name = "pica200-wgpu"
+version = "0.0.0"
+dependencies = [
+ "ahash",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]
