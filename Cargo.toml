@@ -11,6 +11,8 @@ members = [
     "render/soft-3d",
     "render/wgpu-2d",
     "render/wgpu-3d",
+    "render/pica200-wgpu",
+    "cores/3ds",
     "frontend/desktop",
     "frontend/web/crate",
     "frontend/agent",

@@ -1276,11 +1276,21 @@ fn run_non_ds(
     let metadata = emu_api::parse_rom_metadata(&rom_path);
     let mut backend = match kind {
         #[cfg(feature = "3ds")]
-        emu_api::ConsoleKind::Ctr => ConsoleBackend::Ctr(Box::new(StubConsoleCore::new(kind, metadata))),
+        emu_api::ConsoleKind::Ctr => {
+            match dust_3ds::CtrCore::from_path(&rom_path, dust_3ds::CtrConfig::default()) {
+                Ok(core) => ConsoleBackend::Ctr(Box::new(core)),
+                Err(err) => {
+                    error!("3DS ROM load error", "Failed to load 3DS ROM: {err}");
+                    let _ = to_ui.send(Notification::Stopped);
+                    ConsoleBackend::Ctr(Box::new(StubConsoleCore::new(kind, metadata)))
+                }
+            }
+        }
         #[cfg(feature = "switch")]
         emu_api::ConsoleKind::Nx => ConsoleBackend::Nx(Box::new(StubConsoleCore::new(kind, metadata))),
         _ => unreachable!("run_non_ds called for disabled or DS console"),
     };
+    let mut input_state = emu_api::InputState::default();
     let output = Rc::new(RefCell::new(Output::new(
         frame_tx,
         false,
@@ -1292,6 +1302,46 @@ fn run_non_ds(
         for message in from_ui.try_iter() {
             match message {
                 Message::Stop => break 'run_loop,
+                Message::UpdateInput(changes) => {
+                    use dust_core::emu::input::Keys;
+                    use emu_api::{Buttons, TouchPoint};
+                    let map_keys = |k: Keys, buttons: &mut Buttons, set: bool| {
+                        let pairs = [
+                            (Keys::A, Buttons::A),
+                            (Keys::B, Buttons::B),
+                            (Keys::X, Buttons::X),
+                            (Keys::Y, Buttons::Y),
+                            (Keys::L, Buttons::L),
+                            (Keys::R, Buttons::R),
+                            (Keys::UP, Buttons::UP),
+                            (Keys::DOWN, Buttons::DOWN),
+                            (Keys::LEFT, Buttons::LEFT),
+                            (Keys::RIGHT, Buttons::RIGHT),
+                            (Keys::START, Buttons::START),
+                            (Keys::SELECT, Buttons::SELECT),
+                        ];
+                        for (dk, bk) in pairs {
+                            if k.contains(dk) {
+                                buttons.set(bk, set);
+                            }
+                        }
+                    };
+                    map_keys(changes.pressed, &mut input_state.buttons, true);
+                    map_keys(changes.released, &mut input_state.buttons, false);
+                    if let Some(tp) = changes.touch_pos {
+                        input_state.touch = tp.map(|[x, y]| TouchPoint {
+                            x: ((x as u32 * 320) / 4096).min(319) as u16,
+                            y: ((y as u32 * 240) / 3072).min(239) as u16,
+                        });
+                    }
+                    match &mut backend {
+                        #[cfg(feature = "3ds")]
+                        ConsoleBackend::Ctr(core) => core.set_input(&input_state),
+                        #[cfg(feature = "switch")]
+                        ConsoleBackend::Nx(core) => core.set_input(&input_state),
+                        ConsoleBackend::Ds(_) => {}
+                    }
+                }
                 Message::Reset => match &mut backend {
                     #[cfg(feature = "3ds")]
                     ConsoleBackend::Ctr(core) => {

@@ -444,6 +444,8 @@ static ALLOWED_ROM_EXTENSIONS: &[&str] = &[
     #[cfg(feature = "3ds")]
     "3dsx",
     #[cfg(feature = "3ds")]
+    "elf",
+    #[cfg(feature = "3ds")]
     "3ds",
     #[cfg(feature = "3ds")]
     "cci",
