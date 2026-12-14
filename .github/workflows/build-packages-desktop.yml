@@ -1,0 +1,278 @@
+name: Build desktop packages
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_FEATURES: xq-audio,discord-presence,dldi
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Package Windows (x86_64)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute package version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $ver = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $ver = "0.0.0-dev.$env:GITHUB_RUN_NUMBER"
+          }
+          "PACKAGE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - id: toolchain
+        name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry
+          enableCrossOsArchive: true
+
+      - name: Cache build directory
+        uses: actions/cache@v4
+        with:
+          path: target/
+          key: pkg-windows-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            pkg-windows-${{ steps.toolchain.outputs.cachekey }}-
+
+      - name: Build dust-desktop (release)
+        run: >
+          cargo build
+          --verbose
+          --profile ci
+          --target x86_64-pc-windows-msvc
+          --no-default-features
+          --features=${{ env.RELEASE_FEATURES }}
+          --package dust-desktop
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $ver = $env:PACKAGE_VERSION
+          $stageDir = "stage/dust-$ver-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stageDir, "dist" | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/ci/dust-desktop.exe" "$stageDir/"
+          Copy-Item "game_db.json" "$stageDir/"
+          Copy-Item "LICENSE" "$stageDir/"
+          Copy-Item "README.md" "$stageDir/"
+          Compress-Archive -Path "$stageDir" -DestinationPath "dist/dust-$ver-windows-x86_64-portable.zip" -Force
+
+      - name: Package Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $iscc = $cmd.Source
+            } else {
+              choco install innosetup -y
+              $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            }
+          }
+          $ver = $env:PACKAGE_VERSION
+          $repoRoot = (Get-Location).Path
+          $sourceBin = Join-Path $repoRoot "target\x86_64-pc-windows-msvc\ci\dust-desktop.exe"
+          $outDir = Join-Path $repoRoot "dist"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          & $iscc `
+            "/DAppVersion=$ver" `
+            "/DSourceBinary=$sourceBin" `
+            "/DRepoRoot=$repoRoot" `
+            "/DOutputDir=$outDir" `
+            "/DOutputBaseFilename=dust-$ver-windows-x86_64-setup" `
+            "frontend\desktop\platform\windows\installer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-portable-zip
+          path: dist/*-portable.zip
+
+      - name: Upload Windows installer exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-installer-exe
+          path: dist/*-setup.exe
+
+  linux:
+    name: Package Linux (x86_64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute package version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="0.0.0-dev.${GITHUB_RUN_NUMBER}"
+          fi
+          DEB_VER="${VER/-/~}"
+          echo "PACKAGE_VERSION=$VER" >> "$GITHUB_ENV"
+          echo "DEB_VERSION=$DEB_VER" >> "$GITHUB_ENV"
+
+      - id: toolchain
+        name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry
+          enableCrossOsArchive: true
+
+      - name: Cache build directory
+        uses: actions/cache@v4
+        with:
+          path: target/
+          key: pkg-linux-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            pkg-linux-${{ steps.toolchain.outputs.cachekey }}-
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libgtk-3-dev
+
+      - name: Build dust-desktop (release)
+        run: >
+          cargo build
+          --verbose
+          --profile ci
+          --target x86_64-unknown-linux-gnu
+          --no-default-features
+          --features=${{ env.RELEASE_FEATURES }}
+          --package dust-desktop
+
+      - name: Package portable tar.gz
+        run: |
+          STAGE="stage/dust-${PACKAGE_VERSION}-linux-x86_64"
+          mkdir -p "$STAGE" dist
+          install -m 0755 target/x86_64-unknown-linux-gnu/ci/dust-desktop "$STAGE/dust-desktop"
+          cp game_db.json LICENSE README.md "$STAGE/"
+          cp frontend/desktop/platform/linux/dust.desktop "$STAGE/"
+          cp frontend/desktop/platform/linux/dust.png "$STAGE/"
+          tar -czf "dist/dust-${PACKAGE_VERSION}-linux-x86_64.tar.gz" -C stage "dust-${PACKAGE_VERSION}-linux-x86_64"
+
+      - name: Package .deb
+        run: |
+          mkdir -p deb-root/DEBIAN \
+            deb-root/usr/bin \
+            deb-root/usr/share/applications \
+            deb-root/usr/share/icons/hicolor/256x256/apps \
+            deb-root/usr/share/dust \
+            deb-root/usr/share/doc/dust-emulator \
+            dist
+          cat > deb-root/DEBIAN/control <<EOF
+          Package: dust-emulator
+          Version: ${DEB_VERSION}
+          Section: games
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Dust Contributors
+          Depends: libc6, libasound2 | libasound2t64, libgtk-3-0 | libgtk-3-0t64
+          Description: Dust Nintendo DS emulator
+           A fast, accurate Nintendo DS emulator written in Rust.
+          EOF
+          install -m 0755 target/x86_64-unknown-linux-gnu/ci/dust-desktop deb-root/usr/bin/dust-desktop
+          install -m 0644 frontend/desktop/platform/linux/dust.desktop deb-root/usr/share/applications/dust.desktop
+          install -m 0644 frontend/desktop/platform/linux/dust.png deb-root/usr/share/icons/hicolor/256x256/apps/dust.png
+          install -m 0644 game_db.json deb-root/usr/share/dust/game_db.json
+          install -m 0644 LICENSE deb-root/usr/share/doc/dust-emulator/copyright
+          dpkg-deb --build --root-owner-group deb-root "dist/dust_${DEB_VERSION}_amd64.deb"
+
+      - name: Package .AppImage
+        run: |
+          mkdir -p AppDir/usr/bin \
+            AppDir/usr/share/dust \
+            AppDir/usr/share/applications \
+            AppDir/usr/share/icons/hicolor/256x256/apps \
+            dist
+          install -m 0755 target/x86_64-unknown-linux-gnu/ci/dust-desktop AppDir/usr/bin/dust-desktop
+          install -m 0644 game_db.json AppDir/usr/share/dust/game_db.json
+          install -m 0644 frontend/desktop/platform/linux/dust.desktop AppDir/usr/share/applications/dust.desktop
+          install -m 0644 frontend/desktop/platform/linux/dust.png AppDir/usr/share/icons/hicolor/256x256/apps/dust.png
+          cp frontend/desktop/platform/linux/dust.desktop AppDir/dust.desktop
+          cp frontend/desktop/platform/linux/dust.png AppDir/dust.png
+          cp frontend/desktop/platform/linux/dust.png AppDir/.DirIcon
+          cat > AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/dust-desktop" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+          curl -fsSL -o appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run \
+            AppDir "dist/dust-${PACKAGE_VERSION}-x86_64.AppImage"
+
+      - name: Upload Linux .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: Linux-deb
+          path: dist/*.deb
+
+      - name: Upload Linux .AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: Linux-AppImage
+          path: dist/*.AppImage
+
+      - name: Upload Linux portable tar.gz
+        uses: actions/upload-artifact@v4
+        with:
+          name: Linux-tar-gz
+          path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: [windows, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download built packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Attach packages to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
