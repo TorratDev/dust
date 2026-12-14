@@ -732,7 +732,7 @@ impl ThreadData {
                         );
                         for i in 0..SCREEN_WIDTH {
                             if !buffers.window.get_mut().0[i].color_effects_enabled() {
-                                scanline_buffer.0[i].0 &= !0xFC00_0000_FC00_0000;
+                                scanline_buffer.0[i].0 &= !0x0000_0000_FC00_0000;
                             }
                         }
                     }

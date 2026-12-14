@@ -115,3 +115,6 @@ pub trait RenderingData {
 
     fn engine_3d_enabled_in_frame(&self) -> bool;
 }
+
+#[cfg(test)]
+mod tests;
