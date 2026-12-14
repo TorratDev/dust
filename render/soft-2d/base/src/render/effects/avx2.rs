@@ -97,6 +97,7 @@ pub unsafe fn apply_color_effects<B: Buffers, D: RenderingData, const EFFECT: u8
     let brightness_out_rb_mask = _mm256_set1_epi64x(0x3F_03F0);
     let brightness_out_g_mask = _mm256_set1_epi64x(0xFC00);
     let brightness_incr_max = _mm256_set1_epi64x(0x3_FFFF);
+    let window_color_effects_mask = _mm256_set1_epi64x(1 << 5);
 
     let scanline = unsafe { buffers.bg_obj_scanline() };
     let window = unsafe { buffers.window() };
@@ -105,12 +106,15 @@ pub unsafe fn apply_color_effects<B: Buffers, D: RenderingData, const EFFECT: u8
         let scanline_ptr = scanline.0.as_mut_ptr().add(i);
         let window_ptr = window.0.as_ptr().add(i) as *const u32;
 
-        let modify_mask = _mm256_slli_epi64::<58>(_mm256_cvtepu8_epi64(_mm_set_epi64x(
-            0,
-            window_ptr.read() as i64,
-        )));
+        let window_effects_disabled = _mm256_cmpeq_epi64(
+            _mm256_and_si256(
+                _mm256_cvtepu8_epi64(_mm_set_epi64x(0, window_ptr.read() as i64)),
+                window_color_effects_mask,
+            ),
+            zero,
+        );
 
-        let pixels = _mm256_maskload_epi64(scanline_ptr as *const i64, modify_mask);
+        let pixels = _mm256_load_si256(scanline_ptr as *const __m256i);
         let bot_matches_inv = _mm256_cmpeq_epi64(
             _mm256_and_si256(_mm256_srli_epi64::<58>(pixels), target_2_mask),
             zero,
@@ -139,9 +143,12 @@ pub unsafe fn apply_color_effects<B: Buffers, D: RenderingData, const EFFECT: u8
         let effect_pixels = if EFFECT == 0 {
             _mm256_castsi256_pd(pixels)
         } else {
-            let top_matches_inv = _mm256_cmpeq_epi64(
-                _mm256_and_si256(_mm256_srli_epi64::<26>(pixels), target_1_mask),
-                zero,
+            let top_matches_inv = _mm256_or_si256(
+                window_effects_disabled,
+                _mm256_cmpeq_epi64(
+                    _mm256_and_si256(_mm256_srli_epi64::<26>(pixels), target_1_mask),
+                    zero,
+                ),
             );
             if EFFECT == 1 {
                 _mm256_blendv_pd(
@@ -201,7 +208,7 @@ pub unsafe fn apply_color_effects<B: Buffers, D: RenderingData, const EFFECT: u8
                 _mm256_slli_epi64::<40>(pixels),
             )),
         ));
-        _mm256_maskstore_epi64(scanline_ptr as *mut i64, modify_mask, new_pixels);
+        _mm256_store_si256(scanline_ptr as *mut __m256i, new_pixels);
     }
 }
 

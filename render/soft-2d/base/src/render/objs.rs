@@ -196,7 +196,7 @@ fn prerender_obj_rot_scale<
                     } else {
                         7
                     },
-                width_shift + 1,
+                width_shift + 4,
             )
         } else if data.control().bitmap_objs_256x256() {
             (
@@ -219,7 +219,8 @@ fn prerender_obj_rot_scale<
 
         for x in start_x..end_x {
             if (pos[0] & obj_x_outside_mask) | (pos[1] & obj_y_outside_mask) == 0 {
-                let pixel_addr = tile_base + (pos[0] as u32 >> 8) + (pos[1] as u32 >> 8 << y_shift);
+                let pixel_addr =
+                    tile_base + ((pos[0] as u32 >> 8) << 1) + (pos[1] as u32 >> 8 << y_shift);
                 let color = unsafe {
                     obj_vram.read_le_aligned_unchecked::<u16>(
                         (pixel_addr & (R::OBJ_VRAM_MASK & !1)) as usize,
@@ -236,16 +237,12 @@ fn prerender_obj_rot_scale<
             pos[1] = pos[1].wrapping_add(params[2] as i32);
         }
     } else {
-        let tile_base = if R::IS_A {
-            data.control().a_tile_base()
-        } else {
-            0
-        } + {
+        let tile_base = {
             let tile_number = attrs.2.tile_number() as u32;
             if data.control().obj_tile_1d_mapping() {
                 tile_number << (5 + data.control().obj_tile_1d_boundary())
             } else {
-                tile_number << 5
+                (tile_number & !(attrs.0.use_256_colors() as u32)) << 5
             }
         };
 
@@ -421,7 +418,7 @@ fn prerender_obj_normal<
                 } else {
                     7
                 })
-                + (y_in_obj << (width_shift + 1))
+                + (y_in_obj << (width_shift + 4))
         } else if data.control().bitmap_objs_256x256() {
             ((tile_number & 0x1F) << 4) + ((tile_number & !0x1F) << 7) + (y_in_obj << 9)
         } else {
@@ -441,7 +438,7 @@ fn prerender_obj_normal<
         let x_in_obj_new_tile_compare = if X_FLIP { 3 } else { 0 };
 
         let tile_base_incr = if X_FLIP { -8_i32 } else { 8 };
-        tile_base += (x_in_obj >> 3) << 4;
+        tile_base += (x_in_obj >> 2) << 3;
         let mut pixels = 0;
 
         macro_rules! read_pixels {
@@ -472,11 +469,7 @@ fn prerender_obj_normal<
             x_in_obj = x_in_obj.wrapping_add(x_in_obj_incr as u32);
         }
     } else {
-        let mut tile_base = if R::IS_A {
-            data.control().a_tile_base()
-        } else {
-            0
-        } + {
+        let mut tile_base = {
             let tile_number = attrs.2.tile_number() as u32;
             if data.control().obj_tile_1d_mapping() {
                 let tile_number_off = tile_number << (5 + data.control().obj_tile_1d_boundary());
@@ -484,7 +477,7 @@ fn prerender_obj_normal<
                     << (2 | attrs.0.use_256_colors() as u8);
                 tile_number_off + y_off
             } else {
-                let tile_number_off = tile_number << 5;
+                let tile_number_off = (tile_number & !(attrs.0.use_256_colors() as u32)) << 5;
                 let y_off = (y_in_obj >> 3 << 10)
                     | ((y_in_obj & 7) << (2 | attrs.0.use_256_colors() as u8));
                 tile_number_off + y_off
