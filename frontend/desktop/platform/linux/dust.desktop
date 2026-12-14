@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Dust
+GenericName=Nintendo DS Emulator
+Comment=A fast, accurate Nintendo DS emulator
+Exec=dust-desktop %f
+Icon=dust
+Terminal=false
+Categories=Game;Emulator;
+Keywords=DS;NDS;Nintendo;Emulator;
+StartupNotify=true
