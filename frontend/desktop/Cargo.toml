@@ -8,7 +8,7 @@ publish = false
 default = ["ds", "agent-server"]
 ds = []
 3ds = ["dust-3ds"]
-switch = []
+switch = ["dust-switch"]
 logging = ["slog-term", "slog-async", "slog-imgui"]
 log = ["logging", "dust-core/log"]
 debug-views = [
@@ -39,6 +39,7 @@ xq-audio = ["dust-core/xq-audio"]
 [dependencies]
 emu-api = { path = "../../common/emu-api" }
 dust-3ds = { path = "../../cores/3ds", optional = true }
+dust-switch = { path = "../../cores/switch", optional = true }
 dust-core = { path = "../../core", features = ["serde"] }
 emu-utils = { path = "../../utils/emu-utils", features = ["triple-buffer", "app"] }
 dust-soft-2d = { path = "../../render/soft-2d", features = ["threaded"] }

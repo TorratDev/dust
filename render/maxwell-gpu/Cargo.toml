@@ -1,0 +1,10 @@
+[package]
+name = "maxwell-gpu"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wgpu = "23.0"
+ahash = "0.8"
+pollster = "0.4"

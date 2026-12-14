@@ -1287,7 +1287,16 @@ fn run_non_ds(
             }
         }
         #[cfg(feature = "switch")]
-        emu_api::ConsoleKind::Nx => ConsoleBackend::Nx(Box::new(StubConsoleCore::new(kind, metadata))),
+        emu_api::ConsoleKind::Nx => {
+            match dust_switch::NxCore::from_path(&rom_path, dust_switch::NxConfig::default()) {
+                Ok(core) => ConsoleBackend::Nx(Box::new(core)),
+                Err(err) => {
+                    error!("Switch ROM load error", "Failed to load Switch ROM: {err}");
+                    let _ = to_ui.send(Notification::Stopped);
+                    ConsoleBackend::Nx(Box::new(StubConsoleCore::new(kind, metadata)))
+                }
+            }
+        }
         _ => unreachable!("run_non_ds called for disabled or DS console"),
     };
     let mut input_state = emu_api::InputState::default();
