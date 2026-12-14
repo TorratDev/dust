@@ -97,7 +97,7 @@ impl Output {
     #[cfg(feature = "agent-server")]
     pub fn present(&mut self, framebuffer: &Framebuffer) {
         if !self.renderer_2d_is_accel {
-            self.frame().fb.copy_from_slice(framebuffer);
+            self.frame().copy_from_ds_framebuffer(framebuffer);
         }
         self.finish_frame();
     }
@@ -496,9 +496,110 @@ fn build_emu<E: cpu::Engine>(emu_builder: emu::Builder, engine: E) -> Option<emu
     }
 }
 
+#[allow(dead_code)]
+pub enum ConsoleBackend {
+    Ds(Host),
+    #[cfg(feature = "3ds")]
+    Ctr(Box<dyn emu_api::ConsoleCore + Send>),
+    #[cfg(feature = "switch")]
+    Nx(Box<dyn emu_api::ConsoleCore + Send>),
+}
+
+#[allow(dead_code)]
+impl ConsoleBackend {
+    pub fn console_kind(&self) -> emu_api::ConsoleKind {
+        match self {
+            ConsoleBackend::Ds(_) => emu_api::ConsoleKind::Ds,
+            #[cfg(feature = "3ds")]
+            ConsoleBackend::Ctr(_) => emu_api::ConsoleKind::Ctr,
+            #[cfg(feature = "switch")]
+            ConsoleBackend::Nx(_) => emu_api::ConsoleKind::Nx,
+        }
+    }
+
+    pub fn as_ds(&self) -> Option<&Host> {
+        match self {
+            ConsoleBackend::Ds(host) => Some(host),
+            #[cfg(any(feature = "3ds", feature = "switch"))]
+            _ => None,
+        }
+    }
+
+    pub fn as_ds_mut(&mut self) -> Option<&mut Host> {
+        match self {
+            ConsoleBackend::Ds(host) => Some(host),
+            #[cfg(any(feature = "3ds", feature = "switch"))]
+            _ => None,
+        }
+    }
+}
+
+#[cfg(any(feature = "3ds", feature = "switch"))]
+pub struct StubConsoleCore {
+    kind: emu_api::ConsoleKind,
+    layout: emu_api::ScreenLayout,
+    metadata: Option<emu_api::RomMetadata>,
+}
+
+#[cfg(any(feature = "3ds", feature = "switch"))]
+impl StubConsoleCore {
+    pub fn new(kind: emu_api::ConsoleKind, metadata: Option<emu_api::RomMetadata>) -> Self {
+        StubConsoleCore {
+            kind,
+            layout: emu_api::ScreenLayout::for_console(kind),
+            metadata,
+        }
+    }
+}
+
+#[cfg(any(feature = "3ds", feature = "switch"))]
+impl emu_api::ConsoleCore for StubConsoleCore {
+    fn console_kind(&self) -> emu_api::ConsoleKind {
+        self.kind
+    }
+
+    fn screen_layout(&self) -> emu_api::ScreenLayout {
+        self.layout
+    }
+
+    fn set_input(&mut self, _input: &emu_api::InputState) {}
+
+    fn run_frame(&mut self, fb: &mut emu_api::FrameBuffer) -> emu_api::CoreResult<emu_api::FrameOutcome> {
+        if fb.layout != self.layout {
+            fb.resize(self.layout);
+        }
+        fb.clear();
+        Ok(emu_api::FrameOutcome::Finished)
+    }
+
+    fn reset(&mut self) -> emu_api::CoreResult<()> {
+        Ok(())
+    }
+
+    fn save_state(&mut self) -> emu_api::CoreResult<Vec<u8>> {
+        Err(emu_api::CoreError::Unsupported(format!(
+            "{} savestates are not implemented yet",
+            self.kind.display_name()
+        )))
+    }
+
+    fn load_state(&mut self, _data: &[u8]) -> emu_api::CoreResult<()> {
+        Err(emu_api::CoreError::Unsupported(format!(
+            "{} savestates are not implemented yet",
+            self.kind.display_name()
+        )))
+    }
+
+    fn rom_metadata(&self) -> Option<&emu_api::RomMetadata> {
+        self.metadata.as_ref()
+    }
+}
+
 pub struct LaunchData {
     pub sys_files: SysFiles,
     pub ds_slot: Option<DsSlot>,
+    #[cfg(any(feature = "3ds", feature = "switch"))]
+    pub non_ds_rom: Option<(emu_api::ConsoleKind, PathBuf)>,
     #[cfg(feature = "dldi")]
     pub dldi: Option<Dldi>,
 
@@ -549,6 +650,8 @@ pub(super) fn run(
     LaunchData {
         sys_files,
         ds_slot,
+        #[cfg(any(feature = "3ds", feature = "switch"))]
+        non_ds_rom,
         #[cfg(feature = "dldi")]
         dldi,
 
@@ -596,6 +699,20 @@ pub(super) fn run(
     // while this one doesn't log; its diagnostics are discarded then.
     #[cfg(all(core_log, not(feature = "logging")))]
     let logger = slog::Logger::root(slog::Discard, slog::o!());
+
+    #[cfg(any(feature = "3ds", feature = "switch"))]
+    if let Some((kind, rom_path)) = non_ds_rom {
+        return run_non_ds(
+            kind,
+            rom_path,
+            shared_state,
+            from_ui,
+            to_ui,
+            frame_tx,
+            framerate_ratio_limit,
+            paused_framerate_limit,
+        );
+    }
 
     macro_rules! notif {
         ($value: expr) => {
@@ -1089,7 +1206,7 @@ pub(super) fn run(
                 let renderer_2d_is_accel = output.renderer_2d_is_accel;
                 let frame = output.frame();
                 if !renderer_2d_is_accel {
-                    frame.fb.copy_from_slice(emu.framebuffer());
+                    frame.copy_from_ds_framebuffer(emu.framebuffer());
                 }
                 #[cfg(feature = "debug-views")]
                 debug_views.update(&mut *emu, &mut frame.debug, &to_ui);
@@ -1139,6 +1256,92 @@ pub(super) fn run(
     }
 
     save!();
+
+    let frame_tx = output.borrow_mut().take_frame_tx();
+    frame_tx
+}
+
+#[cfg(any(feature = "3ds", feature = "switch"))]
+#[allow(clippy::too_many_arguments)]
+fn run_non_ds(
+    kind: emu_api::ConsoleKind,
+    rom_path: PathBuf,
+    shared_state: Arc<SharedState>,
+    from_ui: crossbeam_channel::Receiver<Message>,
+    to_ui: crossbeam_channel::Sender<Notification>,
+    frame_tx: triple_buffer::Sender<FrameData>,
+    framerate_ratio_limit: Option<f32>,
+    paused_framerate_limit: f32,
+) -> triple_buffer::Sender<FrameData> {
+    let metadata = emu_api::parse_rom_metadata(&rom_path);
+    let mut backend = match kind {
+        #[cfg(feature = "3ds")]
+        emu_api::ConsoleKind::Ctr => ConsoleBackend::Ctr(Box::new(StubConsoleCore::new(kind, metadata))),
+        #[cfg(feature = "switch")]
+        emu_api::ConsoleKind::Nx => ConsoleBackend::Nx(Box::new(StubConsoleCore::new(kind, metadata))),
+        _ => unreachable!("run_non_ds called for disabled or DS console"),
+    };
+    let output = Rc::new(RefCell::new(Output::new(
+        frame_tx,
+        false,
+        framerate_ratio_limit.map(|value| FRAME_BASE_INTERVAL.div_f32(value)),
+    )));
+    let mut paused_frame_interval = Duration::from_secs(1).div_f32(paused_framerate_limit);
+
+    'run_loop: loop {
+        for message in from_ui.try_iter() {
+            match message {
+                Message::Stop => break 'run_loop,
+                Message::Reset => match &mut backend {
+                    #[cfg(feature = "3ds")]
+                    ConsoleBackend::Ctr(core) => {
+                        let _ = core.reset();
+                    }
+                    #[cfg(feature = "switch")]
+                    ConsoleBackend::Nx(core) => {
+                        let _ = core.reset();
+                    }
+                    ConsoleBackend::Ds(_) => {}
+                },
+                Message::UpdateFramerateLimit(value) => {
+                    output.borrow_mut().frame_interval =
+                        value.map(|value| FRAME_BASE_INTERVAL.div_f32(value));
+                }
+                Message::UpdatePausedFramerateLimit(value) => {
+                    paused_frame_interval = Duration::from_secs(1).div_f32(value);
+                }
+                _ => {}
+            }
+        }
+
+        let mut playing = shared_state.playing.load(Ordering::Relaxed);
+        let mut output_ref = output.borrow_mut();
+        if playing {
+            let frame = output_ref.frame();
+            let outcome = match &mut backend {
+                #[cfg(feature = "3ds")]
+                ConsoleBackend::Ctr(core) => core.run_frame(&mut frame.fb),
+                #[cfg(feature = "switch")]
+                ConsoleBackend::Nx(core) => core.run_frame(&mut frame.fb),
+                ConsoleBackend::Ds(_) => Ok(emu_api::FrameOutcome::Finished),
+            };
+            if matches!(outcome, Ok(emu_api::FrameOutcome::Shutdown)) {
+                let _ = to_ui.send(Notification::Stopped);
+                playing = false;
+            }
+            output_ref.finish_frame();
+        } else {
+            output_ref.finish_frame();
+        }
+        drop(output_ref);
+
+        let interval = if playing {
+            output.borrow().frame_interval
+        } else {
+            Some(paused_frame_interval)
+        };
+        Output::pace(&output, interval, sleep);
+    }
 
     let frame_tx = output.borrow_mut().take_frame_tx();
     frame_tx

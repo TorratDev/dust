@@ -1,0 +1,13 @@
+[package]
+name = "arm-jit"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+cranelift-codegen = "0.116"
+cranelift-frontend = "0.116"
+cranelift-jit = "0.116"
+cranelift-module = "0.116"
+cranelift-native = "0.116"
+libc = "0.2"

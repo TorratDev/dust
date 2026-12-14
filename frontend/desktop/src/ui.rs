@@ -31,8 +31,7 @@ use crate::{
 };
 use dust_core::{
     ds_slot::rom::Contents,
-    gpu::{engine_2d, engine_3d, Framebuffer, SCREEN_HEIGHT, SCREEN_WIDTH},
-    utils::zeroed_box,
+    gpu::{engine_2d, engine_3d, SCREEN_HEIGHT, SCREEN_WIDTH},
 };
 use emu_utils::triple_buffer;
 #[cfg(feature = "logging")]
@@ -47,7 +46,6 @@ use std::time::SystemTime;
 use std::{
     env, fs, io, panic,
     path::{Path, PathBuf},
-    slice,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -440,7 +438,24 @@ impl Args {
     }
 }
 
-static ALLOWED_ROM_EXTENSIONS: &[&str] = &["nds", "bin"];
+static ALLOWED_ROM_EXTENSIONS: &[&str] = &[
+    "nds",
+    "bin",
+    #[cfg(feature = "3ds")]
+    "3dsx",
+    #[cfg(feature = "3ds")]
+    "3ds",
+    #[cfg(feature = "3ds")]
+    "cci",
+    #[cfg(feature = "3ds")]
+    "cxi",
+    #[cfg(feature = "switch")]
+    "nro",
+    #[cfg(feature = "switch")]
+    "nsp",
+    #[cfg(feature = "switch")]
+    "xci",
+];
 
 #[cfg(feature = "agent-server")]
 fn agent_control_from_config(mode: config::AgentControlMode) -> emu::agent_host::Control {
@@ -595,6 +610,47 @@ impl UiState {
                     config_warning!("{}", format_list!(warnings));
                 }
 
+                let detected_console =
+                    emu_api::ConsoleKind::detect_from_path(path).unwrap_or(emu_api::ConsoleKind::Ds);
+                if detected_console != emu_api::ConsoleKind::Ds {
+                    let supported = match detected_console {
+                        emu_api::ConsoleKind::Ctr => cfg!(feature = "3ds"),
+                        emu_api::ConsoleKind::Nx => cfg!(feature = "switch"),
+                        emu_api::ConsoleKind::Ds => true,
+                    };
+                    if !supported {
+                        config.config.unset_game();
+                        error!(
+                            "Console not enabled",
+                            "{} ROMs require building dust-desktop with the `{}` feature.",
+                            detected_console.display_name(),
+                            match detected_console {
+                                emu_api::ConsoleKind::Ctr => "3ds",
+                                emu_api::ConsoleKind::Nx => "switch",
+                                emu_api::ConsoleKind::Ds => "ds",
+                            }
+                        );
+                        return;
+                    }
+                    #[cfg(any(feature = "3ds", feature = "switch"))]
+                    {
+                        self.start(
+                            config,
+                            launch_config,
+                            None,
+                            game_title.to_owned(),
+                            None,
+                            Some((detected_console, path.to_path_buf())),
+                            window,
+                        );
+                        config.game_path = game_config.path;
+                        config.config.record_recent_game(path);
+                        save_global_config(config);
+                        self.start_hub.mark_dirty();
+                        return;
+                    }
+                }
+
                 let ds_slot_rom = match DsSlotRom::new(
                     path,
                     config!(config.config, ds_slot_rom_in_memory_max_size),
@@ -624,6 +680,8 @@ impl UiState {
                     config.config.save_path(game_title),
                     game_title.to_owned(),
                     Some((ds_slot_rom, path)),
+                    #[cfg(any(feature = "3ds", feature = "switch"))]
+                    None,
                     window,
                 );
                 if let Some(name) = savestate_name {
@@ -657,6 +715,8 @@ impl UiState {
                     launch_config,
                     None,
                     "Firmware".to_owned(),
+                    None,
+                    #[cfg(any(feature = "3ds", feature = "switch"))]
                     None,
                     window,
                 );
@@ -800,6 +860,8 @@ impl UiState {
         save_path: Option<PathBuf>,
         title: String,
         ds_slot_rom: Option<(DsSlotRom, &Path)>,
+        #[cfg(any(feature = "3ds", feature = "switch"))]
+        non_ds_rom: Option<(emu_api::ConsoleKind, PathBuf)>,
         window: &mut window::Window,
     ) {
         #[cfg(feature = "discord-presence")]
@@ -960,6 +1022,8 @@ impl UiState {
         let launch_data = emu::LaunchData {
             sys_files: launch_config.sys_files,
             ds_slot,
+            #[cfg(any(feature = "3ds", feature = "switch"))]
+            non_ds_rom,
             #[cfg(feature = "dldi")]
             dldi: ds_slot_rom_path.and_then(|rom_path| {
                 Some(emu::Dldi {
@@ -1092,9 +1156,7 @@ impl UiState {
             ),
             |frame_data| {
                 for data in frame_data {
-                    for fb in data.fb.iter_mut() {
-                        fb.fill(0);
-                    }
+                    data.fb.clear();
                     data.fps = 0.0;
                     #[cfg(feature = "debug-views")]
                     data.debug.clear();
@@ -1122,15 +1184,18 @@ impl UiState {
 struct FbTexture {
     id: imgui::TextureId,
     is_view: bool,
+    width: u32,
+    height: u32,
+    rgba_buf: Vec<u8>,
 }
 
 impl FbTexture {
-    fn create_owned(window: &window::Window) -> imgui::TextureId {
+    fn create_owned(window: &window::Window, width: u32, height: u32) -> imgui::TextureId {
         window.imgui_gfx.create_and_add_owned_texture(
             Some("Framebuffer".into()),
             imgui_wgpu::TextureDescriptor {
-                width: SCREEN_WIDTH as u32,
-                height: SCREEN_HEIGHT as u32 * 2,
+                width,
+                height,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 ..Default::default()
             },
@@ -1155,9 +1220,14 @@ impl FbTexture {
     }
 
     fn new(window: &window::Window) -> Self {
+        let width = SCREEN_WIDTH as u32;
+        let height = SCREEN_HEIGHT as u32 * 2;
         let result = FbTexture {
-            id: Self::create_owned(window),
+            id: Self::create_owned(window, width, height),
             is_view: false,
+            width,
+            height,
+            rgba_buf: Vec::new(),
         };
         result.clear(window);
         result
@@ -1168,7 +1238,7 @@ impl FbTexture {
             return;
         }
         window.imgui_gfx.remove_texture(self.id);
-        self.id = Self::create_owned(window);
+        self.id = Self::create_owned(window, self.width, self.height);
         self.is_view = false;
     }
 
@@ -1191,7 +1261,7 @@ impl FbTexture {
     }
 
     fn clear(&self, window: &window::Window) {
-        let mut data = zeroed_box::<[u8; SCREEN_WIDTH * SCREEN_HEIGHT * 8]>();
+        let mut data = vec![0u8; self.width as usize * self.height as usize * 4];
         for i in (3..data.len()).step_by(4) {
             data[i] = 0xFF;
         }
@@ -1202,12 +1272,19 @@ impl FbTexture {
             .set_data(
                 window.gfx_device(),
                 window.gfx_queue(),
-                &*data,
+                &data,
                 imgui_wgpu::TextureSetRange::default(),
             );
     }
 
-    fn set_data(&self, window: &window::Window, data: &Framebuffer) {
+    fn set_data(&mut self, window: &window::Window, fb: &emu_api::FrameBuffer) {
+        let (w, h) = fb.write_to_rgba_canvas(&mut self.rgba_buf);
+        if w != self.width || h != self.height {
+            window.imgui_gfx.remove_texture(self.id);
+            self.width = w;
+            self.height = h;
+            self.id = Self::create_owned(window, w, h);
+        }
         window
             .imgui_gfx
             .texture(self.id)
@@ -1215,12 +1292,7 @@ impl FbTexture {
             .set_data(
                 window.gfx_device(),
                 window.gfx_queue(),
-                unsafe {
-                    slice::from_raw_parts(
-                        data.as_ptr() as *const u8,
-                        2 * 4 * SCREEN_WIDTH * SCREEN_HEIGHT,
-                    )
-                },
+                &self.rgba_buf,
                 imgui_wgpu::TextureSetRange::default(),
             );
     }

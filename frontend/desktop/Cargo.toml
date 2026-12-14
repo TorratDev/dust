@@ -5,7 +5,10 @@ edition = "2021"
 publish = false
 
 [features]
-default = ["agent-server"]
+default = ["ds", "agent-server"]
+ds = []
+3ds = []
+switch = []
 logging = ["slog-term", "slog-async", "slog-imgui"]
 log = ["logging", "dust-core/log"]
 debug-views = [
@@ -34,6 +37,7 @@ interp-r15-write-checks = ["dust-core/interp-r15-write-checks"]
 xq-audio = ["dust-core/xq-audio"]
 
 [dependencies]
+emu-api = { path = "../../common/emu-api" }
 dust-core = { path = "../../core", features = ["serde"] }
 emu-utils = { path = "../../utils/emu-utils", features = ["triple-buffer", "app"] }
 dust-soft-2d = { path = "../../render/soft-2d", features = ["threaded"] }
