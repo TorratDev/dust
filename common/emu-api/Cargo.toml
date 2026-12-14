@@ -1,0 +1,13 @@
+[package]
+name = "emu-api"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["ds"]
+ds = ["dep:dust-core"]
+
+[dependencies]
+bitflags = "2.6"
+dust-core = { path = "../../core", optional = true }

@@ -1,5 +1,8 @@
 [workspace]
 members = [
+    "common/emu-api",
+    "common/horizon-hle",
+    "common/arm-jit",
     "utils/emu-utils",
     "utils/emu-utils/macros",
     "core",

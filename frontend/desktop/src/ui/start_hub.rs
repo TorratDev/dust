@@ -23,6 +23,7 @@ pub enum StartHubAction {
 
 struct CachedGame {
     path: PathBuf,
+    console: emu_api::ConsoleKind,
     title: String,
     subtitle: Option<String>,
     last_played_unix: i64,
@@ -88,41 +89,65 @@ impl StartHub {
                 .unwrap_or("Unknown")
                 .to_owned();
 
+            let console =
+                emu_api::ConsoleKind::detect_from_path(&path).unwrap_or(emu_api::ConsoleKind::Ds);
             let mut title = file_stem.clone();
             let mut subtitle = None;
             let mut icon_texture = None;
 
             if exists {
-                if let Ok(rom) = DsSlotRom::new(&path, 0, Model::Ds) {
-                    if let Some(offset) = icon_title::read_icon_title_offset(&rom) {
-                        if offset != 0 && (offset as u64) + 0x240 <= rom.len() {
-                            if let Some(icon) =
-                                icon_title::DefaultIcon::decode_at_offset(offset, &rom)
-                            {
-                                let rgba = icon_data_to_rgba8(&icon.palette, &icon.pixels);
-                                icon_texture = Some(create_icon_texture(window, &rgba));
-                            }
-                            if let Ok(ver) =
-                                icon_title::VersionCrcData::decode_at_offset(offset, &rom)
-                            {
-                                if let Some(titles) = icon_title::Titles::decode_at_offset(
-                                    offset,
-                                    ver.version,
-                                    &rom,
-                                ) {
-                                    let raw = titles
-                                        .english
-                                        .as_deref()
-                                        .ok()
-                                        .or_else(|| titles.japanese.as_deref().ok());
-                                    if let Some(raw) = raw {
-                                        let (parsed_title, parsed_sub) = parse_banner_title(raw);
-                                        if !parsed_title.is_empty() {
-                                            title = parsed_title;
-                                            subtitle = parsed_sub;
+                match console {
+                    emu_api::ConsoleKind::Ds => {
+                        if let Ok(rom) = DsSlotRom::new(&path, 0, Model::Ds) {
+                            if let Some(offset) = icon_title::read_icon_title_offset(&rom) {
+                                if offset != 0 && (offset as u64) + 0x240 <= rom.len() {
+                                    if let Some(icon) =
+                                        icon_title::DefaultIcon::decode_at_offset(offset, &rom)
+                                    {
+                                        let rgba = icon_data_to_rgba8(&icon.palette, &icon.pixels);
+                                        icon_texture =
+                                            Some(create_icon_texture(window, 32, 32, &rgba[..]));
+                                    }
+                                    if let Ok(ver) =
+                                        icon_title::VersionCrcData::decode_at_offset(offset, &rom)
+                                    {
+                                        if let Some(titles) = icon_title::Titles::decode_at_offset(
+                                            offset,
+                                            ver.version,
+                                            &rom,
+                                        ) {
+                                            let raw = titles
+                                                .english
+                                                .as_deref()
+                                                .ok()
+                                                .or_else(|| titles.japanese.as_deref().ok());
+                                            if let Some(raw) = raw {
+                                                let (parsed_title, parsed_sub) =
+                                                    parse_banner_title(raw);
+                                                if !parsed_title.is_empty() {
+                                                    title = parsed_title;
+                                                    subtitle = parsed_sub;
+                                                }
+                                            }
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                    emu_api::ConsoleKind::Ctr | emu_api::ConsoleKind::Nx => {
+                        if let Some(meta) = emu_api::parse_rom_metadata(&path) {
+                            if !meta.title.is_empty() {
+                                title = meta.title;
+                            }
+                            subtitle = meta.subtitle;
+                            if let Some(icon) = meta.icon {
+                                icon_texture = Some(create_icon_texture(
+                                    window,
+                                    icon.width,
+                                    icon.height,
+                                    &icon.pixels,
+                                ));
                             }
                         }
                     }
@@ -138,6 +163,7 @@ impl StartHub {
 
             self.entries.push(CachedGame {
                 path,
+                console,
                 title,
                 subtitle,
                 last_played_unix: recent.last_played_unix,
@@ -382,6 +408,8 @@ impl StartHub {
                                     let _hfont = ui.push_font(window.imgui.heading_font);
                                     ui.text(&hero.title);
                                 }
+                                ui.same_line_with_spacing(0.0, 8.0);
+                                draw_console_badge(ui, hero.console);
                                 if let Some(sub) = &hero.subtitle {
                                     ui.text_colored(TEXT_MUTED, sub);
                                 }
@@ -509,6 +537,8 @@ impl StartHub {
                                     ui.text(&entry.title);
                                     let rel =
                                         format_relative_time(entry.last_played_unix, now_unix);
+                                    draw_console_badge(ui, entry.console);
+                                    ui.same_line_with_spacing(0.0, 6.0);
                                     if !entry.exists {
                                         ui.text_colored(AMBER, "Missing");
                                     } else {
@@ -565,7 +595,7 @@ impl StartHub {
                         .size([hub_width, 92.0])
                         .border(true)
                         .build(|| {
-                            let msg = "\u{f11b}  No recent games yet — open a .nds ROM or drag & drop one here";
+                            let msg = "\u{f11b}  No recent games yet — open a ROM or drag & drop one here";
                             let msg_w = ui.calc_text_size(msg)[0];
                             let avail = ui.content_region_avail();
                             ui.set_cursor_pos([
@@ -606,7 +636,7 @@ impl StartHub {
 
                 ui.dummy([0.0, 8.0]);
                 {
-                    let hint = "Drag & drop a .nds or .bin file anywhere to launch";
+                    let hint = "Drag & drop a ROM file anywhere to launch";
                     let hint_w = ui.calc_text_size(hint)[0];
                     ui.set_cursor_pos([start_x + (hub_width - hint_w) * 0.5, ui.cursor_pos()[1]]);
                     ui.text_colored(TEXT_MUTED, hint);
@@ -662,12 +692,48 @@ fn draw_fallback_icon(ui: &Ui, window: &Window, size: f32, color: [f32; 4]) {
     ui.set_cursor_pos(after);
 }
 
-fn create_icon_texture(window: &Window, rgba: &[u8; 32 * 32 * 4]) -> TextureId {
+fn console_badge_style(kind: emu_api::ConsoleKind) -> (&'static str, [f32; 4], [f32; 4]) {
+    match kind {
+        emu_api::ConsoleKind::Ds => (
+            "DS",
+            [0.14, 0.34, 0.52, 0.90],
+            [0.45, 0.82, 0.99, 1.0],
+        ),
+        emu_api::ConsoleKind::Ctr => (
+            "3DS",
+            [0.46, 0.16, 0.24, 0.90],
+            [0.98, 0.56, 0.64, 1.0],
+        ),
+        emu_api::ConsoleKind::Nx => (
+            "Switch",
+            [0.48, 0.14, 0.14, 0.90],
+            [0.99, 0.52, 0.48, 1.0],
+        ),
+    }
+}
+
+fn draw_console_badge(ui: &Ui, kind: emu_api::ConsoleKind) {
+    let (label, bg, fg) = console_badge_style(kind);
+    let _bg = ui.push_style_color(StyleColor::Button, bg);
+    let _bgh = ui.push_style_color(StyleColor::ButtonHovered, bg);
+    let _bga = ui.push_style_color(StyleColor::ButtonActive, bg);
+    let _fg = ui.push_style_color(StyleColor::Text, fg);
+    let _round = ui.push_style_var(StyleVar::FrameRounding(4.0));
+    let _pad = ui.push_style_var(StyleVar::FramePadding([5.0, 1.0]));
+    ui.small_button(label);
+}
+
+fn create_icon_texture(
+    window: &Window,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> TextureId {
     let texture = window.imgui_gfx.create_owned_texture(
         Some("StartHub ROM icon".into()),
         imgui_wgpu::TextureDescriptor {
-            width: 32,
-            height: 32,
+            width,
+            height,
             format: wgpu::TextureFormat::Rgba8Unorm,
             ..Default::default()
         },
@@ -756,5 +822,15 @@ mod tests {
         let older = format_relative_time(now - 30 * 86_400, now);
         assert_eq!(older.len(), 10);
         assert!(older.contains('-'));
+    }
+
+    #[test]
+    fn console_badge_labels_match_consoles() {
+        assert_eq!(super::console_badge_style(emu_api::ConsoleKind::Ds).0, "DS");
+        assert_eq!(super::console_badge_style(emu_api::ConsoleKind::Ctr).0, "3DS");
+        assert_eq!(
+            super::console_badge_style(emu_api::ConsoleKind::Nx).0,
+            "Switch"
+        );
     }
 }
