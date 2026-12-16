@@ -37,53 +37,51 @@ pub fn apply_color_effects<B: Buffers, D: RenderingData, const EFFECT: u8>(buffe
 
     for i in 0..SCREEN_WIDTH {
         let pixel = scanline.0[i];
-        scanline.0[i].0 = if window.0[i].color_effects_enabled() {
-            let top_mask = pixel.color_effects_mask();
-            let bot_matches = pixel.bot_color_effects_mask() & target_2_mask != 0;
-            if pixel.is_3d() && bot_matches {
-                let a_coeff = (pixel.alpha() + 1) as u32;
-                let b_coeff = 32 - a_coeff;
-                blend_5bit_coeff(pixel, a_coeff, b_coeff)
-            } else if pixel.force_blending() && bot_matches {
-                let (a_coeff, b_coeff) = if pixel.custom_alpha() {
-                    (pixel.alpha() as u32, 16 - pixel.alpha() as u32)
-                } else {
-                    (coeff_a, coeff_b)
-                };
-                blend(pixel, a_coeff, b_coeff)
-            } else if EFFECT != 0 && top_mask & target_1_mask != 0 {
-                match EFFECT {
-                    1 => {
-                        if bot_matches {
-                            blend(pixel, coeff_a, coeff_b)
-                        } else {
-                            pixel.0
-                        }
-                    }
-
-                    2 => {
-                        let pixel = pixel.0 as u32;
-                        let increment = {
-                            let complement = 0x3_FFFF ^ pixel;
-                            ((((complement & 0x3_F03F) * brightness_coeff) & 0x3F_03F0)
-                                | (((complement & 0xFC0) * brightness_coeff) & 0xFC00))
-                                >> 4
-                        };
-                        (pixel + increment) as u64
-                    }
-
-                    _ => {
-                        let pixel = pixel.0 as u32;
-                        let decrement = {
-                            ((((pixel & 0x3_F03F) * brightness_coeff) & 0x3F_03F0)
-                                | (((pixel & 0xFC0) * brightness_coeff) & 0xFC00))
-                                >> 4
-                        };
-                        (pixel - decrement) as u64
+        let bot_matches = pixel.bot_color_effects_mask() & target_2_mask != 0;
+        scanline.0[i].0 = if pixel.is_3d() && bot_matches {
+            let a_coeff = (pixel.alpha() + 1) as u32;
+            let b_coeff = 32 - a_coeff;
+            blend_5bit_coeff(pixel, a_coeff, b_coeff)
+        } else if pixel.force_blending() && bot_matches {
+            let (a_coeff, b_coeff) = if pixel.custom_alpha() {
+                (pixel.alpha() as u32, 16 - pixel.alpha() as u32)
+            } else {
+                (coeff_a, coeff_b)
+            };
+            blend(pixel, a_coeff, b_coeff)
+        } else if EFFECT != 0
+            && window.0[i].color_effects_enabled()
+            && pixel.color_effects_mask() & target_1_mask != 0
+        {
+            match EFFECT {
+                1 => {
+                    if bot_matches {
+                        blend(pixel, coeff_a, coeff_b)
+                    } else {
+                        pixel.0
                     }
                 }
-            } else {
-                pixel.0
+
+                2 => {
+                    let pixel = pixel.0 as u32;
+                    let increment = {
+                        let complement = 0x3_FFFF ^ pixel;
+                        ((((complement & 0x3_F03F) * brightness_coeff) & 0x3F_03F0)
+                            | (((complement & 0xFC0) * brightness_coeff) & 0xFC00))
+                            >> 4
+                    };
+                    (pixel + increment) as u64
+                }
+
+                _ => {
+                    let pixel = pixel.0 as u32;
+                    let decrement = {
+                        ((((pixel & 0x3_F03F) * brightness_coeff) & 0x3F_03F0)
+                            | (((pixel & 0xFC0) * brightness_coeff) & 0xFC00))
+                            >> 4
+                    };
+                    (pixel - decrement) as u64
+                }
             }
         } else {
             pixel.0
