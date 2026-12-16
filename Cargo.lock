@@ -1194,9 +1194,12 @@ name = "dust-agent"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "dust-3ds",
  "dust-core",
  "dust-soft-2d",
  "dust-soft-3d",
+ "dust-switch",
+ "emu-api",
  "miniz_oxide",
  "png",
  "serde",
@@ -1255,6 +1258,7 @@ dependencies = [
  "dust-core",
  "dust-soft-2d",
  "dust-soft-3d",
+ "dust-switch",
  "dust-wgpu-2d",
  "dust-wgpu-3d",
  "emu-api",
@@ -1320,6 +1324,21 @@ version = "0.0.0"
 dependencies = [
  "dust-core",
  "proc-bitfield",
+]
+
+[[package]]
+name = "dust-switch"
+version = "0.0.0"
+dependencies = [
+ "ahash",
+ "arm-jit",
+ "bitflags 2.10.0",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-module",
+ "emu-api",
+ "horizon-hle",
+ "maxwell-gpu",
 ]
 
 [[package]]
@@ -2347,6 +2366,15 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "maxwell-gpu"
+version = "0.0.0"
+dependencies = [
+ "ahash",
+ "pollster",
+ "wgpu",
+]
 
 [[package]]
 name = "memchr"

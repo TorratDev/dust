@@ -1,8 +1,9 @@
 //! Agent input: held buttons and touch live in the [`Session`] and are applied as a full set
 //! before every emulated frame, bypassing the keyboard and the keymap.
 
-use crate::{Control, Error, Session, StepResult};
+use crate::{session::CoreBackend, Control, Error, Session, StepResult};
 pub use dust_core::emu::input::Keys;
+use emu_api::{Buttons, ConsoleKind, InputState, Stick, TouchPoint};
 
 /// The lid switch (EXTKEYIN bit 7, bit 23 of the combined status). Unlike buttons, its bit is set
 /// while the lid is closed.
@@ -40,11 +41,41 @@ pub struct InputStep {
     pub frames: u32,
 }
 
-fn check_touch(x: u16, y: u16) -> Result<(), Error> {
-    if x >= TOUCH_WIDTH || y >= TOUCH_HEIGHT {
+fn check_touch_for(kind: ConsoleKind, x: u16, y: u16) -> Result<(), Error> {
+    let (max_w, max_h) = match kind {
+        ConsoleKind::Ds => (TOUCH_WIDTH, TOUCH_HEIGHT),
+        ConsoleKind::Ctr => (320, 240),
+        ConsoleKind::Nx => (1280, 720),
+    };
+    if x >= max_w || y >= max_h {
         return Err(Error::InvalidTouch { x, y });
     }
     Ok(())
+}
+
+pub(crate) fn keys_to_emu_buttons(keys: Keys, extra: Buttons) -> Buttons {
+    let mut out = extra;
+    let map = [
+        (Keys::A, Buttons::A),
+        (Keys::B, Buttons::B),
+        (Keys::X, Buttons::X),
+        (Keys::Y, Buttons::Y),
+        (Keys::L, Buttons::L),
+        (Keys::R, Buttons::R),
+        (Keys::UP, Buttons::UP),
+        (Keys::DOWN, Buttons::DOWN),
+        (Keys::LEFT, Buttons::LEFT),
+        (Keys::RIGHT, Buttons::RIGHT),
+        (Keys::START, Buttons::START),
+        (Keys::SELECT, Buttons::SELECT),
+        (Keys::DEBUG, Buttons::DEBUG),
+    ];
+    for (k, b) in map {
+        if keys.contains(k) {
+            out |= b;
+        }
+    }
+    out
 }
 
 impl Session {
@@ -79,10 +110,46 @@ impl Session {
         result
     }
 
+    /// Holds extra console buttons (`ZL`, `ZR`, `L3`, `R3`, `HOME`, `CAPTURE`).
+    pub fn hold_extra(&mut self, buttons: Buttons) {
+        self.extra_buttons |= buttons;
+    }
+
+    /// Releases extra console buttons (`ZL`, `ZR`, `L3`, `R3`, `HOME`, `CAPTURE`).
+    pub fn release_extra(&mut self, buttons: Buttons) {
+        self.extra_buttons.remove(buttons);
+    }
+
+    /// Holds `extra` buttons for `frames` frames, then releases them.
+    pub fn press_all(&mut self, keys: Keys, extra: Buttons, frames: u32) -> Result<StepResult, Error> {
+        self.hold(keys);
+        self.hold_extra(extra);
+        let result = self.step(frames);
+        self.release(keys);
+        self.release_extra(extra);
+        result
+    }
+
+    /// Sets analog stick axes (range `-1.0..=1.0`) for 3DS/Switch sessions.
+    pub fn set_sticks(&mut self, left: Option<[f32; 2]>, right: Option<[f32; 2]>) {
+        if let Some([x, y]) = left {
+            self.left_stick = Stick {
+                x: (x.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                y: (y.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+            };
+        }
+        if let Some([x, y]) = right {
+            self.right_stick = Stick {
+                x: (x.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                y: (y.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+            };
+        }
+    }
+
     /// Touches pixel (`x`, `y`) of the bottom screen from the next frame on, until
     /// [`Session::touch_end`].
     pub fn touch_start(&mut self, x: u16, y: u16) -> Result<(), Error> {
-        check_touch(x, y)?;
+        check_touch_for(self.console_kind(), x, y)?;
         self.touch = Some([x, y]);
         Ok(())
     }
@@ -109,9 +176,10 @@ impl Session {
     /// Runs `steps` in order; afterwards the held buttons and touch are back to what they were.
     /// The watch changes of every step are returned together.
     pub fn sequence(&mut self, steps: &[InputStep]) -> Result<StepResult, Error> {
+        let kind = self.console_kind();
         for step in steps {
             if let Some([x, y]) = step.touch {
-                check_touch(x, y)?;
+                check_touch_for(kind, x, y)?;
             }
         }
         let (prev_keys, prev_touch) = (self.keys, self.touch);
@@ -162,19 +230,33 @@ impl Session {
                 agent_touch.or(self.human_touch),
             ),
         };
-        // Press before releasing, so no key IRQ sees a transient all-released state.
-        self.emu.press_keys(keys & Keys::all());
-        self.emu.release_keys(Keys::all() - keys);
-        // The lid bit is set when closed, so "releasing" it closes the lid. In shared control,
-        // it's closed while either the agent or the human holds it closed.
-        if keys.contains(LID_CLOSED) {
-            self.emu.release_keys(LID_CLOSED);
-        } else {
-            self.emu.press_keys(LID_CLOSED);
-        }
-        match touch {
-            Some(pos) => self.emu.set_touch_pos(pos),
-            None => self.emu.end_touch(),
+        match &mut self.backend {
+            CoreBackend::Ds(emu) => {
+                // Press before releasing, so no key IRQ sees a transient all-released state.
+                emu.press_keys(keys & Keys::all());
+                emu.release_keys(Keys::all() - keys);
+                // The lid bit is set when closed, so "releasing" it closes the lid. In shared control,
+                // it's closed while either the agent or the human holds it closed.
+                if keys.contains(LID_CLOSED) {
+                    emu.release_keys(LID_CLOSED);
+                } else {
+                    emu.press_keys(LID_CLOSED);
+                }
+                match touch {
+                    Some(pos) => emu.set_touch_pos(pos),
+                    None => emu.end_touch(),
+                }
+            }
+            CoreBackend::Console { core, .. } => {
+                let input = InputState {
+                    buttons: keys_to_emu_buttons(keys, self.extra_buttons),
+                    left_stick: self.left_stick,
+                    right_stick: self.right_stick,
+                    touch: self.touch.map(|[x, y]| TouchPoint { x, y }),
+                    lid_closed: keys.contains(LID_CLOSED),
+                };
+                core.set_input(&input);
+            }
         }
     }
 }

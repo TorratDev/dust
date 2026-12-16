@@ -45,7 +45,7 @@
 //!
 //! The agent only learns what the reward says: a careless scenario gives an agent that games it.
 
-use crate::{memory, Cpu, Error, Keys, Session, LID_CLOSED};
+use crate::{Cpu, Error, Keys, Session, LID_CLOSED};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -582,7 +582,7 @@ impl Session {
             .variables
             .iter()
             .map(|var| {
-                memory::read(&mut self.emu, var.cpu, var.addr, var.size)
+                self.read(var.cpu, var.addr, var.size)
                     .map(|bytes| var.decode(&bytes))
             })
             .collect()

@@ -60,7 +60,17 @@ impl Watches {
         addr: u32,
         len: u32,
     ) -> Result<u32, Error> {
-        let data = read(emu, cpu, addr, len)?;
+        self.add_with_reader(cpu, addr, len, |cpu, addr, len| read(emu, cpu, addr, len))
+    }
+
+    pub fn add_with_reader(
+        &mut self,
+        cpu: Cpu,
+        addr: u32,
+        len: u32,
+        mut reader: impl FnMut(Cpu, u32, u32) -> Result<Vec<u8>, Error>,
+    ) -> Result<u32, Error> {
+        let data = reader(cpu, addr, len)?;
         self.next_id += 1;
         self.list.push(Watch {
             id: self.next_id,
@@ -82,9 +92,16 @@ impl Watches {
 
     /// Rereads every watched range and returns the ones that changed since the last call.
     pub fn changes(&mut self, emu: &mut Emu<Interpreter>) -> Vec<WatchChange> {
+        self.changes_with_reader(|cpu, addr, len| read_unchecked(emu, cpu, addr, len))
+    }
+
+    pub fn changes_with_reader(
+        &mut self,
+        mut reader: impl FnMut(Cpu, u32, u32) -> Vec<u8>,
+    ) -> Vec<WatchChange> {
         let mut changes = Vec::new();
         for watch in &mut self.list {
-            let new_data = read_unchecked(emu, watch.cpu, watch.addr, watch.data.len() as u32);
+            let new_data = reader(watch.cpu, watch.addr, watch.data.len() as u32);
             if new_data != watch.data {
                 changes.push(WatchChange {
                     watch_id: watch.id,

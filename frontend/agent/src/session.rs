@@ -22,6 +22,7 @@ use dust_core::{
     utils::{zeroed_box, BoxedByteSlice, Bytes},
     Model, SaveContents,
 };
+use emu_api::{Buttons as ConsoleButtons, ConsoleCore, ConsoleKind, FrameBuffer, ScreenLayout, Stick};
 use std::{
     fmt, fs, io,
     path::PathBuf,
@@ -32,6 +33,8 @@ use std::{
 /// Options for [`Session::new`].
 #[derive(Clone, Debug, Default)]
 pub struct SessionOptions {
+    /// Target console; `None` auto-detects from the ROM header and file extension.
+    pub console: Option<ConsoleKind>,
     /// Firmware dump. Without one, dust's built-in default firmware is used. The boot seed of many
     /// games comes from the firmware MAC, so pass the same dump as other emulators to match them.
     pub firmware: Option<PathBuf>,
@@ -68,6 +71,9 @@ pub struct Status {
     pub game_title: String,
     pub paused: bool,
     pub control: Control,
+    pub console: ConsoleKind,
+    pub screen_width: u32,
+    pub screen_height: u32,
 }
 
 /// Result of [`Session::step`].
@@ -352,16 +358,61 @@ impl Inputs {
 pub(crate) enum Source {
     /// Built by the session from files loaded once.
     Owned(Inputs),
+    /// Built by the session for 3DS/Switch from ROM bytes.
+    ConsoleOwned,
     /// Built and run by a host such as the desktop GUI (see [`Session::hosted`]); resets are done
     /// by the host.
     Hosted { reset_requested: bool },
+}
+
+pub(crate) enum CoreBackend {
+    Ds(Box<emu::Emu<Interpreter>>),
+    Console {
+        core: Box<dyn ConsoleCore>,
+        kind: ConsoleKind,
+        last_frame: FrameBuffer,
+        rom_bytes: Vec<u8>,
+    },
+}
+
+fn build_console_core(
+    kind: ConsoleKind,
+    rom_bytes: Vec<u8>,
+) -> Result<(Box<dyn ConsoleCore>, FrameBuffer, String), Error> {
+    match kind {
+        ConsoleKind::Ctr => {
+            let core = dust_3ds::CtrCore::from_bytes(rom_bytes, dust_3ds::CtrConfig::default())
+                .map_err(Error::InvalidRom)?;
+            let title = core
+                .rom_metadata()
+                .map(|m| m.title.clone())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Nintendo 3DS".to_string());
+            let fb = FrameBuffer::new(core.screen_layout());
+            Ok((Box::new(core), fb, title))
+        }
+        ConsoleKind::Nx => {
+            let core = dust_switch::NxCore::from_bytes(rom_bytes, dust_switch::NxConfig::default())
+                .map_err(Error::InvalidRom)?;
+            let title = core
+                .rom_metadata()
+                .map(|m| m.title.clone())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Nintendo Switch".to_string());
+            let fb = FrameBuffer::new(core.screen_layout());
+            Ok((Box::new(core), fb, title))
+        }
+        ConsoleKind::Ds => Err(Error::InvalidArgument(
+            "build_console_core called for DS".into(),
+        )),
+    }
 }
 
 /// One emulator instance, advanced only by [`Session::step`] (and, for hosted sessions, by the
 /// host's own frames).
 pub struct Session {
     pub(crate) source: Source,
-    pub(crate) emu: emu::Emu<Interpreter>,
+    pub(crate) backend: CoreBackend,
     game_title: String,
     pub(crate) frame: u64,
     paused: bool,
@@ -369,6 +420,9 @@ pub struct Session {
     watches: Watches,
     /// Agent input, applied before every frame (see `input.rs`).
     pub(crate) keys: Keys,
+    pub(crate) extra_buttons: ConsoleButtons,
+    pub(crate) left_stick: Stick,
+    pub(crate) right_stick: Stick,
     pub(crate) touch: Option<[u16; 2]>,
     /// Human input from a host (see `input.rs`); the touch position is in touchscreen units.
     pub(crate) human_keys: Keys,
@@ -395,7 +449,60 @@ pub struct Session {
 
 impl Session {
     pub fn new(rom: impl Into<PathBuf>, opts: &SessionOptions) -> Result<Self, Error> {
-        let inputs = Inputs::load(&rom.into(), opts)?;
+        let rom_path = rom.into();
+        let kind = opts
+            .console
+            .or_else(|| ConsoleKind::detect_from_path(&rom_path))
+            .unwrap_or(ConsoleKind::Ds);
+        if kind != ConsoleKind::Ds {
+            let rom_bytes = fs::read(&rom_path).map_err(|err| Error::Io {
+                path: rom_path.clone(),
+                err,
+            })?;
+            let (core, last_frame, title) = build_console_core(kind, rom_bytes.clone())?;
+            let game_title = if title.is_empty() {
+                rom_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                title
+            };
+            let logs = LogCapture::default();
+            return Ok(Session {
+                source: Source::ConsoleOwned,
+                backend: CoreBackend::Console {
+                    core,
+                    kind,
+                    last_frame,
+                    rom_bytes,
+                },
+                game_title,
+                frame: 0,
+                paused: false,
+                control: Control::default(),
+                watches: Watches::default(),
+                keys: Keys::empty(),
+                extra_buttons: ConsoleButtons::empty(),
+                left_stick: Stick::default(),
+                right_stick: Stick::default(),
+                touch: None,
+                human_keys: Keys::empty(),
+                human_touch: None,
+                hooks: Hooks::default(),
+                screen_override: None,
+                logger: logs.logger(),
+                logs,
+                stats: StatsTracker::default(),
+                handoff: Handoff::default(),
+                scenario: None,
+                step_host: None,
+                state_events: Vec::new(),
+            });
+        }
+
+        let inputs = Inputs::load(&rom_path, opts)?;
         let logs = LogCapture::default();
         let stats = StatsTracker::default();
         let emu = inputs.build_emu(&logs, &stats)?;
@@ -407,6 +514,31 @@ impl Session {
             logs,
             stats,
         ))
+    }
+
+    pub fn console_kind(&self) -> ConsoleKind {
+        match &self.backend {
+            CoreBackend::Ds(_) => ConsoleKind::Ds,
+            CoreBackend::Console { kind, .. } => *kind,
+        }
+    }
+
+    pub(crate) fn ds_emu(&self) -> Result<&emu::Emu<Interpreter>, Error> {
+        match &self.backend {
+            CoreBackend::Ds(emu) => Ok(emu),
+            CoreBackend::Console { .. } => Err(Error::InvalidArgument(
+                "operation is only supported on DS sessions".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn ds_emu_mut(&mut self) -> Result<&mut emu::Emu<Interpreter>, Error> {
+        match &mut self.backend {
+            CoreBackend::Ds(emu) => Ok(emu),
+            CoreBackend::Console { .. } => Err(Error::InvalidArgument(
+                "operation is only supported on DS sessions".into(),
+            )),
+        }
     }
 
     /// Wraps an emulator built and run by a host, such as the desktop GUI. The host runs its own
@@ -439,13 +571,16 @@ impl Session {
         hooks.install(&mut emu);
         Session {
             source,
-            emu,
+            backend: CoreBackend::Ds(Box::new(emu)),
             game_title,
             frame: 0,
             paused: false,
             control: Control::default(),
             watches: Watches::default(),
             keys: Keys::empty(),
+            extra_buttons: ConsoleButtons::empty(),
+            left_stick: Stick::default(),
+            right_stick: Stick::default(),
             touch: None,
             human_keys: Keys::empty(),
             human_touch: None,
@@ -474,9 +609,15 @@ impl Session {
             self.frame_finished();
             self.host_frame_finished()?;
         }
+        let changes = match &mut self.backend {
+            CoreBackend::Ds(emu) => self.watches.changes(emu),
+            CoreBackend::Console { core, .. } => self.watches.changes_with_reader(|_cpu, addr, len| {
+                core.read_memory(addr as u64, len as usize).unwrap_or_default()
+            }),
+        };
         Ok(StepResult {
             status: self.status(),
-            changes: self.watches.changes(&mut self.emu),
+            changes,
         })
     }
 
@@ -509,7 +650,14 @@ impl Session {
         let mut emulation_time = Duration::ZERO;
         loop {
             let start = Instant::now();
-            let output = run(&mut self.emu);
+            let output = {
+                let CoreBackend::Ds(emu) = &mut self.backend else {
+                    return Err(Error::InvalidArgument(
+                        "run_host_frame_with is only supported on DS sessions".into(),
+                    ));
+                };
+                run(emu)
+            };
             emulation_time += start.elapsed();
             match output {
                 RunOutput::StoppedByDebugHook if self.hooks.has_triggers() => {
@@ -562,12 +710,26 @@ impl Session {
         if self.current_hit().is_some() {
             return Err(Error::StoppedAtHook);
         }
-        match &mut self.source {
-            Source::Owned(inputs) => {
-                self.emu = inputs.build_emu(&self.logs, &self.stats)?;
-                self.hooks.install(&mut self.emu);
+        match (&mut self.source, &mut self.backend) {
+            (Source::Owned(inputs), CoreBackend::Ds(emu)) => {
+                *emu = Box::new(inputs.build_emu(&self.logs, &self.stats)?);
+                self.hooks.install(emu);
             }
-            Source::Hosted { reset_requested } => *reset_requested = true,
+            (
+                Source::ConsoleOwned,
+                CoreBackend::Console {
+                    core,
+                    kind,
+                    last_frame,
+                    rom_bytes,
+                },
+            ) => {
+                let (new_core, new_fb, _) = build_console_core(*kind, rom_bytes.clone())?;
+                *core = new_core;
+                *last_frame = new_fb;
+            }
+            (Source::Hosted { reset_requested }, _) => *reset_requested = true,
+            _ => {}
         }
         self.reset_state();
         Ok(())
@@ -576,6 +738,9 @@ impl Session {
     fn reset_state(&mut self) {
         self.frame = 0;
         self.keys = Keys::empty();
+        self.extra_buttons = ConsoleButtons::empty();
+        self.left_stick = Stick::default();
+        self.right_stick = Stick::default();
         self.touch = None;
         self.screen_override = None;
     }
@@ -599,13 +764,16 @@ impl Session {
     ) -> Option<Self> {
         let Session {
             mut source,
-            emu,
+            backend,
             game_title,
             frame,
             paused,
             control,
             watches,
             keys,
+            extra_buttons,
+            left_stick,
+            right_stick,
             touch,
             human_keys,
             human_touch,
@@ -622,17 +790,23 @@ impl Session {
         if let Source::Hosted { reset_requested } = &mut source {
             *reset_requested = false;
         }
-        let mut emu = rebuild(emu)?;
+        let CoreBackend::Ds(emu) = backend else {
+            return None;
+        };
+        let mut emu = rebuild(*emu)?;
         hooks.install(&mut emu);
         let mut session = Session {
             source,
-            emu,
+            backend: CoreBackend::Ds(Box::new(emu)),
             game_title,
             frame,
             paused,
             control,
             watches,
             keys,
+            extra_buttons,
+            left_stick,
+            right_stick,
             touch,
             human_keys,
             human_touch,
@@ -651,41 +825,97 @@ impl Session {
     }
 
     pub fn status(&self) -> Status {
+        let console = self.console_kind();
+        let (screen_width, screen_height) = match &self.backend {
+            CoreBackend::Ds(_) => ScreenLayout::DS.canvas_size(),
+            CoreBackend::Console { last_frame, .. } => last_frame.layout.canvas_size(),
+        };
         Status {
             frame: self.frame,
             game_title: self.game_title.clone(),
             paused: self.paused,
             control: self.control,
+            console,
+            screen_width,
+            screen_height,
         }
     }
 
     pub fn read(&mut self, cpu: Cpu, addr: u32, len: u32) -> Result<Vec<u8>, Error> {
-        memory::read(&mut self.emu, cpu, addr, len)
+        match &mut self.backend {
+            CoreBackend::Ds(emu) => memory::read(emu, cpu, addr, len),
+            CoreBackend::Console { core, .. } => {
+                if len > memory::MAX_LEN {
+                    return Err(Error::InvalidArgument(format!(
+                        "read length {len} exceeds maximum {}",
+                        memory::MAX_LEN
+                    )));
+                }
+                core.read_memory(addr as u64, len as usize)
+                    .map_err(|e| Error::InvalidArgument(e.to_string()))
+            }
+        }
     }
 
     /// Writes `data` byte by byte.
     pub fn write(&mut self, cpu: Cpu, addr: u32, data: &[u8]) -> Result<(), Error> {
-        memory::write(&mut self.emu, cpu, addr, data)
+        match &mut self.backend {
+            CoreBackend::Ds(emu) => memory::write(emu, cpu, addr, data),
+            CoreBackend::Console { core, .. } => core
+                .write_memory(addr as u64, data)
+                .map_err(|e| Error::InvalidArgument(e.to_string())),
+        }
     }
 
     /// Writes `value` as a single `size`-byte (1, 2 or 4) access.
     pub fn write_value(&mut self, cpu: Cpu, addr: u32, value: u32, size: u32) -> Result<(), Error> {
-        memory::write_value(&mut self.emu, cpu, addr, value, size)
+        match &mut self.backend {
+            CoreBackend::Ds(emu) => memory::write_value(emu, cpu, addr, value, size),
+            CoreBackend::Console { core, .. } => {
+                let bytes = match size {
+                    1 => vec![value as u8],
+                    2 => (value as u16).to_le_bytes().to_vec(),
+                    4 => value.to_le_bytes().to_vec(),
+                    _ => {
+                        return Err(Error::InvalidArgument(format!(
+                            "invalid write size {size}"
+                        )))
+                    }
+                };
+                core.write_memory(addr as u64, &bytes)
+                    .map_err(|e| Error::InvalidArgument(e.to_string()))
+            }
+        }
     }
 
     pub fn regs(&self, cpu: Cpu) -> Regs {
-        memory::regs(&self.emu, cpu)
+        match &self.backend {
+            CoreBackend::Ds(emu) => memory::regs(emu, cpu),
+            CoreBackend::Console { .. } => Regs {
+                gprs: [0; 16],
+                cpsr: 0,
+            },
+        }
     }
 
     /// `reg` 0-14 are r0-r14; 15 ([`memory::REG_PC`]) jumps to `value` as the next instruction;
     /// 16 ([`memory::REG_CPSR`]) is cpsr.
     pub fn set_reg(&mut self, cpu: Cpu, reg: u32, value: u32) -> Result<(), Error> {
-        memory::set_reg(&mut self.emu, cpu, reg, value)
+        memory::set_reg(self.ds_emu_mut()?, cpu, reg, value)
     }
 
     /// Watches `len` bytes at `addr`; changes are reported by [`Session::step`].
     pub fn watch(&mut self, cpu: Cpu, addr: u32, len: u32) -> Result<u32, Error> {
-        self.watches.add(&mut self.emu, cpu, addr, len)
+        match &mut self.backend {
+            CoreBackend::Ds(emu) => self.watches.add(emu, cpu, addr, len),
+            CoreBackend::Console { core, .. } => {
+                self.watches
+                    .add_with_reader(cpu, addr, len, |_cpu, addr, len| {
+                        core.read_memory(addr as u64, len as usize)
+                            .map_err(|e| Error::InvalidArgument(e.to_string()))
+                    })
+            }
+        }
     }
 
     pub fn unwatch(&mut self, watch_id: u32) -> Result<(), Error> {
@@ -694,12 +924,15 @@ impl Session {
 
     /// The named memory regions [`Session::dump`] accepts.
     pub fn memory_map(&self) -> Vec<MemoryRegion> {
-        observe::memory_map(&self.emu)
+        match &self.backend {
+            CoreBackend::Ds(emu) => observe::memory_map(emu),
+            CoreBackend::Console { .. } => Vec::new(),
+        }
     }
 
     /// The contents of a region from [`Session::memory_map`].
     pub fn dump(&mut self, region: &str) -> Result<Vec<u8>, Error> {
-        observe::dump(&mut self.emu, region)
+        observe::dump(self.ds_emu_mut()?, region)
     }
 
     /// Disassembles `count` instructions from `addr` (aligned down to the instruction size), as
@@ -711,13 +944,16 @@ impl Session {
         count: u32,
         thumb: bool,
     ) -> Result<Vec<Instruction>, Error> {
-        observe::disasm(&mut self.emu, cpu, addr, count, thumb)
+        observe::disasm(self.ds_emu_mut()?, cpu, addr, count, thumb)
     }
 
     /// Emulator health over the last `window` frames (0 = [`observe::DEFAULT_STATS_WINDOW`]).
     /// Hosted sessions report no 3D counts or dropped frames: their renderer is the host's.
     pub fn stats(&self, window: u32) -> Stats {
-        self.stats.stats(&self.emu, window)
+        match &self.backend {
+            CoreBackend::Ds(emu) => self.stats.stats(emu, window),
+            CoreBackend::Console { .. } => Stats::default(),
+        }
     }
 
     /// Captured core diagnostics (invalid I/O accesses, unimplemented features...) with
@@ -733,15 +969,24 @@ impl Session {
     }
 
     pub fn emu(&mut self) -> &mut emu::Emu<Interpreter> {
-        &mut self.emu
+        match &mut self.backend {
+            CoreBackend::Ds(emu) => emu,
+            CoreBackend::Console { .. } => panic!("emu() is only available for DS sessions"),
+        }
     }
 
     pub fn into_emu(self) -> emu::Emu<Interpreter> {
-        self.emu
+        match self.backend {
+            CoreBackend::Ds(emu) => *emu,
+            CoreBackend::Console { .. } => panic!("into_emu() is only available for DS sessions"),
+        }
     }
 
     pub fn emu_ref(&self) -> &emu::Emu<Interpreter> {
-        &self.emu
+        match &self.backend {
+            CoreBackend::Ds(emu) => emu,
+            CoreBackend::Console { .. } => panic!("emu_ref() is only available for DS sessions"),
+        }
     }
 }
 

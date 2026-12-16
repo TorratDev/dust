@@ -34,6 +34,8 @@ service DustAgent {
   rpc Sequence(SequenceRequest) returns (StepResponse);
   // Sets the held buttons from a raw mask in py-desmume's bit order.
   rpc SetKeypad(KeypadRequest) returns (Empty);
+  // Sets analog stick axes (range -1.0..=1.0) for 3DS/Switch sessions.
+  rpc SetSticks(SetSticksRequest) returns (Empty);
 
   // --- Memory and CPU ---------------------------------------------------------------------------
   // Read and Write are debug accesses: they are never logged (Logs only reports accesses the
@@ -143,6 +145,13 @@ enum Control {
   CONTROL_SHARED = 2;
 }
 
+enum ConsoleKind {
+  CONSOLE_AUTO = 0;
+  CONSOLE_DS = 1;
+  CONSOLE_3DS = 2;
+  CONSOLE_SWITCH = 3;
+}
+
 enum Cpu {
   CPU_ARM9 = 0;
   CPU_ARM7 = 1;
@@ -154,6 +163,9 @@ message SessionStatus {
   string game_title = 2;
   bool paused = 3;
   Control control = 4;
+  ConsoleKind console = 5;
+  uint32 screen_width = 6;
+  uint32 screen_height = 7;
 }
 
 message MemRange {
@@ -179,6 +191,8 @@ message CreateSessionRequest {
   // When stopped at a hit, resume by itself after this long without any call on the session
   // (e.g. the client went away without continuing); 0 = wait for Continue forever.
   uint32 hit_timeout_ms = 7;
+  // Target console; CONSOLE_AUTO detects from ROM header/extension.
+  ConsoleKind console = 8;
 }
 
 message CreateSessionResponse {
@@ -220,6 +234,23 @@ enum Button {
   BUTTON_Y = 11;
   BUTTON_DEBUG = 12;
   BUTTON_LID_CLOSED = 13;
+  BUTTON_ZL = 14;
+  BUTTON_ZR = 15;
+  BUTTON_L3 = 16;
+  BUTTON_R3 = 17;
+  BUTTON_HOME = 18;
+  BUTTON_CAPTURE = 19;
+}
+
+message StickAxis {
+  float x = 1;
+  float y = 2;
+}
+
+message SetSticksRequest {
+  string session_id = 1;
+  optional StickAxis left = 2;
+  optional StickAxis right = 3;
 }
 
 message PressRequest {
