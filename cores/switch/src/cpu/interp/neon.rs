@@ -33,7 +33,7 @@ pub fn try_exec_neon<M: MemoryBus64>(
     let op0 = (insn >> 25) & 0xF;
     if (op0 & 0b0101) != 0b0101 && (insn & 0x1E00_0000) != 0x1E00_0000 {
         // Also check SIMD load/store (bits 29:25 == 00110/01110/etc handled in load/store)
-        if (insn & 0x3B00_0000) != 0x3D00_0000 && (insn & 0x3B00_0000) != 0x3900_0000 {
+        if (insn & 0x3B00_0000) != 0x3900_0000 {
             return None;
         }
     }

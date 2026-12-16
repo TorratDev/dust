@@ -346,7 +346,7 @@ impl Session {
     pub fn break_add(&mut self, cpu: Cpu, addr: u32, reads: Vec<MemRange>) -> Result<u32, Error> {
         check_reads(&reads)?;
         let addr = addr & !1;
-        add_breakpoint(&mut self.emu, cpu, addr);
+        add_breakpoint(self.ds_emu_mut()?, cpu, addr);
         Ok(self.hooks.add(Hook {
             id: 0,
             kind: HookKind::Breakpoint,
@@ -400,7 +400,7 @@ impl Session {
             ));
         }
         check_reads(&reads)?;
-        watch_range(&mut self.emu, cpu, addr, size, kind.rw_mask(), true);
+        watch_range(self.ds_emu_mut()?, cpu, addr, size, kind.rw_mask(), true);
         Ok(self.hooks.add(Hook {
             id: 0,
             kind,
@@ -430,7 +430,7 @@ impl Session {
                 let mask = self.hooks.main_mem_mask;
                 if !others().any(|other| normalize(mask, other.addr) == normalize(mask, hook.addr))
                 {
-                    remove_breakpoint(&mut self.emu, hook.cpu, hook.addr);
+                    remove_breakpoint(self.ds_emu_mut()?, hook.cpu, hook.addr);
                 }
             }
             HookKind::WriteWatchpoint | HookKind::ReadWatchpoint => {
@@ -443,16 +443,11 @@ impl Session {
                     .collect();
                 let start = normalize(mask, hook.addr);
                 let base = start as i64 - hook.addr as i64;
-                for (gap_start, gap_len) in uncovered(start, hook.size, others) {
+                let gaps = uncovered(start, hook.size, others);
+                let emu = self.ds_emu_mut()?;
+                for (gap_start, gap_len) in gaps {
                     let addr = (gap_start as i64 - base) as u32;
-                    watch_range(
-                        &mut self.emu,
-                        hook.cpu,
-                        addr,
-                        gap_len,
-                        kind.rw_mask(),
-                        false,
-                    );
+                    watch_range(emu, hook.cpu, addr, gap_len, kind.rw_mask(), false);
                 }
             }
         }
@@ -481,7 +476,9 @@ impl Session {
     /// emulator again, after a host's debugger cleared them (the desktop's GDB server does on
     /// detaching).
     pub fn restore_hooks(&mut self) {
-        self.hooks.install(&mut self.emu);
+        if let crate::session::CoreBackend::Ds(emu) = &mut self.backend {
+            self.hooks.install(emu);
+        }
     }
 
     pub fn set_hit_handler(&mut self, handler: Option<HitHandler>) {
@@ -521,6 +518,20 @@ impl Session {
 
     /// Emulates until the current frame finishes, handling hook hits on the way.
     pub(crate) fn run_frame(&mut self) -> Result<(), Error> {
+        if let crate::session::CoreBackend::Console {
+            core, last_frame, ..
+        } = &mut self.backend
+        {
+            let start = Instant::now();
+            let outcome = core
+                .run_frame(last_frame)
+                .map_err(|e| Error::InvalidRom(e.to_string()))?;
+            self.stats.record_frame(start.elapsed());
+            return match outcome {
+                emu_api::FrameOutcome::Finished => Ok(()),
+                emu_api::FrameOutcome::Shutdown => Err(Error::Shutdown),
+            };
+        }
         self.check_not_stopped()?;
         self.logs.frame.store(self.frame, Ordering::Relaxed);
         // Emulation time only: time stopped at hooks doesn't count towards the frame's stats.
@@ -553,7 +564,11 @@ impl Session {
     }
 
     fn hits_for(&mut self, cpu: Cpu, trigger: Trigger) -> Vec<HookHit> {
-        let regs = memory::regs(&self.emu, cpu);
+        let emu = match &mut self.backend {
+            crate::session::CoreBackend::Ds(emu) => emu,
+            crate::session::CoreBackend::Console { .. } => return Vec::new(),
+        };
+        let regs = memory::regs(emu, cpu);
         let (kind, addr, size, value) = match trigger {
             Trigger::Exec { addr } => (HookKind::Breakpoint, addr, 0, 0),
             Trigger::Write { addr, size, value } => {
@@ -562,7 +577,7 @@ impl Session {
             Trigger::Read { addr, size } => {
                 // The load has completed by the time the emulator stops.
                 let bytes = read_bytes(
-                    &mut self.emu,
+                    emu,
                     cpu,
                     MemRange {
                         addr,
@@ -600,6 +615,15 @@ impl Session {
             .into_iter()
             .map(|(id, reads)| {
                 self.hooks.hit_seq += 1;
+                let read_values = {
+                    let crate::session::CoreBackend::Ds(emu) = &mut self.backend else {
+                        unreachable!()
+                    };
+                    reads
+                        .into_iter()
+                        .map(|range| read_bytes(emu, cpu, range))
+                        .collect()
+                };
                 HookHit {
                     seq: self.hooks.hit_seq,
                     id,
@@ -610,10 +634,7 @@ impl Session {
                     value,
                     frame: self.frame,
                     regs,
-                    reads: reads
-                        .into_iter()
-                        .map(|range| read_bytes(&mut self.emu, cpu, range))
-                        .collect(),
+                    reads: read_values,
                 }
             })
             .collect()
@@ -675,17 +696,20 @@ impl Session {
         // The core clears the skip once any instruction runs, so if an IRQ is taken on resume the
         // handler's breakpoints still fire, and the breakpoint fires again once the CPU returns to
         // it.
-        let pcs = [next_pc(&self.emu, Cpu::Arm9), next_pc(&self.emu, Cpu::Arm7)];
+        let crate::session::CoreBackend::Ds(emu) = &mut self.backend else {
+            return Ok(());
+        };
+        let pcs = [next_pc(emu, Cpu::Arm9), next_pc(emu, Cpu::Arm7)];
         for (cpu, is_stopped, skip) in [
             (
                 Cpu::Arm9,
-                &mut self.emu.arm9.is_stopped,
-                &mut self.emu.arm9.skip_next_breakpoint,
+                &mut emu.arm9.is_stopped,
+                &mut emu.arm9.skip_next_breakpoint,
             ),
             (
                 Cpu::Arm7,
-                &mut self.emu.arm7.is_stopped,
-                &mut self.emu.arm7.skip_next_breakpoint,
+                &mut emu.arm7.is_stopped,
+                &mut emu.arm7.skip_next_breakpoint,
             ),
         ] {
             if *is_stopped {

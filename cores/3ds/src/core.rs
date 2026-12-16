@@ -331,4 +331,17 @@ impl ConsoleCore for CtrCore {
     fn rom_metadata(&self) -> Option<&RomMetadata> {
         self.metadata.as_ref()
     }
+
+    fn read_memory(&self, addr: u64, len: usize) -> CoreResult<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        let _ = self.kernel.mem.read(addr, &mut out);
+        Ok(out)
+    }
+
+    fn write_memory(&mut self, addr: u64, data: &[u8]) -> CoreResult<()> {
+        self.kernel
+            .mem
+            .write_kernel(addr, data)
+            .map_err(|e| CoreError::InvalidState(format!("{e:?}")))
+    }
 }

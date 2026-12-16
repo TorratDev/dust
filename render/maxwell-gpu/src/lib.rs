@@ -56,6 +56,34 @@ impl MaxwellProcessor {
         )))
     }
 
+    /// Translates and caches a SASS shader program for `stage` and binds active VS/FS WGSL
+    /// shaders onto the backend when both stages are cached.
+    pub fn bind_sass_shader(&mut self, stage: ShaderStage, words: &[u64]) -> Option<u64> {
+        let prog = translate_sass_to_wgsl(stage, words).ok()?;
+        let hash = prog.hash;
+        self.shader_cache.insert(hash, prog);
+        self.sync_backend_shaders();
+        Some(hash)
+    }
+
+    fn sync_backend_shaders(&mut self) {
+        let vs = self
+            .shader_cache
+            .values()
+            .find(|p| p.stage == ShaderStage::Vertex)
+            .map(|p| p.wgsl.as_str())
+            .unwrap_or("");
+        let fs = self
+            .shader_cache
+            .values()
+            .find(|p| p.stage == ShaderStage::Fragment)
+            .map(|p| p.wgsl.as_str())
+            .unwrap_or("");
+        if !vs.is_empty() || !fs.is_empty() {
+            self.backend.set_shaders(vs, fs);
+        }
+    }
+
     /// Processes decoded pushbuffer words using `read_mem` to fetch vertex/index/shader data if needed.
     pub fn process_pushbuffer<F>(&mut self, words: &[u32], mut read_mem: F)
     where
@@ -268,5 +296,49 @@ mod tests {
         proc.backend.present_rgba(&mut fb);
         let center = fb[(360 * SWITCH_WIDTH + 640) as usize];
         assert_eq!(center, 0xFF00_00FF); // Red=255, Alpha=255
+    }
+
+    #[test]
+    fn wgpu_backend_clear_draw_and_shader_binding() {
+        let mut proc = MaxwellProcessor::new(Box::new(WgpuMaxwellBackend::new(64, 64)));
+        proc.regs.viewport.width = 64.0;
+        proc.regs.viewport.height = 64.0;
+
+        // Clear to blue (RGBA = [0, 0, 1, 1] -> 0xFFFF_0000 in LE u32)
+        proc.backend.clear([0.0, 0.0, 1.0, 1.0], 1.0, true, true);
+        let mut fb = vec![0u32; 64 * 64];
+        proc.backend.present_rgba(&mut fb);
+        assert_eq!(fb[0], 0xFFFF_0000);
+
+        // Bind translated SASS shaders (pass-through VS + FS)
+        let vs_words = [0xE300_0000_0000_0000u64]; // EXIT
+        let fs_words = [0xE300_0000_0000_0000u64]; // EXIT
+        assert!(proc.bind_sass_shader(ShaderStage::Vertex, &vs_words).is_some());
+        assert!(proc.bind_sass_shader(ShaderStage::Fragment, &fs_words).is_some());
+
+        // Draw a full-screen green quad using draw_indexed
+        let verts = [
+            Vertex {
+                pos: [-1.0, 1.0, 0.0, 1.0],
+                color: [0.0, 1.0, 0.0, 1.0],
+            },
+            Vertex {
+                pos: [-1.0, -1.0, 0.0, 1.0],
+                color: [0.0, 1.0, 0.0, 1.0],
+            },
+            Vertex {
+                pos: [1.0, -1.0, 0.0, 1.0],
+                color: [0.0, 1.0, 0.0, 1.0],
+            },
+            Vertex {
+                pos: [1.0, 1.0, 0.0, 1.0],
+                color: [0.0, 1.0, 0.0, 1.0],
+            },
+        ];
+        let indices = [0u32, 1, 2, 0, 2, 3];
+        proc.backend
+            .draw_indexed(&proc.regs, &verts, &indices, PrimitiveTopology::Triangles);
+        proc.backend.present_rgba(&mut fb);
+        assert_eq!(fb[32 * 64 + 32], 0xFF00_FF00); // Green=255, Alpha=255
     }
 }

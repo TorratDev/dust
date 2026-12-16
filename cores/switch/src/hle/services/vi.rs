@@ -30,7 +30,7 @@ impl ViState {
 
     pub fn handle(&mut self, cmd_id: u32, buf: &mut NxIpcBuffer) {
         match cmd_id {
-            0 | 1 | 2 | 3 => {
+            0..=3 => {
                 // GetDisplayService
                 buf.write_cmif_response(ResultCode::OK, &[]);
             }

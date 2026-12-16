@@ -25,6 +25,7 @@ pub use handoff::{
     ControlReturnedHandler, HandoffState, HostConfig,
 };
 pub use host::{ForeignStop, StepHost};
+pub use emu_api::{Buttons as ConsoleButtons, ConsoleKind, Stick};
 pub use input::{keys_from_desmume_mask, InputStep, Keys, LID_CLOSED, TOUCH_HEIGHT, TOUCH_WIDTH};
 pub use memory::{Cpu, Regs, WatchChange};
 pub use observe::{Instruction, LogEntry, LogLevel, MemoryRegion, Stats};

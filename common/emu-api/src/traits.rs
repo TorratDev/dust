@@ -70,4 +70,12 @@ pub trait ConsoleCore {
     fn save_state(&mut self) -> CoreResult<Vec<u8>>;
     fn load_state(&mut self, data: &[u8]) -> CoreResult<()>;
     fn rom_metadata(&self) -> Option<&RomMetadata>;
+
+    fn read_memory(&self, _addr: u64, _len: usize) -> CoreResult<Vec<u8>> {
+        Err(CoreError::Unsupported("memory read not supported".into()))
+    }
+
+    fn write_memory(&mut self, _addr: u64, _data: &[u8]) -> CoreResult<()> {
+        Err(CoreError::Unsupported("memory write not supported".into()))
+    }
 }

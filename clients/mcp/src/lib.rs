@@ -4,7 +4,7 @@
 //! `dust-mcp` binary uses stdio).
 
 use base64::Engine as _;
-use dust_client::{Button, Cpu, ImageFormat, LogLevel, Session};
+use dust_client::{Button, ConsoleKind, Cpu, ImageFormat, LogLevel, Session};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
@@ -15,11 +15,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// Names of every tool, in the order they're declared.
-pub const TOOLS: [&str; 14] = [
+pub const TOOLS: [&str; 15] = [
     "status",
     "step",
     "press",
     "touch",
+    "set_sticks",
     "read",
     "write",
     "regs",
@@ -102,6 +103,12 @@ pub enum ButtonArg {
     Debug,
     /// Closes the lid while held.
     Lid,
+    Zl,
+    Zr,
+    L3,
+    R3,
+    Home,
+    Capture,
 }
 
 impl From<ButtonArg> for Button {
@@ -121,6 +128,12 @@ impl From<ButtonArg> for Button {
             ButtonArg::Right => Button::Right,
             ButtonArg::Debug => Button::Debug,
             ButtonArg::Lid => Button::LidClosed,
+            ButtonArg::Zl => Button::Zl,
+            ButtonArg::Zr => Button::Zr,
+            ButtonArg::L3 => Button::L3,
+            ButtonArg::R3 => Button::R3,
+            ButtonArg::Home => Button::Home,
+            ButtonArg::Capture => Button::Capture,
         }
     }
 }
@@ -170,13 +183,25 @@ pub struct PressArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TouchArgs {
-    /// Bottom-screen pixel, 0-255.
+    /// Touchscreen X pixel coordinate.
     pub x: u32,
-    /// Bottom-screen pixel, 0-191.
+    /// Touchscreen Y pixel coordinate.
     pub y: u32,
     /// Frames to keep the pen down before lifting it; the emulator runs during them.
     #[serde(default = "one")]
     pub frames: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetSticksArgs {
+    /// Left analog stick X axis (-1.0 to 1.0).
+    pub left_x: Option<f32>,
+    /// Left analog stick Y axis (-1.0 to 1.0).
+    pub left_y: Option<f32>,
+    /// Right analog stick X axis (-1.0 to 1.0).
+    pub right_x: Option<f32>,
+    /// Right analog stick Y axis (-1.0 to 1.0).
+    pub right_y: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -275,6 +300,9 @@ struct StatusOut {
     game_title: String,
     paused: bool,
     control: &'static str,
+    console: &'static str,
+    screen_width: u32,
+    screen_height: u32,
 }
 
 impl From<dust_client::Status> for StatusOut {
@@ -288,6 +316,14 @@ impl From<dust_client::Status> for StatusOut {
                 dust_client::Control::Human => "human",
                 dust_client::Control::Shared => "shared",
             },
+            console: match status.console {
+                ConsoleKind::ConsoleAuto => "auto",
+                ConsoleKind::ConsoleDs => "ds",
+                ConsoleKind::Console3ds => "3ds",
+                ConsoleKind::ConsoleSwitch => "switch",
+            },
+            screen_width: status.screen_width,
+            screen_height: status.screen_height,
         }
     }
 }
@@ -391,16 +427,34 @@ impl DustMcp {
     }
 
     #[tool(
-        description = "Touches (x, y) on the 256x192 bottom screen for `frames` frames \
+        description = "Touches (x, y) on the touchscreen for `frames` frames \
                           while emulating, then lifts the pen; returns the status afterwards."
     )]
     async fn touch(&self, Parameters(args): Parameters<TouchArgs>) -> ToolResult {
-        if args.x > 255 || args.y > 191 {
-            return fail("touch: (x, y) must be within 256x192");
-        }
         ok_json(StatusOut::from(tri!(
             self.session.touch(args.x, args.y, args.frames).await
         )))
+    }
+
+    #[tool(
+        description = "Sets analog stick axes (-1.0 to 1.0) for 3DS/Switch sessions; returns \
+                          the status afterwards."
+    )]
+    async fn set_sticks(&self, Parameters(args): Parameters<SetSticksArgs>) -> ToolResult {
+        let left = match (args.left_x, args.left_y) {
+            (Some(x), Some(y)) => Some((x, y)),
+            (Some(x), None) => Some((x, 0.0)),
+            (None, Some(y)) => Some((0.0, y)),
+            (None, None) => None,
+        };
+        let right = match (args.right_x, args.right_y) {
+            (Some(x), Some(y)) => Some((x, y)),
+            (Some(x), None) => Some((x, 0.0)),
+            (None, Some(y)) => Some((0.0, y)),
+            (None, None) => None,
+        };
+        tri!(self.session.set_sticks(left, right).await);
+        ok_json(StatusOut::from(tri!(self.session.status().await)))
     }
 
     #[tool(

@@ -6,7 +6,7 @@
 //! input) and handles stops that aren't the session's ([`StepHost::stopped`]): its own debugger's
 //! breakpoints and watchpoints ([`ForeignStop`]s) and other debugger hooks.
 
-use crate::{Cpu, Error, HookKind, Session};
+use crate::{session::CoreBackend, Cpu, Error, HookKind, Session};
 use dust_core::{
     cpu::interpreter::Interpreter,
     emu::{Emu, RunOutput},
@@ -62,11 +62,14 @@ impl Session {
 
     /// Runs the emulator through the step host, if any.
     pub(crate) fn host_run(&mut self) -> RunOutput {
+        let CoreBackend::Ds(emu) = &mut self.backend else {
+            return RunOutput::FrameFinished;
+        };
         match &mut self.step_host {
-            Some(host) => host.run(&mut self.emu),
+            Some(host) => host.run(emu),
             None => {
                 let mut cycles: [RawTimestamp; 2] = [1 << 60; 2];
-                self.emu.run_with_cycles(&mut cycles)
+                emu.run_with_cycles(&mut cycles)
             }
         }
     }
@@ -76,9 +79,11 @@ impl Session {
     pub(crate) fn host_stopped(&mut self, output: RunOutput) -> Result<(), Error> {
         let Some(mut host) = self.step_host.take() else {
             for stop in self.take_foreign_stops() {
-                match stop.cpu {
-                    Cpu::Arm9 => self.emu.arm9.is_stopped = false,
-                    Cpu::Arm7 => self.emu.arm7.is_stopped = false,
+                if let CoreBackend::Ds(emu) = &mut self.backend {
+                    match stop.cpu {
+                        Cpu::Arm9 => emu.arm9.is_stopped = false,
+                        Cpu::Arm7 => emu.arm7.is_stopped = false,
+                    }
                 }
             }
             return Ok(());

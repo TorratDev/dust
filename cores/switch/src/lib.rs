@@ -10,7 +10,10 @@ pub mod loader;
 pub use core::{NxConfig, NxCore};
 pub use cpu::jit::pptc::PptcCache;
 pub use cpu::jit::CpuMode;
-pub use cpu::nce::{NceBackend, NceScanner, TrapDescriptor, TrapKind};
+pub use cpu::nce::{
+    encode_aarch64_b, encode_aarch64_bl, NceBackend, NceScanner, NceTrampolineTable,
+    TrapDescriptor, TrapKind,
+};
 pub use cpu::state::{Arm64State, StepOutcome};
 
 #[cfg(test)]

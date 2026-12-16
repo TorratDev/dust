@@ -181,6 +181,29 @@ fn status_to_pb(status: dust_agent::Status) -> pb::SessionStatus {
             Control::Human => pb::Control::Human,
             Control::Shared => pb::Control::Shared,
         } as i32,
+        console: console_to_pb(status.console) as i32,
+        screen_width: status.screen_width,
+        screen_height: status.screen_height,
+    }
+}
+
+fn console_to_pb(kind: dust_agent::ConsoleKind) -> pb::ConsoleKind {
+    match kind {
+        dust_agent::ConsoleKind::Ds => pb::ConsoleKind::ConsoleDs,
+        dust_agent::ConsoleKind::Ctr => pb::ConsoleKind::Console3ds,
+        dust_agent::ConsoleKind::Nx => pb::ConsoleKind::ConsoleSwitch,
+    }
+}
+
+fn console_from_pb(console: i32) -> Result<Option<dust_agent::ConsoleKind>, Status> {
+    match pb::ConsoleKind::try_from(console) {
+        Ok(pb::ConsoleKind::ConsoleAuto) => Ok(None),
+        Ok(pb::ConsoleKind::ConsoleDs) => Ok(Some(dust_agent::ConsoleKind::Ds)),
+        Ok(pb::ConsoleKind::Console3ds) => Ok(Some(dust_agent::ConsoleKind::Ctr)),
+        Ok(pb::ConsoleKind::ConsoleSwitch) => Ok(Some(dust_agent::ConsoleKind::Nx)),
+        Err(_) => Err(Status::invalid_argument(format!(
+            "unknown console {console}"
+        ))),
     }
 }
 
@@ -308,27 +331,40 @@ pub(crate) fn hit_event(hit: &HookHit) -> pb::Event {
     }
 }
 
-fn keys_from_pb(buttons: &[i32]) -> Result<Keys, Status> {
-    buttons.iter().try_fold(Keys::empty(), |keys, &button| {
-        let key = match pb::Button::try_from(button) {
-            Ok(pb::Button::A) => Keys::A,
-            Ok(pb::Button::B) => Keys::B,
-            Ok(pb::Button::Select) => Keys::SELECT,
-            Ok(pb::Button::Start) => Keys::START,
-            Ok(pb::Button::Right) => Keys::RIGHT,
-            Ok(pb::Button::Left) => Keys::LEFT,
-            Ok(pb::Button::Up) => Keys::UP,
-            Ok(pb::Button::Down) => Keys::DOWN,
-            Ok(pb::Button::R) => Keys::R,
-            Ok(pb::Button::L) => Keys::L,
-            Ok(pb::Button::X) => Keys::X,
-            Ok(pb::Button::Y) => Keys::Y,
-            Ok(pb::Button::Debug) => Keys::DEBUG,
-            Ok(pb::Button::LidClosed) => LID_CLOSED,
+fn buttons_from_pb(buttons: &[i32]) -> Result<(Keys, dust_agent::ConsoleButtons), Status> {
+    use dust_agent::ConsoleButtons;
+    let mut keys = Keys::empty();
+    let mut extra = ConsoleButtons::empty();
+    for &button in buttons {
+        match pb::Button::try_from(button) {
+            Ok(pb::Button::A) => keys |= Keys::A,
+            Ok(pb::Button::B) => keys |= Keys::B,
+            Ok(pb::Button::Select) => keys |= Keys::SELECT,
+            Ok(pb::Button::Start) => keys |= Keys::START,
+            Ok(pb::Button::Right) => keys |= Keys::RIGHT,
+            Ok(pb::Button::Left) => keys |= Keys::LEFT,
+            Ok(pb::Button::Up) => keys |= Keys::UP,
+            Ok(pb::Button::Down) => keys |= Keys::DOWN,
+            Ok(pb::Button::R) => keys |= Keys::R,
+            Ok(pb::Button::L) => keys |= Keys::L,
+            Ok(pb::Button::X) => keys |= Keys::X,
+            Ok(pb::Button::Y) => keys |= Keys::Y,
+            Ok(pb::Button::Debug) => keys |= Keys::DEBUG,
+            Ok(pb::Button::LidClosed) => keys |= LID_CLOSED,
+            Ok(pb::Button::Zl) => extra |= ConsoleButtons::ZL,
+            Ok(pb::Button::Zr) => extra |= ConsoleButtons::ZR,
+            Ok(pb::Button::L3) => extra |= ConsoleButtons::L3,
+            Ok(pb::Button::R3) => extra |= ConsoleButtons::R3,
+            Ok(pb::Button::Home) => extra |= ConsoleButtons::HOME,
+            Ok(pb::Button::Capture) => extra |= ConsoleButtons::CAPTURE,
             Err(_) => return Err(Status::invalid_argument(format!("unknown button {button}"))),
-        };
-        Ok(keys | key)
-    })
+        }
+    }
+    Ok((keys, extra))
+}
+
+fn keys_from_pb(buttons: &[i32]) -> Result<Keys, Status> {
+    buttons_from_pb(buttons).map(|(keys, _)| keys)
 }
 
 fn image_format_from_pb(format: i32) -> Result<ImageFormat, Status> {
@@ -600,6 +636,7 @@ service_impl! {
                 return Err(Status::invalid_argument("rom_path is required"));
             }
             let opts = SessionOptions {
+                console: console_from_pb(request.console)?,
                 firmware: optional_path(request.firmware_path),
                 arm7_bios: optional_path(request.arm7_bios_path),
                 arm9_bios: optional_path(request.arm9_bios_path),
@@ -827,9 +864,11 @@ service_impl! {
             request: Request<pb::PressRequest>,
         ) -> Result<Response<pb::StepResponse>, Status> {
             let request = request.into_inner();
-            let (keys, frames) = (keys_from_pb(&request.buttons)?, request.frames);
+            let ((keys, extra), frames) = (buttons_from_pb(&request.buttons)?, request.frames);
             let status = self
-                .call(&request.session_id, move |session| session.press(keys, frames))
+                .call(&request.session_id, move |session| {
+                    session.press_all(keys, extra, frames)
+                })
                 .await?
                 .map_err(agent_error)?;
             Ok(Response::new(step_response(status)))
@@ -840,9 +879,12 @@ service_impl! {
             request: Request<pb::ButtonsRequest>,
         ) -> Result<Response<pb::Empty>, Status> {
             let request = request.into_inner();
-            let keys = keys_from_pb(&request.buttons)?;
-            self.call(&request.session_id, move |session| session.hold(keys))
-                .await?;
+            let (keys, extra) = buttons_from_pb(&request.buttons)?;
+            self.call(&request.session_id, move |session| {
+                session.hold(keys);
+                session.hold_extra(extra);
+            })
+            .await?;
             Ok(Response::new(pb::Empty {}))
         }
 
@@ -851,9 +893,26 @@ service_impl! {
             request: Request<pb::ButtonsRequest>,
         ) -> Result<Response<pb::Empty>, Status> {
             let request = request.into_inner();
-            let keys = keys_from_pb(&request.buttons)?;
-            self.call(&request.session_id, move |session| session.release(keys))
-                .await?;
+            let (keys, extra) = buttons_from_pb(&request.buttons)?;
+            self.call(&request.session_id, move |session| {
+                session.release(keys);
+                session.release_extra(extra);
+            })
+            .await?;
+            Ok(Response::new(pb::Empty {}))
+        }
+
+        async fn set_sticks(
+            &self,
+            request: Request<pb::SetSticksRequest>,
+        ) -> Result<Response<pb::Empty>, Status> {
+            let request = request.into_inner();
+            let left = request.left.map(|s| [s.x, s.y]);
+            let right = request.right.map(|s| [s.x, s.y]);
+            self.call(&request.session_id, move |session| {
+                session.set_sticks(left, right);
+            })
+            .await?;
             Ok(Response::new(pb::Empty {}))
         }
 

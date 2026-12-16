@@ -18,9 +18,9 @@ pub mod pb {
 }
 
 pub use pb::{
-    Button, Config, Control, ControlReturned, Cpu, EmuStats, HookKind, Image, ImageFormat,
-    Instruction, LogEntry, LogLevel, MemRange, MemoryRegion, ObservationSpec, Regs, SaveFormat,
-    ScenarioInfo, StateBytes, WatchChange,
+    Button, Config, ConsoleKind, Control, ControlReturned, Cpu, EmuStats, HookKind, Image,
+    ImageFormat, Instruction, LogEntry, LogLevel, MemRange, MemoryRegion, ObservationSpec, Regs,
+    SaveFormat, ScenarioInfo, StateBytes, StickAxis, WatchChange,
 };
 
 use pb::dust_agent_client::DustAgentClient;
@@ -113,6 +113,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Emulator settings for a new session. Paths are read by the server.
 #[derive(Clone, Debug, Default)]
 pub struct SessionOptions {
+    /// Target console; `None` auto-detects from the ROM header and file extension.
+    pub console: Option<ConsoleKind>,
     /// Firmware dump; dust's built-in firmware is used without one. The boot seed of many games
     /// comes from the firmware MAC, so use the same dump as other emulators to match them.
     pub firmware: Option<PathBuf>,
@@ -153,15 +155,22 @@ pub struct Status {
     pub game_title: String,
     pub paused: bool,
     pub control: Control,
+    pub console: ConsoleKind,
+    pub screen_width: u32,
+    pub screen_height: u32,
 }
 
 impl From<pb::SessionStatus> for Status {
     fn from(status: pb::SessionStatus) -> Self {
+        let console = status.console();
         Status {
             frame: status.frame,
             control: status.control(),
             game_title: status.game_title,
             paused: status.paused,
+            console,
+            screen_width: status.screen_width,
+            screen_height: status.screen_height,
         }
     }
 }
@@ -239,6 +248,7 @@ impl Client {
                 hit_timeout_ms: opts.hit_timeout.map_or(0, |timeout| {
                     timeout.as_millis().clamp(1, u32::MAX as u128) as u32
                 }),
+                console: opts.console.unwrap_or(ConsoleKind::ConsoleAuto) as i32,
             })
             .await?
             .into_inner();
@@ -682,6 +692,23 @@ impl Session {
         self.client
             .grpc()
             .release(self.buttons_request(buttons))
+            .await?;
+        Ok(())
+    }
+
+    /// Sets analog stick axes (range `-1.0..=1.0`) for 3DS/Switch sessions.
+    pub async fn set_sticks(
+        &self,
+        left: Option<(f32, f32)>,
+        right: Option<(f32, f32)>,
+    ) -> Result<()> {
+        self.client
+            .grpc()
+            .set_sticks(pb::SetSticksRequest {
+                session_id: self.id.clone(),
+                left: left.map(|(x, y)| pb::StickAxis { x, y }),
+                right: right.map(|(x, y)| pb::StickAxis { x, y }),
+            })
             .await?;
         Ok(())
     }

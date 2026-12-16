@@ -103,7 +103,7 @@ impl Session {
     fn check_hosted(&self) -> Result<(), Error> {
         match self.source {
             Source::Hosted { .. } => Ok(()),
-            Source::Owned(_) => Err(Error::NoHost),
+            Source::Owned(_) | Source::ConsoleOwned => Err(Error::NoHost),
         }
     }
 

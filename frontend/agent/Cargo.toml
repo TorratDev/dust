@@ -8,6 +8,9 @@ description = "Programmatic control API over dust's emulator core (Session)"
 [dependencies]
 # The debugger hooks back breakpoints and watchpoints; `log` and `disasm` back observe.rs.
 dust-core = { path = "../../core", features = ["debugger-hooks", "log", "disasm"] }
+dust-3ds = { path = "../../cores/3ds" }
+dust-switch = { path = "../../cores/switch" }
+emu-api = { path = "../../common/emu-api" }
 dust-soft-2d = { path = "../../render/soft-2d" }
 dust-soft-3d = { path = "../../render/soft-3d" }
 chrono = "0.4"

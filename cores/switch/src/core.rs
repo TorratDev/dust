@@ -418,4 +418,12 @@ impl ConsoleCore for NxCore {
     fn rom_metadata(&self) -> Option<&RomMetadata> {
         self.metadata.as_ref()
     }
+
+    fn read_memory(&self, addr: u64, len: usize) -> CoreResult<Vec<u8>> {
+        Ok(NxCore::read_memory(self, addr, len))
+    }
+
+    fn write_memory(&mut self, addr: u64, data: &[u8]) -> CoreResult<()> {
+        NxCore::write_memory(self, addr, data).map_err(CoreError::InvalidState)
+    }
 }

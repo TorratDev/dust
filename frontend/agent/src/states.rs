@@ -15,7 +15,10 @@
 //! In-memory states ([`Session::save_state_bytes`]) use the same layout, uncompressed and without the
 //! save, which is returned separately.
 
-use crate::{session::Source, Error, Session};
+use crate::{
+    session::{CoreBackend, Source},
+    Error, Session,
+};
 use dust_core::{
     ds_slot::spi::{eeprom_4k::Eeprom4k, eeprom_fram::EepromFram, flash::Flash, Spi},
     gpu::{Framebuffer, SCREEN_HEIGHT, SCREEN_WIDTH},
@@ -240,27 +243,34 @@ pub(crate) fn read_save_file(path: &Path) -> Result<BoxedByteSlice, Error> {
 
 impl Session {
     fn persistent_contents(&mut self) -> Result<Vec<u8>, Error> {
+        let emu = self.ds_emu_mut()?;
         let mut contents = Vec::new();
         PersistentWriteSavestate::new(&mut contents)
-            .store(&mut self.emu)
+            .store(emu)
             .map_err(|_| invalid_state("couldn't store the emulator state"))?;
         Ok(contents)
     }
 
     fn current_save(&self) -> Option<Vec<u8>> {
-        let contents = self.emu.ds_slot.spi.contents();
-        (!contents.is_empty()).then(|| contents.to_vec())
+        match &self.backend {
+            CoreBackend::Ds(emu) => {
+                let contents = emu.ds_slot.spi.contents();
+                (!contents.is_empty()).then(|| contents.to_vec())
+            }
+            CoreBackend::Console { .. } => None,
+        }
     }
 
     /// Puts `save` into the cartridge, replacing the SPI device when the size changes.
     fn put_save(&mut self, save: BoxedByteSlice) -> Result<(), Error> {
-        if self.emu.ds_slot.spi.contents().len() == save.len() {
-            self.emu
-                .ds_slot
+        let logger = self.logger.clone();
+        let emu = self.ds_emu_mut()?;
+        if emu.ds_slot.spi.contents().len() == save.len() {
+            emu.ds_slot
                 .spi
                 .reload_contents(SaveReloadContents::Existing(save));
         } else {
-            self.emu.ds_slot.spi = spi_for_save(SaveContents::Existing(save), &self.logger)?;
+            emu.ds_slot.spi = spi_for_save(SaveContents::Existing(save), &logger)?;
         }
         Ok(())
     }
@@ -272,22 +282,26 @@ impl Session {
         let save = save.or(state.save);
         // A failed load can leave the emulator half-loaded: keep what's needed to roll back.
         let backup = self.persistent_contents()?;
-        let prev_spi = save.map(|_| self.emu.ds_slot.spi.clone());
+        let prev_spi = save.map(|_| self.ds_emu().unwrap().ds_slot.spi.clone());
         if let Some(save) = save {
             let mut contents = BoxedByteSlice::new_zeroed(save.len());
             contents.copy_from_slice(save);
             self.put_save(contents)?;
         }
 
-        let loaded = PersistentReadSavestate::new(state.contents)
-            .map_err(|_| ())
-            .and_then(|mut savestate| savestate.load_into(&mut self.emu).map_err(drop));
+        let loaded = {
+            let emu = self.ds_emu_mut()?;
+            PersistentReadSavestate::new(state.contents)
+                .map_err(|_| ())
+                .and_then(|mut savestate| savestate.load_into(emu).map_err(drop))
+        };
         if loaded.is_err() {
+            let emu = self.ds_emu_mut()?;
             if let Some(prev_spi) = prev_spi {
-                self.emu.ds_slot.spi = prev_spi;
+                emu.ds_slot.spi = prev_spi;
             }
             PersistentReadSavestate::new(&backup)
-                .and_then(|mut savestate| savestate.load_into(&mut self.emu).map_err(drop))
+                .and_then(|mut savestate| savestate.load_into(emu).map_err(drop))
                 .expect("couldn't restore the emulator state after a failed load");
             return Err(invalid_state(
                 "couldn't load the state (from another ROM or dust version, or a save type \
@@ -297,7 +311,10 @@ impl Session {
 
         // Breakpoints and watchpoints aren't part of states; make sure the loaded emulator's bus
         // still routes watched accesses through the checks.
-        self.hooks.install(&mut self.emu);
+        match &mut self.backend {
+            CoreBackend::Ds(emu) => self.hooks.install(emu),
+            CoreBackend::Console { .. } => {}
+        }
         if let Some(frame) = state.frame {
             self.frame = frame;
         }
@@ -307,6 +324,16 @@ impl Session {
 
     /// An in-memory state, for fast resets. `include_save` also copies the cartridge save.
     pub fn save_state_bytes(&mut self, include_save: bool) -> Result<StateBytes, Error> {
+        if let CoreBackend::Console { core, .. } = &mut self.backend {
+            let core_bytes = core
+                .save_state()
+                .map_err(|e| invalid_state(e.to_string()))?;
+            let mut state = Vec::with_capacity(12 + core_bytes.len());
+            state.extend_from_slice(b"DAGC");
+            state.extend_from_slice(&self.frame.to_le_bytes());
+            state.extend_from_slice(&core_bytes);
+            return Ok(StateBytes { state, save: None });
+        }
         let contents = self.persistent_contents()?;
         let state = encode(&contents, self.frame, None, self.framebuffer());
         Ok(StateBytes {
@@ -318,6 +345,17 @@ impl Session {
     /// Loads a state from [`Session::save_state_bytes`] (or an uncompressed state file); `save`
     /// replaces the cartridge save. On error the session is unchanged.
     pub fn load_state_bytes(&mut self, state: &[u8], save: Option<&[u8]>) -> Result<(), Error> {
+        if let CoreBackend::Console { core, .. } = &mut self.backend {
+            if state.len() < 12 || &state[0..4] != b"DAGC" {
+                return Err(invalid_state("invalid console savestate header"));
+            }
+            let frame = u64::from_le_bytes(state[4..12].try_into().unwrap());
+            core.load_state(&state[12..])
+                .map_err(|e| invalid_state(e.to_string()))?;
+            self.frame = frame;
+            self.record_state_event(StateEvent::Loaded(None));
+            return Ok(());
+        }
         let state = decode(state)?;
         self.load_decoded(state, save)?;
         self.record_state_event(StateEvent::Loaded(None));
@@ -332,6 +370,15 @@ impl Session {
 
     /// Writes a state file the desktop GUI can load too.
     pub fn save_state(&mut self, path: impl AsRef<Path>, include_save: bool) -> Result<(), Error> {
+        if matches!(self.backend, CoreBackend::Console { .. }) {
+            let bytes = self.save_state_bytes(false)?;
+            write_file(
+                path.as_ref(),
+                &compress_to_vec(&bytes.state, CompressionLevel::BestSpeed as u8),
+            )?;
+            self.record_state_event(StateEvent::Saved(path.as_ref().to_owned()));
+            return Ok(());
+        }
         let contents = self.persistent_contents()?;
         let save = include_save.then(|| self.current_save()).flatten();
         let data = encode(&contents, self.frame, save.as_deref(), self.framebuffer());
@@ -356,6 +403,9 @@ impl Session {
         let data = decompress_to_vec(&read_file(path)?).map_err(|err| {
             invalid_state(format!("{} isn't a dust state file: {err}", path.display()))
         })?;
+        if matches!(self.backend, CoreBackend::Console { .. }) {
+            return self.load_state_bytes(&data, None);
+        }
         let state = decode(&data)?;
         self.load_decoded(state, None)?;
         self.record_state_event(StateEvent::Loaded(Some(path.to_owned())));
@@ -381,6 +431,11 @@ impl Session {
     /// the save type follows the file size. It is also kept across [`Session::reset`]. Like
     /// swapping saves on hardware, games usually only read it after a reset.
     pub fn import_save(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
+        if matches!(self.backend, CoreBackend::Console { .. }) {
+            return Err(Error::InvalidSave(
+                "cartridge saves are only supported on DS sessions".into(),
+            ));
+        }
         let save = read_save_file(path.as_ref())?;
         // Validate the size before touching the emulator.
         spi_for_save(SaveContents::New(save.len()), &self.logger)?;

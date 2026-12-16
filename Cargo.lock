@@ -1194,9 +1194,12 @@ name = "dust-agent"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "dust-3ds",
  "dust-core",
  "dust-soft-2d",
  "dust-soft-3d",
+ "dust-switch",
+ "emu-api",
  "miniz_oxide",
  "png",
  "serde",

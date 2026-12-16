@@ -48,7 +48,7 @@ impl PptcCache {
             .values()
             .filter(|e| e.hit_count >= min_hits)
             .collect();
-        list.sort_by(|a, b| b.hit_count.cmp(&a.hit_count));
+        list.sort_by_key(|b| std::cmp::Reverse(b.hit_count));
         list.into_iter().map(|e| e.guest_pc).collect()
     }
 
