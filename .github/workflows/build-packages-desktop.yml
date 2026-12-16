@@ -132,7 +132,7 @@ jobs:
           else
             VER="0.0.0-dev.${GITHUB_RUN_NUMBER}"
           fi
-          DEB_VER="${VER/-/~}"
+          DEB_VER="$(printf '%s' "$VER" | sed 's/-/~/')"
           echo "PACKAGE_VERSION=$VER" >> "$GITHUB_ENV"
           echo "DEB_VERSION=$DEB_VER" >> "$GITHUB_ENV"
 
