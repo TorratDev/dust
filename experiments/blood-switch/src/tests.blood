@@ -1,0 +1,64 @@
+/// Pure-Blood (zero-FFI) unit tests runnable inside the Blood VM via `blood test`.
+namespace dust_blood_switch
+
+test "alu loop interpreter produces deterministic state" {
+    let prog = build_alu_loop_program()
+    let mem = CodeMem.new(BENCH_BASE_ADDR, move prog)
+    let cpu = Arm64State.new()
+    cpu.pc = BENCH_BASE_ADDR
+    // 4 setup + 16 loop = 20 instructions (1 iteration)
+    let executed = run_interp_cycles(mut cpu, mem, 20)
+    assert executed == 20
+    assert cpu.pc == 0x1010
+    assert cpu.x[1] == 0x1234 + 7
+    assert cpu.x[4] == 0xFFFF - 3
+}
+
+test "x86-64 emitter encodes disp32 for high registers and ends with ret" {
+    let prog: Vec<u32> = [
+        0xD2824698, // MOVZ X24, #0x1234
+        0x91000719, // ADD X25, X24, #1
+        0xD503201F, // NOP
+    ]
+    let mem = CodeMem.new(0x2000, move prog)
+    let (code, count) = compile_block_bytes(0x2000, mem)
+    assert count == 3
+    let bytes = code.view_of()
+    assert bytes.len() > 0
+    assert bytes[bytes.len() - 1] == 0xC3 // RET
+}
+
+test "nce scanner finds svc and mrs traps and encodes branches" {
+    let words: Vec<u32> = [
+        0xD2800000,
+        0xD4000021, // SVC #1
+        0xD53BD060, // MRS X0, TPIDRRO_EL0
+        0xD53BE021, // MRS X1, CNTVCT_EL0
+        0xD65F03C0,
+    ]
+    let traps = scan_text(0x80000000, words.view_of())
+    assert traps.len() == 3
+    assert traps[0].kind is .Svc(1)
+    assert traps[1].kind is .MrsTpidrro
+    assert traps[2].kind is .MrsCntvct
+    assert encode_aarch64_bl(0x1000, 0x1010) is .Some(0x94000004)
+    assert encode_aarch64_b(0x1000, 0x1010) is .Some(0x14000004)
+    assert encode_aarch64_bl(0x1008, 0x1000) is .Some(0x97FFFFFE)
+    assert encode_aarch64_bl(0x1002, 0x1010) is .None
+    assert encode_aarch64_bl(0x1000, 0x1000 + (128u64 << 20)) is .None
+}
+
+test "maxwell shader decoder and wgsl translator emit expected structure" {
+    let sass = build_sass_shader_words()
+    let vs_ir = decode_sass_to_ir(.Vertex, sass.view_of())
+    let fs_ir = decode_sass_to_ir(.Fragment, sass.view_of())
+    assert vs_ir.ops.len() == 64
+    let vs = ir_to_wgsl(vs_ir)?
+    let fs = ir_to_wgsl(fs_ir)?
+    assert vs.starts_with("struct VsIn {")
+    assert vs.ends_with("  return out;\n}\n")
+    assert fs.starts_with("struct FsIn {")
+    assert fs.ends_with("  return out_color;\n}\n")
+    assert vs.contains("0x3f800001u;")
+    assert vs.contains("fma(bitcast<f32>")
+}

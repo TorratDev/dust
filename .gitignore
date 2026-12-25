@@ -4,3 +4,6 @@
 /clients/rust/target
 /clients/mcp/target
 /clients/rl/target
+.blood/
+/experiments/blood-switch/target
+/experiments/blood-switch/rust-bench/target

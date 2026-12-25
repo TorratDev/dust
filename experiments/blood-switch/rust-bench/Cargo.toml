@@ -1,0 +1,13 @@
+[package]
+name = "dust-rust-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Keep this benchmark crate independent of the root Dust workspace so `cargo test`
+# at the repo root does not build benchmark code.
+[workspace]
+
+[dependencies]
+dust-switch = { path = "../../../cores/switch" }
+maxwell-gpu = { path = "../../../render/maxwell-gpu" }

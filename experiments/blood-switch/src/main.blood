@@ -1,0 +1,197 @@
+/// CLI entry point for verifying and benchmarking the Blood vs Rust Switch experiment.
+namespace dust_blood_switch
+
+fn print_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${s}\n") catch { err => std.sys.Stdio.eprintln("write failed: ${err}") }
+}
+
+@overflow(wrap)
+fn verify_all() -> u8 needs { std.sys.Stdio, JitHost, CacheLinux, CacheMac, JitCode } {
+    let prog = build_alu_loop_program()
+    let mem = CodeMem.new(BENCH_BASE_ADDR, move prog)
+
+    // 1. Interpreter baseline
+    let interp_cpu = Arm64State.new()
+    interp_cpu.pc = BENCH_BASE_ADDR
+    let interp_cycles = run_interp_cycles(mut interp_cpu, mem, BENCH_LOOP_BUDGET)
+    let interp_sum = interp_cpu.checksum()
+
+    // 2. Native x86-64 JIT vs Interpreter
+    let jit = X64Jit.off()
+    if !jit.open() {
+        print_line("FAIL jit_open: unsupported arch or mmap refused")
+        return 1
+    }
+    defer jit.close()
+
+    let jit_cpu = Arm64State.new()
+    jit_cpu.pc = BENCH_BASE_ADDR
+    let jit_cycles = jit.run_cycles(mut jit_cpu, mem, BENCH_LOOP_BUDGET)
+    let jit_sum = jit_cpu.checksum()
+
+    if interp_cycles != BENCH_LOOP_BUDGET || jit_cycles != BENCH_LOOP_BUDGET {
+        print_line("FAIL cycle count mismatch: interp=${interp_cycles} jit=${jit_cycles}")
+        return 1
+    }
+    if interp_sum != jit_sum {
+        print_line("FAIL checksum mismatch: interp=${interp_sum} jit=${jit_sum}")
+        for i in 0..31u64 {
+            if interp_cpu.x[i] != jit_cpu.x[i] {
+                print_line("  x[${i}]: interp=${interp_cpu.x[i]} jit=${jit_cpu.x[i]}")
+            }
+        }
+        print_line("  pc: interp=${interp_cpu.pc} jit=${jit_cpu.pc}")
+        return 1
+    }
+
+    // Also verify high registers (x[16..30], offset >= 128) via disp32 path
+    let hi_prog: Vec<u32> = [
+        0xD2824698, // MOVZ X24, #0x1234
+        0x91000719, // ADD X25, X24, #1
+        0x8B18033A, // ADD X26, X25, X24
+        0xD503201F, // NOP
+    ]
+    let hi_mem = CodeMem.new(0x2000, move hi_prog)
+    let hi_i = Arm64State.new()
+    hi_i.pc = 0x2000
+    let _ = run_interp_cycles(mut hi_i, hi_mem, 4)
+    let hi_j = Arm64State.new()
+    hi_j.pc = 0x2000
+    let _ = jit.run_cycles(mut hi_j, hi_mem, 4)
+    if hi_i.checksum() != hi_j.checksum() || hi_j.x[26] != 0x2469 {
+        print_line("FAIL high-register disp32 verification: x26=${hi_j.x[26]}")
+        return 1
+    }
+
+    // 3. NCE scan + branch encoder check
+    let nce_words = build_nce_text(BENCH_NCE_WORDS)
+    let traps = scan_text(0x80000000, nce_words.view_of())
+    let nce_sum = traps_checksum(traps.view_of())
+    if !(encode_aarch64_bl(0x1000, 0x1010) is .Some(0x94000004)) {
+        print_line("FAIL encode_aarch64_bl")
+        return 1
+    }
+    if !(encode_aarch64_b(0x1000, 0x1010) is .Some(0x14000004)) {
+        print_line("FAIL encode_aarch64_b")
+        return 1
+    }
+
+    // 4. Maxwell shader check
+    let sass = build_sass_shader_words()
+    let vs_ir = decode_sass_to_ir(.Vertex, sass.view_of())
+    let fs_ir = decode_sass_to_ir(.Fragment, sass.view_of())
+    let vs_wgsl = ir_to_wgsl(vs_ir) catch { std.Malformed => { print_line("FAIL vs_wgsl utf8"); return 1 } }
+    let fs_wgsl = ir_to_wgsl(fs_ir) catch { std.Malformed => { print_line("FAIL fs_wgsl utf8"); return 1 } }
+    let sh_h = fnv1a_str(fnv1a_str(fnv1a_init(), vs_wgsl), fs_wgsl)
+
+    print_line("VERIFY OK interp_sum=${interp_sum} jit_sum=${jit_sum} nce_traps=${traps.len()} nce_sum=${nce_sum} shader_sum=${sh_h} vs_len=${vs_wgsl.len()} fs_len=${fs_wgsl.len()}")
+    0
+}
+
+@overflow(wrap)
+fn run_benchmarks() -> u8 needs { std.sys.Stdio, std.sys.Clock, JitHost, CacheLinux, CacheMac, JitCode } {
+    // ---- 1. arm64_interp
+    let prog = build_alu_loop_program()
+    let mem = CodeMem.new(BENCH_BASE_ADDR, move prog)
+
+    // Warm-up
+    let warm_cpu = Arm64State.new()
+    warm_cpu.pc = BENCH_BASE_ADDR
+    let _ = run_interp_cycles(mut warm_cpu, mem, 160004)
+
+    let interp_cpu = Arm64State.new()
+    interp_cpu.pc = BENCH_BASE_ADDR
+    let t0 = std.sys.Clock.now()
+    let interp_cycles = run_interp_cycles(mut interp_cpu, mem, BENCH_LOOP_BUDGET)
+    let t1 = std.sys.Clock.now()
+    let interp_ns = t1 - t0
+    print_line("BENCH arm64_interp ns=${interp_ns} ops=${interp_cycles} checksum=${interp_cpu.checksum()}")
+
+    // ---- 2. arm64_jit_exec (warm cache)
+    let jit = X64Jit.off()
+    if !jit.open() {
+        print_line("BENCH arm64_jit_exec SKIP unsupported_host")
+        return 1
+    }
+    defer jit.close()
+
+    // Warm-up & compile hot blocks
+    let jwarm = Arm64State.new()
+    jwarm.pc = BENCH_BASE_ADDR
+    let _ = jit.run_cycles(mut jwarm, mem, 160004)
+
+    let jit_cpu = Arm64State.new()
+    jit_cpu.pc = BENCH_BASE_ADDR
+    let t2 = std.sys.Clock.now()
+    let jit_cycles = jit.run_cycles(mut jit_cpu, mem, BENCH_LOOP_BUDGET)
+    let t3 = std.sys.Clock.now()
+    let jit_ns = t3 - t2
+    print_line("BENCH arm64_jit_exec ns=${jit_ns} ops=${jit_cycles} checksum=${jit_cpu.checksum()}")
+
+    // ---- 3. arm64_jit_compile_500 (cold compile of 500 distinct 16-insn blocks)
+    let cwords = build_compile_blocks(BENCH_COMPILE_BLOCKS)
+    let cmem = CodeMem.new(0x100000, move cwords)
+    jit.reset_cache()
+    let t4 = std.sys.Clock.now()
+    let compiled_sum = fnv1a_init()
+    for b in 0..BENCH_COMPILE_BLOCKS {
+        let pc = 0x100000 + b * 64
+        let opt = jit.compile_and_cache(pc, cmem)
+        if opt is .Some(_) {
+            compiled_sum = fnv1a_u64(compiled_sum, pc)
+        }
+    }
+    let t5 = std.sys.Clock.now()
+    let comp_ns = t5 - t4
+    print_line("BENCH arm64_jit_compile_500 ns=${comp_ns} ops=${BENCH_COMPILE_BLOCKS} checksum=${compiled_sum}")
+
+    // ---- 4. nce_scan (1 MiB .text x 200)
+    let nce_words = build_nce_text(BENCH_NCE_WORDS)
+    // Warm-up
+    let _ = scan_text(0x80000000, nce_words.view_of())
+    let nce_sum: u64 = 0
+    let t6 = std.sys.Clock.now()
+    for _ in 0..BENCH_NCE_ITERS {
+        let traps = scan_text(0x80000000, nce_words.view_of())
+        nce_sum = traps_checksum(traps.view_of())
+    }
+    let t7 = std.sys.Clock.now()
+    let nce_ns = t7 - t6
+    let nce_ops = BENCH_NCE_WORDS * BENCH_NCE_ITERS
+    print_line("BENCH nce_scan ns=${nce_ns} ops=${nce_ops} checksum=${nce_sum}")
+
+    // ---- 5. maxwell_shader (64-word SASS Vertex + Fragment x 10,000)
+    let sass = build_sass_shader_words()
+    // Warm-up
+    let _ = ir_to_wgsl(decode_sass_to_ir(.Vertex, sass.view_of())) catch { std.Malformed => { print_line("FAIL shader warmup"); return 1 } }
+    let sh_sum: u64 = 0
+    let t8 = std.sys.Clock.now()
+    for _ in 0..BENCH_SHADER_ITERS {
+        let vs_ir = decode_sass_to_ir(.Vertex, sass.view_of())
+        let fs_ir = decode_sass_to_ir(.Fragment, sass.view_of())
+        let vs = ir_to_wgsl(vs_ir) catch { std.Malformed => { print_line("FAIL shader vs utf8"); return 1 } }
+        let fs = ir_to_wgsl(fs_ir) catch { std.Malformed => { print_line("FAIL shader fs utf8"); return 1 } }
+        let h = fnv1a_str(fnv1a_str(fnv1a_init(), vs), fs)
+        sh_sum = h
+    }
+    let t9 = std.sys.Clock.now()
+    let sh_ns = t9 - t8
+    print_line("BENCH maxwell_shader ns=${sh_ns} ops=${BENCH_SHADER_ITERS} checksum=${sh_sum}")
+
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { JitHost, CacheLinux, CacheMac, JitCode } {
+                let args = std.os.args()
+                if args.len() > 0 && args[0] == "--verify" {
+                    verify_all()
+                } else {
+                    run_benchmarks()
+                }
+            }
+        }
+    }
+}
