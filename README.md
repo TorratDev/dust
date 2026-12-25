@@ -174,6 +174,17 @@ cargo run --release --example ppo --features ppo-example -- --steps 10000
 
 The agent learns only what the reward says: a careless scenario gives an agent that games it.
 
+## Documentation & Research Wiki
+
+Multi-console architecture research, HLE/LLE comparisons, and reference guides live in [`docs/`](docs/README.md):
+
+- [Wiki Index & Console Support Status](docs/README.md)
+- [Multi-Console Landscape & Strategy](docs/multi-console-landscape.md)
+- [Nintendo 3DS (`ctr-core`) Architecture & C/C++ References](docs/3ds-architecture-and-references.md)
+- [Nintendo Switch Architecture & Reference Analysis](docs/switch-architecture-and-references.md)
+- [Dust Integration Realities, Risks & Blind-Spots](docs/dust-integration-and-risks.md)
+- [Multi-Console Solution Blueprint & Graphics Comparison](docs/multi-console-solution-blueprint.md)
+
 ## Credits
 - Martin Korth, for summarizing resources on the DS on [GBATEK](https://problemkaputt.de/gbatek.htm)
 - [Arisotura](https://github.com/Arisotura), for her research on the system in melonDS, [test ROMs](https://github.com/Arisotura/arm7wrestler) and [corrections and additions to the info on GBATEK](https://melonds.kuribo64.net/board/thread.php?id=13), and for the game database used in this emulator
