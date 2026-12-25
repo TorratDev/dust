@@ -1,0 +1,144 @@
+/// Pure-Blood AArch64 integer interpreter matching `cores/switch/src/cpu/interp/int.rs`
+/// for the instruction subset emitted by `Arm64Jit`.
+namespace dust_blood_switch
+
+@inline
+fn mask_for_sf(sf: u32) -> u64 {
+    if sf != 0 { std.u64.MAX } else { 0xFFFFFFFF }
+}
+
+@overflow(wrap)
+@inline
+fn sign_extend(val: u64, bits: u32) -> u64 {
+    let shift = 64 - bits
+    let sh = shift.to_u64()
+    ((val << sh).to_i64() >> sh.to_i64()).to_u64()
+}
+
+/// Executes a single AArch64 instruction from the `Arm64Jit` integer/branch subset.
+/// Returns `true` if execution should continue, `false` if halted (`BRK`/`HLT`/unsupported).
+@overflow(wrap)
+pub fn step_instruction(mut cpu: Arm64State, mem: CodeMem) -> bool {
+    let insn = mem.fetch32(cpu.pc)
+    cpu.cycles += 1
+
+    // NOP / HINT
+    if insn == 0xD503201F || (insn & 0xFFFFFC1F) == 0xD503201F {
+        cpu.pc += 4
+        return true
+    }
+
+    // B / BL imm26
+    if (insn & 0x7C000000) == 0x14000000 {
+        let is_link = (insn >> 31) != 0
+        let imm26 = sign_extend((insn & 0x03FFFFFF).to_u64(), 26) << 2
+        if is_link {
+            cpu.set_x(30, cpu.pc + 4)
+        }
+        cpu.pc += imm26
+        return true
+    }
+
+    // BR / BLR / RET
+    if (insn & 0xFE1FFC1F) == 0xD61F0000 {
+        let op = (insn >> 21) & 3
+        let rn = (insn >> 5) & 0x1F
+        let target = cpu.get_x(rn)
+        if op == 1 {
+            cpu.set_x(30, cpu.pc + 4)
+        }
+        cpu.pc = target
+        return true
+    }
+
+    // Move wide immediate (MOVN / MOVZ / MOVK)
+    if (insn & 0x1F800000) == 0x12800000 {
+        let sf = (insn >> 31) & 1
+        let opc = (insn >> 29) & 3
+        let hw = ((insn >> 21) & 3) * 16
+        let imm16 = ((insn >> 5) & 0xFFFF).to_u64()
+        let rd = insn & 0x1F
+        let m = mask_for_sf(sf)
+        let res = match opc {
+            0 => (~(imm16 << hw)) & m
+            2 => (imm16 << hw) & m
+            3 => {
+                let prev = cpu.get_x(rd)
+                let mask = ~(0xFFFFu64 << hw)
+                ((prev & mask) | (imm16 << hw)) & m
+            }
+            _ => 0
+        }
+        cpu.set_x(rd, res)
+        cpu.pc += 4
+        return true
+    }
+
+    // ADD / SUB immediate (non-flag-setting, rn/rd < 31)
+    if (insn & 0x1F000000) == 0x11000000 {
+        let sf = (insn >> 31) & 1
+        let is_sub = ((insn >> 30) & 1) != 0
+        let sh = (insn >> 22) & 1
+        let imm12 = ((insn >> 10) & 0xFFF).to_u64()
+        let imm = if sh != 0 { imm12 << 12 } else { imm12 }
+        let rn = (insn >> 5) & 0x1F
+        let rd = insn & 0x1F
+        let m = mask_for_sf(sf)
+        let a = cpu.get_x(rn) & m
+        let res = (if is_sub { a - imm } else { a + imm }) & m
+        cpu.set_x(rd, res)
+        cpu.pc += 4
+        return true
+    }
+
+    // ADD / SUB shifted register (shift == 0, imm6 == 0)
+    if (insn & 0x1F200000) == 0x0B000000 {
+        let sf = (insn >> 31) & 1
+        let is_sub = ((insn >> 30) & 1) != 0
+        let rm = (insn >> 16) & 0x1F
+        let rn = (insn >> 5) & 0x1F
+        let rd = insn & 0x1F
+        let m = mask_for_sf(sf)
+        let a = cpu.get_x(rn) & m
+        let b = cpu.get_x(rm) & m
+        let res = (if is_sub { a - b } else { a + b }) & m
+        cpu.set_x(rd, res)
+        cpu.pc += 4
+        return true
+    }
+
+    // AND / ORR / EOR shifted register (shift == 0, imm6 == 0, invert == 0)
+    if (insn & 0x1F000000) == 0x0A000000 {
+        let sf = (insn >> 31) & 1
+        let opc = (insn >> 29) & 3
+        let rm = (insn >> 16) & 0x1F
+        let rn = (insn >> 5) & 0x1F
+        let rd = insn & 0x1F
+        let m = mask_for_sf(sf)
+        let a = cpu.get_x(rn) & m
+        let b = cpu.get_x(rm) & m
+        let res = match opc {
+            0 => a & b
+            1 => a | b
+            2 => a ^ b
+            _ => a & b
+        } & m
+        cpu.set_x(rd, res)
+        cpu.pc += 4
+        return true
+    }
+
+    false
+}
+
+/// Runs `budget` instructions (or until halted) on the Blood AArch64 interpreter.
+@overflow(wrap)
+pub fn run_interp_cycles(mut cpu: Arm64State, mem: CodeMem, budget: u64) -> u64 {
+    let start = cpu.cycles
+    while (cpu.cycles - start) < budget {
+        if !step_instruction(mut cpu, mem) {
+            break
+        }
+    }
+    cpu.cycles - start
+}

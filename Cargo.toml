@@ -21,7 +21,7 @@ members = [
     "frontend/agent-grpc",
     "frontend/headless",
 ]
-exclude = ["clients/rust", "frontend/android/rust"]
+exclude = ["clients/rust", "frontend/android/rust", "experiments/blood-switch/rust-bench"]
 resolver = "2"
 
 [profile.release]

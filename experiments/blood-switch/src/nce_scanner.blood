@@ -1,0 +1,82 @@
+/// Pure-Blood port of `cores/switch/src/cpu/nce/mod.rs` scanner and branch encoders.
+namespace dust_blood_switch
+
+@derive(Copy, Eq)
+pub enum TrapKind {
+    Svc(u16)
+    MrsTpidrro
+    MrsCntvct
+}
+
+@derive(Copy, Eq)
+pub struct TrapDescriptor {
+    pub offset: u64
+    pub raw_insn: u32
+    pub kind: TrapKind
+}
+
+@overflow(wrap)
+pub fn scan_text(base_addr: u64, words: [u32]) -> Vec<TrapDescriptor> {
+    let traps: Vec<TrapDescriptor> = []
+    let n = words.len()
+    for i in 0..n {
+        let insn = words[i]
+        let offset = base_addr + i * 4
+        if (insn & 0xFFE0001F) == 0xD4000001 {
+            traps.push(TrapDescriptor {
+                offset,
+                raw_insn: insn,
+                kind: .Svc(((insn >> 5) & 0xFFFF).to_u16()),
+            })
+        } else if (insn & 0xFFF00000) == 0xD5300000 {
+            let sysreg = (insn >> 5) & 0x7FFF
+            if sysreg == 0x5E83 {
+                traps.push(TrapDescriptor { offset, raw_insn: insn, kind: .MrsTpidrro })
+            } else if sysreg == 0x5F01 {
+                traps.push(TrapDescriptor { offset, raw_insn: insn, kind: .MrsCntvct })
+            }
+        }
+    }
+    move traps
+}
+
+@overflow(wrap)
+fn encode_aarch64_branch(opcode: u32, from: u64, to: u64) -> Option<u32> {
+    if (from & 3) != 0 || (to & 3) != 0 { return .None }
+    let delta: i64 = (to - from).to_i64()
+    // Signed 26-bit word offset range: [-128 MiB, +128 MiB - 4]
+    if to >= from {
+        let dist = to - from
+        if dist >= (128u64 << 20) { return .None }
+    } else {
+        let dist = from - to
+        if dist > (128u64 << 20) { return .None }
+    }
+    let imm26: i64 = delta >> 2
+    .Some(opcode | (imm26.to_u32() & 0x03FFFFFF))
+}
+
+pub fn encode_aarch64_bl(from: u64, to: u64) -> Option<u32> {
+    encode_aarch64_branch(0x94000000, from, to)
+}
+
+pub fn encode_aarch64_b(from: u64, to: u64) -> Option<u32> {
+    encode_aarch64_branch(0x14000000, from, to)
+}
+
+@overflow(wrap)
+pub fn traps_checksum(traps: [TrapDescriptor]) -> u64 {
+    let h = fnv1a_init()
+    h = fnv1a_u64(h, traps.len())
+    for t in traps {
+        h = fnv1a_u64(h, t.offset)
+        h = fnv1a_u64(h, t.raw_insn.to_u64())
+        let tag: u64 = match t.kind {
+            .Svc(imm) => 1u64 | (imm.to_u64() << 8)
+            .MrsTpidrro => 2u64
+            .MrsCntvct => 3u64
+        }
+        h = fnv1a_u64(h, tag)
+    }
+    h
+}
