@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RELEASE_FEATURES: xq-audio,discord-presence,dldi
@@ -17,6 +21,7 @@ jobs:
   build:
     name: Build (${{ matrix.artifact }})
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -26,12 +31,6 @@ jobs:
           - os: ubuntu-latest
             artifact: Linux
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            artifact: macOS-x86_64
-            target: x86_64-apple-darwin
-          - os: macos-latest
-            artifact: macOS-aarch64
-            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -126,6 +125,113 @@ jobs:
         -cf dust-desktop.tar.gz
         dust-desktop${{ matrix.artifact-extension }}
       
+    - name: Upload release binary (debugging features + GDB)
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ matrix.artifact }}-debug-gdb
+        path: dust-desktop.tar.gz
+
+  build-macos:
+    name: Build (${{ matrix.artifact }})
+    if: ${{ github.event_name != 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            artifact: macOS-x86_64
+            target: x86_64-apple-darwin
+          - os: macos-15-intel
+            artifact: macOS-aarch64
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - id: toolchain
+      name: Install stable toolchain
+      uses: dtolnay/rust-toolchain@v1
+      with:
+        toolchain: stable
+        targets: ${{ matrix.target }}
+
+    - name: Cache Cargo registry
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry
+        enableCrossOsArchive: true
+
+    - name: Cache build directory
+      uses: actions/cache@v4
+      with:
+        path: target/
+        key: ${{ matrix.target }}-release-${{ steps.toolchain.outputs.cachekey }}
+
+    - name: Update dependencies
+      run: cargo update
+
+    - name: Build release binary (no debugging features)
+      run: >
+        cargo build
+        --verbose
+        --profile ci
+        --target ${{ matrix.target }}
+        --no-default-features
+        --features=${{ env.RELEASE_FEATURES }}
+        --package dust-desktop
+
+        tar
+        -C target/${{ matrix.target }}/ci
+        -cf dust-desktop.tar.gz
+        dust-desktop
+
+    - name: Upload release binary (no debugging features)
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ matrix.artifact }}
+        path: dust-desktop.tar.gz
+
+    - name: Build release binary (debugging features)
+      run: >
+        cargo build
+        --verbose
+        --profile ci
+        --target ${{ matrix.target }}
+        --no-default-features
+        --features=${{ env.DEBUG_FEATURES }}
+        --package dust-desktop
+
+        tar
+        -C target/${{ matrix.target }}/ci
+        -cf dust-desktop.tar.gz
+        dust-desktop
+
+    - name: Upload release binary (debugging features)
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ matrix.artifact }}-debug
+        path: dust-desktop.tar.gz
+
+    - name: Build release binary (debugging features + GDB)
+      run: >
+        cargo build
+        --verbose
+        --profile ci
+        --target ${{ matrix.target }}
+        --no-default-features
+        --features=${{ env.DEBUG_GDB_FEATURES }}
+        --package dust-desktop
+
+        tar
+        -C target/${{ matrix.target }}/ci
+        -cf dust-desktop.tar.gz
+        dust-desktop
+
     - name: Upload release binary (debugging features + GDB)
       uses: actions/upload-artifact@v4
       with:
