@@ -1,0 +1,123 @@
+namespace dust_ds
+
+// DS Slot-1 .nds direct-boot loader, header CRC-16 validator, scanline timing,
+// and SPI/Firmware/RTC/TSC/Power/DLDI stubs. Zero-unsafe, caps: [] pure Blood.
+
+pub const DS_VISIBLE_LINES: u64 = 192u64
+pub const DS_TOTAL_SCANLINES: u64 = 263u64
+pub const DS_CYCLES_PER_SCANLINE_ARM7: u64 = 2130u64
+pub const DS_CYCLES_PER_SCANLINE_ARM9: u64 = 4260u64
+
+pub struct DsLoadedRom {
+    pub arm9_entry: u32
+    pub arm7_entry: u32
+    pub crc_ok: bool
+    pub metadata: dust_common.RomMetadata
+}
+
+@overflow(wrap)
+priv fn ds_hdr_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn ds_hdr_u16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+pub fn ds_header_crc16(b: [u8]) -> u16 {
+    let crc: u16 = 0xFFFFu16
+    let end: u64 = if b.len() < 0x15Eu64 { b.len() } else { 0x15Eu64 }
+    for i in 0u64..end {
+        crc = crc ^ b[i].to_u16()
+        for _ in 0u32..8u32 {
+            if (crc & 1u16) != 0u16 {
+                crc = (crc >> 1u16) ^ 0xA001u16
+            } else {
+                crc = crc >> 1u16
+            }
+        }
+    }
+    crc
+}
+
+priv fn ds_read_title(b: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    for i in 0u64..12u64 {
+        if i >= b.len() { break }
+        let ch: u8 = b[i]
+        if ch == 0u8 { break }
+        if ch >= 32u8 && ch < 127u8 {
+            out.push_byte(ch)
+        }
+    }
+    try { out.to_str()? } catch { _ => "Nintendo DS" }
+}
+
+@overflow(wrap)
+pub fn ds_load_nds_rom(rom: [u8], mut mem: DsMem) -> Result<DsLoadedRom, str> {
+    if rom.len() < 0x160u64 {
+        return .Err("NDS ROM too small for header")
+    }
+    let expected_crc: u16 = ds_hdr_u16(rom, 0x15Eu64)
+    let actual_crc: u16 = ds_header_crc16(rom)
+    let arm9_off: u64 = ds_hdr_u32(rom, 0x20u64).to_u64()
+    let arm9_entry: u32 = ds_hdr_u32(rom, 0x24u64)
+    let arm9_load: u32 = ds_hdr_u32(rom, 0x28u64)
+    let arm9_size: u64 = ds_hdr_u32(rom, 0x2Cu64).to_u64()
+    let arm7_off: u64 = ds_hdr_u32(rom, 0x30u64).to_u64()
+    let arm7_entry: u32 = ds_hdr_u32(rom, 0x34u64)
+    let arm7_load: u32 = ds_hdr_u32(rom, 0x38u64)
+    let arm7_size: u64 = ds_hdr_u32(rom, 0x3Cu64).to_u64()
+
+    if arm9_off + arm9_size > rom.len() || arm7_off + arm7_size > rom.len() {
+        return .Err("NDS binary section out of bounds")
+    }
+
+    for i in 0u64..arm9_size {
+        ds_mem_write8(mut mem, true, arm9_load + i.to_u32(), rom[arm9_off + i])
+    }
+    for i in 0u64..arm7_size {
+        ds_mem_write8(mut mem, false, arm7_load + i.to_u32(), rom[arm7_off + i])
+    }
+    // Mirror header to Main RAM 0x027F_FE00..0x027F_FFFF (standard DS direct-boot contract)
+    let hdr_len: u64 = if rom.len() < 0x170u64 { rom.len() } else { 0x170u64 }
+    for i in 0u64..hdr_len {
+        ds_mem_write8(mut mem, true, 0x027F_FE00u32 + i.to_u32(), rom[i])
+    }
+
+    let title: str = ds_read_title(rom)
+    .Ok(DsLoadedRom {
+        arm9_entry,
+        arm7_entry,
+        crc_ok: expected_crc == actual_crc,
+        metadata: dust_common.RomMetadata.new(.Ds, title, "Homebrew", 0u64),
+    })
+}
+
+@overflow(wrap)
+pub fn ds_apply_input(mut mem: DsMem, input: dust_common.InputState) {
+    let k: u16 = 0x03FFu16
+    if (input.buttons & dust_common.BTN_A) != 0u32 { k = k & ~(1u16 << 0u16) }
+    if (input.buttons & dust_common.BTN_B) != 0u32 { k = k & ~(1u16 << 1u16) }
+    if (input.buttons & dust_common.BTN_SELECT) != 0u32 { k = k & ~(1u16 << 2u16) }
+    if (input.buttons & dust_common.BTN_START) != 0u32 { k = k & ~(1u16 << 3u16) }
+    if (input.buttons & dust_common.BTN_RIGHT) != 0u32 { k = k & ~(1u16 << 4u16) }
+    if (input.buttons & dust_common.BTN_LEFT) != 0u32 { k = k & ~(1u16 << 5u16) }
+    if (input.buttons & dust_common.BTN_UP) != 0u32 { k = k & ~(1u16 << 6u16) }
+    if (input.buttons & dust_common.BTN_DOWN) != 0u32 { k = k & ~(1u16 << 7u16) }
+    if (input.buttons & dust_common.BTN_R) != 0u32 { k = k & ~(1u16 << 8u16) }
+    if (input.buttons & dust_common.BTN_L) != 0u32 { k = k & ~(1u16 << 9u16) }
+    mem.keyinput = k
+
+    let ek: u16 = 0x007Fu16
+    if (input.buttons & dust_common.BTN_X) != 0u32 { ek = ek & ~(1u16 << 0u16) }
+    if (input.buttons & dust_common.BTN_Y) != 0u32 { ek = ek & ~(1u16 << 1u16) }
+    if (input.buttons & dust_common.BTN_DEBUG) != 0u32 { ek = ek & ~(1u16 << 3u16) }
+    if input.touch_down != 0u8 { ek = ek & ~(1u16 << 6u16) }
+    mem.extkeyin = ek
+}

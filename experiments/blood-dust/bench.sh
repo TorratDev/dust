@@ -116,14 +116,26 @@ WASM_PATH="$ROOT/target/dust_wasm_bench.wasm"
 WASM_BUILD_S="0"
 WASM_SIZE=0
 WASM_GZIP_SIZE=0
+E2E_WASM_PATH="$ROOT/target/dust_blood.wasm"
+E2E_WASM_BUILD_S="0"
+E2E_WASM_SIZE=0
+E2E_WASM_GZIP_SIZE=0
 if [[ "$SKIP_WASM" -eq 0 ]]; then
-  echo "==> Building Blood WASM (wasm32-unknown-unknown --emit cdylib --opt z)..."
+  echo "==> Building Blood WASM smoke (wasm32-unknown-unknown --emit cdylib --opt z)..."
   t0="$(now_s)"
   (cd "$ROOT" && blood build dust_wasm_bench --target wasm32-unknown-unknown --emit cdylib --opt z -o "$WASM_PATH")
   t1="$(now_s)"
   WASM_BUILD_S="$(elapsed_s "$t0" "$t1")"
   WASM_SIZE="$(wc -c < "$WASM_PATH" | tr -d ' ')"
   WASM_GZIP_SIZE="$(gzip -9 -c "$WASM_PATH" | wc -c | tr -d ' ')"
+
+  echo "==> Building Blood WASM full cores (dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt z)..."
+  t0="$(now_s)"
+  (cd "$ROOT" && blood build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt z -o "$E2E_WASM_PATH")
+  t1="$(now_s)"
+  E2E_WASM_BUILD_S="$(elapsed_s "$t0" "$t1")"
+  E2E_WASM_SIZE="$(wc -c < "$E2E_WASM_PATH" | tr -d ' ')"
+  E2E_WASM_GZIP_SIZE="$(gzip -9 -c "$E2E_WASM_PATH" | wc -c | tr -d ' ')"
 fi
 
 RUST_BIN="$ROOT/rust-bench/target/release/dust-rust-bench"
@@ -164,6 +176,11 @@ if [[ "$SKIP_WASM" -eq 0 ]]; then
     --wasm-build-s "$WASM_BUILD_S"
     --wasm-size "$WASM_SIZE"
     --wasm-gzip-size "$WASM_GZIP_SIZE"
+    --e2e-wasm-path "$E2E_WASM_PATH"
+    --e2e-wasm-runner "$ROOT/packages/wasm/run_e2e_wasm.mjs"
+    --e2e-wasm-build-s "$E2E_WASM_BUILD_S"
+    --e2e-wasm-size "$E2E_WASM_SIZE"
+    --e2e-wasm-gzip-size "$E2E_WASM_GZIP_SIZE"
   )
 else
   REPORT_ARGS+=(--skip-wasm)

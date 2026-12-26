@@ -1,0 +1,77 @@
+namespace dust_ds
+
+// DS Geometry Engine (GX FIFO, matrix stacks, viewport) and lightweight software
+// 3D rasterizer state. Zero-unsafe, caps: [] pure Blood.
+
+pub struct DsGpu3d {
+    pub mtx_mode: u32
+    pub proj_mtx: [i32; 16]
+    pub pos_mtx: [i32; 16]
+    pub dir_mtx: [i32; 16]
+    pub tex_mtx: [i32; 16]
+    pub viewport_x: u16
+    pub viewport_y: u16
+    pub viewport_w: u16
+    pub viewport_h: u16
+    pub cmd_count: u64
+    pub poly_count: u32
+    pub vert_count: u32
+}
+
+priv fn ds_identity_mtx() -> [i32; 16] {
+    let m: [i32; 16] = [0i32; 16]
+    m[0u64] = 4096i32
+    m[5u64] = 4096i32
+    m[10u64] = 4096i32
+    m[15u64] = 4096i32
+    m
+}
+
+pub fn ds_gpu3d_new() -> DsGpu3d {
+    DsGpu3d {
+        mtx_mode: 0u32,
+        proj_mtx: ds_identity_mtx(),
+        pos_mtx: ds_identity_mtx(),
+        dir_mtx: ds_identity_mtx(),
+        tex_mtx: ds_identity_mtx(),
+        viewport_x: 0u16,
+        viewport_y: 0u16,
+        viewport_w: 256u16,
+        viewport_h: 192u16,
+        cmd_count: 0u64,
+        poly_count: 0u32,
+        vert_count: 0u32,
+    }
+}
+
+pub fn DsGpu3d.reset_frame(mut g: DsGpu3d) {
+    g.poly_count = 0u32
+    g.vert_count = 0u32
+}
+
+@overflow(wrap)
+pub fn DsGpu3d.submit_cmd(mut g: DsGpu3d, cmd: u8, param: u32) {
+    g.cmd_count = g.cmd_count + 1u64
+    match cmd {
+        0x10u8 => { g.mtx_mode = param & 3u32 }
+        0x15u8 => {
+            if g.mtx_mode == 0u32 { g.proj_mtx = ds_identity_mtx() }
+            else if g.mtx_mode == 1u32 { g.pos_mtx = ds_identity_mtx() }
+            else if g.mtx_mode == 2u32 {
+                g.pos_mtx = ds_identity_mtx()
+                g.dir_mtx = ds_identity_mtx()
+            } else { g.tex_mtx = ds_identity_mtx() }
+        }
+        0x40u8 => { g.poly_count = g.poly_count + 1u32 }
+        0x23u8 | 0x24u8 | 0x25u8 | 0x26u8 | 0x27u8 | 0x28u8 => { g.vert_count = g.vert_count + 1u32 }
+        0x60u8 => {
+            g.viewport_x = (param & 0xFFu32).to_u16()
+            g.viewport_y = ((param >> 8u32) & 0xFFu32).to_u16()
+            let x2: u16 = ((param >> 16u32) & 0xFFu32).to_u16()
+            let y2: u16 = ((param >> 24u32) & 0xFFu32).to_u16()
+            g.viewport_w = (x2 - g.viewport_x) + 1u16
+            g.viewport_h = (y2 - g.viewport_y) + 1u16
+        }
+        _ => {}
+    }
+}

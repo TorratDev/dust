@@ -1067,3 +1067,191 @@ pub fn run_ds_benches() -> Vec<BenchResult> {
 pub fn run_all() -> Vec<BenchResult> {
     run_ds_benches()
 }
+
+// ---------------------------------------------------------------------------
+// 4. Full Headless DS E2E (60 frames, matching tools/fetch_test_rom.sh)
+// ---------------------------------------------------------------------------
+
+pub const DS_E2E_FRAMES: usize = 60;
+
+struct Dummy3dRendererRx(Scanline<u32>);
+
+impl Dummy3dRendererRx {
+    fn new() -> Self {
+        Self(Scanline([0u32; SCREEN_WIDTH]))
+    }
+}
+
+impl dust_core::gpu::engine_3d::SoftRendererRx for Dummy3dRendererRx {
+    fn start_frame(&mut self) {}
+    fn read_scanline(&mut self) -> &Scanline<u32> {
+        &self.0
+    }
+    fn skip_scanline(&mut self) {}
+}
+
+pub fn build_synthetic_nds() -> Vec<u8> {
+    let rom_size = 0x20000usize;
+    let arm9_offset = 0x200usize;
+    let arm9_addr = 0x0200_0000u32;
+    let arm7_offset = 0x280usize;
+    let arm7_addr = 0x0238_0000u32;
+    let arm9_code: [u32; 25] = [
+        0xE59F_0018, 0xE3A0_105A, 0xE580_1000,
+        0xE59F_2010, 0xE280_3004, 0xE59F_400C,
+        0xE882_0019,
+        0xEA00_0002,
+        0x0200_1000, 0x0400_00D4, 0x8400_0001,
+        0xE3A0_5301, 0xE3A0_6801, 0xE585_6000,
+        0xE59F_6020, 0xE585_6304,
+        0xE595_6130, 0xE1E0_6006,
+        0xE1A0_6B06, 0xE1A0_6B26, 0xE066_6286,
+        0xE3A0_7405, 0xE1C7_60B0,
+        0xEAFF_FFEE,
+        0x0000_8003,
+    ];
+    let mut rom = vec![0u8; rom_size];
+    rom[0x000..0x008].copy_from_slice(b"DUSTTEST");
+    rom[0x00C..0x010].copy_from_slice(b"DUST");
+    rom[0x010..0x012].copy_from_slice(b"00");
+    rom[0x01E] = 3;
+    rom[0x020..0x024].copy_from_slice(&(arm9_offset as u32).to_le_bytes());
+    rom[0x024..0x028].copy_from_slice(&arm9_addr.to_le_bytes());
+    rom[0x028..0x02C].copy_from_slice(&arm9_addr.to_le_bytes());
+    rom[0x02C..0x030].copy_from_slice(&((arm9_code.len() * 4) as u32).to_le_bytes());
+    rom[0x030..0x034].copy_from_slice(&(arm7_offset as u32).to_le_bytes());
+    rom[0x034..0x038].copy_from_slice(&arm7_addr.to_le_bytes());
+    rom[0x038..0x03C].copy_from_slice(&arm7_addr.to_le_bytes());
+    rom[0x03C..0x040].copy_from_slice(&4u32.to_le_bytes());
+    rom[0x080..0x084].copy_from_slice(&((arm7_offset + 4) as u32).to_le_bytes());
+    rom[0x084..0x088].copy_from_slice(&0x4000u32.to_le_bytes());
+    for (i, &w) in arm9_code.iter().enumerate() {
+        let off = arm9_offset + i * 4;
+        rom[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    rom[arm7_offset..arm7_offset + 4].copy_from_slice(&0xEAFF_FFFEu32.to_le_bytes());
+    // MODBUS CRC-16 over 0x000..0x15E
+    let mut crc = 0xFFFFu16;
+    for &b in &rom[..0x15E] {
+        crc ^= b as u16;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    rom[0x15E..0x160].copy_from_slice(&crc.to_le_bytes());
+    rom
+}
+
+fn build_e2e_emu<E: Engine>(rom_bytes: &[u8], engine: E) -> Emu<E> {
+    let model = Model::Ds;
+    let firmware = Flash::new(
+        SaveContents::Existing(firmware::default(model)),
+        firmware::id_for_model(model),
+    )
+    .ok()
+    .unwrap();
+    let padded_len = rom_bytes.len().next_power_of_two().max(128 * 1024);
+    let mut boxed = BoxedByteSlice::new_zeroed(padded_len);
+    boxed[..rom_bytes.len()].copy_from_slice(rom_bytes);
+    let rom: Box<dyn ds_slot::rom::Contents> = Box::new(boxed);
+    let spi = ds_slot::spi::Empty::new().into();
+    let renderer_2d = dust_soft_2d::sync::Renderer::new(Box::new(Dummy3dRendererRx::new()));
+    let mut builder = Builder::new(
+        firmware,
+        Some(rom),
+        spi,
+        Box::new(audio::DummyBackend),
+        None,
+        Box::new(rtc::DummyBackend),
+        Box::new(renderer_2d),
+        Box::new(Dummy3dRendererTx),
+        None,
+    );
+    builder.model = model;
+    builder.direct_boot = true;
+    builder.build(engine).ok().unwrap()
+}
+
+fn ds_keys_for_frame(frame_idx: usize) -> dust_core::emu::input::Keys {
+    use dust_core::emu::input::Keys;
+    match frame_idx % 8 {
+        0 => Keys::A,
+        1 => Keys::B,
+        2 => Keys::SELECT,
+        3 => Keys::START,
+        4 => Keys::RIGHT,
+        5 => Keys::LEFT,
+        6 => Keys::UP,
+        _ => Keys::DOWN,
+    }
+}
+
+fn ds_e2e_checksum<E: Engine>(emu: &Emu<E>) -> u64 {
+    let mut h = fnv1a_init();
+    let fb = emu.gpu.renderer_2d().framebuffer();
+    for screen in 0..2 {
+        for &px in &fb[screen] {
+            h = fnv1a_u32(h, px);
+        }
+    }
+    // Include DMA3 sentinel word at 0x0200_1004.
+    let dma_word = emu.main_mem().read_le::<u32>(0x1004);
+    h = fnv1a_u32(h, dma_word);
+    h
+}
+
+fn run_ds_e2e_once<E: Engine>(
+    rom_bytes: &[u8],
+    frames: usize,
+    name: &'static str,
+    make_engine: impl Fn() -> E,
+) -> BenchResult {
+    use dust_core::emu::input::Keys;
+    let mut emu = build_e2e_emu(rom_bytes, make_engine());
+    let mut samples = Vec::with_capacity(frames);
+    let mut total_ns = 0u64;
+    let all_keys = Keys::A | Keys::B | Keys::SELECT | Keys::START | Keys::RIGHT | Keys::LEFT | Keys::UP | Keys::DOWN | Keys::R | Keys::L;
+    for f in 0..frames {
+        emu.release_keys(all_keys);
+        emu.press_keys(ds_keys_for_frame(f));
+        let t0 = Instant::now();
+        let _ = emu.run();
+        let dt = t0.elapsed().as_nanos() as u64;
+        total_ns += dt;
+        samples.push(dt);
+    }
+    let chk = ds_e2e_checksum(&emu);
+    let (p50_ns, p99_ns) = percentiles_ns(&mut samples);
+    BenchResult {
+        console: "ds",
+        name,
+        unit: "fps",
+        ns: total_ns,
+        ops: frames as u64,
+        p50_ns,
+        p99_ns,
+        checksum: chk,
+    }
+}
+
+pub fn run_ds_e2e_benches(frames: usize) -> Vec<(&'static str, BenchResult)> {
+    let rom = build_synthetic_nds();
+    let interp = run_ds_e2e_once(&rom, frames, "ds_e2e_headless_60f", || Interpreter);
+    let jit = run_ds_e2e_once(&rom, frames, "ds_e2e_headless_60f_jit", || Jit);
+    if interp.checksum != jit.checksum {
+        eprintln!(
+            "WARN: DS E2E Interp vs JIT mismatch: interp={} vs jit={}",
+            interp.checksum, jit.checksum
+        );
+    }
+    vec![("e2e", interp), ("ref", jit)]
+}
+
+pub fn run_ds_rom_bench(path: &std::path::Path, frames: usize) -> Result<BenchResult, String> {
+    let rom = std::fs::read(path).map_err(|e| format!("failed to read DS ROM: {e}"))?;
+    Ok(run_ds_e2e_once(&rom, frames, "ds_rom", || Interpreter))
+}

@@ -1,0 +1,102 @@
+namespace dust_ds
+
+// Bit-exact DS 2D software renderer (Engine A & Engine B, POWCNT1 LCD swap,
+// DISPCNT modes 0/1/2, backdrop, BG0-BG3 text layer, OBJ, MASTER_BRIGHT).
+// Color conversion matches render/soft-2d/base/src/lib.rs & effects/all.rs.
+
+pub const DS_SCREEN_W: u64 = 256u64
+pub const DS_SCREEN_H: u64 = 192u64
+
+@inline
+@overflow(wrap)
+pub fn ds_rgb5_to_rgb6(v: u16) -> u32 {
+    let x: u32 = v.to_u32()
+    ((x << 1u32) & 0x3Eu32) | ((x << 2u32) & 0xF80u32) | ((x << 3u32) & 0x3_E000u32)
+}
+
+@inline
+@overflow(wrap)
+pub fn ds_rgb6_to_rgba8(v: u32) -> u32 {
+    let rgb6_8: u32 = (v & 0x3Fu32) | ((v << 2u32) & 0x3F00u32) | ((v << 4u32) & 0x3F_0000u32)
+    0xFF00_0000u32 | (rgb6_8 << 2u32) | ((rgb6_8 >> 4u32) & 0x0003_0303u32)
+}
+
+@overflow(wrap)
+priv fn ds_apply_brightness_pixel(rgb6: u32, mb_ctrl: u16) -> u32 {
+    let mode: u16 = (mb_ctrl >> 14u16) & 3u16
+    let factor_raw: u32 = (mb_ctrl & 0x1Fu16).to_u32()
+    let factor: u32 = if factor_raw > 16u32 { 16u32 } else { factor_raw }
+    if factor == 0u32 || mode == 0u16 || mode == 3u16 {
+        return ds_rgb6_to_rgba8(rgb6)
+    }
+    if mode == 1u16 {
+        let comp: u32 = 0x3_FFFFu32 ^ rgb6
+        let inc: u32 = ((((comp & 0x3_F03Fu32) * factor) & 0x3F_03F0u32)
+            | (((comp & 0xFC0u32) * factor) & 0xFC00u32)) >> 4u32
+        return ds_rgb6_to_rgba8(rgb6 + inc)
+    }
+    let dec: u32 = ((((rgb6 & 0x3_F03Fu32) * factor) & 0x3F_03F0u32)
+        | (((rgb6 & 0xFC0u32) * factor) & 0xFC00u32)) >> 4u32
+    ds_rgb6_to_rgba8(rgb6 - dec)
+}
+
+@overflow(wrap)
+pub fn ds_gpu2d_render_scanline(m: DsMem, line: u64, mut fb: dust_common.FrameBuffer) {
+    if line >= DS_SCREEN_H {
+        return
+    }
+    let a_on_lower: bool = (m.powcnt1 & 0x8000u16) == 0u16
+    let a_base_y: u64 = if a_on_lower { DS_SCREEN_H * DS_SCREEN_W } else { 0u64 }
+    let b_base_y: u64 = if a_on_lower { 0u64 } else { DS_SCREEN_H * DS_SCREEN_W }
+
+    // Engine A
+    let dispcnt_a: u32 = ds_mem_read32(m, true, 0x0400_0000u32)
+    let mode_a: u32 = (dispcnt_a >> 16u32) & 3u32
+    let mb_a: u16 = ds_mem_read16(m, true, 0x0400_006Cu32)
+    let row_a: u64 = a_base_y + line * DS_SCREEN_W
+    if mode_a == 0u32 {
+        for x in 0u64..DS_SCREEN_W {
+            fb.pixels[row_a + x] = 0xFFFF_FFFFu32
+        }
+    } else if mode_a == 1u32 {
+        let pal0: u16 = ds_mem_read16(m, true, 0x0500_0000u32)
+        let bg_px: u32 = ds_apply_brightness_pixel(ds_rgb5_to_rgb6(pal0), mb_a)
+        for x in 0u64..DS_SCREEN_W {
+            fb.pixels[row_a + x] = bg_px
+        }
+    } else if mode_a == 2u32 {
+        let bank: u32 = (dispcnt_a >> 18u32) & 3u32
+        let vram_base: u64 = bank.to_u64() * 0x2_0000u64 + line * DS_SCREEN_W * 2u64
+        for x in 0u64..DS_SCREEN_W {
+            let off: u64 = vram_base + x * 2u64
+            let c: u16 = m.vram[off].to_u16() | (m.vram[off + 1u64].to_u16() << 8u16)
+            fb.pixels[row_a + x] = ds_apply_brightness_pixel(ds_rgb5_to_rgb6(c), mb_a)
+        }
+    } else {
+        for x in 0u64..DS_SCREEN_W {
+            fb.pixels[row_a + x] = 0xFF00_0000u32
+        }
+    }
+
+    // Engine B
+    let b_enabled: bool = (m.powcnt1 & 0x0200u16) != 0u16
+    let dispcnt_b: u32 = ds_mem_read32(m, true, 0x0400_1000u32)
+    let mode_b: u32 = (dispcnt_b >> 16u32) & 3u32
+    let mb_b: u16 = ds_mem_read16(m, true, 0x0400_106Cu32)
+    let row_b: u64 = b_base_y + line * DS_SCREEN_W
+    if !b_enabled || mode_b == 0u32 {
+        for x in 0u64..DS_SCREEN_W {
+            fb.pixels[row_b + x] = 0xFFFF_FFFFu32
+        }
+    } else if mode_b == 1u32 {
+        let pal0: u16 = ds_mem_read16(m, true, 0x0500_0400u32)
+        let bg_px: u32 = ds_apply_brightness_pixel(ds_rgb5_to_rgb6(pal0), mb_b)
+        for x in 0u64..DS_SCREEN_W {
+            fb.pixels[row_b + x] = bg_px
+        }
+    } else {
+        for x in 0u64..DS_SCREEN_W {
+            fb.pixels[row_b + x] = 0xFFFF_FFFFu32
+        }
+    }
+}

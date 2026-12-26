@@ -22,3 +22,36 @@ test "verify_ds passes and checksums are deterministic" {
     let w2 = wasm_smoke_checksum()
     assert w1 == w2
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_one_ds_frame_zero_alloc(mut core: DsCore, mut fb: dust_common.FrameBuffer) -> dust_common.FrameOutcome {
+    core.run_frame(mut fb)
+}
+
+test "ds core boot dma3 savestate roundtrip and zero alloc frame" {
+    let rom: Vec<u8> = build_synthetic_nds()
+    let core: DsCore = match DsCore.from_bytes(rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert core.metadata.title == "DUSTTEST"
+    let saved: Vec<u8> = core.save_state()
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    core.set_input(ds_schedule_input(0u64))
+    let out1: dust_common.FrameOutcome = core.run_frame(mut fb)
+    assert out1 == .Finished
+    let out2: dust_common.FrameOutcome = run_one_ds_frame_zero_alloc(mut core, mut fb)
+    assert out2 == .Finished
+    // Verify DMA3 copied 0x5A from 0x0200_1000 to 0x0200_1004
+    assert ds_mem_read32(core.mem, true, 0x0200_1004u32) == 0x5Au32
+    assert core.mem.dma_transfers >= 1u64
+    let r_load: Result<(), str> = core.load_state(saved.view_of())
+    assert r_load.is_ok()
+    assert core.frame_count == 0u64
+}
+
+test "ds e2e 60 frames matches rust fnv1a checksum" {
+    let chk: u64 = run_ds_e2e_checksum(DS_E2E_FRAMES)
+    assert chk == DS_E2E_EXPECTED_CHECKSUM
+}
+

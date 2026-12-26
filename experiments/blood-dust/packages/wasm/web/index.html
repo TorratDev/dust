@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dust Blood WASM Player (Zero COOP/COEP)</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; padding: 24px; background: #0e1015; color: #e8ecf2; display: flex; flex-direction: column; align-items: center; gap: 16px; }
+    header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+    button, label.picker { background: #232938; color: #eef2ff; border: 1px solid #394158; border-radius: 8px; padding: 8px 14px; cursor: pointer; font-size: 14px; }
+    button:hover, label.picker:hover { background: #2e364a; }
+    input[type=file] { display: none; }
+    canvas { border: 1px solid #2b3245; border-radius: 10px; image-rendering: pixelated; background: #000; max-width: 95vw; max-height: 75vh; }
+    #status { font-family: ui-monospace, monospace; font-size: 13px; color: #9aa7bd; }
+  </style>
+</head>
+<body>
+  <h1>Dust Blood WASM</h1>
+  <header>
+    <label class="picker">Load ROM (.nds / .3dsx / .nro)<input id="romInput" type="file" accept=".nds,.3dsx,.nro,.nso" /></label>
+    <button id="pauseBtn" disabled>Pause</button>
+    <button id="resetBtn" disabled>Reset</button>
+    <button id="smokeBtn">Run 60f Self-Test</button>
+  </header>
+  <canvas id="screen" width="256" height="384"></canvas>
+  <div id="status">Loading dust_blood.wasm...</div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

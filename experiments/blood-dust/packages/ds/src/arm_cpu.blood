@@ -1,0 +1,658 @@
+namespace dust_ds
+
+// Flat ARM946E-S (ARMv5TE) and ARM7TDMI (ARMv4T) interpreter over DsMem.
+// Kept flat (if/else masks) to avoid nested-match compiler limits (#6115).
+// Zero-unsafe, caps: [] pure Blood.
+
+pub const DS_CPSR_N: u32 = 1u32 << 31u32
+pub const DS_CPSR_Z: u32 = 1u32 << 30u32
+pub const DS_CPSR_C: u32 = 1u32 << 29u32
+pub const DS_CPSR_V: u32 = 1u32 << 28u32
+pub const DS_CPSR_I: u32 = 1u32 << 7u32
+pub const DS_CPSR_T: u32 = 1u32 << 5u32
+
+pub struct DsCpu {
+    pub is_arm9: bool
+    pub regs: [u32; 16]
+    pub cpsr: u32
+    pub spsr_irq: u32
+    pub r13_irq: u32
+    pub r14_irq: u32
+    pub r13_svc: u32
+    pub r14_svc: u32
+    pub halted: bool
+    pub cycles: u64
+    pub cp15_ctrl: u32
+}
+
+pub fn ds_cpu_new(is_arm9: bool, entry: u32, sp: u32) -> DsCpu {
+    let regs: [u32; 16] = [0u32; 16]
+    regs[12u64] = entry
+    regs[13u64] = sp
+    regs[14u64] = entry
+    regs[15u64] = entry
+    DsCpu {
+        is_arm9,
+        regs,
+        cpsr: 0x1Fu32, // System mode, ARM state, IRQ enabled
+        spsr_irq: 0x1Fu32,
+        r13_irq: if is_arm9 { 0x0300_3F80u32 } else { 0x0380_FF80u32 },
+        r14_irq: 0u32,
+        r13_svc: if is_arm9 { 0x0300_3FC0u32 } else { 0x0380_FFC0u32 },
+        r14_svc: 0u32,
+        halted: false,
+        cycles: 0u64,
+        cp15_ctrl: 0x0005_2078u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_ror(v: u32, amt: u32) -> u32 {
+    let s: u32 = amt & 31u32
+    if s == 0u32 { v } else { (v >> s) | (v << (32u32 - s)) }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_clz(v: u32) -> u32 {
+    if v == 0u32 { return 32u32 }
+    let n: u32 = 0u32
+    let x: u32 = v
+    if (x & 0xFFFF_0000u32) == 0u32 { n = n + 16u32; x = x << 16u32 }
+    if (x & 0xFF00_0000u32) == 0u32 { n = n + 8u32; x = x << 8u32 }
+    if (x & 0xF000_0000u32) == 0u32 { n = n + 4u32; x = x << 4u32 }
+    if (x & 0xC000_0000u32) == 0u32 { n = n + 2u32; x = x << 2u32 }
+    if (x & 0x8000_0000u32) == 0u32 { n = n + 1u32 }
+    n
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_cond_pass(cpsr: u32, cond: u32) -> bool {
+    if cond == 14u32 { return true }
+    let n: bool = (cpsr & DS_CPSR_N) != 0u32
+    let z: bool = (cpsr & DS_CPSR_Z) != 0u32
+    let c: bool = (cpsr & DS_CPSR_C) != 0u32
+    let v: bool = (cpsr & DS_CPSR_V) != 0u32
+    match cond {
+        0u32 => z
+        1u32 => !z
+        2u32 => c
+        3u32 => !c
+        4u32 => n
+        5u32 => !n
+        6u32 => v
+        7u32 => !v
+        8u32 => c && !z
+        9u32 => !c || z
+        10u32 => n == v
+        11u32 => n != v
+        12u32 => !z && (n == v)
+        13u32 => z || (n != v)
+        _ => true
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_set_nz(mut cpu: DsCpu, res: u32) {
+    let f: u32 = cpu.cpsr & ~(DS_CPSR_N | DS_CPSR_Z)
+    if (res & 0x8000_0000u32) != 0u32 { f = f | DS_CPSR_N }
+    if res == 0u32 { f = f | DS_CPSR_Z }
+    cpu.cpsr = f
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_set_nzcv_add(mut cpu: DsCpu, a: u32, b: u32, cin: u32) -> u32 {
+    let wide: u64 = a.to_u64() + b.to_u64() + cin.to_u64()
+    let res: u32 = (wide & 0xFFFF_FFFFu64).to_u32()
+    let f: u32 = cpu.cpsr & ~(DS_CPSR_N | DS_CPSR_Z | DS_CPSR_C | DS_CPSR_V)
+    if (res & 0x8000_0000u32) != 0u32 { f = f | DS_CPSR_N }
+    if res == 0u32 { f = f | DS_CPSR_Z }
+    if (wide >> 32u64) != 0u64 { f = f | DS_CPSR_C }
+    if (((a ^ res) & (b ^ res)) & 0x8000_0000u32) != 0u32 { f = f | DS_CPSR_V }
+    cpu.cpsr = f
+    res
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_shift_imm(val: u32, stype: u32, amt: u32, carry_in: bool) -> (u32, bool) {
+    match stype {
+        0u32 => {
+            if amt == 0u32 { (val, carry_in) }
+            else { (val << amt, ((val >> (32u32 - amt)) & 1u32) != 0u32) }
+        }
+        1u32 => {
+            if amt == 0u32 { (0u32, (val >> 31u32) != 0u32) }
+            else { (val >> amt, ((val >> (amt - 1u32)) & 1u32) != 0u32) }
+        }
+        2u32 => {
+            if amt == 0u32 {
+                let s: bool = (val >> 31u32) != 0u32
+                (if s { 0xFFFF_FFFFu32 } else { 0u32 }, s)
+            } else {
+                let res: u32 = (val.to_i32() >> amt.to_i32()).to_u32()
+                (res, ((val >> (amt - 1u32)) & 1u32) != 0u32)
+            }
+        }
+        _ => {
+            if amt == 0u32 {
+                let cbit: u32 = if carry_in { 0x8000_0000u32 } else { 0u32 }
+                ((val >> 1u32) | cbit, (val & 1u32) != 0u32)
+            } else {
+                let res: u32 = ds_ror(val, amt)
+                (res, (res >> 31u32) != 0u32)
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_shift_reg(val: u32, stype: u32, amt: u32, carry_in: bool) -> (u32, bool) {
+    let sh: u32 = amt & 0xFFu32
+    if sh == 0u32 { return (val, carry_in) }
+    match stype {
+        0u32 => {
+            if sh < 32u32 { (val << sh, ((val >> (32u32 - sh)) & 1u32) != 0u32) }
+            else if sh == 32u32 { (0u32, (val & 1u32) != 0u32) }
+            else { (0u32, false) }
+        }
+        1u32 => {
+            if sh < 32u32 { (val >> sh, ((val >> (sh - 1u32)) & 1u32) != 0u32) }
+            else if sh == 32u32 { (0u32, (val >> 31u32) != 0u32) }
+            else { (0u32, false) }
+        }
+        2u32 => {
+            if sh < 32u32 {
+                ((val.to_i32() >> sh.to_i32()).to_u32(), ((val >> (sh - 1u32)) & 1u32) != 0u32)
+            } else {
+                let s: bool = (val >> 31u32) != 0u32
+                (if s { 0xFFFF_FFFFu32 } else { 0u32 }, s)
+            }
+        }
+        _ => {
+            let r: u32 = sh & 31u32
+            if r == 0u32 { (val, (val >> 31u32) != 0u32) }
+            else {
+                let res: u32 = ds_ror(val, r)
+                (res, (res >> 31u32) != 0u32)
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_reg_read(cpu: DsCpu, idx: u32, pc_off: u32) -> u32 {
+    if idx == 15u32 { cpu.regs[15u64] + pc_off } else { cpu.regs[idx.to_u64()] }
+}
+
+@overflow(wrap)
+priv fn ds_arm_dataproc(mut cpu: DsCpu, insn: u32) {
+    let is_imm: bool = ((insn >> 25u32) & 1u32) != 0u32
+    let op: u32 = (insn >> 21u32) & 0xFu32
+    let s_bit: bool = ((insn >> 20u32) & 1u32) != 0u32
+    let rn: u32 = (insn >> 16u32) & 0xFu32
+    let rd: u32 = (insn >> 12u32) & 0xFu32
+    let carry_in: bool = (cpu.cpsr & DS_CPSR_C) != 0u32
+
+    let op2: u32 = 0u32
+    let shift_c: bool = carry_in
+    if is_imm {
+        let imm8: u32 = insn & 0xFFu32
+        let rot: u32 = ((insn >> 8u32) & 0xFu32) * 2u32
+        op2 = ds_ror(imm8, rot)
+        if rot != 0u32 { shift_c = (op2 >> 31u32) != 0u32 }
+    } else {
+        let rm: u32 = insn & 0xFu32
+        let stype: u32 = (insn >> 5u32) & 3u32
+        if ((insn >> 4u32) & 1u32) != 0u32 {
+            let rs: u32 = (insn >> 8u32) & 0xFu32
+            let (v, c) = ds_shift_reg(ds_reg_read(cpu, rm, 12u32), stype, cpu.regs[rs.to_u64()], carry_in)
+            op2 = v
+            shift_c = c
+        } else {
+            let sh: u32 = (insn >> 7u32) & 0x1Fu32
+            let (v, c) = ds_shift_imm(ds_reg_read(cpu, rm, 8u32), stype, sh, carry_in)
+            op2 = v
+            shift_c = c
+        }
+    }
+
+    let a: u32 = if !is_imm && ((insn >> 4u32) & 1u32) != 0u32 {
+        ds_reg_read(cpu, rn, 12u32)
+    } else {
+        ds_reg_read(cpu, rn, 8u32)
+    }
+    let cin_u: u32 = if carry_in { 1u32 } else { 0u32 }
+    let write_rd: bool = true
+    let res: u32 = 0u32
+
+    if op == 0u32 { res = a & op2; if s_bit { ds_set_nz(mut cpu, res); cpu.cpsr = (cpu.cpsr & ~DS_CPSR_C) | (if shift_c { DS_CPSR_C } else { 0u32 }) } }
+    else if op == 1u32 { res = a ^ op2; if s_bit { ds_set_nz(mut cpu, res); cpu.cpsr = (cpu.cpsr & ~DS_CPSR_C) | (if shift_c { DS_CPSR_C } else { 0u32 }) } }
+    else if op == 2u32 { if s_bit { res = ds_set_nzcv_add(mut cpu, a, ~op2, 1u32) } else { res = a - op2 } }
+    else if op == 3u32 { if s_bit { res = ds_set_nzcv_add(mut cpu, op2, ~a, 1u32) } else { res = op2 - a } }
+    else if op == 4u32 { if s_bit { res = ds_set_nzcv_add(mut cpu, a, op2, 0u32) } else { res = a + op2 } }
+    else if op == 5u32 { if s_bit { res = ds_set_nzcv_add(mut cpu, a, op2, cin_u) } else { res = a + op2 + cin_u } }
+    else if op == 6u32 { if s_bit { res = ds_set_nzcv_add(mut cpu, a, ~op2, cin_u) } else { res = a + ~op2 + cin_u } }
+    else if op == 7u32 { if s_bit { res = ds_set_nzcv_add(mut cpu, op2, ~a, cin_u) } else { res = op2 + ~a + cin_u } }
+    else if op == 8u32 { write_rd = false; ds_set_nz(mut cpu, a & op2); cpu.cpsr = (cpu.cpsr & ~DS_CPSR_C) | (if shift_c { DS_CPSR_C } else { 0u32 }) }
+    else if op == 9u32 { write_rd = false; ds_set_nz(mut cpu, a ^ op2); cpu.cpsr = (cpu.cpsr & ~DS_CPSR_C) | (if shift_c { DS_CPSR_C } else { 0u32 }) }
+    else if op == 10u32 { write_rd = false; let _ = ds_set_nzcv_add(mut cpu, a, ~op2, 1u32) }
+    else if op == 11u32 { write_rd = false; let _ = ds_set_nzcv_add(mut cpu, a, op2, 0u32) }
+    else if op == 12u32 { res = a | op2; if s_bit { ds_set_nz(mut cpu, res); cpu.cpsr = (cpu.cpsr & ~DS_CPSR_C) | (if shift_c { DS_CPSR_C } else { 0u32 }) } }
+    else if op == 13u32 { res = op2; if s_bit { ds_set_nz(mut cpu, res); cpu.cpsr = (cpu.cpsr & ~DS_CPSR_C) | (if shift_c { DS_CPSR_C } else { 0u32 }) } }
+    else if op == 14u32 { res = a & ~op2; if s_bit { ds_set_nz(mut cpu, res); cpu.cpsr = (cpu.cpsr & ~DS_CPSR_C) | (if shift_c { DS_CPSR_C } else { 0u32 }) } }
+    else { res = ~op2; if s_bit { ds_set_nz(mut cpu, res); cpu.cpsr = (cpu.cpsr & ~DS_CPSR_C) | (if shift_c { DS_CPSR_C } else { 0u32 }) } }
+
+    if write_rd {
+        if rd == 15u32 {
+            if s_bit && (cpu.cpsr & 0x1Fu32) == 0x12u32 {
+                cpu.cpsr = cpu.spsr_irq
+            }
+            cpu.regs[15u64] = res & ~3u32
+            return
+        }
+        cpu.regs[rd.to_u64()] = res
+    }
+    cpu.regs[15u64] = cpu.regs[15u64] + 4u32
+}
+
+@overflow(wrap)
+priv fn ds_arm_ldst(mut cpu: DsCpu, mut mem: DsMem, insn: u32) {
+    let is_reg: bool = ((insn >> 25u32) & 1u32) != 0u32
+    let is_pre: bool = ((insn >> 24u32) & 1u32) != 0u32
+    let is_up: bool = ((insn >> 23u32) & 1u32) != 0u32
+    let is_byte: bool = ((insn >> 22u32) & 1u32) != 0u32
+    let is_wb: bool = ((insn >> 21u32) & 1u32) != 0u32
+    let is_load: bool = ((insn >> 20u32) & 1u32) != 0u32
+    let rn: u32 = (insn >> 16u32) & 0xFu32
+    let rd: u32 = (insn >> 12u32) & 0xFu32
+
+    let offset: u32 = if is_reg {
+        let rm: u32 = insn & 0xFu32
+        let stype: u32 = (insn >> 5u32) & 3u32
+        let sh: u32 = (insn >> 7u32) & 0x1Fu32
+        let (v, _) = ds_shift_imm(cpu.regs[rm.to_u64()], stype, sh, (cpu.cpsr & DS_CPSR_C) != 0u32)
+        v
+    } else {
+        insn & 0xFFFu32
+    }
+
+    let base: u32 = ds_reg_read(cpu, rn, 8u32)
+    let wb_addr: u32 = if is_up { base + offset } else { base - offset }
+    let addr: u32 = if is_pre { wb_addr } else { base }
+
+    if is_load {
+        let val: u32 = if is_byte {
+            ds_mem_read8(mem, cpu.is_arm9, addr).to_u32()
+        } else {
+            let w: u32 = ds_mem_read32(mem, cpu.is_arm9, addr)
+            ds_ror(w, (addr & 3u32) * 8u32)
+        }
+        if (!is_pre || is_wb) && rn != rd {
+            cpu.regs[rn.to_u64()] = wb_addr
+        }
+        if rd == 15u32 {
+            if cpu.is_arm9 && (val & 1u32) != 0u32 {
+                cpu.cpsr = cpu.cpsr | DS_CPSR_T
+                cpu.regs[15u64] = val & ~1u32
+            } else {
+                cpu.regs[15u64] = val & ~3u32
+            }
+            return
+        }
+        cpu.regs[rd.to_u64()] = val
+    } else {
+        let val: u32 = ds_reg_read(cpu, rd, 12u32)
+        if is_byte {
+            ds_mem_write8(mut mem, cpu.is_arm9, addr, val.to_u8())
+        } else {
+            ds_mem_write32(mut mem, cpu.is_arm9, addr, val)
+        }
+        if !is_pre || is_wb {
+            cpu.regs[rn.to_u64()] = wb_addr
+        }
+    }
+    cpu.regs[15u64] = cpu.regs[15u64] + 4u32
+}
+
+@overflow(wrap)
+priv fn ds_arm_ldst_half(mut cpu: DsCpu, mut mem: DsMem, insn: u32) {
+    let is_pre: bool = ((insn >> 24u32) & 1u32) != 0u32
+    let is_up: bool = ((insn >> 23u32) & 1u32) != 0u32
+    let is_imm: bool = ((insn >> 22u32) & 1u32) != 0u32
+    let is_wb: bool = ((insn >> 21u32) & 1u32) != 0u32
+    let is_load: bool = ((insn >> 20u32) & 1u32) != 0u32
+    let rn: u32 = (insn >> 16u32) & 0xFu32
+    let rd: u32 = (insn >> 12u32) & 0xFu32
+    let sh_op: u32 = (insn >> 5u32) & 3u32
+    let offset: u32 = if is_imm {
+        (((insn >> 8u32) & 0xFu32) << 4u32) | (insn & 0xFu32)
+    } else {
+        cpu.regs[(insn & 0xFu32).to_u64()]
+    }
+    let base: u32 = ds_reg_read(cpu, rn, 8u32)
+    let wb_addr: u32 = if is_up { base + offset } else { base - offset }
+    let addr: u32 = if is_pre { wb_addr } else { base }
+    if is_load {
+        let val: u32 = match sh_op {
+            1u32 => ds_mem_read16(mem, cpu.is_arm9, addr).to_u32()
+            2u32 => ds_mem_read8(mem, cpu.is_arm9, addr).to_i8().to_i32().to_u32()
+            3u32 => ds_mem_read16(mem, cpu.is_arm9, addr).to_i16().to_i32().to_u32()
+            _ => 0u32
+        }
+        if (!is_pre || is_wb) && rn != rd { cpu.regs[rn.to_u64()] = wb_addr }
+        cpu.regs[rd.to_u64()] = val
+    } else {
+        if sh_op == 1u32 {
+            ds_mem_write16(mut mem, cpu.is_arm9, addr, cpu.regs[rd.to_u64()].to_u16())
+        } else if sh_op == 2u32 && cpu.is_arm9 {
+            // LDRD
+            let r0: u32 = ds_mem_read32(mem, cpu.is_arm9, addr)
+            let r1: u32 = ds_mem_read32(mem, cpu.is_arm9, addr + 4u32)
+            cpu.regs[rd.to_u64()] = r0
+            if rd < 15u32 { cpu.regs[(rd + 1u32).to_u64()] = r1 }
+        } else if sh_op == 3u32 && cpu.is_arm9 {
+            // STRD
+            ds_mem_write32(mut mem, cpu.is_arm9, addr, cpu.regs[rd.to_u64()])
+            if rd < 15u32 { ds_mem_write32(mut mem, cpu.is_arm9, addr + 4u32, cpu.regs[(rd + 1u32).to_u64()]) }
+        }
+        if !is_pre || is_wb { cpu.regs[rn.to_u64()] = wb_addr }
+    }
+    cpu.regs[15u64] = cpu.regs[15u64] + 4u32
+}
+
+@overflow(wrap)
+priv fn ds_arm_block_transfer(mut cpu: DsCpu, mut mem: DsMem, insn: u32) {
+    let is_pre: bool = ((insn >> 24u32) & 1u32) != 0u32
+    let is_up: bool = ((insn >> 23u32) & 1u32) != 0u32
+    let is_wb: bool = ((insn >> 21u32) & 1u32) != 0u32
+    let is_load: bool = ((insn >> 20u32) & 1u32) != 0u32
+    let rn: u32 = (insn >> 16u32) & 0xFu32
+    let rlist: u32 = insn & 0xFFFFu32
+    let count: u32 = 0u32
+    for i in 0u32..16u32 {
+        if ((rlist >> i) & 1u32) != 0u32 { count = count + 1u32 }
+    }
+    let base: u32 = cpu.regs[rn.to_u64()]
+    let start: u32 = if is_up {
+        if is_pre { base + 4u32 } else { base }
+    } else {
+        if is_pre { base - count * 4u32 } else { base - count * 4u32 + 4u32 }
+    }
+    let cur: u32 = start
+    let loaded_pc: bool = false
+    for i in 0u32..16u32 {
+        if ((rlist >> i) & 1u32) != 0u32 {
+            if is_load {
+                let v: u32 = ds_mem_read32(mem, cpu.is_arm9, cur)
+                if i == 15u32 {
+                    loaded_pc = true
+                    cpu.regs[15u64] = v & ~3u32
+                } else {
+                    cpu.regs[i.to_u64()] = v
+                }
+            } else {
+                let v: u32 = ds_reg_read(cpu, i, 12u32)
+                ds_mem_write32(mut mem, cpu.is_arm9, cur, v)
+            }
+            cur = cur + 4u32
+        }
+    }
+    if is_wb {
+        cpu.regs[rn.to_u64()] = if is_up { base + count * 4u32 } else { base - count * 4u32 }
+    }
+    if !loaded_pc {
+        cpu.regs[15u64] = cpu.regs[15u64] + 4u32
+    }
+}
+
+@overflow(wrap)
+priv fn ds_arm_step(mut cpu: DsCpu, mut mem: DsMem) {
+    let pc: u32 = cpu.regs[15u64]
+    let insn: u32 = ds_mem_read32(mem, cpu.is_arm9, pc)
+    cpu.cycles = cpu.cycles + 1u64
+    let cond: u32 = insn >> 28u32
+    if cond != 15u32 && !ds_cond_pass(cpu.cpsr, cond) {
+        cpu.regs[15u64] = pc + 4u32
+        return
+    }
+    // BLX imm (cond == 15)
+    if cond == 15u32 && (insn & 0x0E00_0000u32) == 0x0A00_0000u32 {
+        let imm24: u32 = insn & 0x00FF_FFFFu32
+        let sext: i32 = ((imm24 << 8u32).to_i32()) >> 6i32
+        let h_bit: u32 = ((insn >> 24u32) & 1u32) << 1u32
+        cpu.regs[14u64] = pc + 4u32
+        cpu.cpsr = cpu.cpsr | DS_CPSR_T
+        cpu.regs[15u64] = (pc + 8u32 + sext.to_u32() + h_bit) & ~1u32
+        return
+    }
+    // BX / BLX reg
+    if (insn & 0x0FFF_FFD0u32) == 0x012F_FF10u32 {
+        let rm: u32 = insn & 0xFu32
+        let link: bool = ((insn >> 5u32) & 1u32) != 0u32
+        let target: u32 = cpu.regs[rm.to_u64()]
+        if link { cpu.regs[14u64] = pc + 4u32 }
+        if (target & 1u32) != 0u32 {
+            cpu.cpsr = cpu.cpsr | DS_CPSR_T
+            cpu.regs[15u64] = target & ~1u32
+        } else {
+            cpu.cpsr = cpu.cpsr & ~DS_CPSR_T
+            cpu.regs[15u64] = target & ~3u32
+        }
+        return
+    }
+    // CLZ
+    if (insn & 0x0FFF_0FF0u32) == 0x016F_0F10u32 {
+        let rd: u32 = (insn >> 12u32) & 0xFu32
+        let rm: u32 = insn & 0xFu32
+        cpu.regs[rd.to_u64()] = ds_clz(cpu.regs[rm.to_u64()])
+        cpu.regs[15u64] = pc + 4u32
+        return
+    }
+    // Branch / Branch-Link
+    if (insn & 0x0E00_0000u32) == 0x0A00_0000u32 {
+        let is_link: bool = ((insn >> 24u32) & 1u32) != 0u32
+        let imm24: u32 = insn & 0x00FF_FFFFu32
+        let off: i32 = ((imm24 << 8u32).to_i32()) >> 6i32
+        if is_link { cpu.regs[14u64] = pc + 4u32 }
+        let target: u32 = pc + 8u32 + off.to_u32()
+        cpu.regs[15u64] = target
+        return
+    }
+    // SWI (HLE BIOS)
+    if (insn & 0x0F00_0000u32) == 0x0F00_0000u32 {
+        let swi: u32 = (insn >> 16u32) & 0xFFu32
+        if swi == 0x06u32 || swi == 0x05u32 {
+            // Halt / VBlankIntrWait stub
+            cpu.halted = true
+        }
+        cpu.regs[15u64] = pc + 4u32
+        return
+    }
+    // MUL / MLA / UMULL / SMULL
+    if (insn & 0x0FC0_00F0u32) == 0x0000_0090u32 {
+        let accum: bool = ((insn >> 21u32) & 1u32) != 0u32
+        let rd: u32 = (insn >> 16u32) & 0xFu32
+        let rn: u32 = (insn >> 12u32) & 0xFu32
+        let rs: u32 = (insn >> 8u32) & 0xFu32
+        let rm: u32 = insn & 0xFu32
+        let res: u32 = cpu.regs[rm.to_u64()] * cpu.regs[rs.to_u64()]
+        if accum { res = res + cpu.regs[rn.to_u64()] }
+        cpu.regs[rd.to_u64()] = res
+        if ((insn >> 20u32) & 1u32) != 0u32 { ds_set_nz(mut cpu, res) }
+        cpu.regs[15u64] = pc + 4u32
+        return
+    }
+    if (insn & 0x0F80_00F0u32) == 0x0080_0090u32 {
+        let is_signed: bool = ((insn >> 22u32) & 1u32) != 0u32
+        let accum: bool = ((insn >> 21u32) & 1u32) != 0u32
+        let rd_hi: u32 = (insn >> 16u32) & 0xFu32
+        let rd_lo: u32 = (insn >> 12u32) & 0xFu32
+        let rs: u32 = (insn >> 8u32) & 0xFu32
+        let rm: u32 = insn & 0xFu32
+        let prod: u64 = if is_signed {
+            (cpu.regs[rm.to_u64()].to_i32().to_i64() * cpu.regs[rs.to_u64()].to_i32().to_i64()).to_u64()
+        } else {
+            cpu.regs[rm.to_u64()].to_u64() * cpu.regs[rs.to_u64()].to_u64()
+        }
+        if accum {
+            let prev: u64 = cpu.regs[rd_lo.to_u64()].to_u64() | (cpu.regs[rd_hi.to_u64()].to_u64() << 32u64)
+            prod = prod + prev
+        }
+        cpu.regs[rd_lo.to_u64()] = (prod & 0xFFFF_FFFFu64).to_u32()
+        cpu.regs[rd_hi.to_u64()] = (prod >> 32u64).to_u32()
+        cpu.regs[15u64] = pc + 4u32
+        return
+    }
+    // Halfword / signed Load/Store
+    if (insn & 0x0E00_0090u32) == 0x0000_0090u32 && ((insn >> 5u32) & 3u32) != 0u32 {
+        ds_arm_ldst_half(mut cpu, mut mem, insn)
+        return
+    }
+    // MRS / MSR
+    if (insn & 0x0FBF_0FFFu32) == 0x010F_0000u32 {
+        let rd: u32 = (insn >> 12u32) & 0xFu32
+        let use_spsr: bool = ((insn >> 22u32) & 1u32) != 0u32
+        cpu.regs[rd.to_u64()] = if use_spsr { cpu.spsr_irq } else { cpu.cpsr }
+        cpu.regs[15u64] = pc + 4u32
+        return
+    }
+    if (insn & 0x0DB0_F000u32) == 0x0120_F000u32 {
+        let is_imm: bool = ((insn >> 25u32) & 1u32) != 0u32
+        let val: u32 = if is_imm {
+            ds_ror(insn & 0xFFu32, ((insn >> 8u32) & 0xFu32) * 2u32)
+        } else {
+            cpu.regs[(insn & 0xFu32).to_u64()]
+        }
+        let mask: u32 = 0u32
+        if ((insn >> 16u32) & 1u32) != 0u32 { mask = mask | 0x0000_00FFu32 }
+        if ((insn >> 19u32) & 1u32) != 0u32 { mask = mask | 0xFF00_0000u32 }
+        cpu.cpsr = (cpu.cpsr & ~mask) | (val & mask)
+        cpu.regs[15u64] = pc + 4u32
+        return
+    }
+    // Data processing
+    if (insn & 0x0C00_0000u32) == 0x0000_0000u32 {
+        ds_arm_dataproc(mut cpu, insn)
+        return
+    }
+    // Single data transfer
+    if (insn & 0x0C00_0000u32) == 0x0400_0000u32 {
+        ds_arm_ldst(mut cpu, mut mem, insn)
+        return
+    }
+    // Block data transfer (LDM/STM)
+    if (insn & 0x0E00_0000u32) == 0x0800_0000u32 {
+        ds_arm_block_transfer(mut cpu, mut mem, insn)
+        return
+    }
+    // CP15 MCR/MRC stub
+    if (insn & 0x0F00_0010u32) == 0x0E00_0010u32 {
+        let is_mrc: bool = ((insn >> 20u32) & 1u32) != 0u32
+        let rd: u32 = (insn >> 12u32) & 0xFu32
+        let crn: u32 = (insn >> 16u32) & 0xFu32
+        if is_mrc {
+            if crn == 1u32 { cpu.regs[rd.to_u64()] = cpu.cp15_ctrl }
+            else { cpu.regs[rd.to_u64()] = 0u32 }
+        } else {
+            if crn == 1u32 { cpu.cp15_ctrl = cpu.regs[rd.to_u64()] }
+        }
+        cpu.regs[15u64] = pc + 4u32
+        return
+    }
+    cpu.regs[15u64] = pc + 4u32
+}
+
+@overflow(wrap)
+priv fn ds_thumb_step(mut cpu: DsCpu, mut mem: DsMem) {
+    let pc: u32 = cpu.regs[15u64]
+    let insn: u16 = ds_mem_read16(mem, cpu.is_arm9, pc)
+    cpu.cycles = cpu.cycles + 1u64
+    let top3: u16 = insn >> 13u16
+    if top3 == 0u16 {
+        let op: u16 = (insn >> 11u16) & 3u16
+        let rd: u32 = (insn & 7u16).to_u32()
+        let rs: u32 = ((insn >> 3u16) & 7u16).to_u32()
+        if op == 3u16 {
+            let rn: u32 = ((insn >> 6u16) & 7u16).to_u32()
+            let is_imm: bool = ((insn >> 10u16) & 1u16) != 0u16
+            let is_sub: bool = ((insn >> 9u16) & 1u16) != 0u16
+            let b: u32 = if is_imm { rn } else { cpu.regs[rn.to_u64()] }
+            let res: u32 = if is_sub {
+                ds_set_nzcv_add(mut cpu, cpu.regs[rs.to_u64()], ~b, 1u32)
+            } else {
+                ds_set_nzcv_add(mut cpu, cpu.regs[rs.to_u64()], b, 0u32)
+            }
+            cpu.regs[rd.to_u64()] = res
+        } else {
+            let sh: u32 = ((insn >> 6u16) & 0x1Fu16).to_u32()
+            let (res, c) = ds_shift_imm(cpu.regs[rs.to_u64()], op.to_u32(), sh, (cpu.cpsr & DS_CPSR_C) != 0u32)
+            cpu.regs[rd.to_u64()] = res
+            ds_set_nz(mut cpu, res)
+            cpu.cpsr = (cpu.cpsr & ~DS_CPSR_C) | (if c { DS_CPSR_C } else { 0u32 })
+        }
+        cpu.regs[15u64] = pc + 2u32
+        return
+    }
+    if top3 == 1u16 {
+        let op: u16 = (insn >> 11u16) & 3u16
+        let rd: u32 = ((insn >> 8u16) & 7u16).to_u32()
+        let imm: u32 = (insn & 0xFFu16).to_u32()
+        if op == 0u16 { cpu.regs[rd.to_u64()] = imm; ds_set_nz(mut cpu, imm) }
+        else if op == 1u16 { let _ = ds_set_nzcv_add(mut cpu, cpu.regs[rd.to_u64()], ~imm, 1u32) }
+        else if op == 2u16 { cpu.regs[rd.to_u64()] = ds_set_nzcv_add(mut cpu, cpu.regs[rd.to_u64()], imm, 0u32) }
+        else { cpu.regs[rd.to_u64()] = ds_set_nzcv_add(mut cpu, cpu.regs[rd.to_u64()], ~imm, 1u32) }
+        cpu.regs[15u64] = pc + 2u32
+        return
+    }
+    // BX / BLX (Hi reg ops)
+    if (insn & 0xFF00u16) == 0x4700u16 {
+        let rm: u32 = ((insn >> 3u16) & 0xFu16).to_u32()
+        let target: u32 = cpu.regs[rm.to_u64()]
+        if (insn & 0x0080u16) != 0u16 { cpu.regs[14u64] = (pc + 2u32) | 1u32 }
+        if (target & 1u32) != 0u32 {
+            cpu.regs[15u64] = target & ~1u32
+        } else {
+            cpu.cpsr = cpu.cpsr & ~DS_CPSR_T
+            cpu.regs[15u64] = target & ~3u32
+        }
+        return
+    }
+    // Unconditional branch
+    if (insn & 0xF800u16) == 0xE000u16 {
+        let off: i32 = (((insn & 0x07FFu16).to_u32() << 21u32).to_i32()) >> 20i32
+        cpu.regs[15u64] = pc + 4u32 + off.to_u32()
+        return
+    }
+    cpu.regs[15u64] = pc + 2u32
+}
+
+@overflow(wrap)
+pub fn ds_cpu_run_cycles(mut cpu: DsCpu, mut mem: DsMem, budget: u64) {
+    let spent: u64 = 0u64
+    while spent < budget && !cpu.halted {
+        let prev_pc: u32 = cpu.regs[15u64]
+        let prev_cyc: u64 = cpu.cycles
+        if (cpu.cpsr & DS_CPSR_T) != 0u32 {
+            ds_thumb_step(mut cpu, mut mem)
+        } else {
+            ds_arm_step(mut cpu, mut mem)
+        }
+        let delta: u64 = cpu.cycles - prev_cyc
+        spent = spent + (if delta == 0u64 { 1u64 } else { delta })
+        // Fast-skip self-branch spin loops (`b .`) when no IRQ is pending
+        let ie: u32 = if cpu.is_arm9 { mem.ie9 } else { mem.ie7 }
+        let if_f: u32 = if cpu.is_arm9 { mem.if9 } else { mem.if7 }
+        let ime: u32 = if cpu.is_arm9 { mem.ime9 } else { mem.ime7 }
+        if cpu.regs[15u64] == prev_pc && (ime == 0u32 || (ie & if_f) == 0u32) {
+            cpu.cycles = cpu.cycles + (budget - spent)
+            break
+        }
+    }
+}

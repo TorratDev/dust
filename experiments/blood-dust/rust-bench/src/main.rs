@@ -109,7 +109,7 @@ fn main() {
         let res = match console {
             emu_api::ConsoleKind::Ctr => ctr_bench::run_ctr_rom_bench(rom_path, args.frames),
             emu_api::ConsoleKind::Nx => nx_bench::run_nx_rom_bench(rom_path, args.frames),
-            emu_api::ConsoleKind::Ds => Err("DS --rom E2E bench is not supported here".to_string()),
+            emu_api::ConsoleKind::Ds => ds_bench::run_ds_rom_bench(rom_path, args.frames),
         };
         match res {
             Ok(r) => common::print_bench_with_tier(&r, "rom"),
@@ -137,6 +137,14 @@ fn main() {
         }
     }
     if args.suite == "all" || args.suite == "e2e" {
+        let ds_frames = if args.frames == DEFAULT_E2E_FRAMES {
+            ds_bench::DS_E2E_FRAMES
+        } else {
+            args.frames
+        };
+        for (tier, r) in ds_bench::run_ds_e2e_benches(ds_frames) {
+            common::print_bench_with_tier(&r, tier);
+        }
         for (tier, r) in ctr_bench::run_ctr_e2e_benches(args.frames) {
             common::print_bench_with_tier(&r, tier);
         }
