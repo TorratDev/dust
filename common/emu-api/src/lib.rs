@@ -1,3 +1,5 @@
+#[cfg(feature = "blood-core")]
+pub mod blood;
 pub mod console;
 #[cfg(feature = "ds")]
 pub mod ds;
@@ -6,6 +8,8 @@ pub mod input;
 pub mod metadata;
 pub mod traits;
 
+#[cfg(feature = "blood-core")]
+pub use blood::{BloodConsoleCore, BloodLib};
 pub use console::ConsoleKind;
 #[cfg(feature = "ds")]
 pub use ds::DsCoreAdapter;

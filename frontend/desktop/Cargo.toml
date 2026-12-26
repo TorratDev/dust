@@ -9,6 +9,7 @@ default = ["ds", "agent-server"]
 ds = []
 3ds = ["dust-3ds"]
 switch = ["dust-switch"]
+blood-core = ["emu-api/blood-core"]
 logging = ["slog-term", "slog-async", "slog-imgui"]
 log = ["logging", "dust-core/log"]
 debug-views = [

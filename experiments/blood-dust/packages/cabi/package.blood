@@ -1,0 +1,27 @@
+Package {
+    name: "dust_cabi"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "dust_core_abi_version",
+            "dust_core_create",
+            "dust_core_destroy",
+            "dust_core_set_input",
+            "dust_core_run_frame",
+            "dust_core_gpu_cmd_count",
+            "dust_core_read_gpu_cmds",
+            "dust_core_reset",
+            "dust_core_save_state",
+            "dust_core_load_state",
+            "dust_core_read_memory",
+            "dust_core_write_memory",
+            "dust_core_screen_layout"
+        ]
+    }
+    deps: [
+        Dep { name: "dust_common", source: .Path { path: "../common" } }
+        Dep { name: "dust_ds", source: .Path { path: "../ds" } }
+        Dep { name: "dust_ctr", source: .Path { path: "../ctr" } }
+        Dep { name: "dust_nx", source: .Path { path: "../nx" } }
+    ]
+}
