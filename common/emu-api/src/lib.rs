@@ -76,6 +76,24 @@ mod tests {
             &rgba[bottom_first_px..bottom_first_px + 4],
             &0xFF44_5566u32.to_le_bytes()
         );
+
+        #[cfg(target_endian = "little")]
+        {
+            let ds_bytes = ds_fb.as_rgba_bytes().expect("DS shares screen width");
+            assert_eq!(ds_bytes.len(), 256 * 192 * 2 * 4);
+            assert_eq!(&ds_bytes[0..4], &0xFF11_2233u32.to_le_bytes());
+            assert!(ctr_fb.as_rgba_bytes().is_none());
+            let nx_fb = FrameBuffer::for_console(ConsoleKind::Nx);
+            assert_eq!(
+                nx_fb.as_rgba_bytes().expect("single screen").len(),
+                1280 * 720 * 4
+            );
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            assert!(ds_fb.as_rgba_bytes().is_none());
+            assert!(ctr_fb.as_rgba_bytes().is_none());
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
+use ahash::AHashMap;
 use bitflags::bitflags;
-use std::collections::BTreeMap;
 
 pub const PAGE_SHIFT: u64 = 12;
 pub const PAGE_SIZE: usize = 1 << PAGE_SHIFT; // 4 KiB
@@ -57,7 +57,7 @@ pub struct PageInfo {
 /// 4 KiB page-granular virtual memory manager with RWX permission checks.
 #[derive(Clone, Debug, Default)]
 pub struct VirtualMemory {
-    pages: BTreeMap<u64, Page>,
+    pages: AHashMap<u64, Page>,
 }
 
 impl VirtualMemory {
@@ -67,6 +67,26 @@ impl VirtualMemory {
 
     pub fn mapped_page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    /// Returns all mapped 4 KiB pages sorted by ascending guest base address.
+    pub fn mapped_pages(&self) -> Vec<(u64, PageInfo, &[u8; PAGE_SIZE])> {
+        let mut pages: Vec<(u64, PageInfo, &[u8; PAGE_SIZE])> = self
+            .pages
+            .iter()
+            .map(|(&page_idx, p)| {
+                (
+                    page_idx << PAGE_SHIFT,
+                    PageInfo {
+                        perms: p.perms,
+                        kind: p.kind,
+                    },
+                    &*p.data,
+                )
+            })
+            .collect();
+        pages.sort_unstable_by_key(|&(base_addr, _, _)| base_addr);
+        pages
     }
 
     #[inline]
@@ -160,6 +180,21 @@ impl VirtualMemory {
         mut dst: &mut [u8],
         required: PagePerms,
     ) -> Result<(), MemoryError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let first_off = (addr & PAGE_MASK) as usize;
+        if dst.len() <= PAGE_SIZE - first_off {
+            let page = self
+                .pages
+                .get(&(addr >> PAGE_SHIFT))
+                .ok_or(MemoryError::Unmapped)?;
+            if !page.perms.contains(required) {
+                return Err(MemoryError::PermissionDenied);
+            }
+            dst.copy_from_slice(&page.data[first_off..first_off + dst.len()]);
+            return Ok(());
+        }
         while !dst.is_empty() {
             let page_idx = addr >> PAGE_SHIFT;
             let page_off = (addr & PAGE_MASK) as usize;
@@ -178,6 +213,22 @@ impl VirtualMemory {
     /// Writes `src` starting at `addr`, checking [`PagePerms::WRITE`] on every touched page
     /// before mutating any bytes.
     pub fn write(&mut self, addr: u64, src: &[u8]) -> Result<(), MemoryError> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let first_off = (addr & PAGE_MASK) as usize;
+        if src.len() <= PAGE_SIZE - first_off {
+            let page = self
+                .pages
+                .get_mut(&(addr >> PAGE_SHIFT))
+                .ok_or(MemoryError::Unmapped)?;
+            if !page.perms.contains(PagePerms::WRITE) {
+                return Err(MemoryError::PermissionDenied);
+            }
+            page.data[first_off..first_off + src.len()].copy_from_slice(src);
+            return Ok(());
+        }
+
         // Pre-validate all touched pages so failed writes are atomic.
         let mut check_addr = addr;
         let mut remaining = src.len();

@@ -670,6 +670,8 @@ struct EmulationSettings {
     pause_on_launch: setting::Overridable<setting::Bool>,
     skip_firmware: setting::Overridable<setting::Bool>,
     prefer_hle_bios: setting::Overridable<setting::Bool>,
+    #[cfg(feature = "jit")]
+    use_jit: setting::Overridable<setting::Bool>,
     model: setting::Overridable<setting::Combo<ModelConfig>>,
     ds_slot_rom_in_memory_max_size: setting::Overridable<setting::Scalar<u32>>,
     rtc_time_offset_seconds: setting::Overridable<setting::Scalar<i64>>,
@@ -711,6 +713,8 @@ impl EmulationSettings {
             pause_on_launch: overridable!(pause_on_launch, bool),
             skip_firmware: overridable!(skip_firmware, bool),
             prefer_hle_bios: overridable!(prefer_hle_bios, bool),
+            #[cfg(feature = "jit")]
+            use_jit: overridable!(use_jit, bool),
             model: overridable!(
                 model,
                 combo,
@@ -1832,6 +1836,14 @@ The firmware boot sequence will always be skipped if any system files are not pr
                                         "Prefer HLE BIOS",
                                         "Whether to use the HLE BIOS implementation even if BIOS \
                                          files are provided.",
+                                    ),
+                                    #[cfg(feature = "jit")]
+                                    (
+                                        use_jit,
+                                        "Use JIT recompiler",
+                                        "Whether to run DS games with the experimental Cranelift \
+                                         JIT recompiler instead of the interpreter (takes effect \
+                                         on next launch; incompatible with the agent server).",
                                     ),
                                     (
                                         model,

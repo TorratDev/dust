@@ -120,6 +120,8 @@ pub trait Arm7Data: CoreData {
 pub trait Arm9Data: CoreData {
     fn set_high_exc_vectors(&mut self, value: bool);
     fn set_t_bit_load_disabled(&mut self, value: bool);
+    #[cfg(feature = "jit")]
+    fn flush_icache(&mut self) {}
 
     fn run_stalled_until(emu: &mut Emu<Self::Engine>, end_time: arm9::Timestamp);
     fn run_until(emu: &mut Emu<Self::Engine>, end_time: arm9::Timestamp);

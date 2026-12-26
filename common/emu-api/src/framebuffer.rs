@@ -160,6 +160,30 @@ impl FrameBuffer {
         self.pixels.get_mut(start..end)
     }
 
+    /// Returns a zero-copy RGBA8 byte view of `pixels` on little-endian hosts when all screens share the same width.
+    pub fn as_rgba_bytes(&self) -> Option<&[u8]> {
+        #[cfg(target_endian = "little")]
+        {
+            let uniform_width = match self.layout {
+                ScreenLayout::Single(_) => true,
+                ScreenLayout::DualVertical { top, bottom } => top.width == bottom.width,
+            };
+            if uniform_width {
+                // SAFETY: `u32` has no padding bytes, `u8` has alignment 1, little-endian layout
+                // matches RGBA8 (`0xAABBGGRR` -> `[R, G, B, A]`), and `self.pixels.len() * 4`
+                // cannot exceed `isize::MAX` because `self.pixels` is a valid `Vec<u32>`.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        self.pixels.as_ptr().cast::<u8>(),
+                        self.pixels.len() * 4,
+                    )
+                };
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
     /// Writes the framebuffer into an RGBA8 canvas buffer of size `canvas_size()` and returns `(width, height)`.
     ///
     /// When top and bottom screens have different widths (such as 3DS 400×240 + 320×240),
@@ -210,8 +234,19 @@ impl FrameBuffer {
 
 fn copy_u32_pixels_to_rgba(src: &[u32], dst: &mut [u8]) {
     let count = src.len().min(dst.len() / 4);
-    for (pixel, chunk) in src[..count].iter().zip(dst.chunks_exact_mut(4)) {
-        chunk.copy_from_slice(&pixel.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        let byte_len = count * 4;
+        // SAFETY: `count <= src.len()`, `u32` has no padding bytes, `u8` has alignment 1,
+        // little-endian layout matches RGBA8, and `byte_len <= src.len() * 4 <= isize::MAX`.
+        let src_bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), byte_len) };
+        dst[..byte_len].copy_from_slice(src_bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (pixel, chunk) in src[..count].iter().zip(dst.chunks_exact_mut(4)) {
+            chunk.copy_from_slice(&pixel.to_le_bytes());
+        }
     }
 }
 

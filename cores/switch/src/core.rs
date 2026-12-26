@@ -1,8 +1,11 @@
 //! `NxCore`: top-level Nintendo Switch console core implementing `emu_api::ConsoleCore`.
 
 use crate::cpu::interp::run_cycles as interp_run_cycles;
+#[cfg(feature = "jit")]
 use crate::cpu::jit::pptc::{fnv1a_64, PptcCache};
-use crate::cpu::jit::{Arm64Jit, CpuMode};
+#[cfg(feature = "jit")]
+use crate::cpu::jit::Arm64Jit;
+use crate::cpu::jit::CpuMode;
 use crate::cpu::state::{Arm64State, MemoryBus64, StepOutcome};
 use crate::hle::kernel::{Kernel, MAIN_SP, TLS_BASE_ADDR};
 use crate::loader::keys::KeySet;
@@ -41,14 +44,18 @@ impl Default for NxConfig {
 
 struct KernelBus64<'a> {
     mem: &'a mut VirtualMemory,
-    dirty_addrs: Vec<(u64, usize)>,
+    dirty_addrs: Option<&'a mut Vec<(u64, usize)>>,
 }
 
 impl<'a> KernelBus64<'a> {
-    fn new(mem: &'a mut VirtualMemory) -> Self {
-        KernelBus64 {
-            mem,
-            dirty_addrs: Vec::new(),
+    fn new(mem: &'a mut VirtualMemory, dirty_addrs: Option<&'a mut Vec<(u64, usize)>>) -> Self {
+        KernelBus64 { mem, dirty_addrs }
+    }
+
+    #[inline]
+    fn record_dirty(&mut self, addr: u64, len: usize) {
+        if let Some(dirty) = self.dirty_addrs.as_deref_mut() {
+            dirty.push((addr, len));
         }
     }
 }
@@ -81,28 +88,28 @@ impl MemoryBus64 for KernelBus64<'_> {
     #[inline]
     fn write8(&mut self, addr: u64, val: u8) {
         if self.mem.write(addr, &[val]).is_ok() {
-            self.dirty_addrs.push((addr, 1));
+            self.record_dirty(addr, 1);
         }
     }
 
     #[inline]
     fn write16(&mut self, addr: u64, val: u16) {
         if self.mem.write(addr, &val.to_le_bytes()).is_ok() {
-            self.dirty_addrs.push((addr, 2));
+            self.record_dirty(addr, 2);
         }
     }
 
     #[inline]
     fn write32(&mut self, addr: u64, val: u32) {
         if self.mem.write_u32(addr, val).is_ok() {
-            self.dirty_addrs.push((addr, 4));
+            self.record_dirty(addr, 4);
         }
     }
 
     #[inline]
     fn write64(&mut self, addr: u64, val: u64) {
         if self.mem.write_u64(addr, val).is_ok() {
-            self.dirty_addrs.push((addr, 8));
+            self.record_dirty(addr, 8);
         }
     }
 
@@ -118,7 +125,10 @@ pub struct NxCore {
     rom_bytes: Vec<u8>,
     config: NxConfig,
     pub cpu: Arm64State,
+    #[cfg(feature = "jit")]
     jit: Option<Arm64Jit>,
+    #[cfg(feature = "jit")]
+    dirty_addrs: Vec<(u64, usize)>,
     pub kernel: Kernel,
     input: InputState,
     audio_sink: Box<dyn AudioSink>,
@@ -147,10 +157,10 @@ impl NxCore {
             }
         };
 
-        let mut temp_mem = VirtualMemory::new();
-        let loaded = load_rom_bytes(&rom_bytes, &mut temp_mem, keys.as_ref())?;
-        let mut kernel = Kernel::new(loaded.title_id, loaded.romfs, config.save_root.clone())?;
+        let mut kernel = Kernel::new(0, None, config.save_root.clone())?;
         let loaded = load_rom_bytes(&rom_bytes, &mut kernel.mem, keys.as_ref())?;
+        kernel.title_id = loaded.title_id;
+        kernel.fsp.romfs = loaded.romfs;
 
         let mut cpu = Arm64State::new();
         cpu.sp = MAIN_SP;
@@ -159,29 +169,36 @@ impl NxCore {
         cpu.x[0] = 0;
         cpu.x[1] = kernel.main_thread_handle as u64;
 
-        let code_hash = fnv1a_64(&rom_bytes);
-        let mut jit = match config.cpu_mode {
-            CpuMode::Jit | CpuMode::Nce => Some(Arm64Jit::new()?),
-            CpuMode::Interpreter => None,
-        };
-
-        if let Some(j) = &mut jit {
-            let pptc = if let Some(dir) = &config.pptc_dir {
-                PptcCache::load_from_disk(dir, loaded.title_id, code_hash)
-                    .unwrap_or_else(|_| PptcCache::new(loaded.title_id, code_hash, Some(dir)))
-            } else {
-                PptcCache::new(loaded.title_id, code_hash, None)
+        #[cfg(feature = "jit")]
+        let jit = {
+            let code_hash = fnv1a_64(&rom_bytes);
+            let mut jit = match config.cpu_mode {
+                CpuMode::Jit | CpuMode::Nce => Some(Arm64Jit::new()?),
+                CpuMode::Interpreter => None,
             };
-            j.pptc = Some(pptc);
-            let mut bus = KernelBus64::new(&mut kernel.mem);
-            j.warmup_from_pptc(&mut bus);
-        }
+
+            if let Some(j) = &mut jit {
+                let pptc = if let Some(dir) = &config.pptc_dir {
+                    PptcCache::load_from_disk(dir, loaded.title_id, code_hash)
+                        .unwrap_or_else(|_| PptcCache::new(loaded.title_id, code_hash, Some(dir)))
+                } else {
+                    PptcCache::new(loaded.title_id, code_hash, None)
+                };
+                j.pptc = Some(pptc);
+                let mut bus = KernelBus64::new(&mut kernel.mem, None);
+                j.warmup_from_pptc(&mut bus);
+            }
+            jit
+        };
 
         Ok(NxCore {
             rom_bytes,
             config,
             cpu,
+            #[cfg(feature = "jit")]
             jit,
+            #[cfg(feature = "jit")]
+            dirty_addrs: Vec::new(),
             kernel,
             input: InputState::default(),
             audio_sink: Box::new(NullAudioSink::new(48_000)),
@@ -205,6 +222,7 @@ impl NxCore {
     }
 
     pub fn save_pptc(&self) -> Result<(), String> {
+        #[cfg(feature = "jit")]
         if let Some(jit) = &self.jit {
             if let Some(pptc) = &jit.pptc {
                 return pptc.save_to_disk();
@@ -224,6 +242,7 @@ impl NxCore {
             .mem
             .write(addr, data)
             .map_err(|e| format!("write failed at 0x{addr:x}: {e:?}"))?;
+        #[cfg(feature = "jit")]
         if let Some(jit) = &mut self.jit {
             jit.invalidate_range(addr, data.len());
         }
@@ -254,20 +273,28 @@ impl ConsoleCore for NxCore {
 
         let mut remaining = self.config.cycles_per_frame;
         while remaining > 0 && !self.cpu.halted && !self.kernel.process_exited {
+            #[cfg(feature = "jit")]
             let (outcome, executed) = match &mut self.jit {
                 Some(jit) => {
-                    let mut bus = KernelBus64::new(&mut self.kernel.mem);
+                    self.dirty_addrs.clear();
+                    let mut bus =
+                        KernelBus64::new(&mut self.kernel.mem, Some(&mut self.dirty_addrs));
                     let res = jit.run_cycles(&mut self.cpu, &mut bus, remaining);
-                    let dirty = std::mem::take(&mut bus.dirty_addrs);
-                    for (addr, len) in dirty {
+                    drop(bus);
+                    for &(addr, len) in &self.dirty_addrs {
                         jit.invalidate_range(addr, len);
                     }
                     res
                 }
                 None => {
-                    let mut bus = KernelBus64::new(&mut self.kernel.mem);
+                    let mut bus = KernelBus64::new(&mut self.kernel.mem, None);
                     interp_run_cycles(&mut self.cpu, &mut bus, remaining)
                 }
+            };
+            #[cfg(not(feature = "jit"))]
+            let (outcome, executed) = {
+                let mut bus = KernelBus64::new(&mut self.kernel.mem, None);
+                interp_run_cycles(&mut self.cpu, &mut bus, remaining)
             };
             remaining = remaining.saturating_sub(executed.max(1));
 
@@ -306,7 +333,11 @@ impl ConsoleCore for NxCore {
         let mut new_core =
             Self::from_bytes(self.rom_bytes.clone(), self.config.clone()).map_err(CoreError::InvalidState)?;
         std::mem::swap(&mut self.cpu, &mut new_core.cpu);
-        std::mem::swap(&mut self.jit, &mut new_core.jit);
+        #[cfg(feature = "jit")]
+        {
+            std::mem::swap(&mut self.jit, &mut new_core.jit);
+            self.dirty_addrs.clear();
+        }
         std::mem::swap(&mut self.kernel, &mut new_core.kernel);
         self.input = InputState::default();
         Ok(())
@@ -314,51 +345,21 @@ impl ConsoleCore for NxCore {
 
     fn save_state(&mut self) -> CoreResult<Vec<u8>> {
         let cpu_bytes = self.cpu.serialize();
+        let pages = self.kernel.mem.mapped_pages();
 
-        let mut pages = Vec::new();
-        let ranges = [
-            (0x0800_0000u64, 0x0900_0000u64),
-            (
-                crate::hle::kernel::MAIN_SP - crate::hle::kernel::STACK_SIZE as u64,
-                crate::hle::kernel::MAIN_SP,
-            ),
-            (TLS_BASE_ADDR, TLS_BASE_ADDR + (PAGE_SIZE as u64) * 4),
-            (
-                crate::hle::services::hid::HID_SHARED_MEM_ADDR,
-                crate::hle::services::hid::HID_SHARED_MEM_ADDR
-                    + crate::hle::services::hid::HID_SHARED_MEM_SIZE as u64,
-            ),
-            (
-                crate::hle::kernel::HEAP_BASE_ADDR,
-                crate::hle::kernel::HEAP_BASE_ADDR + self.kernel.heap_size as u64,
-            ),
-        ];
-
-        for (start, end) in ranges {
-            let mut addr = start;
-            while addr < end {
-                if let Some(info) = self.kernel.mem.query(addr) {
-                    let mut page_data = [0u8; PAGE_SIZE];
-                    if self.kernel.mem.read(addr, &mut page_data).is_ok() {
-                        pages.push((addr, info.perms.bits(), info.kind as u8, page_data));
-                    }
-                }
-                addr += PAGE_SIZE as u64;
-            }
-        }
-
-        let mut out = Vec::new();
+        let mut out =
+            Vec::with_capacity(16 + cpu_bytes.len() + pages.len() * (10 + PAGE_SIZE));
         out.extend_from_slice(SAVESTATE_MAGIC);
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&(cpu_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&cpu_bytes);
 
         out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
-        for (p_addr, perms, kind, data) in pages {
+        for (p_addr, info, data) in pages {
             out.extend_from_slice(&p_addr.to_le_bytes());
-            out.push(perms);
-            out.push(kind);
-            out.extend_from_slice(&data);
+            out.push(info.perms.bits());
+            out.push(info.kind as u8);
+            out.extend_from_slice(data);
         }
         Ok(out)
     }
@@ -392,9 +393,9 @@ impl ConsoleCore for NxCore {
             let perms = PagePerms::from_bits_truncate(data[off + 8]);
             let kind = match data[off + 9] {
                 0 => MemoryRegionKind::Code,
-                1 => MemoryRegionKind::Stack,
-                2 => MemoryRegionKind::Heap,
-                3 => MemoryRegionKind::Linear,
+                1 => MemoryRegionKind::Heap,
+                2 => MemoryRegionKind::Linear,
+                3 => MemoryRegionKind::Stack,
                 4 => MemoryRegionKind::IpcTls,
                 5 => MemoryRegionKind::Shared,
                 _ => MemoryRegionKind::Io,
@@ -409,6 +410,7 @@ impl ConsoleCore for NxCore {
             let _ = self.kernel.mem.write_kernel(p_addr, page_data);
         }
         self.kernel.process_exited = false;
+        #[cfg(feature = "jit")]
         if let Some(jit) = &mut self.jit {
             jit.flush_all();
         }

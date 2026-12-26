@@ -67,6 +67,12 @@ pub struct Kernel {
 impl Kernel {
     pub fn new(title_id: u64, romfs: Option<RomFs>, save_root: Option<PathBuf>) -> Result<Self, String> {
         let mut mem = VirtualMemory::new();
+        Self::map_system_regions(&mut mem)?;
+        Ok(Self::with_memory(mem, title_id, romfs, save_root))
+    }
+
+    /// Maps the fixed Horizon 3DS system memory regions (stack, shared mem, VRAM, config, TLS).
+    pub fn map_system_regions(mem: &mut VirtualMemory) -> Result<(), String> {
         mem.map(STACK_BASE as u64, STACK_SIZE, PagePerms::RW, MemoryRegionKind::Stack)
             .map_err(|e| format!("map stack: {e:?}"))?;
         mem.map(
@@ -99,7 +105,16 @@ impl Kernel {
             MemoryRegionKind::IpcTls,
         )
         .map_err(|e| format!("map tls: {e:?}"))?;
+        Ok(())
+    }
 
+    /// Constructs a `Kernel` using an already-populated `VirtualMemory`.
+    pub fn with_memory(
+        mem: VirtualMemory,
+        title_id: u64,
+        romfs: Option<RomFs>,
+        save_root: Option<PathBuf>,
+    ) -> Self {
         let mut handles = HandleTable::new();
         let mut scheduler = Scheduler::new();
         let main_tid = scheduler.spawn("main", 0x30, 0, MAIN_SP as u64, TLS_BASE_ADDR as u64);
@@ -126,7 +141,7 @@ impl Kernel {
         let dsp_sem = handles.insert(KernelObject::Semaphore(Semaphore::new(1, 1)));
         let srv_notif = handles.insert(KernelObject::Event(Event::new(ResetType::OneShot)));
 
-        Ok(Kernel {
+        Kernel {
             mem,
             handles,
             scheduler,
@@ -145,7 +160,7 @@ impl Kernel {
             next_linear_addr: 0x1400_0000,
             next_shared_addr: 0x1010_0000,
             next_tls_slot: 1,
-        })
+        }
     }
 
     pub fn signal_vblank(&mut self) {
@@ -161,9 +176,11 @@ impl Kernel {
     }
 
     /// Dispatches a pending `SVC #imm` from `cpu`.
-    pub fn handle_svc(&mut self, cpu: &mut Arm11State) {
+    /// Returns `true` if the SVC modified guest memory mappings (requiring JIT invalidation).
+    pub fn handle_svc(&mut self, cpu: &mut Arm11State) -> bool {
         let svc_id = cpu.pending_svc;
         cpu.has_pending_svc = 0;
+        let mut mem_dirty = false;
 
         match svc_id {
             // ControlMemory
@@ -195,14 +212,16 @@ impl Kernel {
                         } else {
                             MemoryRegionKind::Heap
                         };
-                        let _ = self.mem.map(target as u64, size, PagePerms::RW, kind);
+                        if self.mem.map(target as u64, size, PagePerms::RW, kind).is_ok() {
+                            mem_dirty = true;
+                        }
                     }
                     cpu.r[0] = ResultCode::OK.0;
                     cpu.r[1] = target;
                 } else if memop == 0 {
                     // FREE
-                    if addr0 != 0 && size > 0 {
-                        let _ = self.mem.unmap(addr0 as u64, size);
+                    if addr0 != 0 && size > 0 && self.mem.unmap(addr0 as u64, size).is_ok() {
+                        mem_dirty = true;
                     }
                     cpu.r[0] = ResultCode::OK.0;
                     cpu.r[1] = addr0;
@@ -371,10 +390,14 @@ impl Kernel {
                     self.next_shared_addr = a.wrapping_add(size as u32);
                     a
                 };
-                if size > 0 && self.mem.query(target as u64).is_none() {
-                    let _ = self
+                if size > 0
+                    && self.mem.query(target as u64).is_none()
+                    && self
                         .mem
-                        .map(target as u64, size, PagePerms::RW, MemoryRegionKind::Shared);
+                        .map(target as u64, size, PagePerms::RW, MemoryRegionKind::Shared)
+                        .is_ok()
+                {
+                    mem_dirty = true;
                 }
                 let h = self.handles.insert(KernelObject::SharedMemory {
                     addr: target,
@@ -389,10 +412,15 @@ impl Kernel {
                 let addr = cpu.r[1];
                 if let Some(KernelObject::SharedMemory { size, .. }) = self.handles.get(h) {
                     let sz = *size as usize;
-                    if addr != 0 && sz > 0 && self.mem.query(addr as u64).is_none() {
-                        let _ = self
+                    if addr != 0
+                        && sz > 0
+                        && self.mem.query(addr as u64).is_none()
+                        && self
                             .mem
-                            .map(addr as u64, sz, PagePerms::RW, MemoryRegionKind::Shared);
+                            .map(addr as u64, sz, PagePerms::RW, MemoryRegionKind::Shared)
+                            .is_ok()
+                    {
+                        mem_dirty = true;
                     }
                     cpu.r[0] = ResultCode::OK.0;
                 } else {
@@ -571,6 +599,8 @@ impl Kernel {
                 cpu.r[0] = ResultCode::OK.0;
             }
         }
+
+        mem_dirty
     }
 
     fn reschedule(&mut self, cpu: &mut Arm11State) {

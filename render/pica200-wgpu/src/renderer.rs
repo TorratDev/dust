@@ -5,9 +5,14 @@ use crate::regs::{
     decode_texture_pixel, ColorFormat, CompareFunc, PicaRegs, PrimitiveMode,
 };
 use crate::shader::ShaderUnit;
-use crate::tev::{evaluate_tev_soft, generate_tev_fragment_wgsl, TevPipelineKey};
+use crate::tev::evaluate_tev_soft;
+#[cfg(feature = "wgpu")]
+use crate::tev::{generate_tev_fragment_wgsl, TevPipelineKey};
+#[cfg(feature = "wgpu")]
 use ahash::{AHashMap, AHasher};
+#[cfg(feature = "wgpu")]
 use std::hash::{Hash, Hasher};
+#[cfg(feature = "wgpu")]
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +28,7 @@ pub struct DisplayTransferParams {
     pub downscale_y: bool,
 }
 
+#[cfg(feature = "wgpu")]
 struct WgpuBackend {
     device: Arc<wgpu::Device>,
     _queue: Arc<wgpu::Queue>,
@@ -30,6 +36,7 @@ struct WgpuBackend {
     pipelines: AHashMap<TevPipelineKey, wgpu::RenderPipeline>,
 }
 
+#[cfg(feature = "wgpu")]
 impl WgpuBackend {
     fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
         let vs_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -200,6 +207,7 @@ pub struct Pica200Renderer {
     pub depth_target: Vec<f32>,
     pub target_width: u32,
     pub target_height: u32,
+    #[cfg(feature = "wgpu")]
     wgpu: Option<WgpuBackend>,
 }
 
@@ -218,10 +226,12 @@ impl Pica200Renderer {
             depth_target: vec![1.0; 400 * 240],
             target_width: 400,
             target_height: 240,
+            #[cfg(feature = "wgpu")]
             wgpu: None,
         }
     }
 
+    #[cfg(feature = "wgpu")]
     pub fn with_wgpu(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
         let mut r = Self::new_headless();
         r.wgpu = Some(WgpuBackend::new(device, queue));
@@ -229,7 +239,14 @@ impl Pica200Renderer {
     }
 
     pub fn cached_pipeline_count(&self) -> usize {
-        self.wgpu.as_ref().map_or(0, |w| w.pipelines.len())
+        #[cfg(feature = "wgpu")]
+        {
+            self.wgpu.as_ref().map_or(0, |w| w.pipelines.len())
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            0
+        }
     }
 
     fn ensure_target_size(&mut self, width: u32, height: u32) {
@@ -274,6 +291,7 @@ impl Pica200Renderer {
     }
 
     fn execute_draw(&mut self, dc: DrawCall, read_mem: &mut dyn FnMut(u32, &mut [u8])) {
+        #[cfg(feature = "wgpu")]
         if let Some(wgpu) = &mut self.wgpu {
             let mut hasher = AHasher::default();
             self.shader.program[..64].hash(&mut hasher);
@@ -286,6 +304,8 @@ impl Pica200Renderer {
         let num_attrs = (attr_cfg.num_attrs as usize).clamp(1, 16);
         let stride = num_attrs * 16; // 4x f32 per attribute
         let mut vertices = Vec::with_capacity(dc.num_vertices as usize);
+        let mut stack_buf = [0u8; 256];
+        let mut heap_buf = Vec::new();
 
         for v_idx in 0..dc.num_vertices {
             let idx = if dc.indexed {
@@ -299,8 +319,15 @@ impl Pica200Renderer {
 
             let mut inputs = [[0.0f32; 4]; 16];
             let v_addr = attr_cfg.base_addr.wrapping_add(idx * stride as u32);
-            let mut buf = vec![0u8; stride];
-            read_mem(v_addr, &mut buf);
+            let buf: &mut [u8] = if stride <= stack_buf.len() {
+                stack_buf[..stride].fill(0);
+                &mut stack_buf[..stride]
+            } else {
+                heap_buf.clear();
+                heap_buf.resize(stride, 0);
+                &mut heap_buf[..stride]
+            };
+            read_mem(v_addr, buf);
             for (a, slot) in inputs.iter_mut().enumerate().take(num_attrs) {
                 let off = a * 16;
                 *slot = [

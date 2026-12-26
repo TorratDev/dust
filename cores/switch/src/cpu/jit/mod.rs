@@ -2,15 +2,22 @@
 
 pub mod pptc;
 
+#[cfg(feature = "jit")]
 use crate::cpu::interp::int::step_instruction;
+#[cfg(feature = "jit")]
 use crate::cpu::state::{Arm64State, MemoryBus64, StepOutcome};
+#[cfg(feature = "jit")]
 use arm_jit::{
     BackendKind, BlockCache, BlockKey, CompiledBlock, CpuBackend, JitContext, JitContextBuilder,
     StepOutcome as JitStepOutcome,
 };
+#[cfg(feature = "jit")]
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags};
+#[cfg(feature = "jit")]
 use cranelift_frontend::FunctionBuilder;
+#[cfg(feature = "jit")]
 use pptc::PptcCache;
+#[cfg(feature = "jit")]
 use std::mem::offset_of;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -21,8 +28,10 @@ pub enum CpuMode {
     Nce,
 }
 
+#[cfg(feature = "jit")]
 type JitBlockFn = extern "C" fn(*mut Arm64State, *mut u8) -> u64;
 
+#[cfg(feature = "jit")]
 pub struct Arm64Jit {
     ctx: JitContext,
     pub cache: BlockCache,
@@ -33,8 +42,10 @@ pub struct Arm64Jit {
 }
 
 // `Arm64Jit` is owned exclusively by `NxCore` and never shared across threads concurrently.
+#[cfg(feature = "jit")]
 unsafe impl Send for Arm64Jit {}
 
+#[cfg(feature = "jit")]
 impl Arm64Jit {
     pub fn new() -> Result<Self, String> {
         let ctx = JitContextBuilder::new().opt_level("speed").build()?;
@@ -207,6 +218,7 @@ impl Arm64Jit {
     }
 }
 
+#[cfg(feature = "jit")]
 impl CpuBackend for Arm64Jit {
     fn kind(&self) -> BackendKind {
         BackendKind::CraneliftJit
@@ -228,10 +240,12 @@ impl CpuBackend for Arm64Jit {
     }
 }
 
+#[cfg(feature = "jit")]
 fn is_branch(insn: u32) -> bool {
     (insn & 0x7C00_0000) == 0x1400_0000 || (insn & 0xFE1F_FC1F) == 0xD61F_0000
 }
 
+#[cfg(feature = "jit")]
 fn can_emit_aarch64(insn: u32) -> bool {
     if insn == 0xD503_201F {
         return true;
@@ -268,6 +282,7 @@ fn can_emit_aarch64(insn: u32) -> bool {
     false
 }
 
+#[cfg(feature = "jit")]
 fn load_x(
     builder: &mut FunctionBuilder,
     cpu_ptr: cranelift_codegen::ir::Value,
@@ -283,6 +298,7 @@ fn load_x(
     }
 }
 
+#[cfg(feature = "jit")]
 fn store_x(
     builder: &mut FunctionBuilder,
     cpu_ptr: cranelift_codegen::ir::Value,
@@ -297,6 +313,7 @@ fn store_x(
     }
 }
 
+#[cfg(feature = "jit")]
 fn emit_aarch64_insn(
     builder: &mut FunctionBuilder,
     cpu_ptr: cranelift_codegen::ir::Value,

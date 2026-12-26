@@ -1,9 +1,15 @@
 //! Maxwell GPU backend trait, deterministic software rasterizer, and wgpu backend.
 
-use crate::regs::{Maxwell3dRegs, PrimitiveTopology, ShaderStage};
+use crate::regs::{Maxwell3dRegs, PrimitiveTopology};
+#[cfg(feature = "wgpu")]
+use crate::regs::ShaderStage;
+#[cfg(feature = "wgpu")]
 use crate::shader::{ir_to_wgsl, ShaderIr};
+#[cfg(feature = "wgpu")]
 use ahash::{AHashMap, AHasher};
+#[cfg(feature = "wgpu")]
 use std::hash::{Hash, Hasher};
+#[cfg(feature = "wgpu")]
 use wgpu::util::DeviceExt;
 
 pub const SWITCH_WIDTH: u32 = 1280;
@@ -17,6 +23,7 @@ pub struct Vertex {
     pub color: [f32; 4],
 }
 
+#[cfg(feature = "wgpu")]
 fn vertices_to_bytes(vertices: &[Vertex]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(std::mem::size_of_val(vertices));
     for v in vertices {
@@ -27,6 +34,7 @@ fn vertices_to_bytes(vertices: &[Vertex]) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "wgpu")]
 fn indices_to_bytes(indices: &[u32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(indices.len() * 4);
     for &idx in indices {
@@ -35,6 +43,7 @@ fn indices_to_bytes(indices: &[u32]) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "wgpu")]
 fn hash_str(s: &str) -> u64 {
     let mut h = AHasher::default();
     s.hash(&mut h);
@@ -243,6 +252,7 @@ impl MaxwellBackend for SoftwareMaxwellBackend {
     }
 }
 
+#[cfg(feature = "wgpu")]
 struct WgpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -260,6 +270,7 @@ struct WgpuState {
     pipelines: AHashMap<(u64, u64, u8, bool, bool), wgpu::RenderPipeline>,
 }
 
+#[cfg(feature = "wgpu")]
 impl WgpuState {
     fn new(device: wgpu::Device, queue: wgpu::Queue, width: u32, height: u32) -> Self {
         let w = width.max(1);
@@ -659,11 +670,13 @@ impl WgpuState {
 }
 
 /// `wgpu` 23.0 Maxwell backend with automatic software fallback when no GPU adapter is present.
+#[cfg(feature = "wgpu")]
 pub struct WgpuMaxwellBackend {
     wgpu: Option<WgpuState>,
     fallback: SoftwareMaxwellBackend,
 }
 
+#[cfg(feature = "wgpu")]
 impl WgpuMaxwellBackend {
     pub fn new(width: u32, height: u32) -> Self {
         let instance = wgpu::Instance::default();
@@ -701,6 +714,7 @@ impl WgpuMaxwellBackend {
     }
 }
 
+#[cfg(feature = "wgpu")]
 impl MaxwellBackend for WgpuMaxwellBackend {
     fn name(&self) -> &'static str {
         if self.wgpu.is_some() {

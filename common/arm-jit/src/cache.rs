@@ -1,8 +1,10 @@
-use std::collections::HashMap;
+use ahash::AHashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const DEFAULT_PAGE_SHIFT: u32 = 12; // 4 KiB
 pub const DEFAULT_MAX_BLOCKS: usize = 16_384;
+const L1_CACHE_SIZE: usize = 4096;
+const L1_CACHE_MASK: usize = L1_CACHE_SIZE - 1;
 
 /// Cache key identifying a compiled basic block by guest PC and architectural mode flags
 /// (e.g., Thumb/ARM32/AArch64/EL state).
@@ -92,8 +94,9 @@ impl ChainTable {
 pub struct BlockCache {
     page_shift: u32,
     max_blocks: usize,
-    blocks: HashMap<BlockKey, CompiledBlock>,
-    page_blocks: HashMap<u64, Vec<BlockKey>>,
+    blocks: AHashMap<BlockKey, CompiledBlock>,
+    page_blocks: AHashMap<u64, Vec<BlockKey>>,
+    l1: Box<[Option<(BlockKey, CompiledBlock)>; L1_CACHE_SIZE]>,
     chain_table: ChainTable,
     next_chain_slot: usize,
     pub pages_to_reenable: Vec<u64>,
@@ -108,16 +111,27 @@ impl Default for BlockCache {
 
 impl BlockCache {
     pub fn new(page_shift: u32, max_blocks: usize) -> Self {
+        let l1: Box<[Option<(BlockKey, CompiledBlock)>; L1_CACHE_SIZE]> =
+            vec![None::<(BlockKey, CompiledBlock)>; L1_CACHE_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!());
         BlockCache {
             page_shift,
             max_blocks,
-            blocks: HashMap::new(),
-            page_blocks: HashMap::new(),
+            blocks: AHashMap::new(),
+            page_blocks: AHashMap::new(),
+            l1,
             chain_table: ChainTable::new(max_blocks),
             next_chain_slot: 0,
             pages_to_reenable: Vec::new(),
             needs_enable_all: false,
         }
+    }
+
+    #[inline]
+    const fn l1_index(key: BlockKey) -> usize {
+        ((key.pc >> 2) as usize) & L1_CACHE_MASK
     }
 
     #[inline]
@@ -153,6 +167,12 @@ impl BlockCache {
 
     #[inline]
     pub fn get(&self, key: BlockKey) -> Option<&CompiledBlock> {
+        let idx = Self::l1_index(key);
+        if let Some((k, block)) = self.l1[idx].as_ref() {
+            if *k == key {
+                return Some(block);
+            }
+        }
         self.blocks.get(&key)
     }
 
@@ -162,6 +182,7 @@ impl BlockCache {
                 self.chain_table.clear(slot);
             }
         }
+        self.l1[Self::l1_index(key)] = Some((key, block));
         let start_page = block.start_addr >> self.page_shift;
         let end_page = block.end_addr.saturating_sub(1) >> self.page_shift;
         for page in start_page..=end_page {
@@ -174,7 +195,7 @@ impl BlockCache {
 
     /// Links a caller's chain slot to a target block already in the cache.
     pub fn chain(&self, from_slot: usize, target_key: BlockKey) -> bool {
-        if let Some(target) = self.blocks.get(&target_key) {
+        if let Some(target) = self.get(target_key) {
             self.chain_table.set(from_slot, target.code_ptr);
             true
         } else {
@@ -210,6 +231,10 @@ impl BlockCache {
                     true
                 };
                 if remove {
+                    let idx = Self::l1_index(key);
+                    if matches!(self.l1[idx], Some((k, _)) if k == key) {
+                        self.l1[idx] = None;
+                    }
                     if let Some(removed) = self.blocks.remove(&key) {
                         if let Some(slot) = removed.chain_slot {
                             self.chain_table.clear(slot);
@@ -230,6 +255,7 @@ impl BlockCache {
     pub fn flush_all(&mut self) {
         self.blocks.clear();
         self.page_blocks.clear();
+        self.l1.fill(None);
         self.pages_to_reenable.clear();
         self.chain_table.clear_all();
         self.next_chain_slot = 0;

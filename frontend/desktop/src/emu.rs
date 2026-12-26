@@ -605,6 +605,8 @@ pub struct LaunchData {
 
     pub model: Model,
     pub skip_firmware: bool,
+    #[cfg(feature = "jit")]
+    pub use_jit: bool,
 
     pub save_path: Option<PathBuf>,
     pub save_interval_ms: f32,
@@ -645,10 +647,274 @@ pub struct LaunchData {
     pub logger: slog::Logger,
 }
 
+fn make_audio_backend(
+    audio_tx_data: &Option<audio::output::SenderData>,
+    muted: bool,
+    sync: bool,
+) -> Box<dyn dust_core::audio::Backend> {
+    if !muted {
+        if let Some(data) = audio_tx_data {
+            return Box::new(audio::output::Sender::new(data, sync));
+        }
+    }
+    Box::new(DummyAudioBackend)
+}
+
+trait DsHost: std::ops::DerefMut<Target = emu::Emu<Self::Engine>> + Sized {
+    type Engine: cpu::Engine;
+
+    fn new_engine() -> Self::Engine;
+    fn update_input(&mut self, changes: input::Changes);
+    fn poll_agent(&mut self) -> bool;
+    fn wait_for_agent(&mut self, timeout: Duration) -> bool;
+    fn framebuffer(&self) -> &Framebuffer;
+    fn agent_paused(&self) -> bool;
+    #[cfg(feature = "gdb-server")]
+    fn restore_agent_hooks(&mut self);
+    #[cfg(all(feature = "agent-server", feature = "gdb-server"))]
+    fn take_foreign_stops(&mut self) -> Vec<agent_host::ForeignStop>;
+    #[cfg(feature = "agent-server")]
+    fn take_state_events(&mut self) -> Vec<agent_host::StateEvent>;
+    #[cfg(feature = "agent-server")]
+    fn set_control(&mut self, control: agent_host::Control);
+    #[cfg(feature = "agent-server")]
+    fn take_control_change(&mut self) -> Option<agent_host::Control>;
+    #[cfg(feature = "agent-server")]
+    fn take_help_request(&mut self) -> Option<String>;
+    #[cfg(feature = "agent-server")]
+    fn return_control(&mut self) -> bool;
+    #[cfg(feature = "agent-server")]
+    fn set_link(&mut self, link: Option<agent_host::Link>);
+    #[cfg(not(feature = "gdb-server"))]
+    fn run_frame(&mut self) -> RunOutput;
+    #[cfg(feature = "gdb-server")]
+    fn run_frame_with(
+        &mut self,
+        run: impl FnMut(&mut emu::Emu<Self::Engine>) -> RunOutput,
+    ) -> RunOutput;
+    fn rebuild(
+        self,
+        rebuild: impl FnOnce(emu::Emu<Self::Engine>) -> Option<emu::Emu<Self::Engine>>,
+    ) -> Option<Self>;
+}
+
+impl DsHost for Host {
+    type Engine = Interpreter;
+
+    fn new_engine() -> Self::Engine {
+        Interpreter
+    }
+
+    fn update_input(&mut self, changes: input::Changes) {
+        Host::update_input(self, changes);
+    }
+
+    fn poll_agent(&mut self) -> bool {
+        Host::poll_agent(self)
+    }
+
+    fn wait_for_agent(&mut self, timeout: Duration) -> bool {
+        Host::wait_for_agent(self, timeout)
+    }
+
+    fn framebuffer(&self) -> &Framebuffer {
+        Host::framebuffer(self)
+    }
+
+    fn agent_paused(&self) -> bool {
+        Host::agent_paused(self)
+    }
+
+    #[cfg(feature = "gdb-server")]
+    fn restore_agent_hooks(&mut self) {
+        Host::restore_agent_hooks(self);
+    }
+
+    #[cfg(all(feature = "agent-server", feature = "gdb-server"))]
+    fn take_foreign_stops(&mut self) -> Vec<agent_host::ForeignStop> {
+        Host::take_foreign_stops(self)
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn take_state_events(&mut self) -> Vec<agent_host::StateEvent> {
+        Host::take_state_events(self)
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn set_control(&mut self, control: agent_host::Control) {
+        Host::set_control(self, control);
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn take_control_change(&mut self) -> Option<agent_host::Control> {
+        Host::take_control_change(self)
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn take_help_request(&mut self) -> Option<String> {
+        Host::take_help_request(self)
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn return_control(&mut self) -> bool {
+        Host::return_control(self)
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn set_link(&mut self, link: Option<agent_host::Link>) {
+        Host::set_link(self, link);
+    }
+
+    #[cfg(not(feature = "gdb-server"))]
+    fn run_frame(&mut self) -> RunOutput {
+        Host::run_frame(self)
+    }
+
+    #[cfg(feature = "gdb-server")]
+    fn run_frame_with(
+        &mut self,
+        run: impl FnMut(&mut emu::Emu<Self::Engine>) -> RunOutput,
+    ) -> RunOutput {
+        Host::run_frame_with(self, run)
+    }
+
+    fn rebuild(
+        self,
+        rebuild: impl FnOnce(emu::Emu<Self::Engine>) -> Option<emu::Emu<Self::Engine>>,
+    ) -> Option<Self> {
+        Host::rebuild(self, rebuild)
+    }
+}
+
+#[cfg(feature = "jit")]
+struct JitHost(emu::Emu<cpu::jit::Jit>);
+
+#[cfg(feature = "jit")]
+impl std::ops::Deref for JitHost {
+    type Target = emu::Emu<cpu::jit::Jit>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(feature = "jit")]
+impl std::ops::DerefMut for JitHost {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[cfg(feature = "jit")]
+impl DsHost for JitHost {
+    type Engine = cpu::jit::Jit;
+
+    fn new_engine() -> Self::Engine {
+        cpu::jit::Jit
+    }
+
+    fn update_input(&mut self, changes: input::Changes) {
+        let lid = input::LID_CLOSED;
+        self.0.press_keys(changes.pressed - lid);
+        self.0.release_keys(changes.released - lid);
+        // The lid's bit is set while it's closed: "releasing" it closes the lid.
+        if changes.pressed.contains(lid) {
+            self.0.release_keys(lid);
+        } else if changes.released.contains(lid) {
+            self.0.press_keys(lid);
+        }
+        if let Some(new_touch_pos) = changes.touch_pos {
+            if let Some(touch_pos) = new_touch_pos {
+                self.0.set_touch_pos(touch_pos);
+            } else {
+                self.0.end_touch();
+            }
+        }
+    }
+
+    fn poll_agent(&mut self) -> bool {
+        false
+    }
+
+    fn wait_for_agent(&mut self, timeout: Duration) -> bool {
+        sleep(timeout)
+    }
+
+    fn framebuffer(&self) -> &Framebuffer {
+        self.0.gpu.renderer_2d().framebuffer()
+    }
+
+    fn agent_paused(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "gdb-server")]
+    fn restore_agent_hooks(&mut self) {}
+
+    #[cfg(all(feature = "agent-server", feature = "gdb-server"))]
+    fn take_foreign_stops(&mut self) -> Vec<agent_host::ForeignStop> {
+        Vec::new()
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn take_state_events(&mut self) -> Vec<agent_host::StateEvent> {
+        Vec::new()
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn set_control(&mut self, _control: agent_host::Control) {}
+
+    #[cfg(feature = "agent-server")]
+    fn take_control_change(&mut self) -> Option<agent_host::Control> {
+        None
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn take_help_request(&mut self) -> Option<String> {
+        None
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn return_control(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "agent-server")]
+    fn set_link(&mut self, link: Option<agent_host::Link>) {
+        if link.is_some() {
+            warning!(
+                "Agent server unavailable",
+                "The agent server requires the interpreter CPU engine; ignoring link request \
+                 while JIT is enabled."
+            );
+        }
+    }
+
+    #[cfg(not(feature = "gdb-server"))]
+    fn run_frame(&mut self) -> RunOutput {
+        self.0.run()
+    }
+
+    #[cfg(feature = "gdb-server")]
+    fn run_frame_with(
+        &mut self,
+        mut run: impl FnMut(&mut emu::Emu<Self::Engine>) -> RunOutput,
+    ) -> RunOutput {
+        run(&mut self.0)
+    }
+
+    fn rebuild(
+        self,
+        rebuild: impl FnOnce(emu::Emu<Self::Engine>) -> Option<emu::Emu<Self::Engine>>,
+    ) -> Option<Self> {
+        rebuild(self.0).map(JitHost)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     LaunchData {
-        sys_files,
+        mut sys_files,
         ds_slot,
         #[cfg(any(feature = "3ds", feature = "switch"))]
         non_ds_rom,
@@ -657,8 +923,10 @@ pub(super) fn run(
 
         model,
         skip_firmware,
+        #[cfg(feature = "jit")]
+        use_jit,
 
-        mut save_path,
+        save_path,
         save_interval_ms,
 
         shared_state,
@@ -672,15 +940,15 @@ pub(super) fn run(
         framerate_ratio_limit,
         paused_framerate_limit,
 
-        mut sync_to_audio,
-        mut audio_muted,
+        sync_to_audio,
+        audio_muted,
         audio_sample_chunk_size,
         #[cfg(feature = "xq-audio")]
         audio_custom_sample_rate,
         #[cfg(feature = "xq-audio")]
         audio_channel_interp_method,
 
-        mut rtc_time_offset_seconds,
+        rtc_time_offset_seconds,
 
         renderer_2d_is_accel,
         renderer_2d,
@@ -714,18 +982,11 @@ pub(super) fn run(
         );
     }
 
-    macro_rules! notif {
-        ($value: expr) => {
-            to_ui
-                .send($value)
-                .expect("couldn't send notification to UI thread");
-        };
-    }
-
     let firmware_flash = Flash::new(
         SaveContents::Existing(
             sys_files
                 .firmware
+                .take()
                 .unwrap_or_else(|| firmware::default(model)),
         ),
         firmware::id_for_model(model),
@@ -742,20 +1003,11 @@ pub(super) fn run(
         &logger,
     );
 
-    let audio_backend = |muted: bool, sync: bool| -> Box<dyn dust_core::audio::Backend> {
-        if !muted {
-            if let Some(data) = &audio_tx_data {
-                return Box::new(audio::output::Sender::new(data, sync));
-            }
-        }
-        Box::new(DummyAudioBackend)
-    };
-
     let mut emu_builder = emu::Builder::new(
         firmware_flash,
         ds_slot_rom,
         ds_slot_spi,
-        audio_backend(audio_muted, sync_to_audio),
+        make_audio_backend(&audio_tx_data, audio_muted, sync_to_audio),
         mic_rx.map(|mic_rx| Box::new(mic_rx) as Box<dyn spi::tsc::MicBackend>),
         Box::new(rtc::Backend::new(rtc_time_offset_seconds)),
         renderer_2d,
@@ -784,9 +1036,6 @@ pub(super) fn run(
         emu_builder.audio_channel_interp_method = audio_channel_interp_method;
     }
 
-    let Some(emu) = build_emu(emu_builder, Interpreter) else {
-        return frame_tx;
-    };
     let output = Rc::new(RefCell::new(Output::new(
         frame_tx,
         renderer_2d_is_accel,
@@ -797,7 +1046,56 @@ pub(super) fn run(
     #[cfg(feature = "gdb-server")]
     let gdb_server: Rc<RefCell<Option<gdb_server::GdbServer>>> = Rc::new(RefCell::new(None));
 
-    let mut emu = Host::new(
+    #[cfg(feature = "jit")]
+    let use_jit = {
+        #[cfg(feature = "agent-server")]
+        if use_jit && agent.is_some() {
+            warning!(
+                "JIT disabled",
+                "The agent server requires the interpreter CPU engine; falling back to the \
+                 interpreter."
+            );
+            false
+        } else {
+            use_jit
+        }
+        #[cfg(not(feature = "agent-server"))]
+        use_jit
+    };
+
+    #[cfg(feature = "jit")]
+    if use_jit {
+        let Some(emu) = build_emu(emu_builder, cpu::jit::Jit) else {
+            return output.borrow_mut().take_frame_tx();
+        };
+        return run_ds_loop(
+            JitHost(emu),
+            sys_files,
+            model,
+            skip_firmware,
+            save_path,
+            save_interval_ms,
+            shared_state,
+            from_ui,
+            to_ui,
+            output,
+            deferred_messages,
+            #[cfg(feature = "gdb-server")]
+            gdb_server,
+            audio_tx_data,
+            paused_framerate_limit,
+            sync_to_audio,
+            audio_muted,
+            rtc_time_offset_seconds,
+            #[cfg(any(feature = "logging", core_log))]
+            logger,
+        );
+    }
+
+    let Some(emu) = build_emu(emu_builder, Interpreter) else {
+        return output.borrow_mut().take_frame_tx();
+    };
+    let emu = Host::new(
         emu,
         #[cfg(feature = "agent-server")]
         game_title,
@@ -815,6 +1113,59 @@ pub(super) fn run(
             gdb_server: Rc::clone(&gdb_server),
         },
     );
+
+    run_ds_loop(
+        emu,
+        sys_files,
+        model,
+        skip_firmware,
+        save_path,
+        save_interval_ms,
+        shared_state,
+        from_ui,
+        to_ui,
+        output,
+        deferred_messages,
+        #[cfg(feature = "gdb-server")]
+        gdb_server,
+        audio_tx_data,
+        paused_framerate_limit,
+        sync_to_audio,
+        audio_muted,
+        rtc_time_offset_seconds,
+        #[cfg(any(feature = "logging", core_log))]
+        logger,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ds_loop<H: DsHost>(
+    mut emu: H,
+    sys_files: SysFiles,
+    model: Model,
+    skip_firmware: bool,
+    mut save_path: Option<PathBuf>,
+    save_interval_ms: f32,
+    shared_state: Arc<SharedState>,
+    from_ui: crossbeam_channel::Receiver<Message>,
+    to_ui: crossbeam_channel::Sender<Notification>,
+    output: Rc<RefCell<Output>>,
+    deferred_messages: Rc<RefCell<VecDeque<Message>>>,
+    #[cfg(feature = "gdb-server")] gdb_server: Rc<RefCell<Option<gdb_server::GdbServer>>>,
+    audio_tx_data: Option<audio::output::SenderData>,
+    paused_framerate_limit: f32,
+    mut sync_to_audio: bool,
+    mut audio_muted: bool,
+    mut rtc_time_offset_seconds: i64,
+    #[cfg(any(feature = "logging", core_log))] logger: slog::Logger,
+) -> triple_buffer::Sender<FrameData> {
+    macro_rules! notif {
+        ($value: expr) => {
+            to_ui
+                .send($value)
+                .expect("couldn't send notification to UI thread");
+        };
+    }
 
     let mut paused_frame_interval = Duration::from_secs(1).div_f32(paused_framerate_limit);
 
@@ -996,12 +1347,14 @@ pub(super) fn run(
 
                 Message::UpdateSyncToAudio(value) => {
                     sync_to_audio = value;
-                    emu.audio.backend = audio_backend(audio_muted, sync_to_audio);
+                    emu.audio.backend =
+                        make_audio_backend(&audio_tx_data, audio_muted, sync_to_audio);
                 }
 
                 Message::UpdateAudioMuted(value) => {
                     audio_muted = value;
-                    emu.audio.backend = audio_backend(audio_muted, sync_to_audio);
+                    emu.audio.backend =
+                        make_audio_backend(&audio_tx_data, audio_muted, sync_to_audio);
                 }
 
                 Message::UpdateAudioSampleChunkSize(value) => {
@@ -1144,7 +1497,7 @@ pub(super) fn run(
                     emu_builder.audio_channel_interp_method = audio_channel_interp_method;
                 }
 
-                build_emu(emu_builder, Interpreter)
+                build_emu(emu_builder, H::new_engine())
             });
             if let Some(rebuilt) = rebuilt {
                 emu = rebuilt;

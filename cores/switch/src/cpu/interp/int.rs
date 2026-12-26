@@ -610,8 +610,8 @@ pub fn step_instruction<M: MemoryBus64>(cpu: &mut Arm64State, mem: &mut M) -> St
     }
 
     // 12. Load/Store Register (unsigned immediate, pre/post-index, register offset)
-    if (insn & 0x3B00_0000) == 0x3900_0000 {
-        // Unsigned immediate offset
+    if (insn & 0x3F00_0000) == 0x3900_0000 {
+        // Unsigned immediate offset (V == 0, GPR only)
         let size = (insn >> 30) & 3;
         let opc = (insn >> 22) & 3;
         let imm12 = ((insn >> 10) & 0xFFF) as u64;

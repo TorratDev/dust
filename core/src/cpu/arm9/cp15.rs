@@ -5,6 +5,8 @@ pub(super) mod timings;
 #[cfg(feature = "pu-checks")]
 use perms::PermMap;
 
+#[cfg(feature = "jit")]
+use crate::cpu::CoreData;
 use crate::{
     cpu::{Arm9Data, Engine},
     emu::Emu,
@@ -579,6 +581,9 @@ impl Cp15 {
                 bounds,
             );
         }
+
+        #[cfg(feature = "jit")]
+        emu.arm9.engine_data.flush_icache();
     }
 
     #[allow(clippy::similar_names)]
@@ -919,6 +924,8 @@ impl Cp15 {
             );
         }
         Self::map_all_pu_region_subrange_cache_attrs(emu, dtcm_map_mask, prev_bounds);
+        #[cfg(feature = "jit")]
+        emu.arm9.engine_data.flush_icache();
     }
 
     fn check_itcm_size(&self) {
@@ -999,6 +1006,8 @@ impl Cp15 {
             );
         }
         Self::map_all_pu_region_subrange_cache_attrs(emu, itcm_map_mask, prev_bounds);
+        #[cfg(feature = "jit")]
+        emu.arm9.engine_data.flush_icache();
     }
 
     pub fn read_reg<E: Engine>(emu: &Emu<E>, opcode_1: u8, cn: u8, cm: u8, opcode_2: u8) -> u32 {
@@ -1493,6 +1502,20 @@ impl Cp15 {
 
             // Cache operations
             (7, _, _) => {
+                #[cfg(feature = "jit")]
+                match (cm, opcode_2) {
+                    // Invalidate entire icache (C5,0 / set-index C5,2), flush prefetch buffer
+                    // (C5,4), or invalidate both caches (C7,0).
+                    (5, 0 | 2 | 4) | (7, 0) => emu.arm9.engine_data.flush_icache(),
+                    // Invalidate icache line by MVA (32-byte line on ARM946E-S).
+                    (5, 1) => {
+                        let start = value & !0x1F;
+                        emu.arm9
+                            .engine_data
+                            .invalidate_word_range((start, start.saturating_add(32)));
+                    }
+                    _ => {}
+                }
                 #[cfg(feature = "log")]
                 slog::trace!(
                     emu.arm9.logger,

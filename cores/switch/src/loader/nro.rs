@@ -79,21 +79,26 @@ pub fn load_nro(data: &[u8], mem: &mut VirtualMemory) -> Result<LoadedSwitchImag
 
     // Parse embedded ASET asset section if present after nro_size
     let mut romfs = None;
-    if nro_size > 0 && data.len() >= nro_size + 0x38 && &data[nro_size..nro_size + 4] == b"ASET" {
-        let romfs_rel_off = u64::from_le_bytes(
-            data[nro_size + 0x18..nro_size + 0x20]
-                .try_into()
-                .unwrap_or([0; 8]),
-        ) as usize;
-        let romfs_size = u64::from_le_bytes(
-            data[nro_size + 0x20..nro_size + 0x28]
-                .try_into()
-                .unwrap_or([0; 8]),
-        ) as usize;
-        if romfs_size > 0 {
-            let abs_off = nro_size.saturating_add(romfs_rel_off);
-            if abs_off + romfs_size <= data.len() {
-                romfs = RomFs::parse(&data[abs_off..abs_off + romfs_size]).ok();
+    if nro_size > 0 {
+        if let Some(aset) = data.get(nro_size..) {
+            if aset.len() >= 0x38 && &aset[0..4] == b"ASET" {
+                let romfs_rel_off = usize::try_from(u64::from_le_bytes(
+                    aset[0x28..0x30].try_into().unwrap_or([0; 8]),
+                ))
+                .ok();
+                let romfs_size = usize::try_from(u64::from_le_bytes(
+                    aset[0x30..0x38].try_into().unwrap_or([0; 8]),
+                ))
+                .ok();
+                if let (Some(rel_off), Some(size)) = (romfs_rel_off, romfs_size) {
+                    if size > 0 {
+                        if let Some(end) = rel_off.checked_add(size) {
+                            if let Some(slice) = aset.get(rel_off..end) {
+                                romfs = RomFs::parse(slice).ok();
+                            }
+                        }
+                    }
+                }
             }
         }
     }

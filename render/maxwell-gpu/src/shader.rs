@@ -2,6 +2,7 @@
 
 use crate::regs::ShaderStage;
 use ahash::AHasher;
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 
 /// Typed shader IR operation decoded from Maxwell SASS instructions.
@@ -119,7 +120,7 @@ fn decode_single_sass(insn: u64) -> IrOp {
 
 /// Translates [`ShaderIr`] into WGSL source code.
 pub fn ir_to_wgsl(ir: &ShaderIr) -> String {
-    let mut wgsl = String::new();
+    let mut wgsl = String::with_capacity(2048);
     match ir.stage {
         ShaderStage::Vertex => {
             wgsl.push_str(
@@ -164,104 +165,121 @@ pub fn ir_to_wgsl(ir: &ShaderIr) -> String {
         match *op {
             IrOp::Mov { dst, src } => {
                 if dst != 255 && src != 255 {
-                    wgsl.push_str(&format!("  r[{}] = r[{}];\n", reg(dst), reg(src)));
+                    let _ = writeln!(wgsl, "  r[{}] = r[{}];", reg(dst), reg(src));
                 }
             }
             IrOp::MovImm { dst, imm_bits } => {
                 if dst != 255 {
-                    wgsl.push_str(&format!("  r[{}] = 0x{imm_bits:08x}u;\n", reg(dst)));
+                    let _ = writeln!(wgsl, "  r[{}] = 0x{imm_bits:08x}u;", reg(dst));
                 }
             }
             IrOp::FAdd { dst, a, b } => {
                 if dst != 255 {
-                    wgsl.push_str(&format!(
-                        "  r[{0}] = bitcast<u32>(bitcast<f32>(r[{1}]) + bitcast<f32>(r[{2}]));\n",
+                    let _ = writeln!(
+                        wgsl,
+                        "  r[{0}] = bitcast<u32>(bitcast<f32>(r[{1}]) + bitcast<f32>(r[{2}]));",
                         reg(dst),
                         reg(a),
                         reg(b)
-                    ));
+                    );
                 }
             }
             IrOp::FMul { dst, a, b } => {
                 if dst != 255 {
-                    wgsl.push_str(&format!(
-                        "  r[{0}] = bitcast<u32>(bitcast<f32>(r[{1}]) * bitcast<f32>(r[{2}]));\n",
+                    let _ = writeln!(
+                        wgsl,
+                        "  r[{0}] = bitcast<u32>(bitcast<f32>(r[{1}]) * bitcast<f32>(r[{2}]));",
                         reg(dst),
                         reg(a),
                         reg(b)
-                    ));
+                    );
                 }
             }
             IrOp::FFma { dst, a, b, c } => {
                 if dst != 255 {
-                    wgsl.push_str(&format!(
-                        "  r[{0}] = bitcast<u32>(fma(bitcast<f32>(r[{1}]), bitcast<f32>(r[{2}]), bitcast<f32>(r[{3}])));\n",
+                    let _ = writeln!(
+                        wgsl,
+                        "  r[{0}] = bitcast<u32>(fma(bitcast<f32>(r[{1}]), bitcast<f32>(r[{2}]), bitcast<f32>(r[{3}])));",
                         reg(dst),
                         reg(a),
                         reg(b),
                         reg(c)
-                    ));
+                    );
                 }
             }
             IrOp::IAdd { dst, a, b } => {
                 if dst != 255 {
-                    wgsl.push_str(&format!(
-                        "  r[{0}] = r[{1}] + r[{2}];\n",
+                    let _ = writeln!(
+                        wgsl,
+                        "  r[{0}] = r[{1}] + r[{2}];",
                         reg(dst),
                         reg(a),
                         reg(b)
-                    ));
+                    );
                 }
             }
             IrOp::Ldc { dst, .. } => {
                 if dst != 255 {
-                    wgsl.push_str(&format!("  r[{}] = 0u;\n", reg(dst)));
+                    let _ = writeln!(wgsl, "  r[{}] = 0u;", reg(dst));
                 }
             }
             IrOp::Ald { dst, attr_offset } => {
                 if dst != 255 {
                     let comp = ((attr_offset / 4) & 3) as usize;
-                    let src_expr = match ir.stage {
-                        ShaderStage::Vertex => format!("in.pos[{comp}]"),
-                        ShaderStage::Fragment => format!("in.color[{comp}]"),
-                        ShaderStage::Compute => "0.0".to_string(),
-                    };
-                    wgsl.push_str(&format!(
-                        "  r[{}] = bitcast<u32>({src_expr});\n",
-                        reg(dst)
-                    ));
+                    match ir.stage {
+                        ShaderStage::Vertex => {
+                            let _ = writeln!(
+                                wgsl,
+                                "  r[{}] = bitcast<u32>(in.pos[{comp}]);",
+                                reg(dst)
+                            );
+                        }
+                        ShaderStage::Fragment => {
+                            let _ = writeln!(
+                                wgsl,
+                                "  r[{}] = bitcast<u32>(in.color[{comp}]);",
+                                reg(dst)
+                            );
+                        }
+                        ShaderStage::Compute => {
+                            let _ = writeln!(wgsl, "  r[{}] = bitcast<u32>(0.0);", reg(dst));
+                        }
+                    }
                 }
             }
             IrOp::Ast { attr_offset, src } => {
                 if ir.stage == ShaderStage::Vertex && src != 255 {
                     let comp = ((attr_offset / 4) & 3) as usize;
                     if attr_offset < 0x80 {
-                        wgsl.push_str(&format!(
-                            "  out.pos[{comp}] = bitcast<f32>(r[{}]);\n",
+                        let _ = writeln!(
+                            wgsl,
+                            "  out.pos[{comp}] = bitcast<f32>(r[{}]);",
                             reg(src)
-                        ));
+                        );
                     } else {
-                        wgsl.push_str(&format!(
-                            "  out.color[{comp}] = bitcast<f32>(r[{}]);\n",
+                        let _ = writeln!(
+                            wgsl,
+                            "  out.color[{comp}] = bitcast<f32>(r[{}]);",
                             reg(src)
-                        ));
+                        );
                     }
                 }
             }
             IrOp::Tex { dst, .. } => {
                 if dst != 255 {
-                    wgsl.push_str(&format!("  r[{}] = 0x3f800000u;\n", reg(dst)));
+                    let _ = writeln!(wgsl, "  r[{}] = 0x3f800000u;", reg(dst));
                 }
             }
             IrOp::Sel { dst, a, b, pred } => {
                 if dst != 255 {
-                    wgsl.push_str(&format!(
-                        "  r[{}] = select(r[{}], r[{}], {}u != 0u);\n",
+                    let _ = writeln!(
+                        wgsl,
+                        "  r[{}] = select(r[{}], r[{}], {}u != 0u);",
                         reg(dst),
                         reg(b),
                         reg(a),
                         pred & 1
-                    ));
+                    );
                 }
             }
             IrOp::Exit => break,

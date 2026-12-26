@@ -562,7 +562,7 @@ impl ShaderUnit {
 
     /// Translates the uploaded PICA200 vertex shader into WGSL `@vertex` source.
     pub fn translate_vs_to_wgsl(&self) -> String {
-        let mut wgsl = String::with_capacity(2048);
+        let mut wgsl = String::with_capacity(4096);
         wgsl.push_str(
             "struct VsInput {\n\
              @location(0) v0: vec4<f32>,\n\
@@ -610,25 +610,26 @@ impl ShaderUnit {
                 let src1_reg = (instr >> 12) & 0x7F;
                 let dst_reg = (instr >> 21) & 0x1F;
 
-                let s1 = wgsl_src(src1_reg, swiz1, neg1);
-                let s2 = wgsl_src(src2_reg, swiz2, neg2);
-                let expr = match opcode {
-                    0x00 => format!("({s1} + {s2})"),
-                    0x01 => format!("vec4<f32>(dot(({s1}).xyz, ({s2}).xyz))"),
-                    0x02 => format!("vec4<f32>(dot({s1}, {s2}))"),
-                    0x03 => format!("vec4<f32>(dot(({s1}).xyz, ({s2}).xyz) + ({s2}).w)"),
-                    0x08 => format!("({s1} * {s2})"),
-                    0x0C => format!("max({s1}, {s2})"),
-                    0x0D => format!("min({s1}, {s2})"),
-                    0x13 => s1,
-                    _ => continue,
-                };
-                if let Some(dst_expr) = wgsl_dst(dst_reg) {
-                    let mask_str = wgsl_mask(mask);
-                    if mask_str == "xyzw" {
-                        let _ = writeln!(wgsl, "{dst_expr} = {expr};");
-                    } else if !mask_str.is_empty() {
-                        let _ = writeln!(wgsl, "{dst_expr}.{mask_str} = ({expr}).{mask_str};");
+                if !matches!(opcode, 0x00 | 0x01 | 0x02 | 0x03 | 0x08 | 0x0C | 0x0D | 0x13) {
+                    continue;
+                }
+                if mask != 0 && write_wgsl_dst(&mut wgsl, dst_reg) {
+                    if mask == 0xF {
+                        wgsl.push_str(" = ");
+                        write_wgsl_expr(
+                            &mut wgsl, opcode, src1_reg, swiz1, neg1, src2_reg, swiz2, neg2,
+                        );
+                        wgsl.push_str(";\n");
+                    } else {
+                        wgsl.push('.');
+                        write_wgsl_mask(&mut wgsl, mask);
+                        wgsl.push_str(" = (");
+                        write_wgsl_expr(
+                            &mut wgsl, opcode, src1_reg, swiz1, neg1, src2_reg, swiz2, neg2,
+                        );
+                        wgsl.push_str(").");
+                        write_wgsl_mask(&mut wgsl, mask);
+                        wgsl.push_str(";\n");
                     }
                 }
             }
@@ -648,50 +649,120 @@ impl ShaderUnit {
     }
 }
 
-fn wgsl_src(reg: u32, swiz: u32, negate: bool) -> String {
-    let base = if reg < 0x10 {
-        format!("v[{reg}]")
-    } else if reg < 0x20 {
-        format!("r[{}]", reg - 0x10)
-    } else if reg >= 0x20 && reg - 0x20 < 96 {
-        format!("u.c[{}]", reg - 0x20)
-    } else {
-        "vec4<f32>(0.0)".to_string()
-    };
-    const COMPS: [char; 4] = ['x', 'y', 'z', 'w'];
-    let swiz_str: String = (0..4)
-        .map(|i| COMPS[((swiz >> ((3 - i) * 2)) & 3) as usize])
-        .collect();
+#[allow(clippy::too_many_arguments)]
+fn write_wgsl_expr(
+    out: &mut String,
+    opcode: u32,
+    src1_reg: u32,
+    swiz1: u32,
+    neg1: bool,
+    src2_reg: u32,
+    swiz2: u32,
+    neg2: bool,
+) {
+    match opcode {
+        0x00 => {
+            out.push('(');
+            write_wgsl_src(out, src1_reg, swiz1, neg1);
+            out.push_str(" + ");
+            write_wgsl_src(out, src2_reg, swiz2, neg2);
+            out.push(')');
+        }
+        0x01 => {
+            out.push_str("vec4<f32>(dot((");
+            write_wgsl_src(out, src1_reg, swiz1, neg1);
+            out.push_str(").xyz, (");
+            write_wgsl_src(out, src2_reg, swiz2, neg2);
+            out.push_str(").xyz))");
+        }
+        0x02 => {
+            out.push_str("vec4<f32>(dot(");
+            write_wgsl_src(out, src1_reg, swiz1, neg1);
+            out.push_str(", ");
+            write_wgsl_src(out, src2_reg, swiz2, neg2);
+            out.push_str("))");
+        }
+        0x03 => {
+            out.push_str("vec4<f32>(dot((");
+            write_wgsl_src(out, src1_reg, swiz1, neg1);
+            out.push_str(").xyz, (");
+            write_wgsl_src(out, src2_reg, swiz2, neg2);
+            out.push_str(").xyz) + (");
+            write_wgsl_src(out, src2_reg, swiz2, neg2);
+            out.push_str(").w)");
+        }
+        0x08 => {
+            out.push('(');
+            write_wgsl_src(out, src1_reg, swiz1, neg1);
+            out.push_str(" * ");
+            write_wgsl_src(out, src2_reg, swiz2, neg2);
+            out.push(')');
+        }
+        0x0C => {
+            out.push_str("max(");
+            write_wgsl_src(out, src1_reg, swiz1, neg1);
+            out.push_str(", ");
+            write_wgsl_src(out, src2_reg, swiz2, neg2);
+            out.push(')');
+        }
+        0x0D => {
+            out.push_str("min(");
+            write_wgsl_src(out, src1_reg, swiz1, neg1);
+            out.push_str(", ");
+            write_wgsl_src(out, src2_reg, swiz2, neg2);
+            out.push(')');
+        }
+        0x13 => write_wgsl_src(out, src1_reg, swiz1, neg1),
+        _ => unreachable!(),
+    }
+}
+
+fn write_wgsl_src(out: &mut String, reg: u32, swiz: u32, negate: bool) {
     if negate {
-        format!("-({base}.{swiz_str})")
-    } else {
-        format!("{base}.{swiz_str}")
+        out.push_str("-(");
     }
-}
-
-fn wgsl_dst(reg: u32) -> Option<String> {
     if reg < 0x10 {
-        Some(format!("o[{reg}]"))
+        let _ = write!(out, "v[{reg}]");
     } else if reg < 0x20 {
-        Some(format!("r[{}]", reg - 0x10))
+        let _ = write!(out, "r[{}]", reg - 0x10);
+    } else if reg >= 0x20 && reg - 0x20 < 96 {
+        let _ = write!(out, "u.c[{}]", reg - 0x20);
     } else {
-        None
+        out.push_str("vec4<f32>(0.0)");
+    }
+    out.push('.');
+    const COMPS: [char; 4] = ['x', 'y', 'z', 'w'];
+    for i in 0..4 {
+        out.push(COMPS[((swiz >> ((3 - i) * 2)) & 3) as usize]);
+    }
+    if negate {
+        out.push(')');
     }
 }
 
-fn wgsl_mask(mask: u32) -> String {
-    let mut s = String::new();
+fn write_wgsl_dst(out: &mut String, reg: u32) -> bool {
+    if reg < 0x10 {
+        let _ = write!(out, "o[{reg}]");
+        true
+    } else if reg < 0x20 {
+        let _ = write!(out, "r[{}]", reg - 0x10);
+        true
+    } else {
+        false
+    }
+}
+
+fn write_wgsl_mask(out: &mut String, mask: u32) {
     if (mask & 8) != 0 {
-        s.push('x');
+        out.push('x');
     }
     if (mask & 4) != 0 {
-        s.push('y');
+        out.push('y');
     }
     if (mask & 2) != 0 {
-        s.push('z');
+        out.push('z');
     }
     if (mask & 1) != 0 {
-        s.push('w');
+        out.push('w');
     }
-    s
 }

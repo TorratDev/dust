@@ -44,19 +44,50 @@ pub fn linear_to_block_linear(
     height: usize,
     block_height_gobs: usize,
 ) -> Vec<u8> {
+    let bh_gobs = block_height_gobs.max(1);
     let gob_w = width_bytes.div_ceil(GOB_WIDTH).max(1);
-    let gob_h = height.div_ceil(GOB_HEIGHT).div_ceil(block_height_gobs.max(1))
-        * block_height_gobs.max(1);
+    let gob_h = height.div_ceil(GOB_HEIGHT).div_ceil(bh_gobs) * bh_gobs;
     let mut dst = vec![0u8; gob_w * gob_h * GOB_SIZE];
+    let dst_len = dst.len();
 
     for y in 0..height {
         let row_start = y * width_bytes;
-        for x in 0..width_bytes {
-            if let Some(&b) = src.get(row_start + x) {
-                let off = block_linear_offset(x, y, width_bytes, block_height_gobs);
-                if off < dst.len() {
-                    dst[off] = b;
+        if row_start >= src.len() {
+            break;
+        }
+        let y_gob = y / GOB_HEIGHT;
+        let y_in_gob = y % GOB_HEIGHT;
+        let block_y = y_gob / bh_gobs;
+        let gob_in_block_y = y_gob % bh_gobs;
+        let gob_row_base = block_y * gob_w * bh_gobs + gob_in_block_y;
+        let y_intra = ((y_in_gob & 0x06) << 5) | ((y_in_gob & 0x01) << 4);
+
+        let mut x = 0;
+        while x < width_bytes {
+            let x_gob = x / GOB_WIDTH;
+            let x_in_gob = x % GOB_WIDTH;
+            let gob_base = (gob_row_base + x_gob * bh_gobs) * GOB_SIZE;
+            // Disjoint intra-GOB bits guarantee bytes x..x+16 are contiguous when x & 0xF == 0.
+            let seg_off = gob_base
+                + (((x_in_gob & 0x20) << 3)
+                    | y_intra
+                    | ((x_in_gob & 0x10) << 1)
+                    | (x_in_gob & 0x0F));
+
+            if (x & 0x0F) == 0
+                && x + 16 <= width_bytes
+                && row_start + x + 16 <= src.len()
+                && seg_off + 16 <= dst_len
+            {
+                dst[seg_off..seg_off + 16].copy_from_slice(&src[row_start + x..row_start + x + 16]);
+                x += 16;
+            } else {
+                if let Some(&b) = src.get(row_start + x) {
+                    if seg_off < dst_len {
+                        dst[seg_off] = b;
+                    }
                 }
+                x += 1;
             }
         }
     }
@@ -70,13 +101,39 @@ pub fn block_linear_to_linear(
     height: usize,
     block_height_gobs: usize,
 ) -> Vec<u8> {
+    let bh_gobs = block_height_gobs.max(1);
+    let gob_w = width_bytes.div_ceil(GOB_WIDTH).max(1);
     let mut dst = vec![0u8; width_bytes * height];
+
     for y in 0..height {
         let row_start = y * width_bytes;
-        for x in 0..width_bytes {
-            let off = block_linear_offset(x, y, width_bytes, block_height_gobs);
-            if let Some(&b) = src.get(off) {
-                dst[row_start + x] = b;
+        let y_gob = y / GOB_HEIGHT;
+        let y_in_gob = y % GOB_HEIGHT;
+        let block_y = y_gob / bh_gobs;
+        let gob_in_block_y = y_gob % bh_gobs;
+        let gob_row_base = block_y * gob_w * bh_gobs + gob_in_block_y;
+        let y_intra = ((y_in_gob & 0x06) << 5) | ((y_in_gob & 0x01) << 4);
+
+        let mut x = 0;
+        while x < width_bytes {
+            let x_gob = x / GOB_WIDTH;
+            let x_in_gob = x % GOB_WIDTH;
+            let gob_base = (gob_row_base + x_gob * bh_gobs) * GOB_SIZE;
+            // Disjoint intra-GOB bits guarantee bytes x..x+16 are contiguous when x & 0xF == 0.
+            let seg_off = gob_base
+                + (((x_in_gob & 0x20) << 3)
+                    | y_intra
+                    | ((x_in_gob & 0x10) << 1)
+                    | (x_in_gob & 0x0F));
+
+            if (x & 0x0F) == 0 && x + 16 <= width_bytes && seg_off + 16 <= src.len() {
+                dst[row_start + x..row_start + x + 16].copy_from_slice(&src[seg_off..seg_off + 16]);
+                x += 16;
+            } else {
+                if let Some(&b) = src.get(seg_off) {
+                    dst[row_start + x] = b;
+                }
+                x += 1;
             }
         }
     }

@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   FEATURES: xq-audio,discord-presence,log,debug-views,pu-checks,gdb-server,dldi,agent-server
@@ -20,8 +24,9 @@ jobs:
   clippy:
     name: Clippy (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -63,5 +68,46 @@ jobs:
       uses: actions-rs/clippy-check@v1
       with:
         name: Run clippy (${{ matrix.os }}, all features)
+        token: ${{ secrets.GITHUB_TOKEN }}
+        args: --no-default-features --features=${{ env.FEATURES }} --package dust-desktop
+
+  clippy-macos:
+    name: Clippy (macos-15-intel)
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: macos-15-intel
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install stable toolchain
+      uses: dtolnay/rust-toolchain@v1
+      with:
+        toolchain: stable
+        components: clippy
+
+    - name: Cache Cargo registry
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry
+        enableCrossOsArchive: true
+
+    - name: Update dependencies
+      run: cargo update
+
+    - name: Run clippy (no default features)
+      uses: actions-rs/clippy-check@v1
+      with:
+        name: Run clippy (macos-15-intel, no default features)
+        token: ${{ secrets.GITHUB_TOKEN }}
+        args: --no-default-features --package dust-desktop
+
+    - name: Run clippy (all features)
+      uses: actions-rs/clippy-check@v1
+      with:
+        name: Run clippy (macos-15-intel, all features)
         token: ${{ secrets.GITHUB_TOKEN }}
         args: --no-default-features --features=${{ env.FEATURES }} --package dust-desktop
