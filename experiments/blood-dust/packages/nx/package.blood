@@ -1,0 +1,8 @@
+Package {
+    name: "dust_nx"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "dust_common", source: .Path { path: "../common" } },
+    ]
+}

@@ -1,0 +1,328 @@
+namespace dust_ds
+
+// Exact DS 16-channel audio DSP mixer extracted from `core/src/audio/{audio.rs,channel.rs}`.
+// (`dust_core::audio::Audio` internals are private, so both Blood and Rust run the
+// identical extracted DSP kernel for bit-exact Blood vs Rust parity.)
+pub const AUDIO_SAMPLES: u64 = 65536u64 // 2s @ 32.768 kHz
+pub const AUDIO_CHUNKS: u64 = 16u64
+pub const AUDIO_CHUNK_SAMPLES: u64 = 4096u64
+
+const FMT_PCM8: u8 = 0u8
+const FMT_PCM16: u8 = 1u8
+const FMT_ADPCM: u8 = 2u8
+const FMT_PSG_WAVE: u8 = 3u8
+const FMT_PSG_NOISE: u8 = 4u8
+
+const ADPCM_INDEX_TABLE: [i8; 8] = [-1i8, -1i8, -1i8, -1i8, 2i8, 4i8, 6i8, 8i8]
+
+const ADPCM_TABLE: [u16; 89] = [
+    0x0007u16, 0x0008u16, 0x0009u16, 0x000Au16, 0x000Bu16, 0x000Cu16, 0x000Du16, 0x000Eu16,
+    0x0010u16, 0x0011u16, 0x0013u16, 0x0015u16, 0x0017u16, 0x0019u16, 0x001Cu16, 0x001Fu16,
+    0x0022u16, 0x0025u16, 0x0029u16, 0x002Du16, 0x0032u16, 0x0037u16, 0x003Cu16, 0x0042u16,
+    0x0049u16, 0x0050u16, 0x0058u16, 0x0061u16, 0x006Bu16, 0x0076u16, 0x0082u16, 0x008Fu16,
+    0x009Du16, 0x00ADu16, 0x00BEu16, 0x00D1u16, 0x00E6u16, 0x00FDu16, 0x0117u16, 0x0133u16,
+    0x0151u16, 0x0173u16, 0x0198u16, 0x01C1u16, 0x01EEu16, 0x0220u16, 0x0256u16, 0x0292u16,
+    0x02D4u16, 0x031Cu16, 0x036Cu16, 0x03C3u16, 0x0424u16, 0x048Eu16, 0x0502u16, 0x0583u16,
+    0x0610u16, 0x06ABu16, 0x0756u16, 0x0812u16, 0x08E0u16, 0x09C3u16, 0x0ABDu16, 0x0BD0u16,
+    0x0CFFu16, 0x0E4Cu16, 0x0FBAu16, 0x114Cu16, 0x1307u16, 0x14EEu16, 0x1706u16, 0x1954u16,
+    0x1BDCu16, 0x1EA5u16, 0x21B6u16, 0x2515u16, 0x28CAu16, 0x2CDFu16, 0x315Bu16, 0x364Bu16,
+    0x3BB9u16, 0x41B2u16, 0x4844u16, 0x4F7Eu16, 0x5771u16, 0x602Fu16, 0x69CEu16, 0x7462u16,
+    0x7FFFu16,
+]
+
+const PSG_TABLE: [i16; 64] = [
+    -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16,  0x7FFFi16,
+    -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16,  0x7FFFi16,  0x7FFFi16,
+    -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,
+    -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,
+    -0x7FFFi16, -0x7FFFi16, -0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,
+    -0x7FFFi16, -0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,
+    -0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,  0x7FFFi16,
+    -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16, -0x7FFFi16,
+]
+
+@derive(Copy)
+pub struct AudioChannel {
+    pub fmt: u8
+    pub volume: i32
+    pub volume_shift: u32
+    pub pan: i64
+    pub psg_duty: u64
+    pub timer_reload: u32
+    pub timer_counter: u32
+    pub cur_sample_index: i32
+    pub cur_src_off: u64
+    pub total_size: u64
+    pub total_samples: i32
+    pub loop_start_sample_index: i32
+    pub last_sample: i16
+    pub adpcm_value: i16
+    pub loop_start_adpcm_value: i16
+    pub adpcm_index: i32
+    pub loop_start_adpcm_index: i32
+    pub adpcm_byte: u8
+    pub noise_lfsr: u16
+}
+
+pub struct AudioMixer {
+    pub channels: Vec<AudioChannel>
+    pub pcm_ram: Vec<u8> // 16 * 512 bytes (channel c at c * 512)
+    pub master_volume: i64
+    pub bias: i64
+}
+
+@overflow(wrap)
+fn vol_shift_of(raw: u64) -> u32 {
+    match raw {
+        0u64 => 4u32,
+        1u64 => 3u32,
+        2u64 => 2u32,
+        _ => 0u32,
+    }
+}
+
+@overflow(wrap)
+pub fn audio_new() -> AudioMixer {
+    let pcm_ram = Vec.filled<u8>(16u64 * 512u64, 0u8)
+    let channels = Vec.with_capacity<AudioChannel>(16u64)
+
+    for ch in 0u64..16u64 {
+        let base = ch * 512u64
+        for i in 0u64..512u64 {
+            pcm_ram[base + i] = ((i * 37u64 + ch * 73u64 + (i >> 3u64) * 19u64) ^ 0x5Au64).to_u8()
+        }
+
+        let fmt: u8 = if ch < 3u64 {
+            FMT_PCM8
+        } else if ch < 5u64 {
+            FMT_PCM16
+        } else if ch < 8u64 {
+            FMT_ADPCM
+        } else if ch < 14u64 {
+            FMT_PSG_WAVE
+        } else {
+            FMT_PSG_NOISE
+        }
+
+        if fmt == FMT_ADPCM {
+            let init_val = ((ch.to_i32() - 6i32) * 2048i32).to_u32() & 0xFFFFu32
+            let init_idx = ((ch - 5u64) * 12u64).to_u32()
+            let header = init_val | (init_idx << 16u32)
+            pcm_ram[base] = (header & 0xFFu32).to_u8()
+            pcm_ram[base + 1u64] = ((header >> 8u32) & 0xFFu32).to_u8()
+            pcm_ram[base + 2u64] = ((header >> 16u32) & 0xFFu32).to_u8()
+            pcm_ram[base + 3u64] = ((header >> 24u32) & 0xFFu32).to_u8()
+        }
+
+        let vol_raw: i32 = if ch == 0u64 { 127i32 } else { 70i32 + (ch.to_i32() * 3i32) }
+        let volume: i32 = if vol_raw == 127i32 { 128i32 } else { vol_raw }
+        let volume_shift = vol_shift_of(ch & 3u64)
+        let pan_raw: i64 = if ch == 15u64 { 127i64 } else { ch.to_i64() * 8i64 }
+        let pan: i64 = if pan_raw == 127i64 { 128i64 } else { pan_raw }
+        let timer_reload = (0xFC00u64 + ch * 0x0028u64).to_u32()
+        let psg_duty = if ch >= 8u64 && ch < 14u64 { ch - 8u64 } else { 0u64 }
+
+        let total_size: u64 = if fmt == FMT_PCM16 { 512u64 } else { 256u64 }
+        let total_samples: i32 = if fmt == FMT_ADPCM { 512i32 } else { 256i32 }
+        let loop_start_sample_index: i32 = match fmt {
+            FMT_PCM16 => 2i32,
+            FMT_ADPCM => 8i32,
+            _ => 4i32,
+        }
+        let cur_sample_index: i32 = if fmt == FMT_PSG_WAVE || fmt == FMT_PSG_NOISE {
+            -1i32
+        } else {
+            -3i32
+        }
+
+        channels.push(AudioChannel {
+            fmt,
+            volume,
+            volume_shift,
+            pan,
+            psg_duty,
+            timer_reload,
+            timer_counter: timer_reload,
+            cur_sample_index,
+            cur_src_off: 0u64,
+            total_size,
+            total_samples,
+            loop_start_sample_index,
+            last_sample: 0i16,
+            adpcm_value: 0i16,
+            loop_start_adpcm_value: 0i16,
+            adpcm_index: 0i32,
+            loop_start_adpcm_index: 0i32,
+            adpcm_byte: 0u8,
+            noise_lfsr: 0x7FFFu16,
+        })
+    }
+
+    AudioMixer {
+        channels,
+        pcm_ram,
+        master_volume: 128i64,
+        bias: 0x200i64,
+    }
+}
+
+@overflow(wrap)
+fn step_channel(mut c: AudioChannel, pcm_ram: [u8], base: u64) {
+    match c.fmt {
+        FMT_PCM8 => {
+            c.cur_sample_index = c.cur_sample_index + 1i32
+            if c.cur_sample_index < 0i32 {
+                if c.cur_sample_index >= -1i32 {
+                    c.last_sample = 0i16
+                }
+                return
+            }
+            if c.cur_sample_index >= c.total_samples {
+                c.cur_sample_index = c.loop_start_sample_index
+            }
+            let sample = pcm_ram[base + c.cur_src_off].to_i8()
+            c.cur_src_off = c.cur_src_off + 1u64
+            if c.cur_src_off >= c.total_size {
+                c.cur_src_off = 4u64
+            }
+            c.last_sample = (sample.to_i16() << 8i16)
+        }
+        FMT_PCM16 => {
+            c.cur_sample_index = c.cur_sample_index + 1i32
+            if c.cur_sample_index < 0i32 {
+                if c.cur_sample_index >= -1i32 {
+                    c.last_sample = 0i16
+                }
+                return
+            }
+            if c.cur_sample_index >= c.total_samples {
+                c.cur_sample_index = c.loop_start_sample_index
+            }
+            let lo = pcm_ram[base + c.cur_src_off].to_u16()
+            let hi = pcm_ram[base + c.cur_src_off + 1u64].to_u16()
+            c.cur_src_off = c.cur_src_off + 2u64
+            if c.cur_src_off >= c.total_size {
+                c.cur_src_off = 4u64
+            }
+            c.last_sample = (lo | (hi << 8u16)).to_i16()
+        }
+        FMT_ADPCM => {
+            c.cur_sample_index = c.cur_sample_index + 1i32
+            if c.cur_sample_index < 8i32 {
+                if c.cur_sample_index >= -1i32 {
+                    c.last_sample = 0i16
+                }
+                if c.cur_sample_index == 0i32 {
+                    let h0 = pcm_ram[base].to_u32()
+                    let h1 = pcm_ram[base + 1u64].to_u32()
+                    let h2 = pcm_ram[base + 2u64].to_u32()
+                    let h3 = pcm_ram[base + 3u64].to_u32()
+                    let header = h0 | (h1 << 8u32) | (h2 << 16u32) | (h3 << 24u32)
+                    let val = (header & 0xFFFFu32).to_i16()
+                    if val < -0x7FFFi16 { val = -0x7FFFi16 }
+                    let idx = ((header >> 16u32) & 0xFFu32).to_i32()
+                    if idx > 88i32 { idx = 88i32 }
+                    c.adpcm_value = val
+                    c.adpcm_index = idx
+                    c.loop_start_adpcm_value = val
+                    c.loop_start_adpcm_index = idx
+                    c.cur_src_off = 4u64
+                }
+                return
+            }
+            if c.cur_sample_index >= c.total_samples {
+                c.cur_sample_index = c.loop_start_sample_index
+                c.adpcm_value = c.loop_start_adpcm_value
+                c.adpcm_index = c.loop_start_adpcm_index
+                c.last_sample = c.adpcm_value
+                c.adpcm_byte = pcm_ram[base + 4u64]
+                c.cur_src_off = 5u64
+                return
+            }
+            let nibble = if (c.cur_sample_index & 1i32) == 0i32 {
+                c.adpcm_byte = pcm_ram[base + c.cur_src_off]
+                c.cur_src_off = c.cur_src_off + 1u64
+                c.adpcm_byte & 0xFu8
+            } else {
+                c.adpcm_byte >> 4u8
+            }
+            let table_entry = ADPCM_TABLE[c.adpcm_index.to_u64()].to_u32()
+            let diff = table_entry >> 3u32
+            if (nibble & 1u8) != 0u8 { diff = diff + (table_entry >> 2u32) }
+            if (nibble & 2u8) != 0u8 { diff = diff + (table_entry >> 1u32) }
+            if (nibble & 4u8) != 0u8 { diff = diff + table_entry }
+            let next_val = if (nibble & 8u8) == 0u8 {
+                let v = c.adpcm_value.to_i32() + diff.to_i32()
+                if v > 0x7FFFi32 { 0x7FFFi32 } else { v }
+            } else {
+                let v = c.adpcm_value.to_i32() - diff.to_i32()
+                if v < -0x7FFFi32 { -0x7FFFi32 } else { v }
+            }
+            c.adpcm_value = next_val.to_i16()
+            let next_idx = c.adpcm_index + ADPCM_INDEX_TABLE[(nibble & 7u8).to_u64()].to_i32()
+            if next_idx < 0i32 { next_idx = 0i32 }
+            if next_idx > 88i32 { next_idx = 88i32 }
+            c.adpcm_index = next_idx
+            if c.cur_sample_index == c.loop_start_sample_index {
+                c.loop_start_adpcm_value = c.adpcm_value
+                c.loop_start_adpcm_index = c.adpcm_index
+            }
+            c.last_sample = c.adpcm_value
+        }
+        FMT_PSG_WAVE => {
+            c.cur_sample_index = c.cur_sample_index + 1i32
+            let idx = (c.psg_duty << 3u64) | (c.cur_sample_index.to_u64() & 7u64)
+            c.last_sample = PSG_TABLE[idx]
+        }
+        _ => {
+            if (c.noise_lfsr & 1u16) == 0u16 {
+                c.noise_lfsr = c.noise_lfsr >> 1u16
+                c.last_sample = 0x7FFFi16
+            } else {
+                c.noise_lfsr = (c.noise_lfsr >> 1u16) ^ 0x6000u16
+                c.last_sample = -0x7FFFi16
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn audio_mix_chunk(mut m: AudioMixer, count: u64, hash_in: u64) -> u64 {
+    let h = hash_in
+    for _s in 0u64..count {
+        let mix_l: i64 = 0i64
+        let mix_r: i64 = 0i64
+        for ch in 0u64..16u64 {
+            let c = m.channels[ch]
+            let tc = c.timer_counter + 512u32
+            let base = ch * 512u64
+            while (tc >> 16u32) != 0u32 {
+                tc = tc - 65536u32 + c.timer_reload
+                step_channel(mut c, m.pcm_ram, base)
+            }
+            c.timer_counter = tc
+            m.channels[ch] = c
+
+            let raw = (c.last_sample.to_i32() << c.volume_shift.to_i32()) * c.volume
+            let s64 = raw.to_i64()
+            let r_vol = c.pan
+            let l_vol = 128i64 - r_vol
+            mix_l = mix_l + ((s64 * l_vol) >> 10i64)
+            mix_r = mix_r + ((s64 * r_vol) >> 10i64)
+        }
+        let l = ((mix_l * m.master_volume) >> 21i64) + m.bias
+        if l < 0i64 { l = 0i64 }
+        if l > 0x3FFi64 { l = 0x3FFi64 }
+        let r = ((mix_r * m.master_volume) >> 21i64) + m.bias
+        if r < 0i64 { r = 0i64 }
+        if r > 0x3FFi64 { r = 0x3FFi64 }
+        h = dust_common.fnv1a_u16(h, l.to_u16())
+        h = dust_common.fnv1a_u16(h, r.to_u16())
+    }
+    h
+}
+
+pub fn run_audio_samples(count: u64) -> u64 {
+    let m = audio_new()
+    audio_mix_chunk(mut m, count, dust_common.fnv1a_init())
+}

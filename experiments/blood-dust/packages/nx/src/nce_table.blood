@@ -1,0 +1,148 @@
+/// Pure-Blood port of `cores/switch/src/cpu/nce/mod.rs` scanner, branch encoders, and `NceTrampolineTable::build`.
+namespace dust_nx
+
+pub const NCE_STUB_WORDS: u64 = 4
+
+@derive(Copy, Eq)
+pub enum TrapKind {
+    Svc(u16)
+    MrsTpidrro
+    MrsCntvct
+}
+
+@derive(Copy, Eq)
+pub struct TrapDescriptor {
+    pub offset: u64
+    pub raw_insn: u32
+    pub kind: TrapKind
+}
+
+pub struct NceTrampolineTable {
+    pub base_addr: u64
+    pub traps: Vec<TrapDescriptor>
+    pub patched_text: Vec<u32>
+    pub trampoline_words: Vec<u32>
+    pub trampoline_base_addr: u64
+}
+
+@overflow(wrap)
+pub fn scan_text(base_addr: u64, words: [u32]) -> Vec<TrapDescriptor> {
+    let traps: Vec<TrapDescriptor> = []
+    let n = words.len()
+    for i in 0..n {
+        let insn = words[i]
+        let offset = base_addr + i * 4
+        if (insn & 0xFFE0001F) == 0xD4000001 {
+            traps.push(TrapDescriptor {
+                offset,
+                raw_insn: insn,
+                kind: .Svc(((insn >> 5) & 0xFFFF).to_u16()),
+            })
+        } else if (insn & 0xFFF00000) == 0xD5300000 {
+            let sysreg = (insn >> 5) & 0x7FFF
+            if sysreg == 0x5E83 {
+                traps.push(TrapDescriptor { offset, raw_insn: insn, kind: .MrsTpidrro })
+            } else if sysreg == 0x5F01 {
+                traps.push(TrapDescriptor { offset, raw_insn: insn, kind: .MrsCntvct })
+            }
+        }
+    }
+    move traps
+}
+
+@overflow(wrap)
+fn encode_aarch64_branch(opcode: u32, from: u64, to: u64) -> Option<u32> {
+    if (from & 3) != 0 || (to & 3) != 0 { return .None }
+    let delta: i64 = (to - from).to_i64()
+    // Signed 26-bit word offset range: [-128 MiB, +128 MiB - 4]
+    if to >= from {
+        let dist = to - from
+        if dist >= (128u64 << 20) { return .None }
+    } else {
+        let dist = from - to
+        if dist > (128u64 << 20) { return .None }
+    }
+    let imm26: i64 = delta >> 2
+    .Some(opcode | (imm26.to_u32() & 0x03FFFFFF))
+}
+
+pub fn encode_aarch64_bl(from: u64, to: u64) -> Option<u32> {
+    encode_aarch64_branch(0x94000000, from, to)
+}
+
+pub fn encode_aarch64_b(from: u64, to: u64) -> Option<u32> {
+    encode_aarch64_branch(0x14000000, from, to)
+}
+
+/// Scans `text_words`, generates a 16-byte-aligned trampoline table immediately after the
+/// text region, and patches each trapped `SVC`/`MRS` instruction with `BL` to its stub.
+@overflow(wrap)
+pub fn build_nce_table(base_addr: u64, text_words: [u32]) -> NceTrampolineTable {
+    let movz_x16_base: u32 = 0xD2800010
+    let nop: u32 = 0xD503201F
+    let ret: u32 = 0xD65F03C0
+
+    let traps = scan_text(base_addr, text_words)
+    let text_len = text_words.len()
+    let patched_text: Vec<u32> = Vec.with_capacity(text_len)
+    for w in text_words {
+        patched_text.push(w)
+    }
+
+    // Align the trampoline table start to 16 bytes (4 words).
+    let text_end_addr = base_addr + text_len * 4
+    let trampoline_base_addr = (text_end_addr + 15) & ~15u64
+    let trap_count = traps.len()
+    let trampoline_words: Vec<u32> = Vec.with_capacity(trap_count * NCE_STUB_WORDS)
+
+    for idx in 0..trap_count {
+        let trap = traps[idx]
+        let stub_addr = trampoline_base_addr + (idx * NCE_STUB_WORDS) * 4
+        let trap_imm = (idx & 0xFFFF).to_u32()
+        trampoline_words.push(movz_x16_base | (trap_imm << 5))
+        trampoline_words.push(nop)
+        trampoline_words.push(nop)
+        trampoline_words.push(ret)
+
+        let word_idx = (trap.offset - base_addr) >> 2
+        if encode_aarch64_bl(trap.offset, stub_addr) is .Some(bl) {
+            if word_idx < patched_text.len() {
+                patched_text[word_idx] = bl
+            }
+        }
+    }
+
+    NceTrampolineTable {
+        base_addr,
+        traps,
+        patched_text,
+        trampoline_words,
+        trampoline_base_addr,
+    }
+}
+
+@overflow(wrap)
+pub fn table_checksum(table: NceTrampolineTable) -> u64 {
+    let h = dust_common.fnv1a_init()
+    h = dust_common.fnv1a_u64(h, table.trampoline_base_addr)
+    h = dust_common.fnv1a_u64(h, table.traps.len())
+    for t in table.traps {
+        h = dust_common.fnv1a_u64(h, t.offset)
+        h = dust_common.fnv1a_u64(h, t.raw_insn.to_u64())
+        let tag: u64 = match t.kind {
+            .Svc(imm) => 1u64 | (imm.to_u64() << 8)
+            .MrsTpidrro => 2u64
+            .MrsCntvct => 3u64
+        }
+        h = dust_common.fnv1a_u64(h, tag)
+    }
+    h = dust_common.fnv1a_u64(h, table.patched_text.len())
+    for w in table.patched_text {
+        h = dust_common.fnv1a_u32(h, w)
+    }
+    h = dust_common.fnv1a_u64(h, table.trampoline_words.len())
+    for w in table.trampoline_words {
+        h = dust_common.fnv1a_u32(h, w)
+    }
+    h
+}

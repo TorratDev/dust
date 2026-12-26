@@ -1,0 +1,127 @@
+/// Native x86-64 Switch JIT verification and benchmark entry points.
+namespace dust_nx_jit
+
+const JIT_EXEC_SAMPLES: u64 = 5
+const JIT_COMPILE_SAMPLES: u64 = 3
+
+@overflow(wrap)
+pub fn verify_nx_jit() -> (bool, str) needs { JitHost, CacheLinux, CacheMac, JitCode } {
+    let prog = dust_nx.build_alu_loop_program()
+    let mem = dust_nx.CodeMem.new(dust_nx.BENCH_BASE_ADDR, move prog)
+
+    let interp_cpu = dust_nx.Arm64State.new()
+    interp_cpu.pc = dust_nx.BENCH_BASE_ADDR
+    let interp_cycles = dust_nx.run_interp_cycles(mut interp_cpu, mut mem, 160004)
+    let interp_sum = dust_nx.state_checksum(interp_cpu)
+
+    let jit = X64Jit.off()
+    if !jit.open() {
+        return (false, "FAIL nx_jit open: unsupported arch or mmap refused")
+    }
+    defer jit.close()
+
+    let jit_cpu = dust_nx.Arm64State.new()
+    jit_cpu.pc = dust_nx.BENCH_BASE_ADDR
+    let jit_cycles = jit.run_cycles(mut jit_cpu, mut mem, 160004)
+    let jit_sum = dust_nx.state_checksum(jit_cpu)
+
+    if interp_cycles != 160004 || jit_cycles != 160004 || interp_sum != jit_sum {
+        return (false, "FAIL nx_jit alu parity mismatch: interp=${interp_sum} jit=${jit_sum}")
+    }
+
+    // Verify high registers (x[16..30], offset >= 128) via disp32 encoding
+    let hi_prog: Vec<u32> = [
+        0xD2824698, // MOVZ X24, #0x1234
+        0x91000719, // ADD X25, X24, #1
+        0x8B18033A, // ADD X26, X25, X24
+        0xD503201F, // NOP
+    ]
+    let hi_mem = dust_nx.CodeMem.new(0x2000, move hi_prog)
+    let hi_i = dust_nx.Arm64State.new()
+    hi_i.pc = 0x2000
+    let _ = dust_nx.run_interp_cycles(mut hi_i, mut hi_mem, 4)
+    let hi_j = dust_nx.Arm64State.new()
+    hi_j.pc = 0x2000
+    let _ = jit.run_cycles(mut hi_j, mut hi_mem, 4)
+    if dust_nx.state_checksum(hi_i) != dust_nx.state_checksum(hi_j) || hi_j.x[26] != 0x2469 {
+        return (false, "FAIL nx_jit high-register disp32 mismatch")
+    }
+
+    (true, "ok jit_sum=${jit_sum} hi_x26=${hi_j.x[26]}")
+}
+
+@overflow(wrap)
+pub fn run_nx_jit_benches() -> Vec<dust_common.BenchResult> needs { std.sys.Clock, JitHost, CacheLinux, CacheMac, JitCode } {
+    let results: Vec<dust_common.BenchResult> = []
+    let jit = X64Jit.off()
+    if !jit.open() {
+        return move results
+    }
+    defer jit.close()
+
+    // ---- 1. nx_arm64_jit_exec (warm cache, 16,000,004 cycles)
+    let prog = dust_nx.build_alu_loop_program()
+    let mem = dust_nx.CodeMem.new(dust_nx.BENCH_BASE_ADDR, move prog)
+    let jwarm = dust_nx.Arm64State.new()
+    jwarm.pc = dust_nx.BENCH_BASE_ADDR
+    let _ = jit.run_cycles(mut jwarm, mut mem, 160004)
+
+    let exec_samples: Vec<u64> = Vec.with_capacity(JIT_EXEC_SAMPLES)
+    let exec_ops: u64 = dust_nx.BENCH_LOOP_BUDGET
+    let exec_sum: u64 = 0
+    for _ in 0..JIT_EXEC_SAMPLES {
+        let jit_cpu = dust_nx.Arm64State.new()
+        jit_cpu.pc = dust_nx.BENCH_BASE_ADDR
+        let t0 = std.sys.Clock.now()
+        let executed = jit.run_cycles(mut jit_cpu, mut mem, dust_nx.BENCH_LOOP_BUDGET)
+        let t1 = std.sys.Clock.now()
+        exec_samples.push(t1 - t0)
+        exec_ops = executed
+        exec_sum = dust_nx.state_checksum(jit_cpu)
+    }
+    let (e_p50, e_p99) = dust_common.percentiles_ns(mut exec_samples)
+    results.push(dust_common.BenchResult {
+        console: "switch",
+        name: "nx_arm64_jit_exec",
+        unit: "MIPS",
+        ns: e_p50,
+        ops: exec_ops,
+        p50_ns: e_p50,
+        p99_ns: e_p99,
+        checksum: exec_sum,
+    })
+
+    // ---- 2. nx_arm64_jit_compile_500 (cold compile of 500 distinct 16-insn blocks)
+    let cwords = dust_nx.build_compile_blocks(dust_nx.BENCH_COMPILE_BLOCKS)
+    let cmem = dust_nx.CodeMem.new(0x100000, move cwords)
+    let comp_samples: Vec<u64> = Vec.with_capacity(JIT_COMPILE_SAMPLES)
+    let compiled_sum: u64 = dust_common.fnv1a_init()
+    for _ in 0..JIT_COMPILE_SAMPLES {
+        jit.reset_cache()
+        let sum = dust_common.fnv1a_init()
+        let t0 = std.sys.Clock.now()
+        for b in 0..dust_nx.BENCH_COMPILE_BLOCKS {
+            let pc = 0x100000 + b * 64
+            let opt = jit.compile_and_cache(pc, cmem)
+            if opt is .Some(_) {
+                sum = dust_common.fnv1a_u64(sum, pc)
+            }
+        }
+        let t1 = std.sys.Clock.now()
+        comp_samples.push(t1 - t0)
+        compiled_sum = sum
+    }
+    let (c_p50, c_p99) = dust_common.percentiles_ns(mut comp_samples)
+    results.push(dust_common.BenchResult {
+        console: "switch",
+        name: "nx_arm64_jit_compile_500",
+        unit: "blk/s",
+        ns: c_p50,
+        ops: dust_nx.BENCH_COMPILE_BLOCKS,
+        p50_ns: c_p50,
+        p99_ns: c_p99,
+        checksum: compiled_sum,
+    })
+
+    move results
+}

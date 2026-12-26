@@ -1,0 +1,261 @@
+/// Pure-Blood byte-identical port of `render/maxwell-gpu/src/shader.rs`.
+namespace dust_nx
+
+@derive(Copy, Eq)
+pub enum ShaderStage {
+    Vertex
+    Fragment
+    Compute
+}
+
+@derive(Copy, Eq)
+pub enum IrOp {
+    Mov { dst: u8, src: u8 }
+    MovImm { dst: u8, imm_bits: u32 }
+    FAdd { dst: u8, a: u8, b: u8 }
+    FMul { dst: u8, a: u8, b: u8 }
+    FFma { dst: u8, a: u8, b: u8, c: u8 }
+    IAdd { dst: u8, a: u8, b: u8 }
+    Ldc { dst: u8, slot: u8, offset: u16 }
+    Ald { dst: u8, attr_offset: u16 }
+    Ast { attr_offset: u16, src: u8 }
+    Tex { dst: u8, coord: u8, tex_idx: u8 }
+    Sel { dst: u8, a: u8, b: u8, pred: u8 }
+    Exit
+    Nop
+}
+
+pub struct ShaderIr {
+    pub stage: ShaderStage
+    pub ops: Vec<IrOp>
+}
+
+fn decode_single_sass(insn: u64) -> IrOp {
+    let top16 = ((insn >> 48) & 0xFFFF).to_u32()
+    let dst = (insn & 0xFF).to_u8()
+    let src_a = ((insn >> 8) & 0xFF).to_u8()
+    let src_b = ((insn >> 20) & 0xFF).to_u8()
+    let src_c = ((insn >> 39) & 0xFF).to_u8()
+
+    match top16 & 0xFFF0 {
+        0xE300 => .Exit
+        0x5C90 | 0x4C90 => .Mov { dst, src: src_b }
+        0xF0C0 => .MovImm { dst, imm_bits: ((insn >> 20) & 0xFFFFFFFF).to_u32() }
+        0x5C50 | 0x5C60 => .FAdd { dst, a: src_a, b: src_b }
+        0x5C70 => .FMul { dst, a: src_a, b: src_b }
+        0x5980 | 0x59A0 => .FFma { dst, a: src_a, b: src_b, c: src_c }
+        0x5C00 | 0x5C10 => .IAdd { dst, a: src_a, b: src_b }
+        0xEF90 => .Ldc {
+            dst,
+            slot: ((insn >> 36) & 0x1F).to_u8(),
+            offset: ((insn >> 20) & 0xFFFF).to_u16(),
+        }
+        0xEFD0 => .Ald {
+            dst,
+            attr_offset: ((insn >> 20) & 0x3FF).to_u16(),
+        }
+        0xEFF0 => .Ast {
+            attr_offset: ((insn >> 20) & 0x3FF).to_u16(),
+            src: dst,
+        }
+        0xC030 => .Tex {
+            dst,
+            coord: src_a,
+            tex_idx: ((insn >> 36) & 0x1F).to_u8(),
+        }
+        0x5CA0 => .Sel {
+            dst,
+            a: src_a,
+            b: src_b,
+            pred: ((insn >> 39) & 0x7).to_u8(),
+        }
+        _ => .Nop
+    }
+}
+
+pub fn decode_sass_to_ir(stage: ShaderStage, words: [u64]) -> ShaderIr {
+    let ops: Vec<IrOp> = Vec.with_capacity(words.len())
+    for insn in words {
+        if insn == 0 || insn == 0x50B00000000070F0 {
+            ops.push(.Nop)
+            continue
+        }
+        let op = decode_single_sass(insn)
+        let is_exit = op is .Exit
+        ops.push(op)
+        if is_exit { break }
+    }
+    ShaderIr { stage, ops }
+}
+
+fn push_hex8_lower(mut buf: std.bytes.Bytes, v: u32) {
+    let digits = b"0123456789abcdef"
+    let shift: i32 = 28
+    while shift >= 0 {
+        let nib = ((v >> shift.to_u32()) & 0xF).to_u64()
+        buf.push_byte(digits[nib])
+        shift -= 4
+    }
+}
+
+@inline
+fn reg_idx(idx: u8) -> u64 {
+    idx.to_u64() & 31
+}
+
+/// Translates `ShaderIr` into WGSL byte-for-byte identical to `render/maxwell-gpu/src/shader.rs`.
+pub fn ir_to_wgsl(ir: ShaderIr) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    match ir.stage {
+        .Vertex => {
+            out.push_str("struct VsIn {\n  @location(0) pos: vec4<f32>,\n  @location(1) color: vec4<f32>,\n};\nstruct VsOut {\n  @builtin(position) pos: vec4<f32>,\n  @location(0) color: vec4<f32>,\n};\n@vertex\nfn vs_main(in: VsIn) -> VsOut {\n  var r: array<u32, 32>;\n  var out: VsOut;\n  out.pos = in.pos;\n  out.color = in.color;\n")
+        }
+        .Fragment => {
+            out.push_str("struct FsIn {\n  @location(0) color: vec4<f32>,\n};\n@fragment\nfn fs_main(in: FsIn) -> @location(0) vec4<f32> {\n  var r: array<u32, 32>;\n  var out_color: vec4<f32> = in.color;\n")
+        }
+        .Compute => {
+            out.push_str("@compute @workgroup_size(1)\nfn cs_main() {\n  var r: array<u32, 32>;\n")
+        }
+    }
+
+    for op in ir.ops {
+        match op {
+            .Mov { dst, src } => {
+                if dst != 255 && src != 255 {
+                    out.push_str("  r[")
+                    out.push_u64(reg_idx(dst))
+                    out.push_str("] = r[")
+                    out.push_u64(reg_idx(src))
+                    out.push_str("];\n")
+                }
+            }
+            .MovImm { dst, imm_bits } => {
+                if dst != 255 {
+                    out.push_str("  r[")
+                    out.push_u64(reg_idx(dst))
+                    out.push_str("] = 0x")
+                    push_hex8_lower(mut out, imm_bits)
+                    out.push_str("u;\n")
+                }
+            }
+            .FAdd { dst, a, b } => {
+                if dst != 255 {
+                    out.push_str("  r[")
+                    out.push_u64(reg_idx(dst))
+                    out.push_str("] = bitcast<u32>(bitcast<f32>(r[")
+                    out.push_u64(reg_idx(a))
+                    out.push_str("]) + bitcast<f32>(r[")
+                    out.push_u64(reg_idx(b))
+                    out.push_str("]));\n")
+                }
+            }
+            .FMul { dst, a, b } => {
+                if dst != 255 {
+                    out.push_str("  r[")
+                    out.push_u64(reg_idx(dst))
+                    out.push_str("] = bitcast<u32>(bitcast<f32>(r[")
+                    out.push_u64(reg_idx(a))
+                    out.push_str("]) * bitcast<f32>(r[")
+                    out.push_u64(reg_idx(b))
+                    out.push_str("]));\n")
+                }
+            }
+            .FFma { dst, a, b, c } => {
+                if dst != 255 {
+                    out.push_str("  r[")
+                    out.push_u64(reg_idx(dst))
+                    out.push_str("] = bitcast<u32>(fma(bitcast<f32>(r[")
+                    out.push_u64(reg_idx(a))
+                    out.push_str("]), bitcast<f32>(r[")
+                    out.push_u64(reg_idx(b))
+                    out.push_str("]), bitcast<f32>(r[")
+                    out.push_u64(reg_idx(c))
+                    out.push_str("])));\n")
+                }
+            }
+            .IAdd { dst, a, b } => {
+                if dst != 255 {
+                    out.push_str("  r[")
+                    out.push_u64(reg_idx(dst))
+                    out.push_str("] = r[")
+                    out.push_u64(reg_idx(a))
+                    out.push_str("] + r[")
+                    out.push_u64(reg_idx(b))
+                    out.push_str("];\n")
+                }
+            }
+            .Ldc { dst, .. } => {
+                if dst != 255 {
+                    out.push_str("  r[")
+                    out.push_u64(reg_idx(dst))
+                    out.push_str("] = 0u;\n")
+                }
+            }
+            .Ald { dst, attr_offset } => {
+                if dst != 255 {
+                    let comp = ((attr_offset / 4) & 3).to_u64()
+                    out.push_str("  r[")
+                    out.push_u64(reg_idx(dst))
+                    out.push_str("] = bitcast<u32>(")
+                    match ir.stage {
+                        .Vertex => {
+                            out.push_str("in.pos[")
+                            out.push_u64(comp)
+                            out.push_str("]")
+                        }
+                        .Fragment => {
+                            out.push_str("in.color[")
+                            out.push_u64(comp)
+                            out.push_str("]")
+                        }
+                        .Compute => out.push_str("0.0")
+                    }
+                    out.push_str(");\n")
+                }
+            }
+            .Ast { attr_offset, src } => {
+                if ir.stage is .Vertex && src != 255 {
+                    let comp = ((attr_offset / 4) & 3).to_u64()
+                    if attr_offset < 0x80 {
+                        out.push_str("  out.pos[")
+                    } else {
+                        out.push_str("  out.color[")
+                    }
+                    out.push_u64(comp)
+                    out.push_str("] = bitcast<f32>(r[")
+                    out.push_u64(reg_idx(src))
+                    out.push_str("]);\n")
+                }
+            }
+            .Tex { dst, .. } => {
+                if dst != 255 {
+                    out.push_str("  r[")
+                    out.push_u64(reg_idx(dst))
+                    out.push_str("] = 0x3f800000u;\n")
+                }
+            }
+            .Sel { dst, a, b, pred } => {
+                if dst != 255 {
+                    out.push_str("  r[")
+                    out.push_u64(reg_idx(dst))
+                    out.push_str("] = select(r[")
+                    out.push_u64(reg_idx(b))
+                    out.push_str("], r[")
+                    out.push_u64(reg_idx(a))
+                    out.push_str("], ")
+                    out.push_u64((pred & 1).to_u64())
+                    out.push_str("u != 0u);\n")
+                }
+            }
+            .Exit => break
+            .Nop => {}
+        }
+    }
+
+    match ir.stage {
+        .Vertex => out.push_str("  return out;\n}\n")
+        .Fragment => out.push_str("  return out_color;\n}\n")
+        .Compute => out.push_str("}\n")
+    }
+    out.to_str()?
+}

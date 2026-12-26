@@ -1,0 +1,190 @@
+/// Pure-Blood port of `render/maxwell-gpu/src/dma.rs` Tegra X1 block-linear swizzle
+/// with hoisted `y`-invariants and 16-byte SIMD segment copies.
+namespace dust_nx
+
+pub const GOB_WIDTH: u64 = 64
+pub const GOB_HEIGHT: u64 = 8
+pub const GOB_SIZE: u64 = 512 // GOB_WIDTH * GOB_HEIGHT
+
+@inline
+@overflow(wrap)
+fn div_ceil(a: u64, b: u64) -> u64 {
+    (a + b - 1) / b
+}
+
+@inline
+fn max1(x: u64) -> u64 {
+    if x < 1 { 1 } else { x }
+}
+
+/// Computes the byte offset within a Tegra X1 block-linear surface for `(x_bytes, y)`.
+@overflow(wrap)
+@inline
+pub fn block_linear_offset(
+    x_bytes: u64,
+    y: u64,
+    width_bytes: u64,
+    block_height_gobs: u64,
+) -> u64 {
+    let bh_gobs = max1(block_height_gobs)
+    let gob_width_in_gobs = max1(div_ceil(width_bytes, GOB_WIDTH))
+
+    let x_gob = x_bytes / GOB_WIDTH
+    let y_gob = y / GOB_HEIGHT
+    let block_y = y_gob / bh_gobs
+    let gob_in_block_y = y_gob % bh_gobs
+
+    let gob_index = (block_y * gob_width_in_gobs + x_gob) * bh_gobs + gob_in_block_y
+    let x_in_gob = x_bytes % GOB_WIDTH
+    let y_in_gob = y % GOB_HEIGHT
+
+    let intra_gob = ((x_in_gob & 0x20) << 3)
+        | ((y_in_gob & 0x06) << 5)
+        | ((x_in_gob & 0x10) << 1)
+        | ((y_in_gob & 0x01) << 4)
+        | (x_in_gob & 0x0F)
+
+    gob_index * GOB_SIZE + intra_gob
+}
+
+/// Returns the required byte size of a block-linear surface.
+@overflow(wrap)
+pub fn block_linear_size(width_bytes: u64, height: u64, block_height_gobs: u64) -> u64 {
+    let bh_gobs = max1(block_height_gobs)
+    let gob_w = max1(div_ceil(width_bytes, GOB_WIDTH))
+    let gob_h = div_ceil(div_ceil(height, GOB_HEIGHT), bh_gobs) * bh_gobs
+    gob_w * gob_h * GOB_SIZE
+}
+
+@overflow(wrap)
+priv fn linear_to_block_linear_into(
+    src: [u8],
+    mut dst: [u8],
+    width_bytes: u64,
+    height: u64,
+    block_height_gobs: u64,
+) {
+    let bh_gobs = max1(block_height_gobs)
+    let gob_w = max1(div_ceil(width_bytes, GOB_WIDTH))
+    let src_len = src.len()
+    let dst_len = dst.len()
+
+    for y in 0..height {
+        let row_start = y * width_bytes
+        if row_start >= src_len {
+            break
+        }
+        let y_gob = y / GOB_HEIGHT
+        let y_in_gob = y % GOB_HEIGHT
+        let block_y = y_gob / bh_gobs
+        let gob_in_block_y = y_gob % bh_gobs
+        let gob_row_base = block_y * gob_w * bh_gobs + gob_in_block_y
+        let y_intra = ((y_in_gob & 0x06) << 5) | ((y_in_gob & 0x01) << 4)
+
+        let x: u64 = 0
+        while x < width_bytes {
+            let x_gob = x / GOB_WIDTH
+            let x_in_gob = x % GOB_WIDTH
+            let gob_base = (gob_row_base + x_gob * bh_gobs) * GOB_SIZE
+            // Disjoint intra-GOB bits guarantee bytes x..x+16 are contiguous when x & 0xF == 0.
+            let seg_off = gob_base
+                + (((x_in_gob & 0x20) << 3)
+                    | y_intra
+                    | ((x_in_gob & 0x10) << 1)
+                    | (x_in_gob & 0x0F))
+
+            if (x & 0x0F) == 0
+                && x + 16 <= width_bytes
+                && row_start + x + 16 <= src_len
+                && seg_off + 16 <= dst_len
+            {
+                let chunk = std.simd.u8x16.load(src, row_start + x)
+                std.simd.u8x16.store(chunk, mut dst, seg_off)
+                x += 16
+            } else {
+                if row_start + x < src_len && seg_off < dst_len {
+                    dst[seg_off] = src[row_start + x]
+                }
+                x += 1
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn block_linear_to_linear_into(
+    src: [u8],
+    mut dst: [u8],
+    width_bytes: u64,
+    height: u64,
+    block_height_gobs: u64,
+) {
+    let bh_gobs = max1(block_height_gobs)
+    let gob_w = max1(div_ceil(width_bytes, GOB_WIDTH))
+    let src_len = src.len()
+    let dst_len = dst.len()
+
+    for y in 0..height {
+        let row_start = y * width_bytes
+        let y_gob = y / GOB_HEIGHT
+        let y_in_gob = y % GOB_HEIGHT
+        let block_y = y_gob / bh_gobs
+        let gob_in_block_y = y_gob % bh_gobs
+        let gob_row_base = block_y * gob_w * bh_gobs + gob_in_block_y
+        let y_intra = ((y_in_gob & 0x06) << 5) | ((y_in_gob & 0x01) << 4)
+
+        let x: u64 = 0
+        while x < width_bytes {
+            let x_gob = x / GOB_WIDTH
+            let x_in_gob = x % GOB_WIDTH
+            let gob_base = (gob_row_base + x_gob * bh_gobs) * GOB_SIZE
+            // Disjoint intra-GOB bits guarantee bytes x..x+16 are contiguous when x & 0xF == 0.
+            let seg_off = gob_base
+                + (((x_in_gob & 0x20) << 3)
+                    | y_intra
+                    | ((x_in_gob & 0x10) << 1)
+                    | (x_in_gob & 0x0F))
+
+            if (x & 0x0F) == 0 && x + 16 <= width_bytes && seg_off + 16 <= src_len && row_start + x + 16 <= dst_len {
+                let chunk = std.simd.u8x16.load(src, seg_off)
+                std.simd.u8x16.store(chunk, mut dst, row_start + x)
+                x += 16
+            } else {
+                if seg_off < src_len && row_start + x < dst_len {
+                    dst[row_start + x] = src[seg_off]
+                }
+                x += 1
+            }
+        }
+    }
+}
+
+/// Converts a pitch-linear image buffer into Tegra X1 block-linear layout.
+@overflow(wrap)
+pub fn linear_to_block_linear(
+    src: [u8],
+    width_bytes: u64,
+    height: u64,
+    block_height_gobs: u64,
+) -> Vec<u8> {
+    let dst_len = block_linear_size(width_bytes, height, block_height_gobs)
+    let dst = std.Vec.zeroed_u8(dst_len)
+    let dst_slice = dst.slice_mut(0, dst_len)
+    linear_to_block_linear_into(src, mut dst_slice, width_bytes, height, block_height_gobs)
+    move dst
+}
+
+/// Converts a Tegra X1 block-linear buffer back into pitch-linear layout.
+@overflow(wrap)
+pub fn block_linear_to_linear(
+    src: [u8],
+    width_bytes: u64,
+    height: u64,
+    block_height_gobs: u64,
+) -> Vec<u8> {
+    let dst_len = width_bytes * height
+    let dst = std.Vec.zeroed_u8(dst_len)
+    let dst_slice = dst.slice_mut(0, dst_len)
+    block_linear_to_linear_into(src, mut dst_slice, width_bytes, height, block_height_gobs)
+    move dst
+}

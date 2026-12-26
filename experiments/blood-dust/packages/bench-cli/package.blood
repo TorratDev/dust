@@ -1,0 +1,12 @@
+Package {
+    name: "dust_bench_cli"
+    entry: "dust_bench_cli.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "dust_common" }
+        Dep { name: "dust_ds" }
+        Dep { name: "dust_ctr" }
+        Dep { name: "dust_nx" }
+        Dep { name: "dust_nx_jit", allow_ffi: true }
+    ]
+}

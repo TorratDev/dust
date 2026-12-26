@@ -1,0 +1,462 @@
+/// Custom x86-64 Tier-0 JIT emitter & executable code cache in Blood
+/// (`mmap` + `__clear_cache` / `MAP_JIT` + `@indirect` call + "exits, not calls").
+namespace dust_nx_jit
+
+const JIT_CODE_SIZE: u64 = 16777216 // 16 MiB
+const PROT_RWX: i32 = 7
+const MAP_ANON_LINUX: i32 = 0x22
+const MAP_ANON_JIT_MAC: i32 = 0x1802
+
+pub shareable extern service JitHost {
+    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn unmap(addr: u64, len: u64) -> i32 = "munmap"
+    fn copy_in(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+}
+
+@target(os: "linux")
+pub shareable extern service CacheLinux {
+    fn clear(from: u64, to: u64) = "__clear_cache"
+}
+
+@target(os: "macos")
+pub shareable extern service CacheMac {
+    fn protect(on: i32) = "pthread_jit_write_protect_np"
+    fn flush(addr: u64, len: u64) = "sys_icache_invalidate"
+}
+
+pub shareable extern service JitCode {
+    @indirect fn run_block(at: u64, mut cpu: dust_nx.Arm64State, fastmem: u64) -> u64
+}
+
+// ---- Pure-Blood x86-64 assembler (System V AMD64 ABI: RDI = *mut Arm64State, RAX = return)
+
+pub struct X64Asm {
+    pub out: std.bytes.Bytes
+}
+
+pub fn X64Asm.new() -> X64Asm {
+    X64Asm { out: std.bytes.Bytes.with_capacity(256) }
+}
+
+@inline
+fn X64Asm.b(mut a: X64Asm, x: u8) {
+    a.out.push_byte(x)
+}
+
+@inline
+fn X64Asm.disp32(mut a: X64Asm, off: u32) {
+    a.out.push_u32_le(off)
+}
+
+/// `mov rax, qword ptr [rdi + disp32]` (always mod=10 so offsets >= 128 never sign-extend).
+pub fn X64Asm.load_rax_rdi(mut a: X64Asm, off: u32) {
+    a.b(0x48)
+    a.b(0x8B)
+    a.b(0x87)
+    a.disp32(off)
+}
+
+/// `mov rcx, qword ptr [rdi + disp32]`.
+pub fn X64Asm.load_rcx_rdi(mut a: X64Asm, off: u32) {
+    a.b(0x48)
+    a.b(0x8B)
+    a.b(0x8F)
+    a.disp32(off)
+}
+
+/// `mov qword ptr [rdi + disp32], rax`.
+pub fn X64Asm.store_rdi_rax(mut a: X64Asm, off: u32) {
+    a.b(0x48)
+    a.b(0x89)
+    a.b(0x87)
+    a.disp32(off)
+}
+
+/// `mov rax, imm64`.
+pub fn X64Asm.mov_rax_imm64(mut a: X64Asm, imm: u64) {
+    a.b(0x48)
+    a.b(0xB8)
+    a.out.push_u64_le(imm)
+}
+
+/// `mov rcx, imm64`.
+pub fn X64Asm.mov_rcx_imm64(mut a: X64Asm, imm: u64) {
+    a.b(0x48)
+    a.b(0xB9)
+    a.out.push_u64_le(imm)
+}
+
+/// `xor eax, eax`.
+pub fn X64Asm.zero_rax(mut a: X64Asm) {
+    a.b(0x31)
+    a.b(0xC0)
+}
+
+/// `mov eax, eax` (zero-extends lower 32 bits of RAX into 64 bits).
+pub fn X64Asm.zext32_rax(mut a: X64Asm) {
+    a.b(0x89)
+    a.b(0xC0)
+}
+
+/// `add rax, rcx`.
+pub fn X64Asm.add_rax_rcx(mut a: X64Asm) {
+    a.b(0x48)
+    a.b(0x01)
+    a.b(0xC8)
+}
+
+/// `sub rax, rcx`.
+pub fn X64Asm.sub_rax_rcx(mut a: X64Asm) {
+    a.b(0x48)
+    a.b(0x29)
+    a.b(0xC8)
+}
+
+/// `and rax, rcx`.
+pub fn X64Asm.and_rax_rcx(mut a: X64Asm) {
+    a.b(0x48)
+    a.b(0x21)
+    a.b(0xC8)
+}
+
+/// `or rax, rcx`.
+pub fn X64Asm.or_rax_rcx(mut a: X64Asm) {
+    a.b(0x48)
+    a.b(0x09)
+    a.b(0xC8)
+}
+
+/// `xor rax, rcx`.
+pub fn X64Asm.xor_rax_rcx(mut a: X64Asm) {
+    a.b(0x48)
+    a.b(0x31)
+    a.b(0xC8)
+}
+
+/// `ret`.
+pub fn X64Asm.ret(mut a: X64Asm) {
+    a.b(0xC3)
+}
+
+// ---- AArch64 subset matching `cores/switch/src/cpu/jit/mod.rs`
+
+@inline
+pub fn is_branch(insn: u32) -> bool {
+    (insn & 0x7C000000) == 0x14000000 || (insn & 0xFE1FFC1F) == 0xD61F0000
+}
+
+pub fn can_emit_aarch64(insn: u32) -> bool {
+    if insn == 0xD503201F { return true }
+    if (insn & 0x1F800000) == 0x12800000 {
+        let opc = (insn >> 29) & 3
+        return opc == 2 || opc == 3
+    }
+    if (insn & 0x1F000000) == 0x11000000 {
+        let set_flags = ((insn >> 29) & 1) != 0
+        let rn = (insn >> 5) & 0x1F
+        let rd = insn & 0x1F
+        return !set_flags && rn < 31 && rd < 31
+    }
+    if (insn & 0x1F200000) == 0x0B000000 {
+        let set_flags = ((insn >> 29) & 1) != 0
+        let shift = (insn >> 22) & 3
+        let imm6 = (insn >> 10) & 0x3F
+        return !set_flags && shift == 0 && imm6 == 0
+    }
+    if (insn & 0x1F000000) == 0x0A000000 {
+        let opc = (insn >> 29) & 3
+        let shift = (insn >> 22) & 3
+        let invert = ((insn >> 21) & 1) != 0
+        let imm6 = (insn >> 10) & 0x3F
+        return opc < 3 && !invert && shift == 0 && imm6 == 0
+    }
+    if (insn & 0x7C000000) == 0x14000000 { return true }
+    if (insn & 0xFE1FFC1F) == 0xD61F0000 { return true }
+    false
+}
+
+@inline
+fn emit_load_x_rax(mut a: X64Asm, reg: u32) {
+    if reg >= 31 { a.zero_rax() } else { a.load_rax_rdi(dust_nx.OFF_X + reg * 8) }
+}
+
+@inline
+fn emit_load_x_rcx(mut a: X64Asm, reg: u32) {
+    if reg >= 31 { a.mov_rcx_imm64(0) } else { a.load_rcx_rdi(dust_nx.OFF_X + reg * 8) }
+}
+
+@inline
+fn emit_store_x_rax(mut a: X64Asm, reg: u32) {
+    if reg < 31 { a.store_rdi_rax(dust_nx.OFF_X + reg * 8) }
+}
+
+@overflow(wrap)
+fn emit_aarch64_insn(mut a: X64Asm, pc: u64, insn: u32) {
+    if insn == 0xD503201F { return () }
+
+    // MOVZ / MOVK
+    if (insn & 0x1F800000) == 0x12800000 {
+        let sf = (insn >> 31) & 1
+        let opc = (insn >> 29) & 3
+        let hw = ((insn >> 21) & 3) * 16
+        let imm16 = ((insn >> 5) & 0xFFFF).to_u64()
+        let rd = insn & 0x1F
+        let shifted = imm16 << hw
+        if opc == 2 {
+            a.mov_rax_imm64(shifted)
+            emit_store_x_rax(mut a, rd)
+            return ()
+        }
+        if opc == 3 {
+            emit_load_x_rax(mut a, rd)
+            a.mov_rcx_imm64(~(0xFFFFu64 << hw))
+            a.and_rax_rcx()
+            a.mov_rcx_imm64(shifted)
+            a.or_rax_rcx()
+            if sf == 0 { a.zext32_rax() }
+            emit_store_x_rax(mut a, rd)
+            return ()
+        }
+    }
+
+    // ADD / SUB immediate
+    if (insn & 0x1F000000) == 0x11000000 {
+        let sf = (insn >> 31) & 1
+        let is_sub = ((insn >> 30) & 1) != 0
+        let sh = (insn >> 22) & 1
+        let imm12 = ((insn >> 10) & 0xFFF).to_u64()
+        let imm = if sh != 0 { imm12 << 12 } else { imm12 }
+        let rn = (insn >> 5) & 0x1F
+        let rd = insn & 0x1F
+        emit_load_x_rax(mut a, rn)
+        a.mov_rcx_imm64(imm)
+        if is_sub { a.sub_rax_rcx() } else { a.add_rax_rcx() }
+        if sf == 0 { a.zext32_rax() }
+        emit_store_x_rax(mut a, rd)
+        return ()
+    }
+
+    // ADD / SUB register
+    if (insn & 0x1F200000) == 0x0B000000 {
+        let sf = (insn >> 31) & 1
+        let is_sub = ((insn >> 30) & 1) != 0
+        let rm = (insn >> 16) & 0x1F
+        let rn = (insn >> 5) & 0x1F
+        let rd = insn & 0x1F
+        emit_load_x_rax(mut a, rn)
+        emit_load_x_rcx(mut a, rm)
+        if is_sub { a.sub_rax_rcx() } else { a.add_rax_rcx() }
+        if sf == 0 { a.zext32_rax() }
+        emit_store_x_rax(mut a, rd)
+        return ()
+    }
+
+    // AND / ORR / EOR register
+    if (insn & 0x1F000000) == 0x0A000000 {
+        let sf = (insn >> 31) & 1
+        let opc = (insn >> 29) & 3
+        let rm = (insn >> 16) & 0x1F
+        let rn = (insn >> 5) & 0x1F
+        let rd = insn & 0x1F
+        emit_load_x_rax(mut a, rn)
+        emit_load_x_rcx(mut a, rm)
+        if opc == 0 {
+            a.and_rax_rcx()
+        } else if opc == 1 {
+            a.or_rax_rcx()
+        } else {
+            a.xor_rax_rcx()
+        }
+        if sf == 0 { a.zext32_rax() }
+        emit_store_x_rax(mut a, rd)
+        return ()
+    }
+
+    // B / BL imm26
+    if (insn & 0x7C000000) == 0x14000000 {
+        let is_link = (insn >> 31) != 0
+        let raw_imm26 = (insn & 0x03FFFFFF).to_u64()
+        let imm26 = ((raw_imm26 << 38).to_i64() >> 38).to_u64() << 2
+        if is_link {
+            a.mov_rax_imm64(pc + 4)
+            emit_store_x_rax(mut a, 30)
+        }
+        let target = pc + imm26
+        a.mov_rax_imm64(target)
+        a.store_rdi_rax(dust_nx.OFF_PC)
+        return ()
+    }
+
+    // BR / BLR / RET
+    if (insn & 0xFE1FFC1F) == 0xD61F0000 {
+        let op = (insn >> 21) & 3
+        let rn = (insn >> 5) & 0x1F
+        emit_load_x_rax(mut a, rn)
+        if op == 1 {
+            a.store_rdi_rax(dust_nx.OFF_PC)
+            a.mov_rax_imm64(pc + 4)
+            emit_store_x_rax(mut a, 30)
+            return ()
+        }
+        a.store_rdi_rax(dust_nx.OFF_PC)
+    }
+}
+
+/// Pure-Blood block compiler producing x86-64 machine code bytes and guest instruction count.
+/// Testable directly inside the Blood VM without FFI.
+@overflow(wrap)
+pub fn compile_block_bytes(start_pc: u64, mem: dust_nx.CodeMem) -> (std.bytes.Bytes, u64) {
+    let asm = X64Asm.new()
+    let pc = start_pc
+    let count: u64 = 0
+    let ended_with_branch = false
+
+    for _ in 0..32u64 {
+        let insn = mem.fetch32(pc)
+        if !can_emit_aarch64(insn) { break }
+        emit_aarch64_insn(mut asm, pc, insn)
+        count += 1
+        pc += 4
+        if is_branch(insn) {
+            ended_with_branch = true
+            break
+        }
+    }
+
+    if count == 0 {
+        asm.zero_rax()
+        asm.ret()
+        return (move asm.out, 0)
+    }
+
+    if !ended_with_branch {
+        asm.mov_rax_imm64(pc)
+        asm.store_rdi_rax(dust_nx.OFF_PC)
+    }
+    asm.mov_rax_imm64(count)
+    asm.ret()
+    (move asm.out, count)
+}
+
+// ---- Native executable code cache
+
+pub struct X64Jit {
+    pub on: bool = false
+    base: u64 = 0
+    used: u64 = 0
+    cap: u64 = 0
+    cache: Map<u64, u64>
+    pub compiled_blocks: u64 = 0
+    pub cache_hits: u64 = 0
+}
+
+pub fn X64Jit.off() -> X64Jit {
+    X64Jit { cache: Map.new() }
+}
+
+fn is_x86_64_host() -> bool {
+    std.os.host_arch_raw() is .Some(std.os.CpuArch.X86_64)
+}
+
+@overflow(wrap)
+pub fn X64Jit.open(mut j: X64Jit) -> bool needs { JitHost } {
+    if !is_x86_64_host() {
+        return false
+    }
+    let mac = std.os.target() is .MacOs
+    let flags = if mac { MAP_ANON_JIT_MAC } else { MAP_ANON_LINUX }
+    let base = JitHost.map(0, JIT_CODE_SIZE, PROT_RWX, flags, -1, 0)
+    if base == std.u64.MAX {
+        return false
+    }
+    j.base = base
+    j.used = 0
+    j.cap = JIT_CODE_SIZE
+    j.on = true
+    true
+}
+
+pub fn X64Jit.close(mut j: X64Jit) needs { JitHost } {
+    if j.on && j.base != 0 {
+        let _ = JitHost.unmap(j.base, j.cap)
+    }
+    j.on = false
+    j.base = 0
+    j.used = 0
+    j.cap = 0
+}
+
+pub fn X64Jit.reset_cache(mut j: X64Jit) {
+    j.used = 0
+    j.compiled_blocks = 0
+    j.cache_hits = 0
+    j.cache.clear()
+}
+
+@overflow(wrap)
+fn X64Jit.publish_code(mut j: X64Jit, code: [u8]) -> u64 needs { JitHost, CacheLinux, CacheMac } {
+    let aligned = (j.used + 15) & ~15u64
+    let len = code.len()
+    if aligned + len > j.cap {
+        return 0
+    }
+    let dst = j.base + aligned
+    if std.os.target() is .MacOs {
+        CacheMac.protect(0)
+        let _ = JitHost.copy_in(dst, code, len)
+        CacheMac.protect(1)
+        CacheMac.flush(dst, len)
+    } else {
+        let _ = JitHost.copy_in(dst, code, len)
+        CacheLinux.clear(dst, dst + len)
+    }
+    j.used = aligned + len
+    dst
+}
+
+pub fn X64Jit.compile_and_cache(mut j: X64Jit, pc: u64, mem: dust_nx.CodeMem) -> Option<u64> needs { JitHost, CacheLinux, CacheMac } {
+    let (bytes, insn_count) = compile_block_bytes(pc, mem)
+    if insn_count == 0 {
+        return .None
+    }
+    let addr = j.publish_code(bytes.view_of())
+    if addr == 0 {
+        return .None
+    }
+    j.cache.insert(pc, addr)
+    j.compiled_blocks += 1
+    .Some(addr)
+}
+
+@overflow(wrap)
+pub fn X64Jit.run_cycles(mut j: X64Jit, mut cpu: dust_nx.Arm64State, mut mem: dust_nx.CodeMem, budget: u64) -> u64 needs { JitHost, CacheLinux, CacheMac, JitCode } {
+    let start = cpu.cycles
+    while (cpu.cycles - start) < budget {
+        let pc = cpu.pc
+        let entry_opt = j.cache.lookup(pc)
+        if entry_opt is .Some(entry) {
+            j.cache_hits += 1
+            let executed = JitCode.run_block(entry, mut cpu, 0)
+            if executed == 0 {
+                if !dust_nx.step_instruction(mut cpu, mut mem) { break }
+            } else {
+                cpu.cycles += executed
+            }
+            continue
+        }
+        let compiled = j.compile_and_cache(pc, mem)
+        if compiled is .Some(entry) {
+            let executed = JitCode.run_block(entry, mut cpu, 0)
+            if executed == 0 {
+                if !dust_nx.step_instruction(mut cpu, mut mem) { break }
+            } else {
+                cpu.cycles += executed
+            }
+            continue
+        }
+        if !dust_nx.step_instruction(mut cpu, mut mem) {
+            break
+        }
+    }
+    cpu.cycles - start
+}

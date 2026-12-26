@@ -1,0 +1,47 @@
+namespace dust_common
+
+test "fnv1a empty and standard vectors" {
+    assert fnv1a_init() == 0xCBF29CE484222325u64
+    assert fnv1a_str(fnv1a_init(), "") == 0xCBF29CE484222325u64
+    assert fnv1a_str(fnv1a_init(), "a") == 0xAF63DC4C8601EC8Cu64
+    assert fnv1a_str(fnv1a_init(), "foobar") == 0x85944171F73967E8u64
+}
+
+test "fnv1a bytes matches str" {
+    let bytes: Vec<u8> = [0x66u8, 0x6Fu8, 0x6Fu8, 0x62u8, 0x61u8, 0x72u8]
+    assert fnv1a_bytes(fnv1a_init(), bytes) == fnv1a_str(fnv1a_init(), "foobar")
+    let empty: Vec<u8> = []
+    assert fnv1a_bytes(fnv1a_init(), empty) == fnv1a_init()
+}
+
+test "fnv1a integer helpers little endian" {
+    let h0 = fnv1a_init()
+    assert fnv1a_u16(h0, 0x3231u16) == fnv1a_str(h0, "12")
+    assert fnv1a_u32(h0, 0x34333231u32) == fnv1a_str(h0, "1234")
+    assert fnv1a_u64(h0, 0x3837363534333231u64) == fnv1a_str(h0, "12345678")
+}
+
+test "percentiles_ns edge cases and sorting" {
+    let empty: Vec<u64> = []
+    let (ep50, ep99) = percentiles_ns(mut empty)
+    assert ep50 == 0u64
+    assert ep99 == 0u64
+
+    let single: Vec<u64> = [42u64]
+    let (sp50, sp99) = percentiles_ns(mut single)
+    assert sp50 == 42u64
+    assert sp99 == 42u64
+
+    let unsorted: Vec<u64> = [90u64, 10u64, 50u64, 30u64, 70u64]
+    let (up50, up99) = percentiles_ns(mut unsorted)
+    assert up50 == 50u64
+    assert up99 == 70u64
+
+    let seq: Vec<u64> = Vec.with_capacity<u64>(101u64)
+    for i in 0u64..101u64 {
+        seq.push(100u64 - i)
+    }
+    let (p50, p99) = percentiles_ns(mut seq)
+    assert p50 == 50u64
+    assert p99 == 99u64
+}
