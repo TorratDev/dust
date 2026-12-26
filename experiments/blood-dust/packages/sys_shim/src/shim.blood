@@ -1,0 +1,108 @@
+namespace dust_sys_shim
+
+// Memory ordering constants matching dust_shim.c.
+pub const ORDER_RELAXED: i32 = 0i32
+pub const ORDER_ACQUIRE: i32 = 1i32
+pub const ORDER_RELEASE: i32 = 2i32
+pub const ORDER_ACQ_REL: i32 = 3i32
+pub const ORDER_SEQ_CST: i32 = 4i32
+
+extern service DustShim {
+    fn dust_atomic_load_u32(p: std.ffi.Ptr<u32>, order: i32) -> u32 = "dust_atomic_load_u32"
+    fn dust_atomic_store_u32(p: std.ffi.MutPtr<u32>, v: u32, order: i32) = "dust_atomic_store_u32"
+    fn dust_atomic_cas_u32(p: std.ffi.MutPtr<u32>, expected: u32, desired: u32) -> i32 = "dust_atomic_cas_u32"
+
+    fn dust_atomic_load_u32_p(@ptr p: [u32], order: i32) -> u32 = "dust_atomic_load_u32"
+    fn dust_atomic_store_u32_p(@ptr mut p: [u32], v: u32, order: i32) = "dust_atomic_store_u32"
+    fn dust_atomic_cas_u32_p(@ptr mut p: [u32], expected: u32, desired: u32) -> i32 = "dust_atomic_cas_u32"
+
+    fn dust_atomic_load_u64(p: std.ffi.Ptr<u64>, order: i32) -> u64 = "dust_atomic_load_u64"
+    fn dust_atomic_store_u64(p: std.ffi.MutPtr<u64>, v: u64, order: i32) = "dust_atomic_store_u64"
+    fn dust_atomic_cas_u64(p: std.ffi.MutPtr<u64>, expected: u64, desired: u64) -> i32 = "dust_atomic_cas_u64"
+
+    fn dust_atomic_load_u64_p(@ptr p: [u64], order: i32) -> u64 = "dust_atomic_load_u64"
+    fn dust_atomic_store_u64_p(@ptr mut p: [u64], v: u64, order: i32) = "dust_atomic_store_u64"
+    fn dust_atomic_cas_u64_p(@ptr mut p: [u64], expected: u64, desired: u64) -> i32 = "dust_atomic_cas_u64"
+
+    fn dust_ucontext_get_pc(uc: std.ffi.Ptr<u8>) -> u64 = "dust_ucontext_get_pc"
+    fn dust_ucontext_set_pc(uc: std.ffi.MutPtr<u8>, pc: u64) = "dust_ucontext_set_pc"
+
+    fn dust_nce_host_is_arm64() -> i32 = "dust_nce_host_is_arm64"
+    fn dust_nce_enter_guest(entry: u64, sp: u64, x0: u64, x1: u64, tpidrro: u64, out_regs: std.ffi.MutPtr<u64>) -> i32 = "dust_nce_enter_guest"
+    fn dust_nce_enter_guest_p(entry: u64, sp: u64, x0: u64, x1: u64, tpidrro: u64, @ptr mut out_regs: [u64]) -> i32 = "dust_nce_enter_guest"
+}
+
+pub fn atomic_load_u32(p: std.ffi.Ptr<u32>, order: i32) -> u32 needs { DustShim } {
+    DustShim.dust_atomic_load_u32(p, order)
+}
+
+pub fn atomic_store_u32(p: std.ffi.MutPtr<u32>, v: u32, order: i32) needs { DustShim } {
+    DustShim.dust_atomic_store_u32(p, v, order)
+}
+
+pub fn atomic_cas_u32(p: std.ffi.MutPtr<u32>, expected: u32, desired: u32) -> bool needs { DustShim } {
+    DustShim.dust_atomic_cas_u32(p, expected, desired) != 0i32
+}
+
+pub fn atomic_load_u32_slot(slot: [u32], order: i32) -> u32 needs { DustShim } {
+    assert slot.len() >= 1u64
+    DustShim.dust_atomic_load_u32_p(slot, order)
+}
+
+pub fn atomic_store_u32_slot(mut slot: [u32], v: u32, order: i32) needs { DustShim } {
+    assert slot.len() >= 1u64
+    DustShim.dust_atomic_store_u32_p(mut slot, v, order)
+}
+
+pub fn atomic_cas_u32_slot(mut slot: [u32], expected: u32, desired: u32) -> bool needs { DustShim } {
+    assert slot.len() >= 1u64
+    DustShim.dust_atomic_cas_u32_p(mut slot, expected, desired) != 0i32
+}
+
+pub fn atomic_load_u64(p: std.ffi.Ptr<u64>, order: i32) -> u64 needs { DustShim } {
+    DustShim.dust_atomic_load_u64(p, order)
+}
+
+pub fn atomic_store_u64(p: std.ffi.MutPtr<u64>, v: u64, order: i32) needs { DustShim } {
+    DustShim.dust_atomic_store_u64(p, v, order)
+}
+
+pub fn atomic_cas_u64(p: std.ffi.MutPtr<u64>, expected: u64, desired: u64) -> bool needs { DustShim } {
+    DustShim.dust_atomic_cas_u64(p, expected, desired) != 0i32
+}
+
+pub fn atomic_load_u64_slot(slot: [u64], order: i32) -> u64 needs { DustShim } {
+    assert slot.len() >= 1u64
+    DustShim.dust_atomic_load_u64_p(slot, order)
+}
+
+pub fn atomic_store_u64_slot(mut slot: [u64], v: u64, order: i32) needs { DustShim } {
+    assert slot.len() >= 1u64
+    DustShim.dust_atomic_store_u64_p(mut slot, v, order)
+}
+
+pub fn atomic_cas_u64_slot(mut slot: [u64], expected: u64, desired: u64) -> bool needs { DustShim } {
+    assert slot.len() >= 1u64
+    DustShim.dust_atomic_cas_u64_p(mut slot, expected, desired) != 0i32
+}
+
+pub fn ucontext_get_pc(uc: std.ffi.Ptr<u8>) -> u64 needs { DustShim } {
+    DustShim.dust_ucontext_get_pc(uc)
+}
+
+pub fn ucontext_set_pc(uc: std.ffi.MutPtr<u8>, pc: u64) needs { DustShim } {
+    DustShim.dust_ucontext_set_pc(uc, pc)
+}
+
+pub fn nce_host_is_arm64() -> bool needs { DustShim } {
+    DustShim.dust_nce_host_is_arm64() != 0i32
+}
+
+pub fn nce_enter_guest(entry: u64, sp: u64, x0: u64, x1: u64, tpidrro: u64, out_regs: std.ffi.MutPtr<u64>) -> i32 needs { DustShim } {
+    DustShim.dust_nce_enter_guest(entry, sp, x0, x1, tpidrro, out_regs)
+}
+
+pub fn nce_enter_guest_slice(entry: u64, sp: u64, x0: u64, x1: u64, tpidrro: u64, mut out_regs: [u64]) -> i32 needs { DustShim } {
+    assert out_regs.len() >= 3u64
+    DustShim.dust_nce_enter_guest_p(entry, sp, x0, x1, tpidrro, mut out_regs)
+}

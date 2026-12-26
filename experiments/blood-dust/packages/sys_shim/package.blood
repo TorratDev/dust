@@ -1,0 +1,23 @@
+Package {
+    name: "dust_sys_shim"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "dust_atomic_load_u32",
+            "dust_atomic_store_u32",
+            "dust_atomic_cas_u32",
+            "dust_atomic_load_u64",
+            "dust_atomic_store_u64",
+            "dust_atomic_cas_u64",
+            "dust_ucontext_get_pc",
+            "dust_ucontext_set_pc",
+            "dust_nce_host_is_arm64",
+            "dust_nce_enter_guest",
+        ]
+        common: Link {
+            c_sources: ["c/dust_shim.c"]
+            c_flags: ["-O2", "-std=c11"]
+        }
+    }
+}

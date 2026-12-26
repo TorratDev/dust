@@ -75,15 +75,19 @@ pub fn max_rss_kb() -> u64 {
     0
 }
 
-pub fn print_bench(r: &BenchResult) {
+pub fn print_bench_with_tier(r: &BenchResult, tier: &str) {
     let rss_kb = max_rss_kb();
+    println!(
+        "BENCH console={} tier={} name={} ns={} ops={} unit={} p50_ns={} p99_ns={} rss_kb={} checksum={}",
+        r.console, tier, r.name, r.ns, r.ops, r.unit, r.p50_ns, r.p99_ns, rss_kb, r.checksum
+    );
+}
+
+pub fn print_bench(r: &BenchResult) {
     let tier = if r.name.ends_with("_ref") || r.name.ends_with("_avx2") {
         "ref"
     } else {
         "micro"
     };
-    println!(
-        "BENCH console={} tier={} name={} ns={} ops={} unit={} p50_ns={} p99_ns={} rss_kb={} checksum={}",
-        r.console, tier, r.name, r.ns, r.ops, r.unit, r.p50_ns, r.p99_ns, rss_kb, r.checksum
-    );
+    print_bench_with_tier(r, tier);
 }

@@ -118,3 +118,36 @@ test "verify_ctr and wasm_smoke_checksum succeed deterministically" {
     assert s1 == s2
     assert s1 != 0u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_one_ctr_frame_zero_alloc(mut core: CtrCore, mut fb: dust_common.FrameBuffer) -> dust_common.FrameOutcome {
+    core.run_frame(mut fb)
+}
+
+test "ctr core boot savestate roundtrip and zero alloc frame" {
+    let rom: Vec<u8> = build_synthetic_3dsx()
+    let core: CtrCore = match CtrCore.from_bytes(rom.view_of(), CTR_E2E_CYCLES_PER_FRAME) {
+        .Ok(c) => c
+        .Err(e) => { assert false; return }
+    }
+    assert core.metadata.title == "DustBench3DS"
+    let saved: Vec<u8> = core.save_state()
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ctr)
+    core.set_input(ctr_schedule_input(0u64))
+    let out1: dust_common.FrameOutcome = core.run_frame(mut fb)
+    assert out1 == .Finished
+    // Warmed up: steady-state frame must perform zero heap allocations.
+    let out2: dust_common.FrameOutcome = run_one_ctr_frame_zero_alloc(mut core, mut fb)
+    assert out2 == .Finished
+    let saved_cycles: u64 = core.cpu.cycles
+    assert saved_cycles == 40_000u64
+    let r_load: Result<(), str> = core.load_state(saved.view_of())
+    assert r_load.is_ok()
+    assert core.cpu.cycles == 0u64
+}
+
+test "ctr e2e 600 frames matches rust fnv1a checksum" {
+    let chk: u64 = run_ctr_e2e_checksum(CTR_E2E_FRAMES)
+    assert chk == CTR_E2E_EXPECTED_CHECKSUM
+}
+

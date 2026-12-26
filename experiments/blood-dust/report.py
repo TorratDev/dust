@@ -132,7 +132,7 @@ def aggregate(samples: List[Dict[str, object]]) -> Dict[str, object]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run and compare Blood vs Rust benchmarks.")
     parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--suite", choices=["all", "ds", "3ds", "switch"], default="all")
+    parser.add_argument("--suite", choices=["all", "ds", "3ds", "switch", "e2e"], default="all")
     parser.add_argument("--blood-bin", default="target/dust-blood-bench")
     parser.add_argument("--rust-bin", default="rust-bench/target/release/dust-rust-bench")
     parser.add_argument("--blood-check-s", default="n/a")
@@ -160,6 +160,8 @@ def main() -> int:
 
     blood_samples: Dict[Tuple[str, str], List[Dict[str, object]]] = defaultdict(list)
     rust_samples: Dict[Tuple[str, str], List[Dict[str, object]]] = defaultdict(list)
+    blood_e2e_samples: Dict[Tuple[str, str], List[Dict[str, object]]] = defaultdict(list)
+    rust_e2e_samples: Dict[Tuple[str, str], List[Dict[str, object]]] = defaultdict(list)
     ref_samples: Dict[Tuple[str, str], List[Dict[str, object]]] = defaultdict(list)
     blood_rss_runs: List[int] = []
     rust_rss_runs: List[int] = []
@@ -180,6 +182,11 @@ def main() -> int:
                 tier = str(row["tier"])
                 if tier == "ref":
                     ref_samples[key].append(row)
+                elif tier == "e2e":
+                    if label == "blood":
+                        blood_e2e_samples[key].append(row)
+                    else:
+                        rust_e2e_samples[key].append(row)
                 elif tier == "micro":
                     if label == "blood":
                         blood_samples[key].append(row)
@@ -189,22 +196,28 @@ def main() -> int:
     console_order = {"ds": 0, "3ds": 1, "switch": 2}
     sort_key = lambda k: (console_order.get(k[0], 99), k[0], k[1])
 
-    # Checksum verification gate: 100% FNV-1a equality across every tier=micro workload.
+    # Checksum verification gate: 100% FNV-1a equality across every tier=micro and tier=e2e workload.
     mismatches: List[str] = []
     all_micro_keys = sorted(set(blood_samples.keys()) | set(rust_samples.keys()), key=sort_key)
-    for key in all_micro_keys:
-        b_list = blood_samples.get(key, [])
-        r_list = rust_samples.get(key, [])
-        b_checks = {int(s["checksum"]) for s in b_list}
-        r_checks = {int(s["checksum"]) for s in r_list}
-        if len(b_checks) > 1:
-            mismatches.append(f"{key[0]}/{key[1]}: inconsistent Blood checksums {sorted(hex(c) for c in b_checks)}")
-        if len(r_checks) > 1:
-            mismatches.append(f"{key[0]}/{key[1]}: inconsistent Rust checksums {sorted(hex(c) for c in r_checks)}")
-        if b_checks and r_checks and b_checks != r_checks:
-            mismatches.append(
-                f"{key[0]}/{key[1]}: Blood={sorted(hex(c) for c in b_checks)} vs Rust={sorted(hex(c) for c in r_checks)}"
-            )
+    all_e2e_keys = sorted(set(blood_e2e_samples.keys()) | set(rust_e2e_samples.keys()), key=sort_key)
+
+    def verify_tier(tier_name: str, keys: List[Tuple[str, str]], b_map: Dict[Tuple[str, str], List[Dict[str, object]]], r_map: Dict[Tuple[str, str], List[Dict[str, object]]]) -> None:
+        for key in keys:
+            b_list = b_map.get(key, [])
+            r_list = r_map.get(key, [])
+            b_checks = {int(s["checksum"]) for s in b_list}
+            r_checks = {int(s["checksum"]) for s in r_list}
+            if len(b_checks) > 1:
+                mismatches.append(f"{tier_name}/{key[0]}/{key[1]}: inconsistent Blood checksums {sorted(hex(c) for c in b_checks)}")
+            if len(r_checks) > 1:
+                mismatches.append(f"{tier_name}/{key[0]}/{key[1]}: inconsistent Rust checksums {sorted(hex(c) for c in r_checks)}")
+            if b_checks and r_checks and b_checks != r_checks:
+                mismatches.append(
+                    f"{tier_name}/{key[0]}/{key[1]}: Blood={sorted(hex(c) for c in b_checks)} vs Rust={sorted(hex(c) for c in r_checks)}"
+                )
+
+    verify_tier("micro", all_micro_keys, blood_samples, rust_samples)
+    verify_tier("e2e", all_e2e_keys, blood_e2e_samples, rust_e2e_samples)
 
     if mismatches:
         sys.stderr.write("FATAL: FNV-1a checksum mismatch detected!\n")
@@ -247,50 +260,89 @@ def main() -> int:
             print(f"| `{row['name']}` | {row['ms']} | {fmt_hex64(chk)} |")
         print()
 
-    print("## Parity Benchmarks (`tier=micro`)")
-    print()
-    print("`Blood/Rust` is throughput ratio (`>1.00x` means Blood is faster). Checksums verified 100% identical.")
-    print()
-    print("| Console | Workload | Unit | Blood tput | Rust tput | Blood/Rust | Blood p50/p99 (µs) | Rust p50/p99 (µs) | Checksum |")
-    print("|---|---|---|---:|---:|---:|---:|---:|---|")
-
     ratios_by_console: Dict[str, List[float]] = defaultdict(list)
+    e2e_ratios_by_console: Dict[str, List[float]] = defaultdict(list)
     unpaired_count = 0
 
-    for key in all_micro_keys:
-        b_list = blood_samples.get(key)
-        r_list = rust_samples.get(key)
-        if b_list and r_list:
-            b = aggregate(b_list)
-            r = aggregate(r_list)
-            ratio = (float(b["tput"]) / float(r["tput"])) if float(r["tput"]) > 0.0 else 0.0
-            ratios_by_console[str(b["console"])].append(ratio)
-            print(
-                f"| `{b['console']}` | `{b['name']}` | `{b['unit']}` | "
-                f"{fmt_tput(float(b['tput']))} | {fmt_tput(float(r['tput']))} | **{ratio:.2f}x** | "
-                f"{fmt_lat(float(b['p50_ns']), float(b['p99_ns']))} | "
-                f"{fmt_lat(float(r['p50_ns']), float(r['p99_ns']))} | "
-                f"{fmt_hex64(int(b['checksum']))} |"
-            )
-        else:
-            unpaired_count += 1
-            side = "Blood" if b_list else "Rust"
-            row = aggregate(b_list if b_list else r_list)  # type: ignore[arg-type]
-            b_str = fmt_tput(float(row["tput"])) if b_list else "missing"
-            r_str = fmt_tput(float(row["tput"])) if r_list else "missing"
-            b_lat = fmt_lat(float(row["p50_ns"]), float(row["p99_ns"])) if b_list else "n/a"
-            r_lat = fmt_lat(float(row["p50_ns"]), float(row["p99_ns"])) if r_list else "n/a"
-            print(
-                f"| `{row['console']}` | `{row['name']}` | `{row['unit']}` | "
-                f"{b_str} | {r_str} | n/a ({side} only) | {b_lat} | {r_lat} | "
-                f"{fmt_hex64(int(row['checksum']))} |"
-            )
-    print()
+    if all_micro_keys:
+        print("## Parity Benchmarks (`tier=micro`)")
+        print()
+        print("`Blood/Rust` is throughput ratio (`>1.00x` means Blood is faster). Checksums verified 100% identical.")
+        print()
+        print("| Console | Workload | Unit | Blood tput | Rust tput | Blood/Rust | Blood p50/p99 (µs) | Rust p50/p99 (µs) | Checksum |")
+        print("|---|---|---|---:|---:|---:|---:|---:|---|")
+
+        for key in all_micro_keys:
+            b_list = blood_samples.get(key)
+            r_list = rust_samples.get(key)
+            if b_list and r_list:
+                b = aggregate(b_list)
+                r = aggregate(r_list)
+                ratio = (float(b["tput"]) / float(r["tput"])) if float(r["tput"]) > 0.0 else 0.0
+                ratios_by_console[str(b["console"])].append(ratio)
+                print(
+                    f"| `{b['console']}` | `{b['name']}` | `{b['unit']}` | "
+                    f"{fmt_tput(float(b['tput']))} | {fmt_tput(float(r['tput']))} | **{ratio:.2f}x** | "
+                    f"{fmt_lat(float(b['p50_ns']), float(b['p99_ns']))} | "
+                    f"{fmt_lat(float(r['p50_ns']), float(r['p99_ns']))} | "
+                    f"{fmt_hex64(int(b['checksum']))} |"
+                )
+            else:
+                unpaired_count += 1
+                side = "Blood" if b_list else "Rust"
+                row = aggregate(b_list if b_list else r_list)  # type: ignore[arg-type]
+                b_str = fmt_tput(float(row["tput"])) if b_list else "missing"
+                r_str = fmt_tput(float(row["tput"])) if r_list else "missing"
+                b_lat = fmt_lat(float(row["p50_ns"]), float(row["p99_ns"])) if b_list else "n/a"
+                r_lat = fmt_lat(float(row["p50_ns"]), float(row["p99_ns"])) if r_list else "n/a"
+                print(
+                    f"| `{row['console']}` | `{row['name']}` | `{row['unit']}` | "
+                    f"{b_str} | {r_str} | n/a ({side} only) | {b_lat} | {r_lat} | "
+                    f"{fmt_hex64(int(row['checksum']))} |"
+                )
+        print()
+
+    if all_e2e_keys:
+        print("## E2E Headless Benchmarks (`tier=e2e`)")
+        print()
+        print("Full headless emulator runs with mandatory 100% FNV-1a checksum parity gate.")
+        print()
+        print("| Console | Workload | Unit | Blood FPS | Rust FPS | Blood/Rust | Blood p50/p99 (µs) | Rust p50/p99 (µs) | Checksum |")
+        print("|---|---|---|---:|---:|---:|---:|---:|---|")
+        for key in all_e2e_keys:
+            b_list = blood_e2e_samples.get(key)
+            r_list = rust_e2e_samples.get(key)
+            if b_list and r_list:
+                b = aggregate(b_list)
+                r = aggregate(r_list)
+                ratio = (float(b["tput"]) / float(r["tput"])) if float(r["tput"]) > 0.0 else 0.0
+                e2e_ratios_by_console[str(b["console"])].append(ratio)
+                print(
+                    f"| `{b['console']}` | `{b['name']}` | `{b['unit']}` | "
+                    f"{fmt_tput(float(b['tput']))} | {fmt_tput(float(r['tput']))} | **{ratio:.2f}x** | "
+                    f"{fmt_lat(float(b['p50_ns']), float(b['p99_ns']))} | "
+                    f"{fmt_lat(float(r['p50_ns']), float(r['p99_ns']))} | "
+                    f"{fmt_hex64(int(b['checksum']))} |"
+                )
+            else:
+                unpaired_count += 1
+                side = "Blood" if b_list else "Rust"
+                row = aggregate(b_list if b_list else r_list)  # type: ignore[arg-type]
+                b_str = fmt_tput(float(row["tput"])) if b_list else "missing"
+                r_str = fmt_tput(float(row["tput"])) if r_list else "missing"
+                b_lat = fmt_lat(float(row["p50_ns"]), float(row["p99_ns"])) if b_list else "n/a"
+                r_lat = fmt_lat(float(row["p50_ns"]), float(row["p99_ns"])) if r_list else "n/a"
+                print(
+                    f"| `{row['console']}` | `{row['name']}` | `{row['unit']}` | "
+                    f"{b_str} | {r_str} | n/a ({side} only) | {b_lat} | {r_lat} | "
+                    f"{fmt_hex64(int(row['checksum']))} |"
+                )
+        print()
 
     if ref_samples:
         print("## Reference Rust Baselines (`tier=ref`)")
         print()
-        print("Non-parity hardware/JIT/SIMD reference rows (e.g. `ds_arm9_jit_ref`, `ds_soft2d_frame_avx2`, `ctr_arm11_jit_ref`).")
+        print("Non-parity hardware/JIT/SIMD reference rows (e.g. `ds_arm9_jit_ref`, `ds_soft2d_frame_avx2`, `ctr_arm11_jit_ref`, `*_jit`).")
         print()
         print("| Console | Workload | Unit | Rust tput | Rust p50/p99 (µs) | Checksum |")
         print("|---|---|---|---:|---:|---|")
@@ -307,27 +359,31 @@ def main() -> int:
     print()
     print("Thresholds (throughput ratio `Blood/Rust`, geomean per console): **GO** ≥ `0.70x`, **CONDITIONAL** `0.40x–0.70x`, **NO-GO** `< 0.40x`.")
     print()
-    print("| Console | Paired workloads | Geomean Blood/Rust | Min Blood/Rust | Max Blood/Rust | Checksums | Verdict |")
-    print("|---|---:|---:|---:|---:|---|---|")
+    print("| Console | Micro paired | Micro Geomean | E2E Ratio | Min/Max (Micro) | Checksums | Verdict |")
+    print("|---|---:|---:|---:|---|---|---|")
     for console in ("ds", "3ds", "switch"):
         ratios = ratios_by_console.get(console, [])
-        if not ratios:
+        e2e_r = e2e_ratios_by_console.get(console, [])
+        if not ratios and not e2e_r:
             print(f"| `{console}` | 0 | n/a | n/a | n/a | n/a | NO DATA |")
             continue
         pos = [x for x in ratios if x > 0.0]
         geomean = math.exp(sum(math.log(x) for x in pos) / len(pos)) if pos else 0.0
-        lo = min(ratios)
-        hi = max(ratios)
-        if geomean >= 0.70:
+        e2e_geo = math.exp(sum(math.log(x) for x in e2e_r if x > 0.0) / len([x for x in e2e_r if x > 0.0])) if any(x > 0.0 for x in e2e_r) else 0.0
+        micro_str = f"**{geomean:.2f}x**" if pos else "n/a"
+        e2e_str = f"**{e2e_geo:.2f}x**" if e2e_r else "n/a"
+        mm_str = f"{min(ratios):.2f}x / {max(ratios):.2f}x" if ratios else "n/a"
+        score_basis = geomean if pos else e2e_geo
+        if score_basis >= 0.70:
             verdict = "GO"
-        elif geomean >= 0.40:
+        elif score_basis >= 0.40:
             verdict = "CONDITIONAL"
         else:
             verdict = "NO-GO"
-        print(f"| `{console}` | {len(ratios)} | **{geomean:.2f}x** | {lo:.2f}x | {hi:.2f}x | 100% MATCH | **{verdict}** |")
+        print(f"| `{console}` | {len(ratios)} | {micro_str} | {e2e_str} | {mm_str} | 100% MATCH | **{verdict}** |")
     if unpaired_count > 0:
         print()
-        print(f"_Note: {unpaired_count} `tier=micro` workload(s) only appeared in one runtime._")
+        print(f"_Note: {unpaired_count} workload(s) only appeared in one runtime._")
 
     return 0
 

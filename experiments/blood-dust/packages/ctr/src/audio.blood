@@ -1,0 +1,157 @@
+namespace dust_ctr
+
+// HLE 3DS DSP audio synthesizer (PCM8, PCM16, 3DS DSP-ADPCM, 24 voices).
+// Reuses decode_adpcm_block from dsp_transfer.blood; zero allocations in step_frame.
+
+pub const CTR_SAMPLE_RATE: u32 = 32_728u32
+pub const CTR_SAMPLES_PER_FRAME: u64 = 546u64
+
+pub struct DspVoice {
+    pub enabled: bool
+    pub format: u8
+    pub addr: u32
+    pub sample_count: u32
+    pub cursor: u32
+    pub gain_left: f32
+    pub gain_right: f32
+    pub coefs: [i16; 16]
+    pub yn1: i16
+    pub yn2: i16
+}
+
+pub fn dsp_voice_default() -> DspVoice {
+    DspVoice {
+        enabled: false,
+        format: 1u8,
+        addr: 0u32,
+        sample_count: 0u32,
+        cursor: 0u32,
+        gain_left: 1.0f32,
+        gain_right: 1.0f32,
+        coefs: [0i16; 16],
+        yn1: 0i16,
+        yn2: 0i16,
+    }
+}
+
+pub struct HleDsp {
+    pub component_loaded: bool
+    pub voices: Vec<DspVoice>
+    pub pipe2: Vec<u8>
+    pub pipe2_pos: u64
+    pub frame_counter: u16
+    pub master_volume: f32
+    pub scratch_mix_l: Vec<i32>
+    pub scratch_mix_r: Vec<i32>
+    pub scratch_adpcm: Vec<i16>
+}
+
+pub fn hle_dsp_new() -> HleDsp {
+    let voices: Vec<DspVoice> = Vec.with_capacity(24u64)
+    for _ in 0u64..24u64 {
+        voices.push(dsp_voice_default())
+    }
+    let pipe2: Vec<u8> = Vec.with_capacity(64u64)
+    let init_offs: [u16; 15] = [
+        0xBFFFu16, 0x8000u16, 0x8400u16, 0x8600u16, 0x9000u16,
+        0x9200u16, 0x9400u16, 0x9800u16, 0x9A00u16, 0x9C00u16,
+        0xA000u16, 0xA200u16, 0xA400u16, 0xA600u16, 0xA800u16
+    ]
+    pipe2.push_u16_le(15u16)
+    for i in 0u64..15u64 {
+        pipe2.push_u16_le(init_offs[i])
+    }
+    HleDsp {
+        component_loaded: false,
+        voices,
+        pipe2,
+        pipe2_pos: 0u64,
+        frame_counter: 0u16,
+        master_volume: 1.0f32,
+        scratch_mix_l: Vec.filled(CTR_SAMPLES_PER_FRAME, 0i32),
+        scratch_mix_r: Vec.filled(CTR_SAMPLES_PER_FRAME, 0i32),
+        scratch_adpcm: Vec.with_capacity(CTR_SAMPLES_PER_FRAME + 32u64),
+    }
+}
+
+@overflow(wrap)
+pub fn HleDsp.step_frame(mut dsp: HleDsp, mut mem: dust_common.VirtualMemory, mut audio: dust_common.AudioBuffer) {
+    dsp.frame_counter = dsp.frame_counter + 1u16
+    audio.clear()
+    let has_active: bool = false
+    for vi in 0u64..dsp.voices.len() {
+        if dsp.voices[vi].enabled && dsp.voices[vi].addr != 0u32 && dsp.voices[vi].sample_count != 0u32 {
+            has_active = true
+            break
+        }
+    }
+    if !has_active {
+        for _ in 0u64..CTR_SAMPLES_PER_FRAME {
+            audio.push_stereo(0i16, 0i16)
+        }
+        return
+    }
+    for i in 0u64..CTR_SAMPLES_PER_FRAME {
+        dsp.scratch_mix_l[i] = 0i32
+        dsp.scratch_mix_r[i] = 0i32
+    }
+    for vi in 0u64..dsp.voices.len() {
+        if !dsp.voices[vi].enabled || dsp.voices[vi].addr == 0u32 || dsp.voices[vi].sample_count == 0u32 {
+            continue
+        }
+        let fmt: u8 = dsp.voices[vi].format
+        let gl: f32 = dsp.voices[vi].gain_left * dsp.master_volume
+        let gr: f32 = dsp.voices[vi].gain_right * dsp.master_volume
+        if fmt == 1u8 {
+            for si in 0u64..CTR_SAMPLES_PER_FRAME {
+                if dsp.voices[vi].cursor >= dsp.voices[vi].sample_count {
+                    dsp.voices[vi].enabled = false
+                    break
+                }
+                let addr: u32 = dsp.voices[vi].addr + dsp.voices[vi].cursor * 2u32
+                let s: i16 = ctr_vm_read16(mut mem, addr).to_i16()
+                dsp.scratch_mix_l[si] = dsp.scratch_mix_l[si] + (s.to_f32() * gl).to_i32()
+                dsp.scratch_mix_r[si] = dsp.scratch_mix_r[si] + (s.to_f32() * gr).to_i32()
+                dsp.voices[vi].cursor = dsp.voices[vi].cursor + 1u32
+            }
+        } else if fmt == 0u8 {
+            for si in 0u64..CTR_SAMPLES_PER_FRAME {
+                if dsp.voices[vi].cursor >= dsp.voices[vi].sample_count {
+                    dsp.voices[vi].enabled = false
+                    break
+                }
+                let addr: u32 = dsp.voices[vi].addr + dsp.voices[vi].cursor
+                let s: i16 = ctr_vm_read8(mut mem, addr).to_i8().to_i16() << 8i16
+                dsp.scratch_mix_l[si] = dsp.scratch_mix_l[si] + (s.to_f32() * gl).to_i32()
+                dsp.scratch_mix_r[si] = dsp.scratch_mix_r[si] + (s.to_f32() * gr).to_i32()
+                dsp.voices[vi].cursor = dsp.voices[vi].cursor + 1u32
+            }
+        } else {
+            dsp.scratch_adpcm.clear()
+            while dsp.scratch_adpcm.len() < CTR_SAMPLES_PER_FRAME && dsp.voices[vi].cursor < dsp.voices[vi].sample_count {
+                let blk_addr: u32 = dsp.voices[vi].addr + (dsp.voices[vi].cursor / 14u32) * 8u32
+                let blk: [u8; 8] = [0u8; 8]
+                for bi in 0u64..8u64 {
+                    blk[bi] = ctr_vm_read8(mut mem, blk_addr + bi.to_u32())
+                }
+                let (ny1, ny2) = decode_adpcm_block(blk, dsp.voices[vi].coefs, dsp.voices[vi].yn1, dsp.voices[vi].yn2, mut dsp.scratch_adpcm)
+                dsp.voices[vi].yn1 = ny1
+                dsp.voices[vi].yn2 = ny2
+                dsp.voices[vi].cursor = dsp.voices[vi].cursor + 14u32
+            }
+            let n: u64 = if dsp.scratch_adpcm.len() < CTR_SAMPLES_PER_FRAME { dsp.scratch_adpcm.len() } else { CTR_SAMPLES_PER_FRAME }
+            for si in 0u64..n {
+                let sf: f32 = dsp.scratch_adpcm[si].to_f32()
+                dsp.scratch_mix_l[si] = dsp.scratch_mix_l[si] + (sf * gl).to_i32()
+                dsp.scratch_mix_r[si] = dsp.scratch_mix_r[si] + (sf * gr).to_i32()
+            }
+        }
+    }
+    for si in 0u64..CTR_SAMPLES_PER_FRAME {
+        let l: i32 = dsp.scratch_mix_l[si]
+        let r: i32 = dsp.scratch_mix_r[si]
+        let cl: i16 = if l < -32768i32 { -32768i16 } else if l > 32767i32 { 32767i16 } else { l.to_i16() }
+        let cr: i16 = if r < -32768i32 { -32768i16 } else if r > 32767i32 { 32767i16 } else { r.to_i16() }
+        audio.push_stereo(cl, cr)
+    }
+}

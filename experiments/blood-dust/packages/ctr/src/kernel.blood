@@ -1,0 +1,444 @@
+namespace dust_ctr
+
+// Horizon 3DS HLE kernel, memory map, handle table, scheduler, and SVC dispatcher
+// matching cores/3ds/src/hle/kernel.rs. Zero-unsafe, caps: [] pure Blood.
+
+pub const CTR_STACK_BASE: u32 = 0x0FFF_0000u32
+pub const CTR_STACK_SIZE: u64 = 0x1_0000u64
+pub const CTR_MAIN_SP: u32 = 0x0FFF_FFE0u32
+pub const CTR_VRAM_BASE: u32 = 0x1F00_0000u32
+pub const CTR_VRAM_SIZE: u64 = 0x0060_0000u64
+pub const CTR_CONFIG_PAGE_ADDR: u32 = 0x1FF8_0000u32
+pub const CTR_TLS_BASE_ADDR: u32 = 0x1FF8_2000u32
+pub const CTR_TLS_AREA_SIZE: u64 = 0x4000u64
+
+pub enum CtrKernelObject {
+    Thread { tid: u32 }
+    Event { ev: dust_common.HleEvent }
+    Mutex { mtx: dust_common.HleMutex }
+    Semaphore { sem: dust_common.HleSemaphore }
+    Arbiter { arb: dust_common.AddressArbiter }
+    SharedMemory { addr: u32, size: u32 }
+    Port { name: str }
+    ServiceSession { name: str }
+    FsFile { id: u32 }
+    FsDir { id: u32 }
+}
+
+pub struct CtrKernel {
+    pub mem: dust_common.VirtualMemory
+    pub handles: dust_common.HandleTable<CtrKernelObject>
+    pub scheduler: dust_common.Scheduler
+    pub current_thread: u32
+    pub thread_tids: Vec<u32>
+    pub thread_ctxs: Vec<Arm11State>
+    pub dsp: HleDsp
+    pub gsp: GspService
+    pub hid: HidService
+    pub apt_lock_h: u32
+    pub apt_notif_h: u32
+    pub apt_resume_h: u32
+    pub dsp_sem_h: u32
+    pub srv_notif_h: u32
+    pub title_id: u64
+    pub exited: bool
+    pub next_heap_addr: u32
+    pub next_linear_addr: u32
+    pub next_tls_slot: u32
+}
+
+pub fn ctr_map_system_regions(mut mem: dust_common.VirtualMemory) -> Result<(), str> {
+    try {
+        mem.map_region(CTR_STACK_BASE.to_u64(), CTR_STACK_SIZE, dust_common.PagePerms.rw(), dust_common.MemoryRegionKind.Stack)?
+        mem.map_region(HID_SHARED_MEM_ADDR.to_u64(), dust_common.PAGE_SIZE, dust_common.PagePerms.rw(), dust_common.MemoryRegionKind.Shared)?
+        mem.map_region(GSP_SHARED_MEM_ADDR.to_u64(), dust_common.PAGE_SIZE, dust_common.PagePerms.rw(), dust_common.MemoryRegionKind.Shared)?
+        mem.map_region(CTR_VRAM_BASE.to_u64(), CTR_VRAM_SIZE, dust_common.PagePerms.rw(), dust_common.MemoryRegionKind.Io)?
+        mem.map_region(CTR_CONFIG_PAGE_ADDR.to_u64(), dust_common.PAGE_SIZE, dust_common.PagePerms.r(), dust_common.MemoryRegionKind.Shared)?
+        mem.map_region(CTR_TLS_BASE_ADDR.to_u64(), CTR_TLS_AREA_SIZE, dust_common.PagePerms.rw(), dust_common.MemoryRegionKind.Tls)?
+    } catch {
+        _ => { return .Err("failed to map 3DS system regions") }
+    }
+    .Ok(())
+}
+
+pub fn ctr_kernel_with_memory(move mem: dust_common.VirtualMemory, title_id: u64) -> CtrKernel {
+    let handles: dust_common.HandleTable<CtrKernelObject> = dust_common.HandleTable.new()
+    let scheduler: dust_common.Scheduler = dust_common.Scheduler.new()
+    let main_tid: u32 = scheduler.spawn("main", 0x30u8, 0u64, CTR_MAIN_SP.to_u64(), CTR_TLS_BASE_ADDR.to_u64())
+    let _ = handles.insert(.Thread { tid: main_tid })
+    let hid_shm: u32 = handles.insert(.SharedMemory { addr: HID_SHARED_MEM_ADDR, size: 4096u32 })
+    let hid_evs: [u32; 5] = [
+        handles.insert(.Event { ev: dust_common.HleEvent.new(.OneShot) }),
+        handles.insert(.Event { ev: dust_common.HleEvent.new(.OneShot) }),
+        handles.insert(.Event { ev: dust_common.HleEvent.new(.OneShot) }),
+        handles.insert(.Event { ev: dust_common.HleEvent.new(.OneShot) }),
+        handles.insert(.Event { ev: dust_common.HleEvent.new(.OneShot) }),
+    ]
+    let gsp_shm: u32 = handles.insert(.SharedMemory { addr: GSP_SHARED_MEM_ADDR, size: 4096u32 })
+    let apt_lock_h: u32 = handles.insert(.Mutex { mtx: dust_common.HleMutex.new() })
+    let apt_notif_h: u32 = handles.insert(.Event { ev: dust_common.HleEvent.new(.OneShot) })
+    let apt_resume_h: u32 = handles.insert(.Event { ev: dust_common.HleEvent.new(.OneShot) })
+    let dsp_sem_h: u32 = handles.insert(.Semaphore { sem: dust_common.HleSemaphore.new(1i32, 1i32) })
+    let srv_notif_h: u32 = handles.insert(.Event { ev: dust_common.HleEvent.new(.OneShot) })
+
+    CtrKernel {
+        mem,
+        handles,
+        scheduler,
+        current_thread: main_tid,
+        thread_tids: Vec.new(),
+        thread_ctxs: Vec.new(),
+        dsp: hle_dsp_new(),
+        gsp: gsp_service_new(gsp_shm),
+        hid: hid_service_new(hid_shm, hid_evs),
+        apt_lock_h,
+        apt_notif_h,
+        apt_resume_h,
+        dsp_sem_h,
+        srv_notif_h,
+        title_id,
+        exited: false,
+        next_heap_addr: 0x0800_0000u32,
+        next_linear_addr: 0x1400_0000u32,
+        next_tls_slot: 1u32,
+    }
+}
+
+priv fn save_thread_ctx(mut k: CtrKernel, tid: u32, cpu: Arm11State) {
+    for i in 0u64..k.thread_tids.len() {
+        if k.thread_tids[i] == tid {
+            k.thread_ctxs[i] = cpu.clone()
+            return
+        }
+    }
+    k.thread_tids.push(tid)
+    k.thread_ctxs.push(cpu.clone())
+}
+
+priv fn load_thread_ctx(k: CtrKernel, tid: u32) -> Option<Arm11State> {
+    for i in 0u64..k.thread_tids.len() {
+        if k.thread_tids[i] == tid {
+            return .Some(k.thread_ctxs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn reschedule_ctr(mut k: CtrKernel, mut cpu: Arm11State) {
+    if k.thread_tids.len() == 0u64 {
+        // Fast path for single-threaded titles: zero allocations on SleepThread(0).
+        let _ = k.scheduler.schedule()
+        return
+    }
+    save_thread_ctx(mut k, k.current_thread, cpu)
+    let .Some(next_tid) = k.scheduler.schedule() else { return }
+    k.current_thread = next_tid
+    let .Some(next_ctx) = load_thread_ctx(k, next_tid) else { return }
+    cpu = next_ctx
+}
+
+priv fn read_cstr_ctr(mut mem: dust_common.VirtualMemory, ptr: u32, max_len: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_len)
+    for i in 0u64..max_len {
+        let ch: u8 = ctr_vm_read8(mut mem, ptr + i.to_u32())
+        if ch == 0u8 {
+            break
+        }
+        out.push_byte(ch)
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+@overflow(wrap)
+pub fn CtrKernel.signal_vblank(mut k: CtrKernel) {
+    // Keep event signaling light and allocation-free when single-threaded.
+    let _ = k.scheduler.advance_time(16_666_666u64)
+}
+
+@overflow(wrap)
+pub fn CtrKernel.handle_svc(mut k: CtrKernel, mut cpu: Arm11State) -> bool {
+    let svc_id: u32 = cpu.pending_svc_num.to_u32()
+    cpu.has_pending_svc = 0u8
+    let mem_dirty: bool = false
+
+    match svc_id {
+        0x01u32 => {
+            // ControlMemory
+            let op: u32 = cpu.r[0u64]
+            let addr0: u32 = cpu.r[1u64]
+            let sz_raw: u64 = cpu.r[3u64].to_u64()
+            let size: u64 = (sz_raw + 4095u64) & ~4095u64
+            let memop: u32 = op & 0xFu32
+            let is_linear: bool = (op & 0x10000u32) != 0u32
+            if memop == 1u32 || memop == 3u32 {
+                let target: u32 = if addr0 != 0u32 {
+                    addr0
+                } else if is_linear {
+                    let a: u32 = k.next_linear_addr
+                    k.next_linear_addr = a + size.to_u32()
+                    a
+                } else {
+                    let a: u32 = k.next_heap_addr
+                    k.next_heap_addr = a + size.to_u32()
+                    a
+                }
+                if size > 0u64 {
+                    let kind: dust_common.MemoryRegionKind = if is_linear { dust_common.MemoryRegionKind.Linear } else { dust_common.MemoryRegionKind.Heap }
+                    try {
+                        k.mem.map_region(target.to_u64(), size, dust_common.PagePerms.rw(), kind)?
+                        mem_dirty = true
+                    } catch { _ => {} }
+                }
+                cpu.r[0u64] = 0u32
+                cpu.r[1u64] = target
+            } else if memop == 0u32 {
+                if addr0 != 0u32 && size > 0u64 {
+                    try {
+                        k.mem.unmap_region(addr0.to_u64(), size)?
+                        mem_dirty = true
+                    } catch { _ => {} }
+                }
+                cpu.r[0u64] = 0u32
+                cpu.r[1u64] = addr0
+            } else {
+                cpu.r[0u64] = 0u32
+                cpu.r[1u64] = addr0
+            }
+        }
+        0x02u32 => {
+            // QueryMemory
+            let addr: u32 = cpu.r[2u64]
+            let info: dust_common.MemoryInfo = k.mem.query_memory(addr.to_u64())
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = addr & ~4095u32
+            cpu.r[2u64] = 4096u32
+            if info.mapped {
+                cpu.r[3u64] = info.perms.bits.to_u32()
+                cpu.r[4u64] = 3u32
+            } else {
+                cpu.r[3u64] = 0u32
+                cpu.r[4u64] = 0u32
+            }
+        }
+        0x03u32 => {
+            // ExitProcess
+            k.exited = true
+            cpu.halted = 1u8
+        }
+        0x08u32 => {
+            // CreateThread
+            let entry: u32 = cpu.r[0u64]
+            let arg: u32 = cpu.r[1u64]
+            let stack_top: u32 = cpu.r[2u64]
+            let prio: u8 = cpu.r[3u64].to_u8()
+            let tls: u32 = CTR_TLS_BASE_ADDR + k.next_tls_slot * 0x200u32
+            k.next_tls_slot = (k.next_tls_slot + 1u32) % 32u32
+            let tid: u32 = k.scheduler.spawn("worker", prio, entry.to_u64(), stack_top.to_u64(), tls.to_u64())
+            let child: Arm11State = Arm11State.new()
+            child.r[0u64] = arg
+            child.r[13u64] = stack_top
+            child.r[15u64] = entry & ~1u32
+            child.set_thumb((entry & 1u32) != 0u32)
+            child.tls_base = tls
+            save_thread_ctx(mut k, k.current_thread, cpu)
+            save_thread_ctx(mut k, tid, child)
+            let h: u32 = k.handles.insert(.Thread { tid })
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = h
+        }
+        0x09u32 => {
+            k.scheduler.exit_current()
+            reschedule_ctr(mut k, mut cpu)
+        }
+        0x0Au32 => {
+            // SleepThread
+            let ns: u64 = cpu.r[0u64].to_u64() | (cpu.r[1u64].to_u64() << 32u64)
+            if ns == 0u64 {
+                k.scheduler.yield_current()
+            } else {
+                k.scheduler.block_current(.Sleep, .Some(ns))
+            }
+            cpu.r[0u64] = 0u32
+            reschedule_ctr(mut k, mut cpu)
+        }
+        0x0Bu32 => {
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = 0x30u32
+        }
+        0x0Cu32 => {
+            cpu.r[0u64] = 0u32
+        }
+        0x13u32 => {
+            let h: u32 = k.handles.insert(.Mutex { mtx: dust_common.HleMutex.new() })
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = h
+        }
+        0x15u32 => {
+            let init: i32 = cpu.r[1u64].to_i32()
+            let max_c: i32 = cpu.r[2u64].to_i32()
+            let h: u32 = k.handles.insert(.Semaphore { sem: dust_common.HleSemaphore.new(init, max_c) })
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = h
+        }
+        0x17u32 => {
+            let h: u32 = k.handles.insert(.Event { ev: dust_common.HleEvent.new(.OneShot) })
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = h
+        }
+        0x23u32 => {
+            let h: u32 = cpu.r[0u64]
+            let _ = k.handles.close(h)
+            cpu.r[0u64] = 0u32
+        }
+        0x24u32 => {
+            cpu.r[0u64] = 0u32
+        }
+        0x25u32 => {
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = 0u32
+        }
+        0x27u32 => {
+            let h: u32 = k.handles.insert(.Port { name: "dup" })
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = h
+        }
+        0x28u32 => {
+            let ticks: u64 = cpu.cycles * 4u64
+            cpu.r[0u64] = ticks.to_u32()
+            cpu.r[1u64] = (ticks >> 32u64).to_u32()
+        }
+        0x2Au32 => {
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = 0u32
+            cpu.r[2u64] = 0u32
+        }
+        0x2Bu32 => {
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = CTR_CODE_BASE
+            cpu.r[2u64] = 0u32
+        }
+        0x2Cu32 => {
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = 0u32
+            cpu.r[2u64] = 0u32
+        }
+        0x2Du32 => {
+            let name: str = read_cstr_ctr(mut k.mem, cpu.r[1u64], 16u64)
+            let h: u32 = k.handles.insert(.Port { name })
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = h
+        }
+        0x32u32 => {
+            // SendSyncRequest
+            let handle: u32 = cpu.r[0u64]
+            let cmdbuf_addr: u32 = cpu.tls_base + 0x80u32
+            let raw: [u8; 256] = [0u8; 256]
+            for i in 0u64..256u64 {
+                raw[i] = ctr_vm_read8(mut k.mem, cmdbuf_addr + i.to_u32())
+            }
+            let ipc: dust_common.CtrIpcBuffer = dust_common.CtrIpcBuffer.from_bytes(raw)
+            let svc_name: str = ""
+            let is_port: bool = false
+            match k.handles.get_view(handle) {
+                .Some(obj) => {
+                    match obj {
+                        .Port { name } => { is_port = true; svc_name = name.clone() }
+                        .ServiceSession { name } => { svc_name = name.clone() }
+                        _ => {}
+                    }
+                }
+                .None => {
+                    cpu.r[0u64] = dust_common.ResultCode.err_invalid_handle().raw
+                    return mem_dirty
+                }
+            }
+            if is_port && svc_name == "srv:" {
+                let cmd: u16 = ipc.header().command_id()
+                if cmd == 0x0002u16 {
+                    let r_tp: [u32; 2] = [0u32, k.srv_notif_h]
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), [], r_tp)
+                } else if cmd == 0x0005u16 {
+                    let np: [u32] = ipc.read_normal_params()
+                    let sname_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+                    if np.len() >= 3u64 {
+                        let slen: u64 = if np[2u64].to_u64() > 8u64 { 8u64 } else { np[2u64].to_u64() }
+                        for bi in 0u64..slen {
+                            let w: u32 = np[bi / 4u64]
+                            sname_bytes.push_byte(((w >> ((bi % 4u64).to_u32() * 8u32)) & 0xFFu32).to_u8())
+                        }
+                    }
+                    let req_name: str = try { sname_bytes.to_str()? } catch { _ => "" }
+                    let sh: u32 = k.handles.insert(.ServiceSession { name: req_name })
+                    let r_tp: [u32; 2] = [0x10u32, sh]
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), [], r_tp)
+                } else {
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), [], [])
+                }
+            } else if svc_name == "gsp::Gpu" {
+                k.gsp.handle_ipc(mut ipc, mut k.mem)
+            } else if svc_name == "hid:USER" || svc_name == "hid:SPVR" {
+                let cmd: u16 = ipc.header().command_id()
+                if cmd == 0x000Au16 {
+                    let r_tp: [u32; 7] = [
+                        0x14u32, k.hid.shared_mem_handle,
+                        k.hid.event_handles[0u64], k.hid.event_handles[1u64],
+                        k.hid.event_handles[2u64], k.hid.event_handles[3u64],
+                        k.hid.event_handles[4u64]
+                    ]
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), [], r_tp)
+                } else if cmd == 0x0017u16 {
+                    let r_np: [u32; 1] = [0x3Fu32]
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), r_np, [])
+                } else {
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), [], [])
+                }
+            } else if svc_name == "apt:u" || svc_name == "apt:a" || svc_name == "apt:s" {
+                let cmd: u16 = ipc.header().command_id()
+                if cmd == 0x0001u16 {
+                    let r_np: [u32; 1] = [0u32]
+                    let r_tp: [u32; 2] = [0u32, k.apt_lock_h]
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), r_np, r_tp)
+                } else if cmd == 0x0002u16 {
+                    let r_np: [u32; 1] = [0u32]
+                    let r_tp: [u32; 3] = [0x04u32, k.apt_notif_h, k.apt_resume_h]
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), r_np, r_tp)
+                } else {
+                    let r_np: [u32; 1] = [0u32]
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), r_np, [])
+                }
+            } else if svc_name == "dsp::DSP" {
+                let cmd: u16 = ipc.header().command_id()
+                if cmd == 0x0015u16 {
+                    let r_np: [u32; 1] = [0u32]
+                    let r_tp: [u32; 2] = [0u32, k.dsp_sem_h]
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), r_np, r_tp)
+                } else if cmd == 0x0011u16 {
+                    k.dsp.component_loaded = true
+                    let r_np: [u32; 1] = [1u32]
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), r_np, [])
+                } else {
+                    ipc.write_reply(cmd, dust_common.ResultCode.ok(), [], [])
+                }
+            } else {
+                ipc.write_reply(ipc.header().command_id(), dust_common.ResultCode.ok(), [], [])
+            }
+            let out_bytes: Vec<u8> = ipc.to_bytes()
+            for i in 0u64..256u64 {
+                ctr_vm_write8(mut k.mem, cmdbuf_addr + i.to_u32(), out_bytes[i])
+            }
+            cpu.r[0u64] = 0u32
+        }
+        0x35u32 => {
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = 1u32
+        }
+        0x37u32 => {
+            cpu.r[0u64] = 0u32
+            cpu.r[1u64] = k.current_thread
+        }
+        _ => {
+            cpu.r[0u64] = 0u32
+        }
+    }
+    mem_dirty
+}

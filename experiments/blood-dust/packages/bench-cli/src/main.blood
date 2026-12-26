@@ -8,9 +8,13 @@ fn print_line(s: str) needs { std.sys.Stdio } {
     }
 }
 
-fn print_bench(r: dust_common.BenchResult, rss_kb: u64) needs { std.sys.Stdio } {
-    let line = "BENCH console=${r.console} tier=micro name=${r.name} ns=${r.ns} ops=${r.ops} unit=${r.unit} p50_ns=${r.p50_ns} p99_ns=${r.p99_ns} rss_kb=${rss_kb} checksum=${r.checksum}"
+fn print_bench_tier(tier: str, r: dust_common.BenchResult, rss_kb: u64) needs { std.sys.Stdio } {
+    let line = "BENCH console=${r.console} tier=${tier} name=${r.name} ns=${r.ns} ops=${r.ops} unit=${r.unit} p50_ns=${r.p50_ns} p99_ns=${r.p99_ns} rss_kb=${rss_kb} checksum=${r.checksum}"
     print_line(line)
+}
+
+fn print_bench(r: dust_common.BenchResult, rss_kb: u64) needs { std.sys.Stdio } {
+    print_bench_tier("micro", r, rss_kb)
 }
 
 fn check_verify(console: str, res: (bool, str)) -> bool needs { std.sys.Stdio } {
@@ -25,11 +29,44 @@ fn check_verify(console: str, res: (bool, str)) -> bool needs { std.sys.Stdio } 
 }
 
 fn is_valid_suite(suite: str) -> bool {
-    suite == "all" || suite == "ds" || suite == "3ds" || suite == "switch"
+    suite == "all" || suite == "ds" || suite == "3ds" || suite == "switch" || suite == "e2e"
+}
+
+fn is_ctr_rom(path: str) -> bool {
+    path.ends_with(".3dsx") || path.ends_with(".3DSX")
+        || path.ends_with(".elf") || path.ends_with(".ELF")
+        || path.ends_with(".ncch") || path.ends_with(".NCCH")
+        || path.ends_with(".3ds") || path.ends_with(".3DS")
+        || path.ends_with(".cci") || path.ends_with(".CCI")
+        || path.ends_with(".cxi") || path.ends_with(".CXI")
+}
+
+fn is_nx_rom(path: str) -> bool {
+    path.ends_with(".nro") || path.ends_with(".NRO")
+        || path.ends_with(".nso") || path.ends_with(".NSO")
+        || path.ends_with(".pfs0") || path.ends_with(".PFS0")
+        || path.ends_with(".nsp") || path.ends_with(".NSP")
+        || path.ends_with(".xci") || path.ends_with(".XCI")
+}
+
+fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
 }
 
 fn run_cli() -> u8 needs {
     std.sys.Env,
+    std.sys.Fs,
     std.sys.Stdio,
     std.sys.Clock,
     std.Unsafe,
@@ -41,6 +78,9 @@ fn run_cli() -> u8 needs {
     let args: Vec<str> = std.os.args()
     let verify_mode: bool = false
     let suite: str = "all"
+    let rom_path: str = ""
+    let has_rom: bool = false
+    let frames: u64 = 600u64
     let i: u64 = 0u64
 
     while i < args.len() {
@@ -56,8 +96,37 @@ fn run_cli() -> u8 needs {
             suite = args[i].clone()
         } else if arg.starts_with("--suite=") {
             suite = arg[8u64..arg.len()].clone()
+        } else if arg == "--rom" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: missing value after --rom")
+                return 1u8
+            }
+            i = i + 1u64
+            rom_path = args[i].clone()
+            has_rom = true
+        } else if arg.starts_with("--rom=") {
+            rom_path = arg[6u64..arg.len()].clone()
+            has_rom = true
+        } else if arg == "--frames" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: missing value after --frames")
+                return 1u8
+            }
+            i = i + 1u64
+            let .Some(parsed) = parse_u64_strict(args[i].clone()) else {
+                std.sys.Stdio.eprintln("error: invalid --frames value: ${args[i]}")
+                return 1u8
+            }
+            frames = parsed
+        } else if arg.starts_with("--frames=") {
+            let val: str = arg[9u64..arg.len()].clone()
+            let .Some(parsed) = parse_u64_strict(val.clone()) else {
+                std.sys.Stdio.eprintln("error: invalid --frames value: ${val}")
+                return 1u8
+            }
+            frames = parsed
         } else if arg == "--help" || arg == "-h" {
-            print_line("usage: dust-blood-bench [--verify] [--suite all|ds|3ds|switch]")
+            print_line("usage: dust-blood-bench [--verify] [--suite all|ds|3ds|switch|e2e] [--rom <path>] [--frames <N>]")
             return 0u8
         } else {
             std.sys.Stdio.eprintln("error: unknown argument: ${arg}")
@@ -66,19 +135,60 @@ fn run_cli() -> u8 needs {
         i = i + 1u64
     }
 
+    if frames == 0u64 {
+        std.sys.Stdio.eprintln("error: --frames must be >= 1")
+        return 1u8
+    }
+
     if verify_mode {
         let ok_ds = check_verify("ds", dust_ds.verify_ds())
         let ok_ctr = check_verify("3ds", dust_ctr.verify_ctr())
         let ok_nx = check_verify("switch", dust_nx.verify_nx())
         let ok_jit = check_verify("switch_jit", dust_nx_jit.verify_nx_jit())
-        if ok_ds && ok_ctr && ok_nx && ok_jit {
+        let c_chk = dust_ctr.run_ctr_e2e_checksum(10u64)
+        let n_chk = dust_nx.run_nx_e2e_checksum(10u64)
+        let ok_e2e = (c_chk != 0u64) && (n_chk != 0u64)
+        if ok_e2e {
+            print_line("VERIFY OK e2e: ctr10=${c_chk} nx10=${n_chk}")
+        } else {
+            print_line("FAIL e2e: ctr10=${c_chk} nx10=${n_chk}")
+        }
+        if ok_ds && ok_ctr && ok_nx && ok_jit && ok_e2e {
             return 0u8
         }
         return 1u8
     }
 
+    if has_rom {
+        let rom_bytes: std.bytes.Bytes = try {
+            std.sys.Fs.read_regular_bounded(rom_path, 512u64 * 1024u64 * 1024u64)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("error: failed to read ROM ${rom_path}: ${err}")
+                return 1u8
+            }
+        }
+        let res: Result<dust_common.BenchResult, str> = if is_ctr_rom(rom_path) {
+            dust_ctr.run_ctr_rom(rom_bytes.view_of(), frames)
+        } else if is_nx_rom(rom_path) {
+            dust_nx.run_nx_rom(rom_bytes.view_of(), frames)
+        } else {
+            .Err("unsupported ROM extension: ${rom_path}")
+        }
+        match res {
+            .Ok(r) => {
+                print_bench_tier("rom", r, 0u64)
+                return 0u8
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1u8
+            }
+        }
+    }
+
     if !is_valid_suite(suite) {
-        std.sys.Stdio.eprintln("error: invalid --suite value: ${suite} (expected all|ds|3ds|switch)")
+        std.sys.Stdio.eprintln("error: invalid --suite value: ${suite} (expected all|ds|3ds|switch|e2e)")
         return 1u8
     }
 
@@ -103,6 +213,10 @@ fn run_cli() -> u8 needs {
         for r in move jit_results {
             print_bench(r, 0u64)
         }
+    }
+    if suite == "all" || suite == "e2e" {
+        print_bench_tier("e2e", dust_ctr.run_ctr_e2e_600f(), 0u64)
+        print_bench_tier("e2e", dust_nx.run_nx_e2e_600f(), 0u64)
     }
 
     0u8

@@ -35,7 +35,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      echo "usage: ./bench.sh [--runs N] [--suite all|ds|3ds|switch] [--skip-wasm]"
+      echo "usage: ./bench.sh [--runs N] [--suite all|ds|3ds|switch|e2e] [--skip-wasm]"
       exit 0
       ;;
     *)
@@ -51,9 +51,9 @@ if ! [[ "$RUNS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 case "$SUITE" in
-  all|ds|3ds|switch) ;;
+  all|ds|3ds|switch|e2e) ;;
   *)
-    echo "error: --suite must be all|ds|3ds|switch (got '$SUITE')" >&2
+    echo "error: --suite must be all|ds|3ds|switch|e2e (got '$SUITE')" >&2
     exit 1
     ;;
 esac

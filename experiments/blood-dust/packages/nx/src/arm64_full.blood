@@ -1,0 +1,436 @@
+namespace dust_nx
+
+// Full pure-Blood AArch64 interpreter over dust_common.VirtualMemory
+// matching cores/switch/src/cpu/interp/int.rs, delegating FP/SIMD to try_exec_neon_vm.
+// Zero-unsafe, caps: [] (compiles cleanly to wasm32-unknown-unknown).
+
+@overflow(wrap)
+@inline
+priv fn nx_mask_sf(sf: u32) -> u64 {
+    if sf != 0u32 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0xFFFF_FFFFu64 }
+}
+
+@overflow(wrap)
+@inline
+priv fn nx_sext(val: u64, bits: u32) -> u64 {
+    let sh: u64 = (64u32 - bits).to_u64()
+    ((val << sh).to_i64() >> sh.to_i64()).to_u64()
+}
+
+@overflow(wrap)
+priv fn nx_add_flags(cpu: Arm64State, a: u64, b: u64, carry_in: bool, sf: u32) -> (u64, bool, bool, bool, bool) {
+    let _ = cpu
+    if sf != 0u32 {
+        let cin: u64 = if carry_in { 1u64 } else { 0u64 }
+        let s1: u64 = a + b
+        let c1: bool = s1 < a
+        let res: u64 = s1 + cin
+        let c2: bool = res < s1
+        let n: bool = (res >> 63u64) != 0u64
+        let z: bool = res == 0u64
+        let c: bool = c1 || c2
+        let v: bool = (((a ^ res) & (b ^ res)) >> 63u64) != 0u64
+        (res, n, z, c, v)
+    } else {
+        let a32: u64 = a & 0xFFFF_FFFFu64
+        let b32: u64 = b & 0xFFFF_FFFFu64
+        let cin: u64 = if carry_in { 1u64 } else { 0u64 }
+        let wide: u64 = a32 + b32 + cin
+        let res: u64 = wide & 0xFFFF_FFFFu64
+        let n: bool = (res >> 31u64) != 0u64
+        let z: bool = res == 0u64
+        let c: bool = (wide >> 32u64) != 0u64
+        let v: bool = (((a32 ^ res) & (b32 ^ res)) >> 31u64) != 0u64
+        (res, n, z, c, v)
+    }
+}
+
+@overflow(wrap)
+priv fn nx_shift(val: u64, stype: u32, amt_raw: u32, sf: u32) -> u64 {
+    let width: u32 = if sf != 0u32 { 64u32 } else { 32u32 }
+    let m: u64 = nx_mask_sf(sf)
+    let v: u64 = val & m
+    let amt: u32 = amt_raw & (width - 1u32)
+    if amt == 0u32 {
+        return v
+    }
+    let sh: u64 = amt.to_u64()
+    let res: u64 = match stype & 3u32 {
+        0u32 => v << sh
+        1u32 => v >> sh
+        2u32 => (nx_sext(v, width).to_i64() >> sh.to_i64()).to_u64()
+        _ => (v << (width.to_u64() - sh)) | (v >> sh)
+    }
+    res & m
+}
+
+@overflow(wrap)
+priv fn nx_eval_cond(nzcv: u32, cond: u32) -> bool {
+    let n: bool = (nzcv & FLAG_N) != 0u32
+    let z: bool = (nzcv & FLAG_Z) != 0u32
+    let c: bool = (nzcv & FLAG_C) != 0u32
+    let v: bool = (nzcv & FLAG_V) != 0u32
+    match cond & 0xFu32 {
+        0u32 => z
+        1u32 => !z
+        2u32 => c
+        3u32 => !c
+        4u32 => n
+        5u32 => !n
+        6u32 => v
+        7u32 => !v
+        8u32 => c && !z
+        9u32 => !c || z
+        10u32 => n == v
+        11u32 => n != v
+        12u32 => !z && (n == v)
+        13u32 => z || (n != v)
+        _ => true
+    }
+}
+
+@overflow(wrap)
+pub fn vm_step_instruction(mut cpu: Arm64State, mut vm: dust_common.VirtualMemory) -> (u8, u16) {
+    // Return (outcome, svc_imm): outcome 0=Continue, 1=Svc, 2=Halted
+    let insn: u32 = vm_fetch_u32(mut vm, cpu.pc)
+    cpu.cycles = cpu.cycles + 1u64
+
+    // Fast path for the most common ALU & branch encodings
+    // NOP / HINT
+    if insn == 0xD503_201Fu32 || (insn & 0xFFFF_FC1Fu32) == 0xD503_201Fu32 {
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // B / BL imm26
+    if (insn & 0x7C00_0000u32) == 0x1400_0000u32 {
+        let is_link: bool = (insn >> 31u32) != 0u32
+        let imm26: u64 = nx_sext((insn & 0x03FF_FFFFu32).to_u64(), 26u32) << 2u64
+        if is_link {
+            cpu.set_x(30u32, cpu.pc + 4u64)
+        }
+        cpu.pc = cpu.pc + imm26
+        return (0u8, 0u16)
+    }
+
+    // BR / BLR / RET
+    if (insn & 0xFE1F_FC1Fu32) == 0xD61F_0000u32 {
+        let op: u32 = (insn >> 21u32) & 3u32
+        let rn: u32 = (insn >> 5u32) & 0x1Fu32
+        let target: u64 = cpu.get_x(rn)
+        if op == 1u32 {
+            cpu.set_x(30u32, cpu.pc + 4u64)
+        }
+        cpu.pc = target
+        return (0u8, 0u16)
+    }
+
+    // ADD / SUB shifted register
+    if (insn & 0x1F20_0000u32) == 0x0B00_0000u32 {
+        let sf: u32 = (insn >> 31u32) & 1u32
+        let is_sub: bool = ((insn >> 30u32) & 1u32) != 0u32
+        let set_flags: bool = ((insn >> 29u32) & 1u32) != 0u32
+        let stype: u32 = (insn >> 22u32) & 3u32
+        let rm: u32 = (insn >> 16u32) & 0x1Fu32
+        let imm6: u32 = (insn >> 10u32) & 0x3Fu32
+        let rn: u32 = (insn >> 5u32) & 0x1Fu32
+        let rd: u32 = insn & 0x1Fu32
+        let m: u64 = nx_mask_sf(sf)
+        let a: u64 = cpu.get_x(rn) & m
+        let b: u64 = nx_shift(cpu.get_x(rm), stype, imm6, sf)
+        if set_flags {
+            let b_eff: u64 = if is_sub { (~b) & m } else { b }
+            let (res, n, z, c, v) = nx_add_flags(cpu, a, b_eff, is_sub, sf)
+            cpu.set_nzcv(n, z, c, v)
+            cpu.set_x(rd, res)
+        } else {
+            let res: u64 = (if is_sub { a - b } else { a + b }) & m
+            cpu.set_x(rd, res)
+        }
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // AND / ORR / EOR / ANDS shifted register
+    if (insn & 0x1F00_0000u32) == 0x0A00_0000u32 {
+        let sf: u32 = (insn >> 31u32) & 1u32
+        let opc: u32 = (insn >> 29u32) & 3u32
+        let stype: u32 = (insn >> 22u32) & 3u32
+        let invert: bool = ((insn >> 21u32) & 1u32) != 0u32
+        let rm: u32 = (insn >> 16u32) & 0x1Fu32
+        let imm6: u32 = (insn >> 10u32) & 0x3Fu32
+        let rn: u32 = (insn >> 5u32) & 0x1Fu32
+        let rd: u32 = insn & 0x1Fu32
+        let m: u64 = nx_mask_sf(sf)
+        let a: u64 = cpu.get_x(rn) & m
+        let b0: u64 = nx_shift(cpu.get_x(rm), stype, imm6, sf)
+        let b: u64 = if invert { (~b0) & m } else { b0 }
+        let res: u64 = match opc {
+            0u32 => a & b
+            1u32 => a | b
+            2u32 => a ^ b
+            _ => a & b
+        } & m
+        if opc == 3u32 {
+            let n: bool = if sf != 0u32 { (res >> 63u64) != 0u64 } else { (res >> 31u64) != 0u64 }
+            cpu.set_nzcv(n, res == 0u64, false, false)
+        }
+        cpu.set_x(rd, res)
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // ADD / SUB immediate
+    if (insn & 0x1F00_0000u32) == 0x1100_0000u32 {
+        let sf: u32 = (insn >> 31u32) & 1u32
+        let is_sub: bool = ((insn >> 30u32) & 1u32) != 0u32
+        let set_flags: bool = ((insn >> 29u32) & 1u32) != 0u32
+        let sh: u32 = (insn >> 22u32) & 1u32
+        let imm12: u64 = ((insn >> 10u32) & 0xFFFu32).to_u64()
+        let imm: u64 = if sh != 0u32 { imm12 << 12u64 } else { imm12 }
+        let rn: u32 = (insn >> 5u32) & 0x1Fu32
+        let rd: u32 = insn & 0x1Fu32
+        let m: u64 = nx_mask_sf(sf)
+        let a: u64 = cpu.get_x_or_sp(rn) & m
+        if set_flags {
+            let b_eff: u64 = if is_sub { (~imm) & m } else { imm }
+            let (res, n, z, c, v) = nx_add_flags(cpu, a, b_eff, is_sub, sf)
+            cpu.set_nzcv(n, z, c, v)
+            cpu.set_x(rd, res)
+        } else {
+            let res: u64 = (if is_sub { a - imm } else { a + imm }) & m
+            cpu.set_x_or_sp(rd, res)
+        }
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // Move wide immediate (MOVN / MOVZ / MOVK)
+    if (insn & 0x1F80_0000u32) == 0x1280_0000u32 {
+        let sf: u32 = (insn >> 31u32) & 1u32
+        let opc: u32 = (insn >> 29u32) & 3u32
+        let hw: u64 = (((insn >> 21u32) & 3u32) * 16u32).to_u64()
+        let imm16: u64 = ((insn >> 5u32) & 0xFFFFu32).to_u64()
+        let rd: u32 = insn & 0x1Fu32
+        let m: u64 = nx_mask_sf(sf)
+        let res: u64 = match opc {
+            0u32 => (~(imm16 << hw)) & m
+            2u32 => (imm16 << hw) & m
+            3u32 => {
+                let prev: u64 = cpu.get_x(rd)
+                ((prev & ~(0xFFFFu64 << hw)) | (imm16 << hw)) & m
+            }
+            _ => 0u64
+        }
+        cpu.set_x(rd, res)
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // SVC #imm16
+    if (insn & 0xFFE0_001Fu32) == 0xD400_0001u32 {
+        let imm: u16 = ((insn >> 5u32) & 0xFFFFu32).to_u16()
+        cpu.pc = cpu.pc + 4u64
+        return (1u8, imm)
+    }
+
+    // BRK / HLT
+    if (insn & 0xFFE0_001Fu32) == 0xD420_0000u32 || (insn & 0xFFE0_001Fu32) == 0xD440_0000u32 {
+        cpu.halted = 1u8
+        return (2u8, 0u16)
+    }
+
+    // MRS Xt, sysreg
+    if (insn & 0xFFF0_0000u32) == 0xD530_0000u32 {
+        let rt: u32 = insn & 0x1Fu32
+        let sysreg: u32 = (insn >> 5u32) & 0x7FFFu32
+        let val: u64 = match sysreg {
+            0x5E82u32 => cpu.tpidr_el0
+            0x5E83u32 => cpu.tpidrro_el0
+            0x5F01u32 => cpu.cycles
+            0x5F00u32 => 19_200_000u64
+            _ => 0u64
+        }
+        cpu.set_x(rt, val)
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // MSR sysreg, Xt
+    if (insn & 0xFFF0_0000u32) == 0xD510_0000u32 {
+        let rt: u32 = insn & 0x1Fu32
+        let sysreg: u32 = (insn >> 5u32) & 0x7FFFu32
+        if sysreg == 0x5E82u32 {
+            cpu.tpidr_el0 = cpu.get_x(rt)
+        }
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // CLREX / DMB / DSB / ISB
+    if (insn & 0xFFFF_F01Fu32) == 0xD503_301Fu32 {
+        if ((insn >> 4u32) & 0xFu32) == 5u32 {
+            cpu.has_exclusive = 0u8
+        }
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // B.cond imm19
+    if (insn & 0xFF00_0010u32) == 0x5400_0000u32 {
+        let cond: u32 = insn & 0xFu32
+        let imm19: u64 = nx_sext(((insn >> 5u32) & 0x7FFFFu32).to_u64(), 19u32) << 2u64
+        cpu.pc = cpu.pc + (if nx_eval_cond(cpu.nzcv, cond) { imm19 } else { 4u64 })
+        return (0u8, 0u16)
+    }
+
+    // CBZ / CBNZ
+    if (insn & 0x7E00_0000u32) == 0x3400_0000u32 {
+        let sf: u32 = (insn >> 31u32) & 1u32
+        let is_nz: bool = ((insn >> 24u32) & 1u32) != 0u32
+        let rt: u32 = insn & 0x1Fu32
+        let imm19: u64 = nx_sext(((insn >> 5u32) & 0x7FFFFu32).to_u64(), 19u32) << 2u64
+        let val: u64 = cpu.get_x(rt) & nx_mask_sf(sf)
+        let taken: bool = if is_nz { val != 0u64 } else { val == 0u64 }
+        cpu.pc = cpu.pc + (if taken { imm19 } else { 4u64 })
+        return (0u8, 0u16)
+    }
+
+    // TBZ / TBNZ
+    if (insn & 0x7E00_0000u32) == 0x3600_0000u32 {
+        let bit: u64 = (((insn >> 31u32) << 5u32) | ((insn >> 19u32) & 0x1Fu32)).to_u64()
+        let is_nz: bool = ((insn >> 24u32) & 1u32) != 0u32
+        let rt: u32 = insn & 0x1Fu32
+        let imm14: u64 = nx_sext(((insn >> 5u32) & 0x3FFFu32).to_u64(), 14u32) << 2u64
+        let set: bool = ((cpu.get_x(rt) >> bit) & 1u64) != 0u64
+        cpu.pc = cpu.pc + (if set == is_nz { imm14 } else { 4u64 })
+        return (0u8, 0u16)
+    }
+
+    // ADR / ADRP
+    if (insn & 0x1F00_0000u32) == 0x1000_0000u32 {
+        let is_adrp: bool = (insn >> 31u32) != 0u32
+        let rd: u32 = insn & 0x1Fu32
+        let immlo: u64 = ((insn >> 29u32) & 3u32).to_u64()
+        let immhi: u64 = ((insn >> 5u32) & 0x7FFFFu32).to_u64()
+        let imm: u64 = nx_sext((immhi << 2u64) | immlo, 21u32)
+        let res: u64 = if is_adrp { (cpu.pc & ~0xFFFu64) + (imm << 12u64) } else { cpu.pc + imm }
+        cpu.set_x(rd, res)
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // MADD / MSUB
+    if (insn & 0x7FE0_0000u32) == 0x1B00_0000u32 {
+        let sf: u32 = (insn >> 31u32) & 1u32
+        let is_sub: bool = ((insn >> 15u32) & 1u32) != 0u32
+        let rm: u32 = (insn >> 16u32) & 0x1Fu32
+        let ra: u32 = (insn >> 10u32) & 0x1Fu32
+        let rn: u32 = (insn >> 5u32) & 0x1Fu32
+        let rd: u32 = insn & 0x1Fu32
+        let m: u64 = nx_mask_sf(sf)
+        let prod: u64 = (cpu.get_x(rn) & m) * (cpu.get_x(rm) & m)
+        let acc: u64 = cpu.get_x(ra) & m
+        let res: u64 = (if is_sub { acc - prod } else { acc + prod }) & m
+        cpu.set_x(rd, res)
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // Load/Store unsigned immediate (non-SIMD: bit 26 == 0)
+    if (insn & 0x3F00_0000u32) == 0x3900_0000u32 {
+        let size: u32 = (insn >> 30u32) & 3u32
+        let opc: u32 = (insn >> 22u32) & 3u32
+        let imm12: u64 = ((insn >> 10u32) & 0xFFFu32).to_u64()
+        let rn: u32 = (insn >> 5u32) & 0x1Fu32
+        let rt: u32 = insn & 0x1Fu32
+        let addr: u64 = cpu.get_x_or_sp(rn) + (imm12 << size.to_u64())
+        if opc == 0u32 {
+            let v: u64 = cpu.get_x(rt)
+            match size {
+                0u32 => vm_write_u8(mut vm, addr, v.to_u8())
+                1u32 => vm_write_u16(mut vm, addr, v.to_u16())
+                2u32 => vm_write_u32(mut vm, addr, v.to_u32())
+                _ => vm_write_u64(mut vm, addr, v)
+            }
+        } else {
+            let v: u64 = match size {
+                0u32 => {
+                    let b: u8 = vm_read_u8(mut vm, addr)
+                    if opc == 1u32 { b.to_u64() } else if opc == 2u32 { nx_sext(b.to_u64(), 8u32) } else { nx_sext(b.to_u64(), 8u32) & 0xFFFF_FFFFu64 }
+                }
+                1u32 => {
+                    let h: u16 = vm_read_u16(mut vm, addr)
+                    if opc == 1u32 { h.to_u64() } else if opc == 2u32 { nx_sext(h.to_u64(), 16u32) } else { nx_sext(h.to_u64(), 16u32) & 0xFFFF_FFFFu64 }
+                }
+                2u32 => {
+                    let w: u32 = vm_read_u32(mut vm, addr)
+                    if opc == 1u32 { w.to_u64() } else { nx_sext(w.to_u64(), 32u32) }
+                }
+                _ => vm_read_u64(mut vm, addr)
+            }
+            cpu.set_x(rt, v)
+        }
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // LDP / STP signed offset / pre / post (non-SIMD)
+    if (insn & 0x3E40_0000u32) == 0x2840_0000u32 || (insn & 0x3E40_0000u32) == 0x2900_0000u32 || (insn & 0x3E40_0000u32) == 0x2880_0000u32 {
+        let opc: u32 = (insn >> 30u32) & 3u32
+        let is_load: bool = ((insn >> 22u32) & 1u32) != 0u32
+        let mode: u32 = (insn >> 23u32) & 3u32
+        let imm7: u64 = nx_sext(((insn >> 15u32) & 0x7Fu32).to_u64(), 7u32)
+        let rt2: u32 = (insn >> 10u32) & 0x1Fu32
+        let rn: u32 = (insn >> 5u32) & 0x1Fu32
+        let rt: u32 = insn & 0x1Fu32
+        let is_64: bool = (opc & 2u32) != 0u32
+        let scale: u64 = if is_64 { 8u64 } else { 4u64 }
+        let off: u64 = imm7 * scale
+        let base: u64 = cpu.get_x_or_sp(rn)
+        let addr: u64 = if mode == 1u32 { base } else { base + off }
+        if is_load {
+            if is_64 {
+                cpu.set_x(rt, vm_read_u64(mut vm, addr))
+                cpu.set_x(rt2, vm_read_u64(mut vm, addr + 8u64))
+            } else {
+                cpu.set_x(rt, vm_read_u32(mut vm, addr).to_u64())
+                cpu.set_x(rt2, vm_read_u32(mut vm, addr + 4u64).to_u64())
+            }
+        } else {
+            if is_64 {
+                vm_write_u64(mut vm, addr, cpu.get_x(rt))
+                vm_write_u64(mut vm, addr + 8u64, cpu.get_x(rt2))
+            } else {
+                vm_write_u32(mut vm, addr, cpu.get_x(rt).to_u32())
+                vm_write_u32(mut vm, addr + 4u64, cpu.get_x(rt2).to_u32())
+            }
+        }
+        if mode == 1u32 || mode == 3u32 {
+            cpu.set_x_or_sp(rn, base + off)
+        }
+        cpu.pc = cpu.pc + 4u64
+        return (0u8, 0u16)
+    }
+
+    // FP / NEON instructions
+    if try_exec_neon_vm(mut cpu, mut vm, insn) {
+        return (0u8, 0u16)
+    }
+
+    // Unknown instruction -> halt
+    cpu.halted = 1u8
+    (2u8, 0u16)
+}
+
+@overflow(wrap)
+pub fn vm_run_cycles(mut cpu: Arm64State, mut vm: dust_common.VirtualMemory, budget: u64) -> (u8, u16, u64) {
+    let start: u64 = cpu.cycles
+    while (cpu.cycles - start) < budget {
+        let (out, svc_imm) = vm_step_instruction(mut cpu, mut vm)
+        if out != 0u8 {
+            return (out, svc_imm, cpu.cycles - start)
+        }
+    }
+    (0u8, 0u16, cpu.cycles - start)
+}
