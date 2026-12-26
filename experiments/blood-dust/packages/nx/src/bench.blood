@@ -1,0 +1,314 @@
+/// Nintendo Switch pure-Blood verification, WASM smoke checksum, and micro-benchmark suite.
+namespace dust_nx
+
+const BENCH_SAMPLES: u64 = 5
+
+@overflow(wrap)
+pub fn verify_nx() -> (bool, str) {
+    // 1. AArch64 integer interpreter
+    let prog = build_alu_loop_program()
+    let mem = CodeMem.new(BENCH_BASE_ADDR, move prog)
+    let cpu = Arm64State.new()
+    cpu.pc = BENCH_BASE_ADDR
+    let cycles = run_interp_cycles(mut cpu, mut mem, 20)
+    if cycles != 20 || cpu.pc != 0x1010 || cpu.x[1] != (0x1234 + 7) || cpu.x[4] != (0xFFFF - 3) {
+        return (false, "FAIL nx_arm64_interp state mismatch")
+    }
+
+    // 2. AArch64 NEON + scalar FP interpreter
+    let nprog = build_neon_loop_program()
+    let nram = build_neon_ram()
+    let nmem = CodeMem.with_ram(BENCH_NEON_BASE_ADDR, move nprog, BENCH_NEON_RAM_BASE, move nram)
+    let ncpu = init_neon_state()
+    let ncycles = run_interp_cycles(mut ncpu, mut nmem, 10 * BENCH_NEON_LOOP_LEN)
+    let neg_half_bits: u32 = 0xBF000000 // -0.5f32 exact
+    if ncycles != 240
+        || ncpu.pc != BENCH_NEON_BASE_ADDR
+        || ncpu.x[3] != (0x00010003 + 70)
+        || ncpu.x[2] != neg_half_bits.to_u64()
+        || std.simd.u32x4.lane(ncpu.v[3], 0) != neg_half_bits
+    {
+        return (false, "FAIL nx_arm64_neon_matrix state mismatch")
+    }
+
+    // 3. NCE trampoline table & branch encoder
+    let nce_sample: Vec<u32> = [
+        0xD2800000, // MOVZ X0, #0
+        0xD4000021, // SVC #1
+        0xD53BD060, // MRS X0, TPIDRRO_EL0
+        0xD53BE021, // MRS X1, CNTVCT_EL0
+        0xD65F03C0, // RET
+    ]
+    let tbl = build_nce_table(0x80000000, nce_sample.view_of())
+    if tbl.traps.len() != 3 || tbl.trampoline_base_addr != 0x80000020 || tbl.trampoline_words.len() != 12 {
+        return (false, "FAIL nx_nce_table layout mismatch")
+    }
+    match encode_aarch64_bl(0x80000004, 0x80000020) {
+        .Some(bl0) => {
+            if tbl.patched_text[1] != bl0 {
+                return (false, "FAIL nx_nce_table patch BL0 mismatch")
+            }
+        }
+        .None => {
+            return (false, "FAIL nx_nce_table patch BL0 encode failed")
+        }
+    }
+    if !(encode_aarch64_bl(0x1000, 0x1010) is .Some(0x94000004))
+        || !(encode_aarch64_b(0x1000, 0x1010) is .Some(0x14000004))
+        || !(encode_aarch64_bl(0x1008, 0x1000) is .Some(0x97FFFFFE))
+        || !(encode_aarch64_bl(0x1002, 0x1010) is .None)
+        || !(encode_aarch64_bl(0x1000, 0x1000 + (128u64 << 20)) is .None)
+    {
+        return (false, "FAIL nx_nce_table branch encoder mismatch")
+    }
+
+    // 4. Maxwell SASS -> WGSL shader translator
+    let sass = build_sass_shader_words()
+    let vs_ir = decode_sass_to_ir(.Vertex, sass.view_of())
+    let fs_ir = decode_sass_to_ir(.Fragment, sass.view_of())
+    let vs = try { ir_to_wgsl(vs_ir)? } catch { std.Malformed => { return (false, "FAIL nx_maxwell_shader vs utf8") } }
+    let fs = try { ir_to_wgsl(fs_ir)? } catch { std.Malformed => { return (false, "FAIL nx_maxwell_shader fs utf8") } }
+    if !vs.starts_with("struct VsIn {")
+        || !vs.ends_with("  return out;\n}\n")
+        || !fs.starts_with("struct FsIn {")
+        || !fs.ends_with("  return out_color;\n}\n")
+        || !vs.contains("0x3f800001u;")
+        || !vs.contains("fma(bitcast<f32>")
+    {
+        return (false, "FAIL nx_maxwell_shader wgsl mismatch")
+    }
+
+    // 5. Maxwell DMA block-linear round-trip
+    let dma_w: u64 = 128
+    let dma_h: u64 = 16
+    let dma_src = build_dma_source(dma_w * dma_h)
+    let dma_bl = linear_to_block_linear(dma_src.view_of(), dma_w, dma_h, 2)
+    let dma_rt = block_linear_to_linear(dma_bl.view_of(), dma_w, dma_h, 2)
+    if dma_rt.len() != dma_src.len() {
+        return (false, "FAIL nx_maxwell_dma length mismatch")
+    }
+    for i in 0..dma_src.len() {
+        if dma_rt[i] != dma_src[i] {
+            return (false, "FAIL nx_maxwell_dma round-trip byte mismatch")
+        }
+    }
+
+    (true, "ok interp=20 neon=240 nce_traps=3 shader_vs=${vs.len()} shader_fs=${fs.len()} dma_rt=${dma_rt.len()}")
+}
+
+/// Pure-Blood deterministic smoke checksum across all 5 Switch workloads (safe for `wasm32`).
+@overflow(wrap)
+pub fn wasm_smoke_checksum() -> u64 {
+    let h = dust_common.fnv1a_init()
+
+    // 1. ALU interp (4 setup + 100 loop iters = 1604 cycles)
+    let prog = build_alu_loop_program()
+    let mem = CodeMem.new(BENCH_BASE_ADDR, move prog)
+    let cpu = Arm64State.new()
+    cpu.pc = BENCH_BASE_ADDR
+    let _ = run_interp_cycles(mut cpu, mut mem, 1604)
+    h = dust_common.fnv1a_u64(h, state_checksum(cpu))
+
+    // 2. NEON matrix (100 iters = 2400 cycles)
+    let nprog = build_neon_loop_program()
+    let nram = build_neon_ram()
+    let nmem = CodeMem.with_ram(BENCH_NEON_BASE_ADDR, move nprog, BENCH_NEON_RAM_BASE, move nram)
+    let ncpu = init_neon_state()
+    let _ = run_interp_cycles(mut ncpu, mut nmem, 100 * BENCH_NEON_LOOP_LEN)
+    h = dust_common.fnv1a_u64(h, neon_state_checksum(ncpu, nmem))
+
+    // 3. NCE trampoline table (256 words)
+    let nce_words = build_nce_text(256)
+    let tbl = build_nce_table(BENCH_NCE_BASE_ADDR, nce_words.view_of())
+    h = dust_common.fnv1a_u64(h, table_checksum(tbl))
+
+    // 4. Maxwell shader (64-word VS + FS)
+    let sass = build_sass_shader_words()
+    let vs = try { ir_to_wgsl(decode_sass_to_ir(.Vertex, sass.view_of()))? } catch { std.Malformed => "ERR_VS_UTF8" }
+    let fs = try { ir_to_wgsl(decode_sass_to_ir(.Fragment, sass.view_of()))? } catch { std.Malformed => "ERR_FS_UTF8" }
+    let sh_h = dust_common.fnv1a_str(dust_common.fnv1a_str(dust_common.fnv1a_init(), vs), fs)
+    h = dust_common.fnv1a_u64(h, sh_h)
+
+    // 5. Maxwell DMA (128x16 round-trip)
+    let dma_w: u64 = 128
+    let dma_h: u64 = 16
+    let dma_src = build_dma_source(dma_w * dma_h)
+    let dma_bl = linear_to_block_linear(dma_src.view_of(), dma_w, dma_h, 2)
+    let dma_rt = block_linear_to_linear(dma_bl.view_of(), dma_w, dma_h, 2)
+    let dma_h_val = dust_common.fnv1a_bytes(dust_common.fnv1a_bytes(dust_common.fnv1a_init(), dma_bl.view_of()), dma_rt.view_of())
+    h = dust_common.fnv1a_u64(h, dma_h_val)
+
+    h
+}
+
+@overflow(wrap)
+pub fn run_nx_benches() -> Vec<dust_common.BenchResult> needs { std.sys.Clock } {
+    let results: Vec<dust_common.BenchResult> = []
+
+    // ---- 1. nx_arm64_interp (16,000,004 cycles ALU/branch loop)
+    let prog = build_alu_loop_program()
+    let mem = CodeMem.new(BENCH_BASE_ADDR, move prog)
+    let warm_cpu = Arm64State.new()
+    warm_cpu.pc = BENCH_BASE_ADDR
+    let _ = run_interp_cycles(mut warm_cpu, mut mem, 160004)
+
+    let interp_samples: Vec<u64> = Vec.with_capacity(BENCH_SAMPLES)
+    let interp_ops: u64 = BENCH_LOOP_BUDGET
+    let interp_sum: u64 = 0
+    for _ in 0..BENCH_SAMPLES {
+        let cpu = Arm64State.new()
+        cpu.pc = BENCH_BASE_ADDR
+        let t0 = std.sys.Clock.now()
+        let executed = run_interp_cycles(mut cpu, mut mem, BENCH_LOOP_BUDGET)
+        let t1 = std.sys.Clock.now()
+        interp_samples.push(t1 - t0)
+        interp_ops = executed
+        interp_sum = state_checksum(cpu)
+    }
+    let (i_p50, i_p99) = dust_common.percentiles_ns(mut interp_samples)
+    results.push(dust_common.BenchResult {
+        console: "switch",
+        name: "nx_arm64_interp",
+        unit: "MIPS",
+        ns: i_p50,
+        ops: interp_ops,
+        p50_ns: i_p50,
+        p99_ns: i_p99,
+        checksum: interp_sum,
+    })
+
+    // ---- 2. nx_arm64_neon_matrix (200,000 iters x 24 insns = 4,800,000 cycles)
+    let warm_nmem = CodeMem.with_ram(BENCH_NEON_BASE_ADDR, build_neon_loop_program(), BENCH_NEON_RAM_BASE, build_neon_ram())
+    let warm_ncpu = init_neon_state()
+    let _ = run_interp_cycles(mut warm_ncpu, mut warm_nmem, 2000 * BENCH_NEON_LOOP_LEN)
+
+    let neon_samples: Vec<u64> = Vec.with_capacity(BENCH_SAMPLES)
+    let neon_ops: u64 = BENCH_NEON_BUDGET
+    let neon_sum: u64 = 0
+    for _ in 0..BENCH_SAMPLES {
+        let nmem = CodeMem.with_ram(BENCH_NEON_BASE_ADDR, build_neon_loop_program(), BENCH_NEON_RAM_BASE, build_neon_ram())
+        let ncpu = init_neon_state()
+        let t0 = std.sys.Clock.now()
+        let executed = run_interp_cycles(mut ncpu, mut nmem, BENCH_NEON_BUDGET)
+        let t1 = std.sys.Clock.now()
+        neon_samples.push(t1 - t0)
+        neon_ops = executed
+        neon_sum = neon_state_checksum(ncpu, nmem)
+    }
+    let (n_p50, n_p99) = dust_common.percentiles_ns(mut neon_samples)
+    results.push(dust_common.BenchResult {
+        console: "switch",
+        name: "nx_arm64_neon_matrix",
+        unit: "MIPS",
+        ns: n_p50,
+        ops: neon_ops,
+        p50_ns: n_p50,
+        p99_ns: n_p99,
+        checksum: neon_sum,
+    })
+
+    // ---- 3. nx_nce_table (1 MiB .text = 262,144 words x 100 builds)
+    let nce_words = build_nce_text(BENCH_NCE_WORDS)
+    let warm_tbl = build_nce_table(BENCH_NCE_BASE_ADDR, nce_words.view_of())
+    let nce_sum: u64 = table_checksum(warm_tbl)
+    let nce_samples: Vec<u64> = Vec.with_capacity(BENCH_SAMPLES)
+    let nce_ops = BENCH_NCE_WORDS * BENCH_NCE_ITERS
+    let nce_sink: u64 = 0
+    for _ in 0..BENCH_SAMPLES {
+        let t0 = std.sys.Clock.now()
+        for _ in 0..BENCH_NCE_ITERS {
+            let tbl = build_nce_table(BENCH_NCE_BASE_ADDR, nce_words.view_of())
+            nce_sink += tbl.trampoline_base_addr
+                + tbl.traps.len()
+                + tbl.patched_text[17].to_u64()
+                + tbl.trampoline_words[0].to_u64()
+        }
+        let t1 = std.sys.Clock.now()
+        nce_samples.push(t1 - t0)
+    }
+    let final_tbl = build_nce_table(BENCH_NCE_BASE_ADDR, nce_words.view_of())
+    nce_sum = table_checksum(final_tbl)
+    if nce_sink == 0 {
+        nce_sum = nce_sum ^ 1
+    }
+    let (nce_p50, nce_p99) = dust_common.percentiles_ns(mut nce_samples)
+    results.push(dust_common.BenchResult {
+        console: "switch",
+        name: "nx_nce_table",
+        unit: "Mword/s",
+        ns: nce_p50,
+        ops: nce_ops,
+        p50_ns: nce_p50,
+        p99_ns: nce_p99,
+        checksum: nce_sum,
+    })
+
+    // ---- 4. nx_maxwell_shader (64-word SASS Vertex + Fragment x 10,000)
+    let sass = build_sass_shader_words()
+    let _ = try { ir_to_wgsl(decode_sass_to_ir(.Vertex, sass.view_of()))? } catch { std.Malformed => "ERR_WARMUP_UTF8" }
+    let sh_samples: Vec<u64> = Vec.with_capacity(BENCH_SAMPLES)
+    let sh_sum: u64 = 0
+    for _ in 0..BENCH_SAMPLES {
+        let t0 = std.sys.Clock.now()
+        for _ in 0..BENCH_SHADER_ITERS {
+            let vs_ir = decode_sass_to_ir(.Vertex, sass.view_of())
+            let fs_ir = decode_sass_to_ir(.Fragment, sass.view_of())
+            let vs = try { ir_to_wgsl(vs_ir)? } catch { std.Malformed => "ERR_VS_UTF8" }
+            let fs = try { ir_to_wgsl(fs_ir)? } catch { std.Malformed => "ERR_FS_UTF8" }
+            sh_sum = dust_common.fnv1a_str(dust_common.fnv1a_str(dust_common.fnv1a_init(), vs), fs)
+        }
+        let t1 = std.sys.Clock.now()
+        sh_samples.push(t1 - t0)
+    }
+    let (sh_p50, sh_p99) = dust_common.percentiles_ns(mut sh_samples)
+    results.push(dust_common.BenchResult {
+        console: "switch",
+        name: "nx_maxwell_shader",
+        unit: "sh/s",
+        ns: sh_p50,
+        ops: BENCH_SHADER_ITERS,
+        p50_ns: sh_p50,
+        p99_ns: sh_p99,
+        checksum: sh_sum,
+    })
+
+    // ---- 5. nx_maxwell_dma (1280x720 RGBA8, block_height_gobs=4, 20 round-trips = 147.456 MB)
+    let dma_len = BENCH_DMA_WIDTH_BYTES * BENCH_DMA_HEIGHT
+    let dma_src = build_dma_source(dma_len)
+    let warm_bl = linear_to_block_linear(dma_src.view_of(), BENCH_DMA_WIDTH_BYTES, BENCH_DMA_HEIGHT, BENCH_DMA_BLOCK_HEIGHT_GOBS)
+    let warm_rt = block_linear_to_linear(warm_bl.view_of(), BENCH_DMA_WIDTH_BYTES, BENCH_DMA_HEIGHT, BENCH_DMA_BLOCK_HEIGHT_GOBS)
+    let dma_sum = dust_common.fnv1a_bytes(
+        dust_common.fnv1a_bytes(dust_common.fnv1a_init(), warm_bl.view_of()),
+        warm_rt.view_of(),
+    )
+
+    let dma_samples: Vec<u64> = Vec.with_capacity(BENCH_SAMPLES)
+    let dma_ops = BENCH_DMA_ROUND_TRIPS * 2 * dma_len // 147,456,000 bytes (decimal MB = ops / 1e6)
+    let dma_sink: u64 = 0
+    for _ in 0..BENCH_SAMPLES {
+        let t0 = std.sys.Clock.now()
+        for iter in 0..BENCH_DMA_ROUND_TRIPS {
+            let bl = linear_to_block_linear(dma_src.view_of(), BENCH_DMA_WIDTH_BYTES, BENCH_DMA_HEIGHT, BENCH_DMA_BLOCK_HEIGHT_GOBS)
+            let rt = block_linear_to_linear(bl.view_of(), BENCH_DMA_WIDTH_BYTES, BENCH_DMA_HEIGHT, BENCH_DMA_BLOCK_HEIGHT_GOBS)
+            dma_sink += bl[iter].to_u64() + rt[iter].to_u64()
+        }
+        let t1 = std.sys.Clock.now()
+        dma_samples.push(t1 - t0)
+    }
+    if dma_sink == 0 && dma_src[0] != 0 {
+        dma_sum = dma_sum ^ 1
+    }
+    let (dma_p50, dma_p99) = dust_common.percentiles_ns(mut dma_samples)
+    results.push(dust_common.BenchResult {
+        console: "switch",
+        name: "nx_maxwell_dma",
+        unit: "MB/s",
+        ns: dma_p50,
+        ops: dma_ops,
+        p50_ns: dma_p50,
+        p99_ns: dma_p99,
+        checksum: dma_sum,
+    })
+
+    move results
+}

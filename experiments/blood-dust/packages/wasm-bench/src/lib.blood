@@ -1,0 +1,16 @@
+namespace dust_wasm_bench
+
+@export("bench_ds")
+pub fn bench_ds() -> u64 {
+    dust_ds.wasm_smoke_checksum()
+}
+
+@export("bench_ctr")
+pub fn bench_ctr() -> u64 {
+    dust_ctr.wasm_smoke_checksum()
+}
+
+@export("bench_nx")
+pub fn bench_nx() -> u64 {
+    dust_nx.wasm_smoke_checksum()
+}

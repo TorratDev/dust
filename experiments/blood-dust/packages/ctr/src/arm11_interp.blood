@@ -1,0 +1,769 @@
+namespace dust_ctr
+
+// ARMv6K + VFPv2 interpreter matching `cores/3ds/src/cpu/interp/{arm,vfp}.rs` and `state.rs`.
+
+const CPSR_N: u32 = 0x8000_0000
+const CPSR_Z: u32 = 0x4000_0000
+const CPSR_C: u32 = 0x2000_0000
+const CPSR_V: u32 = 0x1000_0000
+const CPSR_Q: u32 = 0x0800_0000
+const CPSR_T: u32 = 0x0000_0020
+const CPSR_MODE_USER: u32 = 0x0000_0010
+
+pub const ARM11_RAM_SIZE: u64 = 65_536
+pub const ARM11_DATA_ADDR: u32 = 0x0000_1000
+pub const ARM11_EXCL_ADDR: u32 = 0x0000_2000
+pub const ARM11_CHUNKS: u64 = 10
+pub const ARM11_CYCLES_PER_CHUNK: u64 = 400_000
+pub const ARM11_TOTAL_CYCLES: u64 = 4_000_000
+
+/// Flat 64 KiB ARM11 interpreter state and memory bus in a single owner (avoids dual `mut [T]`).
+pub struct Arm11Vm {
+    pub r: [u32; 16]
+    pub cpsr: u32
+    pub tls_base: u32
+    pub tpidrurw: u32
+    pub exclusive_valid: u32
+    pub exclusive_addr: u32
+    pub vfp_s: [u32; 32]
+    pub fpscr: u32
+    pub fpexc: u32
+    pub cycles: u64
+    pub halted: u32
+    pub pending_svc: u32
+    pub has_pending_svc: u32
+    pub ram: Vec<u8>
+}
+
+pub fn arm11_new() -> Arm11Vm {
+    Arm11Vm {
+        r: [0; 16],
+        cpsr: CPSR_MODE_USER,
+        tls_base: 0,
+        tpidrurw: 0,
+        exclusive_valid: 0,
+        exclusive_addr: 0,
+        vfp_s: [0; 32],
+        fpscr: 0,
+        fpexc: 0x4000_0000,
+        cycles: 0,
+        halted: 0,
+        pending_svc: 0,
+        has_pending_svc: 0,
+        ram: Vec.filled(ARM11_RAM_SIZE, 0u8)
+    }
+}
+
+pub fn arm11_read8(vm: Arm11Vm, addr: u32) -> u8 {
+    vm.ram[(addr & 0xFFFF).to_u64()]
+}
+
+@overflow(wrap)
+pub fn arm11_read16(vm: Arm11Vm, addr: u32) -> u16 {
+    let b0: u16 = vm.ram[(addr & 0xFFFF).to_u64()].to_u16()
+    let b1: u16 = vm.ram[((addr + 1) & 0xFFFF).to_u64()].to_u16()
+    b0 | (b1 << 8)
+}
+
+@overflow(wrap)
+pub fn arm11_read32(vm: Arm11Vm, addr: u32) -> u32 {
+    let b0: u32 = vm.ram[(addr & 0xFFFF).to_u64()].to_u32()
+    let b1: u32 = vm.ram[((addr + 1) & 0xFFFF).to_u64()].to_u32()
+    let b2: u32 = vm.ram[((addr + 2) & 0xFFFF).to_u64()].to_u32()
+    let b3: u32 = vm.ram[((addr + 3) & 0xFFFF).to_u64()].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn arm11_write8(mut vm: Arm11Vm, addr: u32, val: u8) {
+    vm.ram[(addr & 0xFFFF).to_u64()] = val
+}
+
+@overflow(wrap)
+pub fn arm11_write16(mut vm: Arm11Vm, addr: u32, val: u16) {
+    vm.ram[(addr & 0xFFFF).to_u64()] = (val & 0xFF).to_u8()
+    vm.ram[((addr + 1) & 0xFFFF).to_u64()] = ((val >> 8) & 0xFF).to_u8()
+}
+
+@overflow(wrap)
+pub fn arm11_write32(mut vm: Arm11Vm, addr: u32, val: u32) {
+    vm.ram[(addr & 0xFFFF).to_u64()] = (val & 0xFF).to_u8()
+    vm.ram[((addr + 1) & 0xFFFF).to_u64()] = ((val >> 8) & 0xFF).to_u8()
+    vm.ram[((addr + 2) & 0xFFFF).to_u64()] = ((val >> 16) & 0xFF).to_u8()
+    vm.ram[((addr + 3) & 0xFFFF).to_u64()] = ((val >> 24) & 0xFF).to_u8()
+}
+
+priv fn flag(cpsr: u32, mask: u32) -> bool {
+    (cpsr & mask) != 0
+}
+
+priv fn set_flag(mut vm: Arm11Vm, mask: u32, set: bool) {
+    if set {
+        vm.cpsr |= mask
+    } else {
+        vm.cpsr &= ~mask
+    }
+}
+
+priv fn set_nz(mut vm: Arm11Vm, val: u32) {
+    let z: u32 = if val == 0 { CPSR_Z } else { 0 }
+    vm.cpsr = (vm.cpsr & ~(CPSR_N | CPSR_Z)) | (val & CPSR_N) | z
+}
+
+@overflow(wrap)
+priv fn read_reg_pc_offset(vm: Arm11Vm, reg: u32) -> u32 {
+    if reg == 15 {
+        let off: u32 = if (vm.cpsr & CPSR_T) != 0 { 4 } else { 8 }
+        vm.r[15] + off
+    } else {
+        vm.r[reg.to_u64()]
+    }
+}
+
+priv fn write_pc_interwork(mut vm: Arm11Vm, addr: u32) {
+    let is_t = (addr & 1) != 0
+    set_flag(mut vm, CPSR_T, is_t)
+    vm.r[15] = if is_t { addr & ~1u32 } else { addr & ~3u32 }
+}
+
+priv fn cond_passed(cpsr: u32, cond: u32) -> bool {
+    let n = (cpsr & CPSR_N) != 0
+    let z = (cpsr & CPSR_Z) != 0
+    let c = (cpsr & CPSR_C) != 0
+    let v = (cpsr & CPSR_V) != 0
+    match cond & 0xF {
+        0x0 => z
+        0x1 => !z
+        0x2 => c
+        0x3 => !c
+        0x4 => n
+        0x5 => !n
+        0x6 => v
+        0x7 => !v
+        0x8 => c && !z
+        0x9 => !c || z
+        0xA => n == v
+        0xB => n != v
+        0xC => !z && (n == v)
+        0xD => z || (n != v)
+        _ => true
+    }
+}
+
+@overflow(wrap)
+priv fn barrel_shift(val: u32, shift_type: u32, amount: u32, reg_shift: bool, carry_in: bool) -> (u32, bool) {
+    if !reg_shift && amount == 0 {
+        match shift_type {
+            0 => (val, carry_in)
+            1 => (0, (val >> 31) != 0)
+            2 => ((val.to_i32() >> 31i32).to_u32(), (val >> 31) != 0)
+            _ => {
+                let c = (val & 1) != 0
+                let c_bit: u32 = if carry_in { 1u32 << 31 } else { 0 }
+                (c_bit | (val >> 1), c)
+            }
+        }
+    } else if amount == 0 {
+        (val, carry_in)
+    } else {
+        match shift_type {
+            0 => {
+                if amount < 32 {
+                    (val << amount, ((val >> (32 - amount)) & 1) != 0)
+                } else if amount == 32 {
+                    (0, (val & 1) != 0)
+                } else {
+                    (0, false)
+                }
+            }
+            1 => {
+                if amount < 32 {
+                    (val >> amount, ((val >> (amount - 1)) & 1) != 0)
+                } else if amount == 32 {
+                    (0, (val >> 31) != 0)
+                } else {
+                    (0, false)
+                }
+            }
+            2 => {
+                if amount < 32 {
+                    ((val.to_i32() >> amount.to_i32()).to_u32(), ((val >> (amount - 1)) & 1) != 0)
+                } else {
+                    ((val.to_i32() >> 31i32).to_u32(), (val >> 31) != 0)
+                }
+            }
+            _ => {
+                let rot: u32 = amount & 31
+                let res: u32 = std.u32.rotate_right(val, rot)
+                (res, (res >> 31) != 0)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn decode_dp_operand2(vm: Arm11Vm, instr: u32) -> (u32, bool) {
+    let carry_in = flag(vm.cpsr, CPSR_C)
+    if ((instr >> 25) & 1) != 0 {
+        let imm8: u32 = instr & 0xFF
+        let rot: u32 = ((instr >> 8) & 0xF) * 2
+        if rot == 0 {
+            (imm8, carry_in)
+        } else {
+            let res: u32 = std.u32.rotate_right(imm8, rot)
+            (res, (res >> 31) != 0)
+        }
+    } else {
+        let rm: u32 = instr & 0xF
+        let shift_type: u32 = (instr >> 5) & 3
+        let reg_shift = ((instr >> 4) & 1) != 0
+        let val: u32 = if reg_shift && rm == 15 {
+            vm.r[15] + 12
+        } else {
+            read_reg_pc_offset(vm, rm)
+        }
+        let amount: u32 = if reg_shift {
+            vm.r[((instr >> 8) & 0xF).to_u64()] & 0xFF
+        } else {
+            (instr >> 7) & 0x1F
+        }
+        barrel_shift(val, shift_type, amount, reg_shift, carry_in)
+    }
+}
+
+priv fn sat_i32(val: i64) -> (i32, bool) {
+    if val > std.i32.MAX.to_i64() {
+        (std.i32.MAX, true)
+    } else if val < std.i32.MIN.to_i64() {
+        (std.i32.MIN, true)
+    } else {
+        (val.to_i32(), false)
+    }
+}
+
+priv fn vfp_read_f32(vm: Arm11Vm, s: u32) -> f32 {
+    std.f32.from_bits(vm.vfp_s[(s & 31).to_u64()])
+}
+
+priv fn vfp_write_f32(mut vm: Arm11Vm, s: u32, val: f32) {
+    vm.vfp_s[(s & 31).to_u64()] = std.f32.to_bits(val)
+}
+
+@overflow(wrap)
+priv fn exec_vfp(mut vm: Arm11Vm, instr: u32) -> bool {
+    let cp: u32 = (instr >> 8) & 0xF
+    if cp != 10 && cp != 11 {
+        return false
+    }
+    let is_double = cp == 11
+
+    // Register transfers: MRC / MCR
+    if ((instr >> 24) & 0xF) == 0xE && ((instr >> 4) & 1) != 0 {
+        let l_bit = ((instr >> 20) & 1) != 0
+        let op: u32 = (instr >> 21) & 7
+        let rn: u32 = (instr >> 16) & 0xF
+        let rd: u32 = (instr >> 12) & 0xF
+        let n_bit: u32 = (instr >> 7) & 1
+        if !is_double && op == 0 {
+            let sn: u32 = ((rn & 0xF) << 1) | n_bit
+            if l_bit {
+                vm.r[rd.to_u64()] = vm.vfp_s[sn.to_u64()]
+            } else {
+                vm.vfp_s[sn.to_u64()] = vm.r[rd.to_u64()]
+            }
+        } else if !is_double && op == 7 && rn == 1 {
+            if l_bit {
+                if rd == 15 {
+                    vm.cpsr = (vm.cpsr & 0x0FFF_FFFF) | (vm.fpscr & 0xF000_0000)
+                } else {
+                    vm.r[rd.to_u64()] = vm.fpscr
+                }
+            } else {
+                vm.fpscr = vm.r[rd.to_u64()]
+            }
+        } else if !is_double && op == 7 && rn == 8 {
+            if l_bit {
+                vm.r[rd.to_u64()] = vm.fpexc
+            } else {
+                vm.fpexc = vm.r[rd.to_u64()]
+            }
+        }
+        return true
+    }
+
+    // Load/Store: VLDR / VSTR
+    if ((instr >> 25) & 7) == 0b110 {
+        let p = ((instr >> 24) & 1) != 0
+        let u = ((instr >> 23) & 1) != 0
+        let d_bit: u32 = (instr >> 22) & 1
+        let w = ((instr >> 21) & 1) != 0
+        let l = ((instr >> 20) & 1) != 0
+        let rn: u32 = (instr >> 16) & 0xF
+        let vd_field: u32 = (instr >> 12) & 0xF
+        let imm8: u32 = instr & 0xFF
+        let base: u32 = read_reg_pc_offset(vm, rn)
+        if p && !w {
+            let off: u32 = imm8 << 2
+            let addr: u32 = if u { base + off } else { base - off }
+            if !is_double {
+                let sd: u32 = ((vd_field & 0xF) << 1) | d_bit
+                if l {
+                    vm.vfp_s[sd.to_u64()] = arm11_read32(vm, addr)
+                } else {
+                    arm11_write32(mut vm, addr, vm.vfp_s[sd.to_u64()])
+                }
+            }
+        }
+        return true
+    }
+
+    // VFP Data Processing (single precision hot path matching vfp.rs)
+    if ((instr >> 24) & 0xF) == 0xE && ((instr >> 4) & 1) == 0 && !is_double {
+        let d_bit: u32 = (instr >> 22) & 1
+        let opc1: u32 = ((instr >> 20) & 0x3) | (((instr >> 23) & 1) << 2)
+        let vn: u32 = (instr >> 16) & 0xF
+        let vd: u32 = (instr >> 12) & 0xF
+        let bit6: u32 = (instr >> 6) & 1
+        let n_bit: u32 = (instr >> 7) & 1
+        let m_bit: u32 = (instr >> 5) & 1
+        let vm_reg: u32 = instr & 0xF
+
+        let sd: u32 = ((vd & 0xF) << 1) | d_bit
+        let sn: u32 = ((vn & 0xF) << 1) | n_bit
+        let sm: u32 = ((vm_reg & 0xF) << 1) | m_bit
+
+        if opc1 == 0b101 && bit6 == 1 {
+            // VFP extension subset (VMOV/VABS/VNEG/VSQRT/VCMP)
+            if vn == 0 && n_bit == 0 {
+                vm.vfp_s[sd.to_u64()] = vm.vfp_s[sm.to_u64()]
+            } else if vn == 0 {
+                vfp_write_f32(mut vm, sd, std.f32.abs(vfp_read_f32(vm, sm)))
+            } else if vn == 1 && n_bit == 0 {
+                vfp_write_f32(mut vm, sd, -vfp_read_f32(vm, sm))
+            } else if vn == 1 {
+                vfp_write_f32(mut vm, sd, std.f32.sqrt(vfp_read_f32(vm, sm)))
+            }
+            return true
+        }
+
+        let a: f32 = vfp_read_f32(vm, sn)
+        let b: f32 = vfp_read_f32(vm, sm)
+        let cur: f32 = vfp_read_f32(vm, sd)
+        if opc1 == 0b000 && bit6 == 0 {
+            vfp_write_f32(mut vm, sd, cur + a * b)
+        } else if opc1 == 0b000 && bit6 == 1 {
+            vfp_write_f32(mut vm, sd, cur - a * b)
+        } else if opc1 == 0b001 && bit6 == 0 {
+            vfp_write_f32(mut vm, sd, -(cur - a * b))
+        } else if opc1 == 0b001 && bit6 == 1 {
+            vfp_write_f32(mut vm, sd, -(cur + a * b))
+        } else if opc1 == 0b010 && bit6 == 0 {
+            vfp_write_f32(mut vm, sd, a * b)
+        } else if opc1 == 0b010 && bit6 == 1 {
+            vfp_write_f32(mut vm, sd, -(a * b))
+        } else if opc1 == 0b011 && bit6 == 0 {
+            vfp_write_f32(mut vm, sd, a + b)
+        } else if opc1 == 0b011 && bit6 == 1 {
+            vfp_write_f32(mut vm, sd, a - b)
+        } else if opc1 == 0b100 && bit6 == 0 {
+            vfp_write_f32(mut vm, sd, a / b)
+        }
+        return true
+    }
+
+    false
+}
+
+@overflow(wrap)
+priv fn exec_armv6_media(mut vm: Arm11Vm, instr: u32) {
+    let op1: u32 = (instr >> 20) & 0x1F
+    let rn: u32 = (instr >> 16) & 0xF
+    let rd: u32 = (instr >> 12) & 0xF
+    let op2: u32 = (instr >> 5) & 7
+    let rm: u32 = instr & 0xF
+
+    let rot: u32 = ((instr >> 10) & 3) * 8
+    let rm_rot: u32 = std.u32.rotate_right(vm.r[rm.to_u64()], rot)
+
+    // SXTB / SXTH / UXTB / UXTH / SXTAB / SXTAH / UXTAB / UXTAH
+    if (op1 & 0b11000) == 0b01000 && op2 == 0b011 {
+        let unsigned = (op1 & 4) != 0
+        let half = (op1 & 3) == 3
+        let ext: u32 = if !unsigned && !half {
+            rm_rot.to_u8().to_i8().to_i32().to_u32()
+        } else if !unsigned && half {
+            rm_rot.to_u16().to_i16().to_i32().to_u32()
+        } else if unsigned && !half {
+            rm_rot.to_u8().to_u32()
+        } else {
+            rm_rot.to_u16().to_u32()
+        }
+        vm.r[rd.to_u64()] = if rn == 15 { ext } else { vm.r[rn.to_u64()] + ext }
+        return
+    }
+
+    // REV / REV16 / REVSH
+    if op1 == 0b01011 && op2 == 0b001 {
+        vm.r[rd.to_u64()] = std.u32.swap_bytes(vm.r[rm.to_u64()])
+        return
+    }
+    if op1 == 0b01011 && op2 == 0b101 {
+        let v: u32 = vm.r[rm.to_u64()]
+        vm.r[rd.to_u64()] = ((v & 0x00FF_00FF) << 8) | ((v & 0xFF00_FF00) >> 8)
+        return
+    }
+    if op1 == 0b01111 && op2 == 0b101 {
+        vm.r[rd.to_u64()] = std.u16.swap_bytes(vm.r[rm.to_u64()].to_u16()).to_i16().to_i32().to_u32()
+        return
+    }
+}
+
+priv fn write_dp_res(mut vm: Arm11Vm, rd: u32, val: u32) {
+    if rd == 15 {
+        vm.r[15] = val & ~3u32
+    } else {
+        vm.r[rd.to_u64()] = val
+    }
+}
+
+@overflow(wrap)
+pub fn step_arm(mut vm: Arm11Vm) -> u32 {
+    let pc: u32 = vm.r[15]
+    let instr: u32 = arm11_read32(vm, pc)
+    vm.r[15] = pc + 4
+
+    let cond: u32 = (instr >> 28) & 0xF
+    if cond == 0xF {
+        if instr == 0xF57F_F01F {
+            vm.exclusive_valid = 0
+        }
+        vm.cycles += 1
+        return 1
+    }
+
+    if !cond_passed(vm.cpsr, cond) {
+        vm.cycles += 1
+        return 1
+    }
+
+    let op_class: u32 = (instr >> 25) & 7
+    match op_class {
+        0b000 | 0b001 => {
+            if op_class == 0b000 && (instr & 0x0FF0_00F0) == 0x0120_0010 {
+                let rm: u32 = instr & 0xF
+                let target: u32 = read_reg_pc_offset(vm, rm)
+                write_pc_interwork(mut vm, target)
+            } else if op_class == 0b000 && (instr & 0x0FF0_00F0) == 0x0120_0030 {
+                let rm: u32 = instr & 0xF
+                let target: u32 = read_reg_pc_offset(vm, rm)
+                vm.r[14] = pc + 4
+                write_pc_interwork(mut vm, target)
+            } else if op_class == 0b000 && (instr & 0x0FFF_0FF0) == 0x016F_0F10 {
+                let rd: u32 = (instr >> 12) & 0xF
+                let rm: u32 = instr & 0xF
+                vm.r[rd.to_u64()] = std.u32.leading_zeros(vm.r[rm.to_u64()])
+            } else if op_class == 0b000 && (instr & 0x0FF0_00F0) == 0x0120_0070 {
+                vm.halted = 1
+            } else if op_class == 0b000 && (instr & 0x0F00_00F0) == 0x0100_0050 && ((instr >> 23) & 3) == 2 {
+                let op: u32 = (instr >> 21) & 3
+                let rn: u32 = (instr >> 16) & 0xF
+                let rd: u32 = (instr >> 12) & 0xF
+                let rm: u32 = instr & 0xF
+                let a: i64 = vm.r[rm.to_u64()].to_i64()
+                let b: i64 = vm.r[rn.to_u64()].to_i64()
+                let (b2, sat1) = if op >= 2 { sat_i32(b * 2) } else { (b.to_i32(), false) }
+                let sum: i64 = if (op & 1) == 0 { a + b2.to_i64() } else { a - b2.to_i64() }
+                let (res, sat2) = sat_i32(sum)
+                vm.r[rd.to_u64()] = res.to_u32()
+                if sat1 || sat2 {
+                    set_flag(mut vm, CPSR_Q, true)
+                }
+            } else if op_class == 0b000 && (instr & 0x0F80_0FF0) == 0x0180_0F90 {
+                // LDREX / STREX / LDREXD / STREXD / LDREXB / STREXB / LDREXH / STREXH
+                let op: u32 = (instr >> 21) & 3
+                let load = ((instr >> 20) & 1) != 0
+                let rn: u32 = (instr >> 16) & 0xF
+                let rd: u32 = (instr >> 12) & 0xF
+                let rm: u32 = instr & 0xF
+                let addr: u32 = vm.r[rn.to_u64()]
+                if op == 0 && load {
+                    vm.r[rd.to_u64()] = arm11_read32(vm, addr)
+                    vm.exclusive_valid = 1
+                    vm.exclusive_addr = addr
+                } else if op == 0 && !load {
+                    if vm.exclusive_valid != 0 && vm.exclusive_addr == addr {
+                        arm11_write32(mut vm, addr, vm.r[rm.to_u64()])
+                        vm.r[rd.to_u64()] = 0
+                    } else {
+                        vm.r[rd.to_u64()] = 1
+                    }
+                    vm.exclusive_valid = 0
+                } else if op == 2 && load {
+                    vm.r[rd.to_u64()] = arm11_read8(vm, addr).to_u32()
+                    vm.exclusive_valid = 1
+                    vm.exclusive_addr = addr
+                } else if op == 2 && !load {
+                    if vm.exclusive_valid != 0 && vm.exclusive_addr == addr {
+                        arm11_write8(mut vm, addr, vm.r[rm.to_u64()].to_u8())
+                        vm.r[rd.to_u64()] = 0
+                    } else {
+                        vm.r[rd.to_u64()] = 1
+                    }
+                    vm.exclusive_valid = 0
+                } else if op == 3 && load {
+                    vm.r[rd.to_u64()] = arm11_read16(vm, addr).to_u32()
+                    vm.exclusive_valid = 1
+                    vm.exclusive_addr = addr
+                } else if op == 3 && !load {
+                    if vm.exclusive_valid != 0 && vm.exclusive_addr == addr {
+                        arm11_write16(mut vm, addr, vm.r[rm.to_u64()].to_u16())
+                        vm.r[rd.to_u64()] = 0
+                    } else {
+                        vm.r[rd.to_u64()] = 1
+                    }
+                    vm.exclusive_valid = 0
+                }
+            } else if op_class == 0b000 && (instr & 0x0FC0_00F0) == 0x0000_0090 {
+                // MUL / MLA
+                let acc = ((instr >> 21) & 1) != 0
+                let s = ((instr >> 20) & 1) != 0
+                let rd: u32 = (instr >> 16) & 0xF
+                let rn: u32 = (instr >> 12) & 0xF
+                let rs: u32 = (instr >> 8) & 0xF
+                let rm: u32 = instr & 0xF
+                let res: u32 = vm.r[rm.to_u64()] * vm.r[rs.to_u64()]
+                if acc {
+                    res = res + vm.r[rn.to_u64()]
+                }
+                vm.r[rd.to_u64()] = res
+                if s {
+                    set_nz(mut vm, res)
+                }
+            } else {
+                // Standard Data Processing
+                let op: u32 = (instr >> 21) & 0xF
+                let s = ((instr >> 20) & 1) != 0
+                let rn: u32 = (instr >> 16) & 0xF
+                let rd: u32 = (instr >> 12) & 0xF
+                let a: u32 = read_reg_pc_offset(vm, rn)
+                let (b, shift_c) = decode_dp_operand2(vm, instr)
+                match op {
+                    0x0 | 0x8 => {
+                        let res: u32 = a & b
+                        if op == 0x0 {
+                            write_dp_res(mut vm, rd, res)
+                        }
+                        if s {
+                            set_nz(mut vm, res)
+                            set_flag(mut vm, CPSR_C, shift_c)
+                        }
+                    }
+                    0x1 | 0x9 => {
+                        let res: u32 = a ^ b
+                        if op == 0x1 {
+                            write_dp_res(mut vm, rd, res)
+                        }
+                        if s {
+                            set_nz(mut vm, res)
+                            set_flag(mut vm, CPSR_C, shift_c)
+                        }
+                    }
+                    0x2 | 0xA => {
+                        let res: u32 = a - b
+                        if op == 0x2 {
+                            write_dp_res(mut vm, rd, res)
+                        }
+                        if s {
+                            set_nz(mut vm, res)
+                            set_flag(mut vm, CPSR_C, a >= b)
+                            set_flag(mut vm, CPSR_V, (((a ^ b) & (a ^ res)) >> 31) != 0)
+                        }
+                    }
+                    0x3 => {
+                        let res: u32 = b - a
+                        write_dp_res(mut vm, rd, res)
+                        if s {
+                            set_nz(mut vm, res)
+                            set_flag(mut vm, CPSR_C, b >= a)
+                            set_flag(mut vm, CPSR_V, (((b ^ a) & (b ^ res)) >> 31) != 0)
+                        }
+                    }
+                    0x4 | 0xB => {
+                        let sum: u64 = a.to_u64() + b.to_u64()
+                        let res: u32 = sum.to_u32()
+                        if op == 0x4 {
+                            write_dp_res(mut vm, rd, res)
+                        }
+                        if s {
+                            set_nz(mut vm, res)
+                            set_flag(mut vm, CPSR_C, (sum >> 32) != 0)
+                            set_flag(mut vm, CPSR_V, (((a ^ res) & (b ^ res)) >> 31) != 0)
+                        }
+                    }
+                    0xC => {
+                        let res: u32 = a | b
+                        write_dp_res(mut vm, rd, res)
+                        if s {
+                            set_nz(mut vm, res)
+                            set_flag(mut vm, CPSR_C, shift_c)
+                        }
+                    }
+                    0xD => {
+                        write_dp_res(mut vm, rd, b)
+                        if s {
+                            set_nz(mut vm, b)
+                            set_flag(mut vm, CPSR_C, shift_c)
+                        }
+                    }
+                    0xE => {
+                        let res: u32 = a & ~b
+                        write_dp_res(mut vm, rd, res)
+                        if s {
+                            set_nz(mut vm, res)
+                            set_flag(mut vm, CPSR_C, shift_c)
+                        }
+                    }
+                    0xF => {
+                        let res: u32 = ~b
+                        write_dp_res(mut vm, rd, res)
+                        if s {
+                            set_nz(mut vm, res)
+                            set_flag(mut vm, CPSR_C, shift_c)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        0b010 | 0b011 => {
+            if op_class == 0b011 && ((instr >> 4) & 1) != 0 {
+                exec_armv6_media(mut vm, instr)
+            } else {
+                let reg_off = op_class == 0b011
+                let p = ((instr >> 24) & 1) != 0
+                let u = ((instr >> 23) & 1) != 0
+                let b = ((instr >> 22) & 1) != 0
+                let w = ((instr >> 21) & 1) != 0
+                let l = ((instr >> 20) & 1) != 0
+                let rn: u32 = (instr >> 16) & 0xF
+                let rd: u32 = (instr >> 12) & 0xF
+                let off: u32 = if reg_off {
+                    let rm: u32 = instr & 0xF
+                    let st: u32 = (instr >> 5) & 3
+                    let sa: u32 = (instr >> 7) & 0x1F
+                    let (sv, _) = barrel_shift(vm.r[rm.to_u64()], st, sa, false, flag(vm.cpsr, CPSR_C))
+                    sv
+                } else {
+                    instr & 0xFFF
+                }
+                let base: u32 = read_reg_pc_offset(vm, rn)
+                let indexed: u32 = if u { base + off } else { base - off }
+                let addr: u32 = if p { indexed } else { base }
+                if l && !b {
+                    let val: u32 = arm11_read32(vm, addr)
+                    if rd == 15 {
+                        write_pc_interwork(mut vm, val)
+                    } else {
+                        vm.r[rd.to_u64()] = val
+                    }
+                } else if l && b {
+                    vm.r[rd.to_u64()] = arm11_read8(vm, addr).to_u32()
+                } else if !l && !b {
+                    arm11_write32(mut vm, addr, read_reg_pc_offset(vm, rd))
+                } else {
+                    arm11_write8(mut vm, addr, vm.r[rd.to_u64()].to_u8())
+                }
+                if (!p || w) && rn != rd {
+                    vm.r[rn.to_u64()] = indexed
+                }
+            }
+        }
+        0b101 => {
+            let link = ((instr >> 24) & 1) != 0
+            let imm24: i32 = (instr.to_i32() << 8i32) >> 6i32
+            if link {
+                vm.r[14] = pc + 4
+            }
+            vm.r[15] = pc + 8 + imm24.to_u32()
+        }
+        0b110 => {
+            let _ = exec_vfp(mut vm, instr)
+        }
+        _ => {
+            if ((instr >> 24) & 0xF) == 0xF {
+                vm.pending_svc = instr & 0xFF
+                vm.has_pending_svc = 1
+            } else {
+                let _ = exec_vfp(mut vm, instr)
+            }
+        }
+    }
+
+    vm.cycles += 1
+    1
+}
+
+@overflow(wrap)
+pub fn arm11_run_cycles(mut vm: Arm11Vm, budget: u64) -> u64 {
+    let start: u64 = vm.cycles
+    while (vm.cycles - start) < budget && vm.halted == 0 && vm.has_pending_svc == 0 {
+        let _ = step_arm(mut vm)
+    }
+    vm.cycles - start
+}
+
+/// Initializes the deterministic 16-instruction ARMv6K + VFPv2 loop program.
+pub fn arm11_setup_bench() -> Arm11Vm {
+    let vm: Arm11Vm = arm11_new()
+    // 16-instruction loop at 0x0000..0x003C
+    arm11_write32(mut vm, 0x00, 0xE080_0001) // ADD r0, r0, r1
+    arm11_write32(mut vm, 0x04, 0xE042_2003) // SUB r2, r2, r3
+    arm11_write32(mut vm, 0x08, 0xE024_4000) // EOR r4, r4, r0
+    arm11_write32(mut vm, 0x0C, 0xE184_5002) // ORR r5, r4, r2
+    arm11_write32(mut vm, 0x10, 0xE006_0794) // MUL r6, r4, r7
+    arm11_write32(mut vm, 0x14, 0xE6BF_8F36) // REV r8, r6
+    arm11_write32(mut vm, 0x18, 0xE6EF_9478) // UXTB r9, r8, ROR #8
+    arm11_write32(mut vm, 0x1C, 0xE59B_A000) // LDR r10, [r11, #0]
+    arm11_write32(mut vm, 0x20, 0xE08A_A009) // ADD r10, r10, r9
+    arm11_write32(mut vm, 0x24, 0xE58B_A000) // STR r10, [r11, #0]
+    arm11_write32(mut vm, 0x28, 0xE19C_1F9F) // LDREX r1, [r12]
+    arm11_write32(mut vm, 0x2C, 0xE18C_DF95) // STREX r13, r5, [r12]
+    arm11_write32(mut vm, 0x30, 0xEE30_2A20) // VADD.F32 s4, s0, s1
+    arm11_write32(mut vm, 0x34, 0xEE62_2A01) // VMUL.F32 s5, s4, s2
+    arm11_write32(mut vm, 0x38, 0xEE32_0AC0) // VSUB.F32 s0, s5, s0
+    arm11_write32(mut vm, 0x3C, 0xEAFF_FFEF) // B 0x0000
+
+    vm.r[0] = 0x1234_5678
+    vm.r[1] = 0x0102_0304
+    vm.r[2] = 0xFEDC_BA98
+    vm.r[3] = 0x1357_2469
+    vm.r[4] = 0x2468_ACE1
+    vm.r[5] = 0x55AA_33CC
+    vm.r[6] = 0x0000_0001
+    vm.r[7] = 0x9E37_79B1
+    vm.r[11] = ARM11_DATA_ADDR
+    vm.r[12] = ARM11_EXCL_ADDR
+    vm.r[15] = 0x0000_0000
+
+    arm11_write32(mut vm, ARM11_DATA_ADDR, 0xCAFE_BABE)
+    arm11_write32(mut vm, ARM11_EXCL_ADDR, 0xDEAD_BEEF)
+
+    vm.vfp_s[0] = 0x3F80_0000 // 1.0f32
+    vm.vfp_s[1] = 0x3F00_0000 // 0.5f32
+    vm.vfp_s[2] = 0x4000_0000 // 2.0f32
+    vm
+}
+
+pub fn arm11_checksum(vm: Arm11Vm) -> u64 {
+    let h: u64 = dust_common.fnv1a_init()
+    for i in 0u64..16u64 {
+        h = dust_common.fnv1a_u32(h, vm.r[i])
+    }
+    h = dust_common.fnv1a_u32(h, vm.cpsr)
+    for i in 0u64..32u64 {
+        h = dust_common.fnv1a_u32(h, vm.vfp_s[i])
+    }
+    h = dust_common.fnv1a_u64(h, vm.cycles)
+    h = dust_common.fnv1a_u32(h, arm11_read32(vm, ARM11_DATA_ADDR))
+    h = dust_common.fnv1a_u32(h, arm11_read32(vm, ARM11_EXCL_ADDR))
+    h
+}

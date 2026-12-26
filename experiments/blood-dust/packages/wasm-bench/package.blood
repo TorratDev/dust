@@ -1,0 +1,11 @@
+Package {
+    name: "dust_wasm_bench"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["bench_ds", "bench_ctr", "bench_nx"] }
+    deps: [
+        Dep { name: "dust_ds" }
+        Dep { name: "dust_ctr" }
+        Dep { name: "dust_nx" }
+    ]
+}

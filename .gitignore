@@ -7,3 +7,6 @@
 .blood/
 /experiments/blood-switch/target
 /experiments/blood-switch/rust-bench/target
+/experiments/blood-dust/target
+/experiments/blood-dust/rust-bench/target
+__pycache__/

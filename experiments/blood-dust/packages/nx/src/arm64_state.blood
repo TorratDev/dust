@@ -1,0 +1,334 @@
+/// Shared AArch64 + NEON architectural state, code memory, RAM bus, checksums, and deterministic benchmark programs.
+namespace dust_nx
+
+/// Architectural state subset laid out with `@repr(C)` so native JIT code can access integer fields directly:
+/// - `x[0..31]`: offsets 0..248 (`8 * i`)
+/// - `sp`:       offset 248
+/// - `pc`:       offset 256
+/// - `nzcv`:     offset 264
+/// - `_pad0`:    offset 268
+/// - `cycles`:   offset 272
+/// - `_pad1`:    offset 280 (aligns `v` to 16 bytes)
+/// - `v[0..32]`: offset 288..800 (`simd<u32, 4>` per vector register)
+@repr(C)
+pub struct Arm64State {
+    pub x: [u64; 31] = [0; 31]
+    pub sp: u64 = 0
+    pub pc: u64 = 0
+    pub nzcv: u32 = 0
+    pub _pad0: u32 = 0
+    pub cycles: u64 = 0
+    pub _pad1: u64 = 0
+    pub v: [simd<u32, 4>; 32] = [std.simd.u32x4.splat(0); 32]
+}
+
+pub const OFF_X: u32 = 0
+pub const OFF_SP: u32 = 248
+pub const OFF_PC: u32 = 256
+pub const OFF_NZCV: u32 = 264
+pub const OFF_CYCLES: u32 = 272
+
+pub const BENCH_BASE_ADDR: u64 = 0x1000
+pub const BENCH_LOOP_BUDGET: u64 = 16000004
+pub const BENCH_NEON_BASE_ADDR: u64 = 0x2000
+pub const BENCH_NEON_RAM_BASE: u64 = 0x100000
+pub const BENCH_NEON_RAM_SIZE: u64 = 256
+pub const BENCH_NEON_ITERS: u64 = 200000
+pub const BENCH_NEON_LOOP_LEN: u64 = 24
+pub const BENCH_NEON_BUDGET: u64 = 4800000 // BENCH_NEON_ITERS * BENCH_NEON_LOOP_LEN
+pub const BENCH_COMPILE_BLOCKS: u64 = 500
+pub const BENCH_NCE_BASE_ADDR: u64 = 0x80000000
+pub const BENCH_NCE_WORDS: u64 = 262144
+pub const BENCH_NCE_ITERS: u64 = 100
+pub const BENCH_SHADER_ITERS: u64 = 10000
+pub const BENCH_DMA_WIDTH_BYTES: u64 = 5120 // 1280 * 4 (RGBA8)
+pub const BENCH_DMA_HEIGHT: u64 = 720
+pub const BENCH_DMA_BLOCK_HEIGHT_GOBS: u64 = 4
+pub const BENCH_DMA_ROUND_TRIPS: u64 = 20
+
+pub fn Arm64State.new() -> Arm64State {
+    Arm64State {}
+}
+
+@inline
+pub fn Arm64State.get_x(s: Arm64State, i: u32) -> u64 {
+    if i >= 31 { 0 } else { s.x[i.to_u64()] }
+}
+
+@inline
+pub fn Arm64State.set_x(mut s: Arm64State, i: u32, v: u64) {
+    if i < 31 { s.x[i.to_u64()] = v }
+}
+
+@inline
+pub fn Arm64State.get_x_or_sp(s: Arm64State, i: u32) -> u64 {
+    if i >= 31 { s.sp } else { s.x[i.to_u64()] }
+}
+
+@inline
+pub fn Arm64State.set_x_or_sp(mut s: Arm64State, i: u32, v: u64) {
+    if i >= 31 { s.sp = v } else { s.x[i.to_u64()] = v }
+}
+
+@overflow(wrap)
+pub fn state_checksum(s: Arm64State) -> u64 {
+    let h = dust_common.fnv1a_init()
+    for i in 0..31u64 {
+        h = dust_common.fnv1a_u64(h, s.x[i])
+    }
+    h = dust_common.fnv1a_u64(h, s.sp)
+    h = dust_common.fnv1a_u64(h, s.pc)
+    h = dust_common.fnv1a_u64(h, s.cycles)
+    h
+}
+
+pub struct CodeMem {
+    pub base_addr: u64
+    pub words: Vec<u32>
+    pub ram_base: u64
+    pub ram: Vec<u8>
+}
+
+pub fn CodeMem.new(base_addr: u64, move words: Vec<u32>) -> CodeMem {
+    CodeMem {
+        base_addr,
+        words,
+        ram_base: 0,
+        ram: [],
+    }
+}
+
+pub fn CodeMem.with_ram(base_addr: u64, move words: Vec<u32>, ram_base: u64, move ram: Vec<u8>) -> CodeMem {
+    CodeMem {
+        base_addr,
+        words,
+        ram_base,
+        ram,
+    }
+}
+
+@overflow(wrap)
+pub fn CodeMem.fetch32(m: CodeMem, addr: u64) -> u32 {
+    if addr < m.base_addr { return 0xD4200000 }
+    let off = addr - m.base_addr
+    if (off & 3) != 0 { return 0xD4200000 }
+    let idx = off >> 2
+    if idx >= m.words.len() { return 0xD4200000 }
+    m.words[idx]
+}
+
+@overflow(wrap)
+pub fn CodeMem.read128(m: CodeMem, addr: u64) -> simd<u32, 4> {
+    if addr < m.ram_base {
+        return std.simd.u32x4.splat(0)
+    }
+    let off = addr - m.ram_base
+    if off + 16 > m.ram.len() {
+        return std.simd.u32x4.splat(0)
+    }
+    std.simd.u32x4.load(m.ram.view_of(), off)
+}
+
+@overflow(wrap)
+pub fn CodeMem.write128(mut m: CodeMem, addr: u64, val: simd<u32, 4>) {
+    if addr < m.ram_base {
+        return ()
+    }
+    let off = addr - m.ram_base
+    let n = m.ram.len()
+    if off + 16 > n {
+        return ()
+    }
+    let dst = m.ram.slice_mut(0, n)
+    std.simd.u32x4.store(val, mut dst, off)
+}
+
+/// Builds the 20-word AArch64 ALU benchmark program placed at `BENCH_BASE_ADDR` (0x1000):
+/// - 4-word setup block at 0x1000 jumping to 0x1010
+/// - 16-word hot loop block at 0x1010 looping back to 0x1010
+pub fn build_alu_loop_program() -> Vec<u32> {
+    let words: Vec<u32> = []
+    // Setup block (0x1000..0x1010)
+    words.push(0xD2824681) // MOVZ X1, #0x1234
+    words.push(0xD28ACF02) // MOVZ X2, #0x5678
+    words.push(0xD29FFFE4) // MOVZ X4, #0xFFFF
+    words.push(0x14000001) // B +4 -> 0x1010
+    // Hot 16-instruction loop block (0x1010..0x1050)
+    words.push(0x91001C21) // ADD X1, X1, #7
+    words.push(0x8B010042) // ADD X2, X2, X1
+    words.push(0xCA020063) // EOR X3, X3, X2
+    words.push(0xD1000C84) // SUB X4, X4, #3
+    words.push(0xAA0300A5) // ORR X5, X5, X3
+    words.push(0x8A0400A6) // AND X6, X5, X4
+    words.push(0x110034E7) // ADD W7, W7, #13
+    words.push(0x4B0100E8) // SUB W8, W7, W1
+    words.push(0x4A030109) // EOR W9, W8, W3
+    words.push(0x8B060000) // ADD X0, X0, X6
+    words.push(0x8B090000) // ADD X0, X0, X9
+    words.push(0xF2A2468A) // MOVK X10, #0x1234, LSL #16
+    words.push(0x8B00014A) // ADD X10, X10, X0
+    words.push(0xCB0A0042) // SUB X2, X2, X10
+    words.push(0xD503201F) // NOP
+    words.push(0x17FFFFF1) // B -60 -> 0x1010
+    move words
+}
+
+/// Builds the 24-instruction AArch64 NEON + scalar FP hot loop at `BENCH_NEON_BASE_ADDR` (0x2000).
+/// Uses exact IEEE-754 dyadic floats so every lane is bit-identical across Blood and Rust.
+pub fn build_neon_loop_program() -> Vec<u32> {
+    let words: Vec<u32> = [
+        0x3DC00000, //  0: LDR Q0, [X0, #0]
+        0x3DC00401, //  1: LDR Q1, [X0, #16]
+        0x3DC00802, //  2: LDR Q2, [X0, #32]
+        0x3DC00C03, //  3: LDR Q3, [X0, #48]
+        0x4E21D404, //  4: FADD V4.4S, V0.4S, V1.4S
+        0x6E22DC84, //  5: FMUL V4.4S, V4.4S, V2.4S
+        0x4E23D485, //  6: FADD V5.4S, V4.4S, V3.4S
+        0x4E040C66, //  7: DUP V6.4S, W3
+        0x4EA684A6, //  8: ADD V6.4S, V5.4S, V6.4S
+        0x4EA41CC7, //  9: ORR V7.16B, V6.16B, V4.16B
+        0x6E231CE7, // 10: EOR V7.16B, V7.16B, V3.16B
+        0x3DC01002, // 11: LDR Q2, [X0, #64]
+        0x4EA78442, // 12: ADD V2.4S, V2.4S, V7.4S
+        0x3D801002, // 13: STR Q2, [X0, #64]
+        0x1E270023, // 14: FMOV S3, W1
+        0x1E202863, // 15: FADD S3, S3, S0
+        0x1E210863, // 16: FMUL S3, S3, S1
+        0x1E203863, // 17: FSUB S3, S3, S0
+        0x1E260062, // 18: FMOV W2, S3
+        0x3D801404, // 19: STR Q4, [X0, #80]
+        0x3D801807, // 20: STR Q7, [X0, #96]
+        0x3D801C03, // 21: STR Q3, [X0, #112]
+        0x11001C63, // 22: ADD W3, W3, #7
+        0x17FFFFE9, // 23: B -92 -> 0x2000
+    ]
+    move words
+}
+
+/// Builds the 256-byte flat RAM buffer seeded with exact IEEE-754 dyadic floats for `nx_arm64_neon_matrix`.
+pub fn build_neon_ram() -> Vec<u8> {
+    let ram = std.Vec.zeroed_u8(BENCH_NEON_RAM_SIZE)
+    let words: [u32; 20] = [
+        // Slot 0 ([X0, #0]): [1.5, 0.5, 2.0, -0.25]
+        0x3FC00000, 0x3F000000, 0x40000000, 0xBE800000,
+        // Slot 1 ([X0, #16]): [0.5, 1.5, -0.25, 2.0]
+        0x3F000000, 0x3FC00000, 0xBE800000, 0x40000000,
+        // Slot 2 ([X0, #32]): [2.0, 2.0, 0.5, 0.5]
+        0x40000000, 0x40000000, 0x3F000000, 0x3F000000,
+        // Slot 3 ([X0, #48]): [1.0, -0.25, 1.5, 0.5]
+        0x3F800000, 0xBE800000, 0x3FC00000, 0x3F000000,
+        // Slot 4 ([X0, #64]): rolling accumulator seed
+        0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00,
+    ]
+    let dst = ram.slice_mut(0, BENCH_NEON_RAM_SIZE)
+    for i in 0..20u64 {
+        std.bytes.store_u32_le_slice(mut dst, i * 4, words[i])
+    }
+    move ram
+}
+
+/// Initializes an `Arm64State` for `nx_arm64_neon_matrix`.
+pub fn init_neon_state() -> Arm64State {
+    let cpu = Arm64State.new()
+    cpu.pc = BENCH_NEON_BASE_ADDR
+    cpu.x[0] = BENCH_NEON_RAM_BASE
+    cpu.x[1] = 0x3F000000 // 0.5f32
+    cpu.x[2] = 0x40000000 // 2.0f32
+    cpu.x[3] = 0x00010003
+    cpu
+}
+
+/// Builds `block_count` distinct 16-instruction AArch64 blocks for cold JIT compile benchmarking.
+@overflow(wrap)
+pub fn build_compile_blocks(block_count: u64) -> Vec<u32> {
+    let words: Vec<u32> = Vec.with_capacity(block_count * 16)
+    for b in 0..block_count {
+        let imm = (b & 0xFFF).to_u32()
+        let rd = (b % 15).to_u32()
+        let rn = ((b + 3) % 15).to_u32()
+        let rm = ((b + 7) % 15).to_u32()
+        words.push(0xD2800000 | ((imm & 0xFFFF) << 5) | rd)
+        words.push(0x91000000 | (imm << 10) | (rd << 5) | rd)
+        words.push(0x8B000000 | (rm << 16) | (rd << 5) | rn)
+        words.push(0xCA000000 | (rn << 16) | (rd << 5) | rm)
+        words.push(0xD1000400 | (rd << 5) | rd)
+        words.push(0xAA000000 | (rd << 16) | (rm << 5) | rd)
+        words.push(0x8A000000 | (rn << 16) | (rd << 5) | rn)
+        words.push(0x11001C00 | (rn << 5) | rd)
+        words.push(0x4B000000 | (rd << 16) | (rn << 5) | rm)
+        words.push(0x4A000000 | (rm << 16) | (rd << 5) | rd)
+        words.push(0x8B000000 | (rd << 16) | (rn << 5) | rn)
+        words.push(0xF2A00000 | ((imm & 0xFFFF) << 5) | rm)
+        words.push(0x8B000000 | (rn << 16) | (rm << 5) | rd)
+        words.push(0xCB000000 | (rd << 16) | (rn << 5) | rm)
+        words.push(0xD503201F) // NOP
+        words.push(0x14000001) // B +4 (next block)
+    }
+    move words
+}
+
+/// Deterministic 1 MiB synthetic AArch64 `.text` stream matching `rust-bench`.
+@overflow(wrap)
+pub fn build_nce_text(count: u64) -> Vec<u32> {
+    let words: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let m = i % 257
+        if m == 17 {
+            words.push(0xD4000001 | (((i & 0xFFFF).to_u32()) << 5)) // SVC #imm
+        } else if m == 73 {
+            words.push(0xD53BD060 | (i & 0x1F).to_u32()) // MRS Xt, TPIDRRO_EL0
+        } else if m == 191 {
+            words.push(0xD53BE020 | (i & 0x1F).to_u32()) // MRS Xt, CNTVCT_EL0
+        } else if (i & 3) == 0 {
+            words.push(0x91000400 | ((i & 0x1F).to_u32() << 5) | (i & 0x1F).to_u32())
+        } else if (i & 3) == 1 {
+            words.push(0x8B010042 ^ ((i * 2654435761) & 0x001F0000).to_u32())
+        } else if (i & 3) == 2 {
+            words.push(0xD503201F)
+        } else {
+            words.push(0xF9400000 | ((i & 0x3FF).to_u32() << 10) | (i & 0x1F).to_u32())
+        }
+    }
+    move words
+}
+
+/// Deterministic 64-word Maxwell SASS shader stream matching `rust-bench`.
+@overflow(wrap)
+pub fn build_sass_shader_words() -> Vec<u64> {
+    let words: Vec<u64> = Vec.with_capacity(64)
+    for i in 0..63u64 {
+        let dst = i % 24
+        let a = (i + 1) % 24
+        let b = (i + 2) % 24
+        let c = (i + 3) % 24
+        let kind = i % 12
+        let insn: u64 = match kind {
+            0 => (0x5C90u64 << 48) | (b << 20) | dst,
+            1 => (0xF0C0u64 << 48) | ((0x3F800000u64 + i) << 20) | dst,
+            2 => (0x5C50u64 << 48) | (b << 20) | (a << 8) | dst,
+            3 => (0x5C70u64 << 48) | (b << 20) | (a << 8) | dst,
+            4 => (0x5980u64 << 48) | (c << 39) | (b << 20) | (a << 8) | dst,
+            5 => (0x5C00u64 << 48) | (b << 20) | (a << 8) | dst,
+            6 => (0xEF90u64 << 48) | ((i & 3) << 36) | (((i * 4) & 0xFF) << 20) | dst,
+            7 => (0xEFD0u64 << 48) | (((i * 4) & 0x3FC) << 20) | dst,
+            8 => (0xEFF0u64 << 48) | ((((i % 8) * 16) + ((i & 3) * 4)) << 20) | dst,
+            9 => (0xC030u64 << 48) | ((i & 7) << 36) | (a << 8) | dst,
+            10 => (0x5CA0u64 << 48) | ((i & 7) << 39) | (b << 20) | (a << 8) | dst,
+            _ => 0x50B00000000070F0,
+        }
+        words.push(insn)
+    }
+    words.push(0xE300000000000000) // EXIT
+    move words
+}
+
+/// Deterministic 1280x720 RGBA8 source surface for `nx_maxwell_dma`.
+@overflow(wrap)
+pub fn build_dma_source(len: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        let v = ((i * 31) ^ ((i >> 8) * 17) ^ 0x5A) & 0xFF
+        buf.push(v.to_u8())
+    }
+    move buf
+}

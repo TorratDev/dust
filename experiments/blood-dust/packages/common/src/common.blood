@@ -1,0 +1,82 @@
+namespace dust_common
+
+const FNV1A_OFFSET_BASIS: u64 = 0xCBF29CE484222325u64
+const FNV1A_PRIME: u64 = 0x00000100000001B3u64
+
+pub struct BenchResult {
+    pub console: str
+    pub name: str
+    pub unit: str
+    pub ns: u64
+    pub ops: u64
+    pub p50_ns: u64
+    pub p99_ns: u64
+    pub checksum: u64
+}
+
+pub fn fnv1a_init() -> u64 {
+    FNV1A_OFFSET_BASIS
+}
+
+@overflow(wrap)
+pub fn fnv1a_u64(hash: u64, val: u64) -> u64 {
+    let h: u64 = hash
+    h = (h ^ (val & 0xFFu64)) * FNV1A_PRIME
+    h = (h ^ ((val >> 8u64) & 0xFFu64)) * FNV1A_PRIME
+    h = (h ^ ((val >> 16u64) & 0xFFu64)) * FNV1A_PRIME
+    h = (h ^ ((val >> 24u64) & 0xFFu64)) * FNV1A_PRIME
+    h = (h ^ ((val >> 32u64) & 0xFFu64)) * FNV1A_PRIME
+    h = (h ^ ((val >> 40u64) & 0xFFu64)) * FNV1A_PRIME
+    h = (h ^ ((val >> 48u64) & 0xFFu64)) * FNV1A_PRIME
+    h = (h ^ ((val >> 56u64) & 0xFFu64)) * FNV1A_PRIME
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a_u32(hash: u64, val: u32) -> u64 {
+    let v: u64 = val.to_u64()
+    let h: u64 = hash
+    h = (h ^ (v & 0xFFu64)) * FNV1A_PRIME
+    h = (h ^ ((v >> 8u64) & 0xFFu64)) * FNV1A_PRIME
+    h = (h ^ ((v >> 16u64) & 0xFFu64)) * FNV1A_PRIME
+    h = (h ^ ((v >> 24u64) & 0xFFu64)) * FNV1A_PRIME
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a_u16(hash: u64, val: u16) -> u64 {
+    let v: u64 = val.to_u64()
+    let h: u64 = hash
+    h = (h ^ (v & 0xFFu64)) * FNV1A_PRIME
+    h = (h ^ ((v >> 8u64) & 0xFFu64)) * FNV1A_PRIME
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a_bytes(hash: u64, data: [u8]) -> u64 {
+    let h: u64 = hash
+    for b in data {
+        h = (h ^ b.to_u64()) * FNV1A_PRIME
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a_str(hash: u64, s: str) -> u64 {
+    let h: u64 = hash
+    for i in 0u64..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * FNV1A_PRIME
+    }
+    h
+}
+
+pub fn percentiles_ns(mut samples: Vec<u64>) -> (u64, u64) {
+    let n: u64 = samples.len()
+    if n == 0u64 {
+        return (0u64, 0u64)
+    }
+    samples.sort()
+    let p50_idx: u64 = (n - 1u64) / 2u64
+    let p99_idx: u64 = ((n - 1u64) * 99u64) / 100u64
+    (samples[p50_idx], samples[p99_idx])
+}

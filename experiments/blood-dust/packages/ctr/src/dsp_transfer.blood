@@ -1,0 +1,121 @@
+namespace dust_ctr
+
+// Nintendo 3DS DSP-ADPCM decoder & PICA200 DisplayTransfer matching
+// `cores/3ds/src/audio/hle.rs` and `render/pica200-wgpu/src/renderer.rs`.
+
+pub const DSP_CHUNKS: u64 = 10
+pub const DSP_BLOCKS_PER_CHUNK: u64 = 2_000
+pub const DSP_TOTAL_BLOCKS: u64 = 20_000
+pub const DT_FRAMES_PER_CHUNK: u64 = 20
+pub const DT_TOTAL_FRAMES: u64 = 200
+pub const DT_WIDTH: u64 = 400
+pub const DT_HEIGHT: u64 = 240
+pub const DT_TOTAL_PIXELS: u64 = 19_200_000
+
+pub fn adpcm_coefs() -> [i16; 16] {
+    [674, -204, 1528, -512, 2048, -1024, 2944, -1408, 3584, -1792, 1024, 512, 4096, -2048, -512, 256]
+}
+
+@overflow(wrap)
+pub fn decode_adpcm_block(
+    block: [u8; 8],
+    coefs: [i16; 16],
+    yn1: i16,
+    yn2: i16,
+    mut out: Vec<i16>
+) -> (i16, i16) {
+    let header: u8 = block[0]
+    let scale: i32 = 1i32 << (header & 0xF).to_i32()
+    let pred_idx: u64 = ((header >> 4) & 0x7).to_u64()
+    let coef1: i32 = coefs[pred_idx * 2].to_i32()
+    let coef2: i32 = coefs[pred_idx * 2 + 1].to_i32()
+    let y1: i16 = yn1
+    let y2: i16 = yn2
+
+    for bi in 1u64..8u64 {
+        let byte: u8 = block[bi]
+        // High nibble then low nibble
+        let hi: i32 = ((byte >> 4) & 0xF).to_i32()
+        if hi >= 8 { hi -= 16 }
+        let s_hi: i32 = ((hi * scale) << 11i32) + 1024 + (coef1 * y1.to_i32() + coef2 * y2.to_i32())
+        let c_hi: i32 = s_hi >> 11i32
+        if c_hi < -32768 { c_hi = -32768 }
+        if c_hi > 32767 { c_hi = 32767 }
+        let out_hi: i16 = c_hi.to_i16()
+        y2 = y1
+        y1 = out_hi
+        out.push(out_hi)
+
+        let lo: i32 = (byte & 0xF).to_i32()
+        if lo >= 8 { lo -= 16 }
+        let s_lo: i32 = ((lo * scale) << 11i32) + 1024 + (coef1 * y1.to_i32() + coef2 * y2.to_i32())
+        let c_lo: i32 = s_lo >> 11i32
+        if c_lo < -32768 { c_lo = -32768 }
+        if c_lo > 32767 { c_lo = 32767 }
+        let out_lo: i16 = c_lo.to_i16()
+        y2 = y1
+        y1 = out_lo
+        out.push(out_lo)
+    }
+    (y1, y2)
+}
+
+@overflow(wrap)
+pub fn make_adpcm_block(b: u64) -> [u8; 8] {
+    let blk: [u8; 8] = [0u8; 8]
+    blk[0] = (((b & 7) << 4) | (b % 12)).to_u8()
+    for j in 1u64..8u64 {
+        blk[j] = ((b * 73 + j * 41 + 17) & 0xFF).to_u8()
+    }
+    blk
+}
+
+/// PICA200 `DisplayTransfer` for linear RGBA8 (in-memory ABGR) -> RGB565 with optional vertical flip.
+@overflow(wrap)
+pub fn display_transfer_rgba8_to_rgb565(
+    src: [u8],
+    mut dst: [u8],
+    width: u64,
+    height: u64,
+    flip_vertical: bool
+) {
+    for dy in 0u64..height {
+        let sy: u64 = if flip_vertical { height - 1 - dy } else { dy }
+        let s_row: u64 = sy * width * 4
+        let d_row: u64 = dy * width * 2
+        for dx in 0u64..width {
+            let s_off: u64 = s_row + dx * 4
+            let d_off: u64 = d_row + dx * 2
+            // PICA200 RGBA8 in memory is ABGR little-endian: [A, B, G, R].
+            let b: u16 = src[s_off + 1].to_u16()
+            let g: u16 = src[s_off + 2].to_u16()
+            let r: u16 = src[s_off + 3].to_u16()
+            let v: u16 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+            dst[d_off] = (v & 0xFF).to_u8()
+            dst[d_off + 1] = ((v >> 8) & 0xFF).to_u8()
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn build_transfer_src(width: u64, height: u64) -> Vec<u8> {
+    let src: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0u64..height {
+        for x in 0u64..width {
+            src.push(0xFFu8)
+            src.push(((x + y) & 0xFF).to_u8())
+            src.push(((y * 3 + x) & 0xFF).to_u8())
+            src.push(((x * 5 + y * 2) & 0xFF).to_u8())
+        }
+    }
+    src
+}
+
+@overflow(wrap)
+pub fn dsp_transfer_checksum(adpcm_out: [i16], dst: [u8]) -> u64 {
+    let h: u64 = dust_common.fnv1a_init()
+    for i in 0u64..adpcm_out.len() {
+        h = dust_common.fnv1a_u16(h, adpcm_out[i].to_u16())
+    }
+    dust_common.fnv1a_bytes(h, dst)
+}

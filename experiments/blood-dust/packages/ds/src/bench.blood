@@ -1,0 +1,119 @@
+namespace dust_ds
+
+pub fn verify_ds() -> (bool, str) {
+    let arm_res = run_arm9_once(ARM9_ITERS_PER_RUN)
+    if arm_res.0 != ARM9_OPS_PER_RUN {
+        return (false, "ds_arm9_interp executed ${arm_res.0} ops, expected ${ARM9_OPS_PER_RUN}")
+    }
+    if arm_res.1 == 0u64 {
+        return (false, "ds_arm9_interp produced zero checksum")
+    }
+    let soft_ck = run_soft2d_frames(2u64)
+    if soft_ck == 0u64 {
+        return (false, "ds_soft2d_frame produced zero checksum")
+    }
+    let aud_ck = run_audio_samples(512u64)
+    if aud_ck == 0u64 {
+        return (false, "ds_audio_mix_16ch produced zero checksum")
+    }
+    (true, "ok")
+}
+
+@overflow(wrap)
+pub fn wasm_smoke_checksum() -> u64 {
+    let arm_res = run_arm9_once(256u32)
+    let soft_ck = run_soft2d_frames(2u64)
+    let aud_ck = run_audio_samples(512u64)
+    let h = dust_common.fnv1a_init()
+    h = dust_common.fnv1a_u64(h, arm_res.1)
+    h = dust_common.fnv1a_u64(h, soft_ck)
+    h = dust_common.fnv1a_u64(h, aud_ck)
+    h
+}
+
+pub fn run_ds_benches() -> Vec<dust_common.BenchResult> needs { std.sys.Clock } {
+    let results = Vec.with_capacity<dust_common.BenchResult>(3u64)
+
+    // 1. ds_arm9_interp: 10 sub-runs x 10,000 outer iterations = 2,400,110 exact guest instrs
+    let arm_samples = Vec.with_capacity<u64>(ARM9_SUB_RUNS)
+    let arm_total_ns: u64 = 0u64
+    let arm_ops: u64 = 0u64
+    let arm_ck: u64 = 0u64
+    for _r in 0u64..ARM9_SUB_RUNS {
+        let state = arm9_new(ARM9_ITERS_PER_RUN)
+        let t0 = std.sys.Clock.now()
+        let executed = arm9_run(mut state)
+        let t1 = std.sys.Clock.now()
+        let dt = t1 - t0
+        arm_samples.push(dt)
+        arm_total_ns = arm_total_ns + dt
+        arm_ops = arm_ops + executed
+        arm_ck = arm9_checksum(state)
+    }
+    let arm_pct = dust_common.percentiles_ns(mut arm_samples)
+    results.push(dust_common.BenchResult {
+        console: "ds",
+        name: "ds_arm9_interp",
+        unit: "MIPS",
+        ns: arm_total_ns,
+        ops: arm_ops,
+        p50_ns: arm_pct.0,
+        p99_ns: arm_pct.1,
+        checksum: arm_ck,
+    })
+
+    // 2. ds_soft2d_frame: 10 sub-runs x 20 frames = 200 frames (9,830,400 pixels)
+    let soft_samples = Vec.with_capacity<u64>(SOFT2D_SUB_RUNS)
+    let soft_total_ns: u64 = 0u64
+    let soft_scene = soft2d_new()
+    for r in 0u64..SOFT2D_SUB_RUNS {
+        let t0 = std.sys.Clock.now()
+        let start_f = r * SOFT2D_FRAMES_PER_RUN
+        for df in 0u64..SOFT2D_FRAMES_PER_RUN {
+            soft2d_render_frame(mut soft_scene, start_f + df)
+        }
+        let t1 = std.sys.Clock.now()
+        let dt = t1 - t0
+        soft_samples.push(dt)
+        soft_total_ns = soft_total_ns + dt
+    }
+    let soft_ck = soft2d_checksum(soft_scene)
+    let soft_pct = dust_common.percentiles_ns(mut soft_samples)
+    results.push(dust_common.BenchResult {
+        console: "ds",
+        name: "ds_soft2d_frame",
+        unit: "Mpx/s",
+        ns: soft_total_ns,
+        ops: SOFT2D_TOTAL_OPS,
+        p50_ns: soft_pct.0,
+        p99_ns: soft_pct.1,
+        checksum: soft_ck,
+    })
+
+    // 3. ds_audio_mix_16ch: 16 chunks x 4,096 stereo samples = 65,536 stereo samples
+    let aud_samples = Vec.with_capacity<u64>(AUDIO_CHUNKS)
+    let aud_total_ns: u64 = 0u64
+    let mixer = audio_new()
+    let aud_ck = dust_common.fnv1a_init()
+    for _c in 0u64..AUDIO_CHUNKS {
+        let t0 = std.sys.Clock.now()
+        aud_ck = audio_mix_chunk(mut mixer, AUDIO_CHUNK_SAMPLES, aud_ck)
+        let t1 = std.sys.Clock.now()
+        let dt = t1 - t0
+        aud_samples.push(dt)
+        aud_total_ns = aud_total_ns + dt
+    }
+    let aud_pct = dust_common.percentiles_ns(mut aud_samples)
+    results.push(dust_common.BenchResult {
+        console: "ds",
+        name: "ds_audio_mix_16ch",
+        unit: "Msamp/s",
+        ns: aud_total_ns,
+        ops: AUDIO_SAMPLES,
+        p50_ns: aud_pct.0,
+        p99_ns: aud_pct.1,
+        checksum: aud_ck,
+    })
+
+    results
+}

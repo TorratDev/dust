@@ -1,0 +1,29 @@
+/// Pure-Blood (zero-FFI) unit tests for the x86-64 JIT emitter runnable inside the Blood VM.
+namespace dust_nx_jit
+
+test "x86-64 emitter encodes disp32 for high registers and ends with ret" {
+    let prog: Vec<u32> = [
+        0xD2824698, // MOVZ X24, #0x1234
+        0x91000719, // ADD X25, X24, #1
+        0x8B18033A, // ADD X26, X25, X24
+        0xD503201F, // NOP
+    ]
+    let mem = dust_nx.CodeMem.new(0x2000, move prog)
+    let (code, count) = compile_block_bytes(0x2000, mem)
+    assert count == 4
+    let bytes = code.view_of()
+    assert bytes.len() > 0
+    assert bytes[bytes.len() - 1] == 0xC3 // RET
+}
+
+test "x86-64 emitter compiles alu hot loop block of 16 instructions" {
+    let prog = dust_nx.build_alu_loop_program()
+    let mem = dust_nx.CodeMem.new(dust_nx.BENCH_BASE_ADDR, move prog)
+    let (setup_code, setup_count) = compile_block_bytes(dust_nx.BENCH_BASE_ADDR, mem)
+    assert setup_count == 4
+    assert setup_code.len() > 0
+    let (loop_code, loop_count) = compile_block_bytes(0x1010, mem)
+    assert loop_count == 16
+    let lbytes = loop_code.view_of()
+    assert lbytes[lbytes.len() - 1] == 0xC3
+}

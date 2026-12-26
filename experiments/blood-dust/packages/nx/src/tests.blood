@@ -1,0 +1,126 @@
+/// Pure-Blood (zero-FFI) unit tests for `dust_nx` runnable inside the Blood VM via `blood test`.
+namespace dust_nx
+
+test "alu loop interpreter produces deterministic state" {
+    let prog = build_alu_loop_program()
+    let mem = CodeMem.new(BENCH_BASE_ADDR, move prog)
+    let cpu = Arm64State.new()
+    cpu.pc = BENCH_BASE_ADDR
+    // 4 setup + 16 loop = 20 instructions (1 iteration)
+    let executed = run_interp_cycles(mut cpu, mut mem, 20)
+    assert executed == 20
+    assert cpu.pc == 0x1010
+    assert cpu.x[1] == 0x1234 + 7
+    assert cpu.x[4] == 0xFFFF - 3
+}
+
+test "neon matrix loop executes vector and scalar fp ops with exact dyadic floats" {
+    let prog = build_neon_loop_program()
+    let ram = build_neon_ram()
+    let mem = CodeMem.with_ram(BENCH_NEON_BASE_ADDR, move prog, BENCH_NEON_RAM_BASE, move ram)
+    let cpu = init_neon_state()
+    // 1 iteration = 24 instructions
+    let executed = run_interp_cycles(mut cpu, mut mem, BENCH_NEON_LOOP_LEN)
+    assert executed == 24
+    assert cpu.pc == BENCH_NEON_BASE_ADDR
+    // V4 = (V0 + V1) * V2 = [4.0, 4.0, 0.875, 0.875]
+    let v4 = cpu.v[4].to_array()
+    assert v4[0] == std.f32.to_bits(4.0f32)
+    assert v4[1] == std.f32.to_bits(4.0f32)
+    assert v4[2] == std.f32.to_bits(0.875f32)
+    assert v4[3] == std.f32.to_bits(0.875f32)
+    // Scalar S3 = (0.5 + 1.5) * 0.5 - 1.5 = -0.5
+    assert std.simd.u32x4.lane(cpu.v[3], 0) == std.f32.to_bits(-0.5f32)
+    assert cpu.x[2] == std.f32.to_bits(-0.5f32).to_u64()
+    assert cpu.x[3] == 0x00010003 + 7
+    // Verify RAM slot 5 ([X0, #80]) matches V4
+    assert std.bytes.load_u32_le(mem.ram.view_of(), 80) == std.f32.to_bits(4.0f32)
+    assert std.bytes.load_u32_le(mem.ram.view_of(), 92) == std.f32.to_bits(0.875f32)
+    // Verify RAM slot 7 ([X0, #112]) lane 0 matches -0.5f32
+    assert std.bytes.load_u32_le(mem.ram.view_of(), 112) == std.f32.to_bits(-0.5f32)
+}
+
+test "nce trampoline table patches svc and mrs to bl and builds aligned stubs" {
+    let words: Vec<u32> = [
+        0xD2800000, // MOVZ X0, #0
+        0xD4000021, // SVC #1
+        0xD53BD060, // MRS X0, TPIDRRO_EL0
+        0xD53BE021, // MRS X1, CNTVCT_EL0
+        0xD65F03C0, // RET
+    ]
+    let table = build_nce_table(0x80000000, words.view_of())
+    assert table.traps.len() == 3
+    assert table.traps[0].kind is .Svc(1)
+    assert table.traps[1].kind is .MrsTpidrro
+    assert table.traps[2].kind is .MrsCntvct
+    assert table.trampoline_base_addr == 0x80000020
+    assert table.trampoline_words.len() == 12
+    if encode_aarch64_bl(0x80000004, 0x80000020) is .Some(bl0) {
+        assert table.patched_text[1] == bl0
+    } else {
+        assert false
+    }
+    if encode_aarch64_bl(0x80000008, 0x80000030) is .Some(bl1) {
+        assert table.patched_text[2] == bl1
+    } else {
+        assert false
+    }
+    if encode_aarch64_bl(0x8000000C, 0x80000040) is .Some(bl2) {
+        assert table.patched_text[3] == bl2
+    } else {
+        assert false
+    }
+    assert table.patched_text[0] == 0xD2800000
+    assert table.patched_text[4] == 0xD65F03C0
+    assert table.trampoline_words[0] == 0xD2800010
+    assert table.trampoline_words[3] == 0xD65F03C0
+    assert table.trampoline_words[4] == (0xD2800010 | (1u32 << 5))
+    assert table.trampoline_words[8] == (0xD2800010 | (2u32 << 5))
+    assert encode_aarch64_bl(0x1000, 0x1010) is .Some(0x94000004)
+    assert encode_aarch64_b(0x1000, 0x1010) is .Some(0x14000004)
+    assert encode_aarch64_bl(0x1008, 0x1000) is .Some(0x97FFFFFE)
+    assert encode_aarch64_bl(0x1002, 0x1010) is .None
+    assert encode_aarch64_bl(0x1000, 0x1000 + (128u64 << 20)) is .None
+}
+
+test "maxwell shader decoder and wgsl translator emit expected structure" {
+    let sass = build_sass_shader_words()
+    let vs_ir = decode_sass_to_ir(.Vertex, sass.view_of())
+    let fs_ir = decode_sass_to_ir(.Fragment, sass.view_of())
+    assert vs_ir.ops.len() == 64
+    let vs = ir_to_wgsl(vs_ir)?
+    let fs = ir_to_wgsl(fs_ir)?
+    assert vs.starts_with("struct VsIn {")
+    assert vs.ends_with("  return out;\n}\n")
+    assert fs.starts_with("struct FsIn {")
+    assert fs.ends_with("  return out_color;\n}\n")
+    assert vs.contains("0x3f800001u;")
+    assert vs.contains("fma(bitcast<f32>")
+}
+
+test "maxwell dma block-linear round-trip preserves bytes" {
+    let w: u64 = 128
+    let h: u64 = 16
+    let src = build_dma_source(w * h)
+    let bl = linear_to_block_linear(src.view_of(), w, h, 2)
+    assert bl.len() == block_linear_size(w, h, 2)
+    let back = block_linear_to_linear(bl.view_of(), w, h, 2)
+    assert back.len() == src.len()
+    for i in 0..src.len() {
+        assert back[i] == src[i]
+    }
+    // Spot check block_linear_offset matches first few bytes
+    assert bl[block_linear_offset(0, 0, w, 2)] == src[0]
+    assert bl[block_linear_offset(17, 5, w, 2)] == src[5 * w + 17]
+    assert bl[block_linear_offset(64, 9, w, 2)] == src[9 * w + 64]
+}
+
+test "verify_nx and wasm_smoke_checksum succeed" {
+    let (ok, msg) = verify_nx()
+    assert ok
+    assert msg.starts_with("ok ")
+    let c1 = wasm_smoke_checksum()
+    let c2 = wasm_smoke_checksum()
+    assert c1 == c2
+    assert c1 != 0
+}

@@ -1,0 +1,24 @@
+namespace dust_ds
+
+test "verify_ds passes and checksums are deterministic" {
+    let ok = verify_ds()
+    assert ok.0
+    assert ok.1 == "ok"
+
+    let a1 = run_arm9_once(256u32)
+    let a2 = run_arm9_once(256u32)
+    assert a1.0 == (ARM9_INIT_INSTRS + 256u64 * ARM9_INSTRS_PER_ITER + ARM9_EPILOGUE_INSTRS)
+    assert a1.1 == a2.1
+
+    let s1 = run_soft2d_frames(2u64)
+    let s2 = run_soft2d_frames(2u64)
+    assert s1 == s2
+
+    let d1 = run_audio_samples(512u64)
+    let d2 = run_audio_samples(512u64)
+    assert d1 == d2
+
+    let w1 = wasm_smoke_checksum()
+    let w2 = wasm_smoke_checksum()
+    assert w1 == w2
+}

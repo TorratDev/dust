@@ -1,0 +1,124 @@
+namespace dust_bench_cli
+
+fn print_line(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("${s}\n")?
+    } catch {
+        err => std.sys.Stdio.eprintln("write failed: ${err}")
+    }
+}
+
+fn print_bench(r: dust_common.BenchResult, rss_kb: u64) needs { std.sys.Stdio } {
+    let line = "BENCH console=${r.console} tier=micro name=${r.name} ns=${r.ns} ops=${r.ops} unit=${r.unit} p50_ns=${r.p50_ns} p99_ns=${r.p99_ns} rss_kb=${rss_kb} checksum=${r.checksum}"
+    print_line(line)
+}
+
+fn check_verify(console: str, res: (bool, str)) -> bool needs { std.sys.Stdio } {
+    let (ok, msg) = res
+    if ok {
+        print_line("VERIFY OK ${console}: ${msg}")
+        true
+    } else {
+        print_line("FAIL ${console}: ${msg}")
+        false
+    }
+}
+
+fn is_valid_suite(suite: str) -> bool {
+    suite == "all" || suite == "ds" || suite == "3ds" || suite == "switch"
+}
+
+fn run_cli() -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.Unsafe,
+    dust_nx_jit.JitHost,
+    dust_nx_jit.CacheLinux,
+    dust_nx_jit.CacheMac,
+    dust_nx_jit.JitCode
+} {
+    let args: Vec<str> = std.os.args()
+    let verify_mode: bool = false
+    let suite: str = "all"
+    let i: u64 = 0u64
+
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--verify" {
+            verify_mode = true
+        } else if arg == "--suite" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("error: missing value after --suite")
+                return 1u8
+            }
+            i = i + 1u64
+            suite = args[i].clone()
+        } else if arg.starts_with("--suite=") {
+            suite = arg[8u64..arg.len()].clone()
+        } else if arg == "--help" || arg == "-h" {
+            print_line("usage: dust-blood-bench [--verify] [--suite all|ds|3ds|switch]")
+            return 0u8
+        } else {
+            std.sys.Stdio.eprintln("error: unknown argument: ${arg}")
+            return 1u8
+        }
+        i = i + 1u64
+    }
+
+    if verify_mode {
+        let ok_ds = check_verify("ds", dust_ds.verify_ds())
+        let ok_ctr = check_verify("3ds", dust_ctr.verify_ctr())
+        let ok_nx = check_verify("switch", dust_nx.verify_nx())
+        let ok_jit = check_verify("switch_jit", dust_nx_jit.verify_nx_jit())
+        if ok_ds && ok_ctr && ok_nx && ok_jit {
+            return 0u8
+        }
+        return 1u8
+    }
+
+    if !is_valid_suite(suite) {
+        std.sys.Stdio.eprintln("error: invalid --suite value: ${suite} (expected all|ds|3ds|switch)")
+        return 1u8
+    }
+
+    if suite == "all" || suite == "ds" {
+        let results = dust_ds.run_ds_benches()
+        for r in move results {
+            print_bench(r, 0u64)
+        }
+    }
+    if suite == "all" || suite == "3ds" {
+        let results = dust_ctr.run_ctr_benches()
+        for r in move results {
+            print_bench(r, 0u64)
+        }
+    }
+    if suite == "all" || suite == "switch" {
+        let results = dust_nx.run_nx_benches()
+        for r in move results {
+            print_bench(r, 0u64)
+        }
+        let jit_results = dust_nx_jit.run_nx_jit_benches()
+        for r in move jit_results {
+            print_bench(r, 0u64)
+        }
+    }
+
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide {
+                dust_nx_jit.JitHost,
+                dust_nx_jit.CacheLinux,
+                dust_nx_jit.CacheMac,
+                dust_nx_jit.JitCode
+            } {
+                run_cli()
+            }
+        }
+    }
+}

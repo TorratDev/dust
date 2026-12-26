@@ -1,0 +1,576 @@
+namespace dust_ds
+
+// Exact ARMv5TE + Thumb benchmark ROM loaded at Main RAM 0x0200_0000.
+// Matches `ARM9_CODE` in `rust-bench/src/ds_bench.rs` word-for-word.
+pub const ARM9_BASE_ADDR: u32 = 0x0200_0000u32
+pub const ARM9_RAM_WORDS: u64 = 2048u64
+pub const ARM9_SCRATCH_BASE: u32 = 0x0200_1000u32
+pub const ARM9_SCRATCH_WORDS: u64 = 64u64
+pub const ARM9_SENTINEL_ADDR: u32 = 0x0200_1100u32
+pub const ARM9_SENTINEL_VAL: u32 = 0xCAFE_BABEu32
+
+pub const ARM9_SUB_RUNS: u64 = 10u64
+pub const ARM9_ITERS_PER_RUN: u32 = 10000u32
+pub const ARM9_INIT_INSTRS: u64 = 9u64
+pub const ARM9_INSTRS_PER_ITER: u64 = 24u64 // 18 ARM + 6 Thumb
+pub const ARM9_EPILOGUE_INSTRS: u64 = 2u64 // ldr r8; str r8 (stops at entering `b .`)
+pub const ARM9_OPS_PER_RUN: u64 = 240011u64 // 9 + 10000 * 24 + 2
+pub const ARM9_TOTAL_OPS: u64 = 2400110u64 // 10 * 240011
+
+const ARM_HALT_INSTR: u32 = 0xEAFF_FFFEu32
+
+fn load_arm9_program(mut ram: Vec<u32>, iters: u32) {
+    // Init @ 0x00..0x20 (9 ARM instructions)
+    ram[0] = 0xE59F_0080u32  // ldr r0, [pc, #0x80]   -> 0x88 (seed A)
+    ram[1] = 0xE59F_1080u32  // ldr r1, [pc, #0x80]   -> 0x8C (seed B)
+    ram[2] = 0xE59F_2080u32  // ldr r2, [pc, #0x80]   -> 0x90 (iters)
+    ram[3] = 0xE3A0_3013u32  // mov r3, #19
+    ram[4] = 0xE59F_A07Cu32  // ldr r10, [pc, #0x7C]  -> 0x94 (scratch base)
+    ram[5] = 0xE59F_B07Cu32  // ldr r11, [pc, #0x7C]  -> 0x98 (Thumb helper | 1)
+    ram[6] = 0xE3A0_C000u32  // mov r12, #0
+    ram[7] = 0xE3A0_8007u32  // mov r8, #7
+    ram[8] = 0xE3A0_9000u32  // mov r9, #0
+
+    // Hot loop @ 0x24..0x68 (18 ARM instructions)
+    ram[9] = 0xE080_4181u32  // add r4, r0, r1, lsl #3
+    ram[10] = 0xE041_52A0u32 // sub r5, r1, r0, lsr #5
+    ram[11] = 0xE024_61C5u32 // eor r6, r4, r5, asr #3
+    ram[12] = 0xE186_7080u32 // orr r7, r6, r0, lsl #1
+    ram[13] = 0xE007_4121u32 // and r4, r7, r1, lsr #2
+    ram[14] = 0xE000_0396u32 // mul r0, r6, r3
+    ram[15] = 0xE021_4597u32 // mla r1, r7, r5, r4
+    ram[16] = 0xE16F_6F10u32 // clz r6, r0
+    ram[17] = 0xE080_0006u32 // add r0, r0, r6
+    ram[18] = 0xE1A0_5086u32 // mov r5, r6, lsl #1
+    ram[19] = 0xE78A_0009u32 // str r0, [r10, r9]
+    ram[20] = 0xE79A_7009u32 // ldr r7, [r10, r9]
+    ram[21] = 0xE289_9004u32 // add r9, r9, #4
+    ram[22] = 0xE209_90FCu32 // and r9, r9, #0xFC
+    ram[23] = 0xE12F_FF3Bu32 // blx r11
+    ram[24] = 0xE08C_C000u32 // add r12, r12, r0
+    ram[25] = 0xE252_2001u32 // subs r2, r2, #1
+    ram[26] = 0x1AFF_FFEDu32 // bne 0x24
+
+    // Epilogue @ 0x6C..0x74 (2 ARM instructions + halt)
+    ram[27] = 0xE59F_8028u32 // ldr r8, [pc, #0x28]   -> 0x9C (sentinel)
+    ram[28] = 0xE58A_8100u32 // str r8, [r10, #0x100] -> 0x0200_1100
+    ram[29] = ARM_HALT_INSTR // b .
+
+    // Thumb helper @ 0x78..0x83 (6 Thumb instructions)
+    ram[30] = 0x1B00_1840u32 // add r0, r0, r1; sub r0, r0, r4
+    ram[31] = 0x4068_00C5u32 // lsl r5, r0, #3; eor r0, r5
+    ram[32] = 0x4770_1C41u32 // add r1, r0, #1; bx lr
+    ram[33] = 0x0000_0000u32
+
+    // Literal pool @ 0x88..0x9F
+    ram[34] = 0x1234_5678u32
+    ram[35] = 0x9E37_79B9u32
+    ram[36] = iters
+    ram[37] = ARM9_SCRATCH_BASE
+    ram[38] = 0x0200_0079u32
+    ram[39] = ARM9_SENTINEL_VAL
+}
+
+pub struct Arm9State {
+    pub regs: [u32; 16]
+    pub cpsr: u32
+    pub ram: Vec<u32>
+    pub executed: u64
+}
+
+pub fn arm9_new(iters: u32) -> Arm9State {
+    let regs: [u32; 16] = [0u32; 16]
+    regs[12] = ARM9_BASE_ADDR
+    regs[13] = 0x0300_2F7Cu32
+    regs[14] = ARM9_BASE_ADDR
+    regs[15] = ARM9_BASE_ADDR
+    let ram = Vec.filled<u32>(ARM9_RAM_WORDS, 0u32)
+    load_arm9_program(mut ram, iters)
+    Arm9State { regs, cpsr: 0x1Fu32, ram, executed: 0u64 }
+}
+
+@overflow(wrap)
+fn ror32(val: u32, amt: u32) -> u32 {
+    let s = amt & 31u32
+    if s == 0u32 { val } else { (val >> s) | (val << (32u32 - s)) }
+}
+
+@overflow(wrap)
+fn clz32(val: u32) -> u32 {
+    if val == 0u32 { return 32u32 }
+    let x = val
+    let n = 0u32
+    if (x & 0xFFFF_0000u32) == 0u32 { n = n + 16u32; x = x << 16u32 }
+    if (x & 0xFF00_0000u32) == 0u32 { n = n + 8u32; x = x << 8u32 }
+    if (x & 0xF000_0000u32) == 0u32 { n = n + 4u32; x = x << 4u32 }
+    if (x & 0xC000_0000u32) == 0u32 { n = n + 2u32; x = x << 2u32 }
+    if (x & 0x8000_0000u32) == 0u32 { n = n + 1u32 }
+    n
+}
+
+@overflow(wrap)
+fn cond_ok(cpsr: u32, cond: u32) -> bool {
+    let table: u32 = match cond {
+        0u32 => 0xF0F0u32,
+        1u32 => 0x0F0Fu32,
+        2u32 => 0xCCCCu32,
+        3u32 => 0x3333u32,
+        4u32 => 0xFF00u32,
+        5u32 => 0x00FFu32,
+        6u32 => 0xAAAAu32,
+        7u32 => 0x5555u32,
+        8u32 => 0x0C0Cu32,
+        9u32 => 0xF3F3u32,
+        10u32 => 0xAA55u32,
+        11u32 => 0x55AAu32,
+        12u32 => 0x0A05u32,
+        13u32 => 0xF5FAu32,
+        14u32 => 0xFFFFu32,
+        _ => 0u32,
+    }
+    (table & (1u32 << (cpsr >> 28u32))) != 0u32
+}
+
+@overflow(wrap)
+fn set_nz(cpsr: u32, val: u32) -> u32 {
+    let c = cpsr & 0x3FFF_FFFFu32
+    if (val & 0x8000_0000u32) != 0u32 { c = c | 0x8000_0000u32 }
+    if val == 0u32 { c = c | 0x4000_0000u32 }
+    c
+}
+
+@overflow(wrap)
+fn set_nzc(cpsr: u32, val: u32, carry: bool) -> u32 {
+    let c = cpsr & 0x1FFF_FFFFu32
+    if (val & 0x8000_0000u32) != 0u32 { c = c | 0x8000_0000u32 }
+    if val == 0u32 { c = c | 0x4000_0000u32 }
+    if carry { c = c | 0x2000_0000u32 }
+    c
+}
+
+@overflow(wrap)
+fn set_nzcv_add(cpsr: u32, a: u32, b: u32, res: u32) -> u32 {
+    let c = cpsr & 0x0FFF_FFFFu32
+    if (res & 0x8000_0000u32) != 0u32 { c = c | 0x8000_0000u32 }
+    if res == 0u32 { c = c | 0x4000_0000u32 }
+    if a > (~b) { c = c | 0x2000_0000u32 }
+    if ((~(a ^ b)) & (a ^ res) & 0x8000_0000u32) != 0u32 { c = c | 0x1000_0000u32 }
+    c
+}
+
+@overflow(wrap)
+fn set_nzcv_sub(cpsr: u32, a: u32, b: u32, res: u32) -> u32 {
+    let c = cpsr & 0x0FFF_FFFFu32
+    if (res & 0x8000_0000u32) != 0u32 { c = c | 0x8000_0000u32 }
+    if res == 0u32 { c = c | 0x4000_0000u32 }
+    if a >= b { c = c | 0x2000_0000u32 }
+    if ((a ^ b) & (a ^ res) & 0x8000_0000u32) != 0u32 { c = c | 0x1000_0000u32 }
+    c
+}
+
+@overflow(wrap)
+fn shift_imm_val(cpsr: u32, val: u32, shift_ty: u32, shift: u32) -> (u32, bool) {
+    let c_in = (cpsr & 0x2000_0000u32) != 0u32
+    match shift_ty {
+        0u32 => {
+            if shift == 0u32 {
+                (val, c_in)
+            } else {
+                let carry = (val & (1u32 << (32u32 - shift))) != 0u32
+                (val << shift, carry)
+            }
+        }
+        1u32 => {
+            let s = if shift == 0u32 { 32u32 } else { shift }
+            let carry = (val & (1u32 << (s - 1u32))) != 0u32
+            let res = if s == 32u32 { 0u32 } else { val >> s }
+            (res, carry)
+        }
+        2u32 => {
+            let s = if shift == 0u32 { 32u32 } else { shift }
+            if s == 32u32 {
+                let neg = (val & 0x8000_0000u32) != 0u32
+                (if neg { 0xFFFF_FFFFu32 } else { 0u32 }, neg)
+            } else {
+                let carry = (val & (1u32 << (s - 1u32))) != 0u32
+                let res = (val.to_i32() >> s.to_i32()).to_u32()
+                (res, carry)
+            }
+        }
+        _ => {
+            if shift == 0u32 {
+                let cbit = if c_in { 0x8000_0000u32 } else { 0u32 }
+                (cbit | (val >> 1u32), (val & 1u32) != 0u32)
+            } else {
+                let carry = (val & (1u32 << (shift - 1u32))) != 0u32
+                (ror32(val, shift), carry)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn shift_reg_val(cpsr: u32, val: u32, shift_ty: u32, raw_shift: u32) -> (u32, bool) {
+    let shift = raw_shift & 0xFFu32
+    let c_in = (cpsr & 0x2000_0000u32) != 0u32
+    if shift == 0u32 {
+        return (val, c_in)
+    }
+    match shift_ty {
+        0u32 => {
+            if shift < 32u32 {
+                (val << shift, (val & (1u32 << (32u32 - shift))) != 0u32)
+            } else if shift == 32u32 {
+                (0u32, (val & 1u32) != 0u32)
+            } else {
+                (0u32, false)
+            }
+        }
+        1u32 => {
+            if shift < 32u32 {
+                (val >> shift, (val & (1u32 << (shift - 1u32))) != 0u32)
+            } else if shift == 32u32 {
+                (0u32, (val & 0x8000_0000u32) != 0u32)
+            } else {
+                (0u32, false)
+            }
+        }
+        2u32 => {
+            if shift < 32u32 {
+                ((val.to_i32() >> shift.to_i32()).to_u32(), (val & (1u32 << (shift - 1u32))) != 0u32)
+            } else {
+                let neg = (val & 0x8000_0000u32) != 0u32
+                (if neg { 0xFFFF_FFFFu32 } else { 0u32 }, neg)
+            }
+        }
+        _ => {
+            let s = shift & 31u32
+            if s == 0u32 {
+                (val, (val & 0x8000_0000u32) != 0u32)
+            } else {
+                (ror32(val, s), (val & (1u32 << (s - 1u32))) != 0u32)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn read_arm_reg(regs: [u32; 16], idx: u64, pc: u32) -> u32 {
+    if idx == 15u64 { pc + 8u32 } else { regs[idx] }
+}
+
+@overflow(wrap)
+fn ram_word_idx(addr: u32) -> u64 {
+    ((addr - ARM9_BASE_ADDR) >> 2u32).to_u64() & 0x7FFu64
+}
+
+@overflow(wrap)
+pub fn arm9_run(mut state: Arm9State) -> u64 {
+    let executed: u64 = 0u64
+    let pc: u32 = state.regs[15]
+    let cpsr: u32 = state.cpsr
+    let thumb: bool = (cpsr & 0x20u32) != 0u32
+
+    while true {
+        if thumb {
+            let word = state.ram[ram_word_idx(pc)]
+            let instr: u32 = if (pc & 2u32) != 0u32 { word >> 16u32 } else { word & 0xFFFFu32 }
+            let next_pc = pc + 2u32
+            executed = executed + 1u64
+
+            let top3 = instr >> 13u32
+            if top3 == 0u32 {
+                let op = (instr >> 11u32) & 3u32
+                if op == 3u32 {
+                    // Add/Sub register or 3-bit immediate
+                    let is_imm = (instr & 0x0400u32) != 0u32
+                    let is_sub = (instr & 0x0200u32) != 0u32
+                    let rn_val = state.regs[((instr >> 3u32) & 7u32).to_u64()]
+                    let op_val = if is_imm {
+                        (instr >> 6u32) & 7u32
+                    } else {
+                        state.regs[((instr >> 6u32) & 7u32).to_u64()]
+                    }
+                    let res = if is_sub { rn_val - op_val } else { rn_val + op_val }
+                    cpsr = if is_sub {
+                        set_nzcv_sub(cpsr, rn_val, op_val, res)
+                    } else {
+                        set_nzcv_add(cpsr, rn_val, op_val, res)
+                    }
+                    state.regs[(instr & 7u32).to_u64()] = res
+                } else {
+                    // Shift by immediate: LSL/LSR/ASR
+                    let shift = (instr >> 6u32) & 0x1Fu32
+                    let rs_val = state.regs[((instr >> 3u32) & 7u32).to_u64()]
+                    let sr = shift_imm_val(cpsr, rs_val, op, shift)
+                    cpsr = set_nzc(cpsr, sr.0, sr.1)
+                    state.regs[(instr & 7u32).to_u64()] = sr.0
+                }
+                pc = next_pc
+            } else if (instr & 0xFC00u32) == 0x4000u32 {
+                // Thumb ALU register ops
+                let op = (instr >> 6u32) & 0xFu32
+                let rd = (instr & 7u32).to_u64()
+                let rs = ((instr >> 3u32) & 7u32).to_u64()
+                let a = state.regs[rd]
+                let b = state.regs[rs]
+                match op {
+                    0u32 => {
+                        let r = a & b
+                        state.regs[rd] = r
+                        cpsr = set_nz(cpsr, r)
+                    }
+                    1u32 => {
+                        let r = a ^ b
+                        state.regs[rd] = r
+                        cpsr = set_nz(cpsr, r)
+                    }
+                    2u32 => {
+                        let sr = shift_reg_val(cpsr, a, 0u32, b)
+                        state.regs[rd] = sr.0
+                        cpsr = set_nzc(cpsr, sr.0, sr.1)
+                    }
+                    3u32 => {
+                        let sr = shift_reg_val(cpsr, a, 1u32, b)
+                        state.regs[rd] = sr.0
+                        cpsr = set_nzc(cpsr, sr.0, sr.1)
+                    }
+                    4u32 => {
+                        let sr = shift_reg_val(cpsr, a, 2u32, b)
+                        state.regs[rd] = sr.0
+                        cpsr = set_nzc(cpsr, sr.0, sr.1)
+                    }
+                    12u32 => {
+                        let r = a | b
+                        state.regs[rd] = r
+                        cpsr = set_nz(cpsr, r)
+                    }
+                    14u32 => {
+                        let r = a & (~b)
+                        state.regs[rd] = r
+                        cpsr = set_nz(cpsr, r)
+                    }
+                    _ => {
+                        let r = ~b
+                        state.regs[rd] = r
+                        cpsr = set_nz(cpsr, r)
+                    }
+                }
+                pc = next_pc
+            } else if (instr & 0xFF00u32) == 0x4700u32 {
+                // Thumb BX / BLX Rm
+                let rm = ((instr >> 3u32) & 0xFu32).to_u64()
+                let target = if rm == 15u64 { (pc + 4u32) & (~3u32) } else { state.regs[rm] }
+                if (instr & 0x80u32) != 0u32 {
+                    state.regs[14] = next_pc | 1u32
+                }
+                thumb = (target & 1u32) != 0u32
+                cpsr = if thumb { cpsr | 0x20u32 } else { cpsr & (~0x20u32) }
+                pc = target & (if thumb { ~1u32 } else { ~3u32 })
+            } else {
+                // Unsupported Thumb opcode: stop cleanly
+                break
+            }
+        } else {
+            let instr = state.ram[ram_word_idx(pc)]
+            if instr == ARM_HALT_INSTR {
+                break
+            }
+            executed = executed + 1u64
+            let cond = instr >> 28u32
+            if cond != 14u32 && !cond_ok(cpsr, cond) {
+                pc = pc + 4u32
+            } else if (instr & 0x0E00_0000u32) == 0x0A00_0000u32 {
+                // B / BL
+                if (instr & 0x0100_0000u32) != 0u32 {
+                    state.regs[14] = pc + 4u32
+                }
+                let off = ((instr << 8u32).to_i32() >> 6i32).to_u32()
+                pc = (pc + 8u32) + off
+            } else if (instr & 0x0FFF_FFD0u32) == 0x012F_FF10u32 {
+                // BX / BLX Rm
+                let rm = (instr & 0xFu32).to_u64()
+                let target = read_arm_reg(state.regs, rm, pc)
+                if (instr & 0x20u32) != 0u32 {
+                    state.regs[14] = pc + 4u32
+                }
+                thumb = (target & 1u32) != 0u32
+                cpsr = if thumb { cpsr | 0x20u32 } else { cpsr & (~0x20u32) }
+                pc = target & (if thumb { ~1u32 } else { ~3u32 })
+            } else if (instr & 0x0FFF_00F0u32) == 0x016F_0010u32 {
+                // CLZ Rd, Rm
+                let rd = ((instr >> 12u32) & 0xFu32).to_u64()
+                let rm = (instr & 0xFu32).to_u64()
+                state.regs[rd] = clz32(read_arm_reg(state.regs, rm, pc))
+                pc = pc + 4u32
+            } else if (instr & 0x0FC0_00F0u32) == 0x0000_0090u32 {
+                // MUL / MLA
+                let acc = (instr & 0x0020_0000u32) != 0u32
+                let set_flags = (instr & 0x0010_0000u32) != 0u32
+                let rd = ((instr >> 16u32) & 0xFu32).to_u64()
+                let rn = ((instr >> 12u32) & 0xFu32).to_u64()
+                let rs = ((instr >> 8u32) & 0xFu32).to_u64()
+                let rm = (instr & 0xFu32).to_u64()
+                let res = state.regs[rm] * state.regs[rs]
+                if acc {
+                    res = res + state.regs[rn]
+                }
+                state.regs[rd] = res
+                if set_flags {
+                    cpsr = set_nz(cpsr, res)
+                }
+                pc = pc + 4u32
+            } else if (instr & 0x0C00_0000u32) == 0x0400_0000u32 {
+                // LDR / STR word (imm or reg offset)
+                let is_reg = (instr & 0x0200_0000u32) != 0u32
+                let pre = (instr & 0x0100_0000u32) != 0u32
+                let add_off = (instr & 0x0080_0000u32) != 0u32
+                let wb = (instr & 0x0020_0000u32) != 0u32
+                let is_load = (instr & 0x0010_0000u32) != 0u32
+                let rn = ((instr >> 16u32) & 0xFu32).to_u64()
+                let rd = ((instr >> 12u32) & 0xFu32).to_u64()
+                let base = read_arm_reg(state.regs, rn, pc)
+                let off = if is_reg {
+                    let rm = (instr & 0xFu32).to_u64()
+                    let shift_ty = (instr >> 5u32) & 3u32
+                    let shift = (instr >> 7u32) & 0x1Fu32
+                    let sr = shift_imm_val(cpsr, read_arm_reg(state.regs, rm, pc), shift_ty, shift)
+                    sr.0
+                } else {
+                    instr & 0xFFFu32
+                }
+                let updated = if add_off { base + off } else { base - off }
+                let addr = if pre { updated } else { base }
+                let widx = ram_word_idx(addr)
+                if is_load {
+                    state.regs[rd] = state.ram[widx]
+                } else {
+                    state.ram[widx] = read_arm_reg(state.regs, rd, pc)
+                }
+                if !pre || wb {
+                    state.regs[rn] = updated
+                }
+                pc = pc + 4u32
+            } else if (instr & 0x0C00_0000u32) == 0x0000_0000u32 {
+                // Data processing
+                let is_imm = (instr & 0x0200_0000u32) != 0u32
+                let op = (instr >> 21u32) & 0xFu32
+                let set_flags = (instr & 0x0010_0000u32) != 0u32
+                let rn = ((instr >> 16u32) & 0xFu32).to_u64()
+                let rd = ((instr >> 12u32) & 0xFu32).to_u64()
+                let src = read_arm_reg(state.regs, rn, pc)
+                let c_in = (cpsr & 0x2000_0000u32) != 0u32
+                let op_val = 0u32
+                let carry = c_in
+                if is_imm {
+                    let imm = instr & 0xFFu32
+                    let rot = (instr >> 7u32) & 0x1Eu32
+                    op_val = ror32(imm, rot)
+                    if rot != 0u32 {
+                        carry = (op_val & 0x8000_0000u32) != 0u32
+                    }
+                } else {
+                    let rm = (instr & 0xFu32).to_u64()
+                    let shift_ty = (instr >> 5u32) & 3u32
+                    let rm_val = read_arm_reg(state.regs, rm, pc)
+                    let sr = if (instr & 0x10u32) == 0u32 {
+                        shift_imm_val(cpsr, rm_val, shift_ty, (instr >> 7u32) & 0x1Fu32)
+                    } else {
+                        let rs = ((instr >> 8u32) & 0xFu32).to_u64()
+                        shift_reg_val(cpsr, rm_val, shift_ty, state.regs[rs])
+                    }
+                    op_val = sr.0
+                    carry = sr.1
+                }
+                match op {
+                    0u32 => {
+                        let r = src & op_val
+                        state.regs[rd] = r
+                        if set_flags { cpsr = set_nzc(cpsr, r, carry) }
+                    }
+                    1u32 => {
+                        let r = src ^ op_val
+                        state.regs[rd] = r
+                        if set_flags { cpsr = set_nzc(cpsr, r, carry) }
+                    }
+                    2u32 => {
+                        let r = src - op_val
+                        state.regs[rd] = r
+                        if set_flags { cpsr = set_nzcv_sub(cpsr, src, op_val, r) }
+                    }
+                    3u32 => {
+                        let r = op_val - src
+                        state.regs[rd] = r
+                        if set_flags { cpsr = set_nzcv_sub(cpsr, op_val, src, r) }
+                    }
+                    4u32 => {
+                        let r = src + op_val
+                        state.regs[rd] = r
+                        if set_flags { cpsr = set_nzcv_add(cpsr, src, op_val, r) }
+                    }
+                    8u32 => {
+                        let r = src & op_val
+                        if set_flags { cpsr = set_nzc(cpsr, r, carry) }
+                    }
+                    9u32 => {
+                        let r = src ^ op_val
+                        if set_flags { cpsr = set_nzc(cpsr, r, carry) }
+                    }
+                    10u32 => {
+                        let r = src - op_val
+                        if set_flags { cpsr = set_nzcv_sub(cpsr, src, op_val, r) }
+                    }
+                    11u32 => {
+                        let r = src + op_val
+                        if set_flags { cpsr = set_nzcv_add(cpsr, src, op_val, r) }
+                    }
+                    12u32 => {
+                        let r = src | op_val
+                        state.regs[rd] = r
+                        if set_flags { cpsr = set_nzc(cpsr, r, carry) }
+                    }
+                    13u32 => {
+                        state.regs[rd] = op_val
+                        if set_flags { cpsr = set_nzc(cpsr, op_val, carry) }
+                    }
+                    14u32 => {
+                        let r = src & (~op_val)
+                        state.regs[rd] = r
+                        if set_flags { cpsr = set_nzc(cpsr, r, carry) }
+                    }
+                    _ => {
+                        let r = ~op_val
+                        state.regs[rd] = r
+                        if set_flags { cpsr = set_nzc(cpsr, r, carry) }
+                    }
+                }
+                pc = pc + 4u32
+            } else {
+                break
+            }
+        }
+    }
+
+    state.regs[15] = pc
+    state.cpsr = cpsr
+    state.executed = executed
+    executed
+}
+
+pub fn arm9_checksum(state: Arm9State) -> u64 {
+    let h = dust_common.fnv1a_init()
+    for i in 0u64..13u64 {
+        h = dust_common.fnv1a_u32(h, state.regs[i])
+    }
+    let scratch_word = ((ARM9_SCRATCH_BASE - ARM9_BASE_ADDR) >> 2u32).to_u64()
+    for i in 0u64..ARM9_SCRATCH_WORDS {
+        h = dust_common.fnv1a_u32(h, state.ram[scratch_word + i])
+    }
+    h
+}
+
+pub fn run_arm9_once(iters: u32) -> (u64, u64) {
+    let state = arm9_new(iters)
+    let executed = arm9_run(mut state)
+    (executed, arm9_checksum(state))
+}

@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "dust-rust-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[dependencies]
+dust-core = { path = "../../../core", features = ["jit"] }
+dust-soft-2d-base = { path = "../../../render/soft-2d/base" }
+dust-3ds = { path = "../../../cores/3ds" }
+pica200-wgpu = { path = "../../../render/pica200-wgpu" }
+dust-switch = { path = "../../../cores/switch" }
+maxwell-gpu = { path = "../../../render/maxwell-gpu" }
+emu-api = { path = "../../../common/emu-api" }
+horizon-hle = { path = "../../../common/horizon-hle" }

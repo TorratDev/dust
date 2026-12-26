@@ -1,0 +1,220 @@
+/// Pure-Blood AArch64 scalar FP and NEON SIMD interpreter matching `cores/switch/src/cpu/interp/neon.rs`
+/// using `std.simd.f32x4` and `std.simd.u32x4`.
+namespace dust_nx
+
+@inline
+fn u32x4_to_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
+    let a = v.to_array()
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(a[0]),
+        std.f32.from_bits(a[1]),
+        std.f32.from_bits(a[2]),
+        std.f32.from_bits(a[3]),
+    ])
+}
+
+@inline
+fn f32x4_to_u32x4(v: simd<f32, 4>) -> simd<u32, 4> {
+    let a = v.to_array()
+    std.simd.u32x4.from_array([
+        std.f32.to_bits(a[0]),
+        std.f32.to_bits(a[1]),
+        std.f32.to_bits(a[2]),
+        std.f32.to_bits(a[3]),
+    ])
+}
+
+@inline
+fn scalar_u32x4(bits: u32) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([bits, 0, 0, 0])
+}
+
+@inline
+fn mask_q0(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a = v.to_array()
+    std.simd.u32x4.from_array([a[0], a[1], 0, 0])
+}
+
+/// Attempts to execute a NEON / scalar FP instruction.
+/// Returns `true` if recognized and executed, `false` otherwise.
+@overflow(wrap)
+pub fn try_exec_neon(mut cpu: Arm64State, mut mem: CodeMem, insn: u32) -> bool {
+    let op0 = (insn >> 25) & 0xF
+    if (op0 & 0x5) != 0x5 && (insn & 0x1E000000) != 0x1E000000 {
+        if (insn & 0x3B000000) != 0x39000000 {
+            return false
+        }
+    }
+
+    let rd = (insn & 0x1F).to_u64()
+    let rn = ((insn >> 5) & 0x1F).to_u64()
+    let rm = ((insn >> 16) & 0x1F).to_u64()
+    let rd_u32 = insn & 0x1F
+    let rn_u32 = (insn >> 5) & 0x1F
+
+    // Scalar FMOV Wd/Xd, Sn/Dn (0x1E26_0000 / 0x9E66_0000)
+    if (insn & 0x7F3FFC00) == 0x1E260000 {
+        let is_64 = (insn >> 31) != 0
+        let lane0 = std.simd.u32x4.lane(cpu.v[rn], 0).to_u64()
+        if is_64 {
+            let lane1 = std.simd.u32x4.lane(cpu.v[rn], 1).to_u64()
+            cpu.set_x(rd_u32, lane0 | (lane1 << 32))
+        } else {
+            cpu.set_x(rd_u32, lane0)
+        }
+        cpu.pc += 4
+        return true
+    }
+
+    // Scalar FMOV Sd/Dd, Wn/Xn (0x1E27_0000 / 0x9E67_0000)
+    if (insn & 0x7F3FFC00) == 0x1E270000 {
+        let is_64 = (insn >> 31) != 0
+        let val = cpu.get_x(rn_u32)
+        if is_64 {
+            cpu.v[rd] = std.simd.u32x4.from_array([
+                (val & 0xFFFFFFFF).to_u32(),
+                ((val >> 32) & 0xFFFFFFFF).to_u32(),
+                0,
+                0,
+            ])
+        } else {
+            cpu.v[rd] = scalar_u32x4((val & 0xFFFFFFFF).to_u32())
+        }
+        cpu.pc += 4
+        return true
+    }
+
+    // Scalar FADD Sd, Sn, Sm (0x1E20_2800)
+    if (insn & 0xFFE0FC00) == 0x1E202800 {
+        let a = std.f32.from_bits(std.simd.u32x4.lane(cpu.v[rn], 0))
+        let b = std.f32.from_bits(std.simd.u32x4.lane(cpu.v[rm], 0))
+        cpu.v[rd] = scalar_u32x4(std.f32.to_bits(a + b))
+        cpu.pc += 4
+        return true
+    }
+
+    // Scalar FSUB Sd, Sn, Sm (0x1E20_3800)
+    if (insn & 0xFFE0FC00) == 0x1E203800 {
+        let a = std.f32.from_bits(std.simd.u32x4.lane(cpu.v[rn], 0))
+        let b = std.f32.from_bits(std.simd.u32x4.lane(cpu.v[rm], 0))
+        cpu.v[rd] = scalar_u32x4(std.f32.to_bits(a - b))
+        cpu.pc += 4
+        return true
+    }
+
+    // Scalar FMUL Sd, Sn, Sm (0x1E20_0800)
+    if (insn & 0xFFE0FC00) == 0x1E200800 {
+        let a = std.f32.from_bits(std.simd.u32x4.lane(cpu.v[rn], 0))
+        let b = std.f32.from_bits(std.simd.u32x4.lane(cpu.v[rm], 0))
+        cpu.v[rd] = scalar_u32x4(std.f32.to_bits(a * b))
+        cpu.pc += 4
+        return true
+    }
+
+    let q = (insn >> 30) & 1
+
+    // Vector ADD Vd.4S/2S, Vn, Vm (0x0EA0_8400, mask 0xBFE0_FC00)
+    if (insn & 0xBFE0FC00) == 0x0EA08400 {
+        let res = std.simd.u32x4.wrapping_add(cpu.v[rn], cpu.v[rm])
+        cpu.v[rd] = if q == 1 { res } else { mask_q0(res) }
+        cpu.pc += 4
+        return true
+    }
+
+    // Vector FADD Vd.4S/2S, Vn, Vm (0x0E20_D400, mask 0xBFE0_FC00)
+    if (insn & 0xBFE0FC00) == 0x0E20D400 {
+        let a = u32x4_to_f32x4(cpu.v[rn])
+        let b = u32x4_to_f32x4(cpu.v[rm])
+        let res = f32x4_to_u32x4(std.simd.f32x4.add(a, b))
+        cpu.v[rd] = if q == 1 { res } else { mask_q0(res) }
+        cpu.pc += 4
+        return true
+    }
+
+    // Vector FMUL Vd.4S/2S, Vn, Vm (0x2E20_DC00, mask 0xBFE0_FC00)
+    if (insn & 0xBFE0FC00) == 0x2E20DC00 {
+        let a = u32x4_to_f32x4(cpu.v[rn])
+        let b = u32x4_to_f32x4(cpu.v[rm])
+        let res = f32x4_to_u32x4(std.simd.f32x4.mul(a, b))
+        cpu.v[rd] = if q == 1 { res } else { mask_q0(res) }
+        cpu.pc += 4
+        return true
+    }
+
+    // Vector DUP Vd.4S/2S, Wn (0x0E04_0C00, mask 0xBFFF_FC00)
+    if (insn & 0xBFFFFC00) == 0x0E040C00 {
+        let val = (cpu.get_x(rn_u32) & 0xFFFFFFFF).to_u32()
+        let res = std.simd.u32x4.splat(val)
+        cpu.v[rd] = if q == 1 { res } else { mask_q0(res) }
+        cpu.pc += 4
+        return true
+    }
+
+    // Vector ORR Vd.16B/8B, Vn, Vm (0x0EA0_1C00, mask 0xBFE0_FC00)
+    if (insn & 0xBFE0FC00) == 0x0EA01C00 {
+        let a = cpu.v[rn].to_array()
+        let b = cpu.v[rm].to_array()
+        let res = if q == 1 {
+            std.simd.u32x4.from_array([a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]])
+        } else {
+            std.simd.u32x4.from_array([a[0] | b[0], a[1] | b[1], 0, 0])
+        }
+        cpu.v[rd] = res
+        cpu.pc += 4
+        return true
+    }
+
+    // Vector EOR Vd.16B/8B, Vn, Vm (0x2E20_1C00, mask 0xBFE0_FC00)
+    if (insn & 0xBFE0FC00) == 0x2E201C00 {
+        let a = cpu.v[rn].to_array()
+        let b = cpu.v[rm].to_array()
+        let res = if q == 1 {
+            std.simd.u32x4.from_array([a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]])
+        } else {
+            std.simd.u32x4.from_array([a[0] ^ b[0], a[1] ^ b[1], 0, 0])
+        }
+        cpu.v[rd] = res
+        cpu.pc += 4
+        return true
+    }
+
+    // SIMD LDR Qt, [Xn, #imm12 << 4] (0x3DC0_0000)
+    if (insn & 0xFFC00000) == 0x3DC00000 {
+        let imm12 = ((insn >> 10) & 0xFFF).to_u64()
+        let addr = cpu.get_x_or_sp(rn_u32) + (imm12 << 4)
+        cpu.v[rd] = mem.read128(addr)
+        cpu.pc += 4
+        return true
+    }
+
+    // SIMD STR Qt, [Xn, #imm12 << 4] (0x3D80_0000)
+    if (insn & 0xFFC00000) == 0x3D800000 {
+        let imm12 = ((insn >> 10) & 0xFFF).to_u64()
+        let addr = cpu.get_x_or_sp(rn_u32) + (imm12 << 4)
+        mem.write128(addr, cpu.v[rd])
+        cpu.pc += 4
+        return true
+    }
+
+    false
+}
+
+/// Computes the deterministic checksum for `nx_arm64_neon_matrix`:
+/// FNV-1a over `v[0..8]` (each 16 LE bytes), `x[0..4]`, `cycles`, and modified RAM slots 4..8 (`bytes[64..128]`).
+@overflow(wrap)
+pub fn neon_state_checksum(cpu: Arm64State, mem: CodeMem) -> u64 {
+    let h = dust_common.fnv1a_init()
+    for i in 0..8u64 {
+        let lanes = cpu.v[i].to_array()
+        h = dust_common.fnv1a_u32(h, lanes[0])
+        h = dust_common.fnv1a_u32(h, lanes[1])
+        h = dust_common.fnv1a_u32(h, lanes[2])
+        h = dust_common.fnv1a_u32(h, lanes[3])
+    }
+    for i in 0..4u64 {
+        h = dust_common.fnv1a_u64(h, cpu.x[i])
+    }
+    h = dust_common.fnv1a_u64(h, cpu.cycles)
+    h = dust_common.fnv1a_bytes(h, mem.ram.view_range(64, 128))
+    h
+}

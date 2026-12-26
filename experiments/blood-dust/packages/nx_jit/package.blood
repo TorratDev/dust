@@ -1,0 +1,20 @@
+Package {
+    name: "dust_nx_jit"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "dust_common", source: .Path { path: "../common" } },
+        Dep { name: "dust_nx", source: .Path { path: "../nx" } },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "mmap",
+            "munmap",
+            "mprotect",
+            "memcpy",
+            "__clear_cache",
+            "pthread_jit_write_protect_np",
+            "sys_icache_invalidate",
+            "@indirect",
+        ]
+    }
+}

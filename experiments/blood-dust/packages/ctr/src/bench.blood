@@ -1,0 +1,198 @@
+namespace dust_ctr
+
+// Public entry points required by the Blood vs Rust benchmark harness:
+// - `verify_ctr() -> (bool, str)`
+// - `run_ctr_benches() -> Vec<dust_common.BenchResult> needs { std.sys.Clock }`
+// - `wasm_smoke_checksum() -> u64`
+
+@overflow(wrap)
+priv fn bench_arm11_interp() -> dust_common.BenchResult needs { std.sys.Clock } {
+    let vm: Arm11Vm = arm11_setup_bench()
+    let samples: Vec<u64> = Vec.with_capacity(ARM11_CHUNKS)
+    let total_ns: u64 = 0
+
+    for _ in 0u64..ARM11_CHUNKS {
+        let t0: u64 = std.sys.Clock.now()
+        let _ = arm11_run_cycles(mut vm, ARM11_CYCLES_PER_CHUNK)
+        let dt: u64 = std.sys.Clock.now() - t0
+        total_ns += dt
+        samples.push(dt)
+    }
+
+    let chk: u64 = arm11_checksum(vm)
+    let (p50, p99) = dust_common.percentiles_ns(mut samples)
+    dust_common.BenchResult {
+        console: "3ds",
+        name: "ctr_arm11_interp",
+        unit: "MIPS",
+        ns: total_ns,
+        ops: ARM11_TOTAL_CYCLES,
+        p50_ns: p50,
+        p99_ns: p99,
+        checksum: chk
+    }
+}
+
+@overflow(wrap)
+priv fn bench_pica_vs_tev_wgsl() -> dust_common.BenchResult needs { std.sys.Clock } {
+    let cmdlist: Vec<u32> = build_pica_cmdlist()
+    let st: PicaState = pica_state_new()
+    let samples: Vec<u64> = Vec.with_capacity(PICA_CHUNKS)
+    let total_ns: u64 = 0
+    let chk: u64 = dust_common.fnv1a_init()
+
+    for chunk in 0u64..PICA_CHUNKS {
+        let t0: u64 = std.sys.Clock.now()
+        let base_iter: u64 = chunk * PICA_ITERS_PER_CHUNK
+        for k in 0u64..PICA_ITERS_PER_CHUNK {
+            chk = pica_step_checksum(mut st, cmdlist.view_of(), base_iter + k, chk)
+        }
+        let dt: u64 = std.sys.Clock.now() - t0
+        total_ns += dt
+        samples.push(dt)
+    }
+
+    let (p50, p99) = dust_common.percentiles_ns(mut samples)
+    dust_common.BenchResult {
+        console: "3ds",
+        name: "ctr_pica_vs_tev_wgsl",
+        unit: "sh/s",
+        ns: total_ns,
+        ops: PICA_TOTAL_ITERS,
+        p50_ns: p50,
+        p99_ns: p99,
+        checksum: chk
+    }
+}
+
+@overflow(wrap)
+priv fn bench_dsp_adpcm_transfer() -> dust_common.BenchResult needs { std.sys.Clock } {
+    let coefs: [i16; 16] = adpcm_coefs()
+    let adpcm_out: Vec<i16> = Vec.with_capacity(DSP_TOTAL_BLOCKS * 14)
+    let src: Vec<u8> = build_transfer_src(DT_WIDTH, DT_HEIGHT)
+    let dst: Vec<u8> = Vec.filled(DT_WIDTH * DT_HEIGHT * 2, 0u8)
+    let yn1: i16 = 0
+    let yn2: i16 = 0
+    let px_count: u64 = DT_WIDTH * DT_HEIGHT
+    let samples: Vec<u64> = Vec.with_capacity(DSP_CHUNKS)
+    let total_ns: u64 = 0
+
+    for chunk in 0u64..DSP_CHUNKS {
+        let t0: u64 = std.sys.Clock.now()
+        let b_base: u64 = chunk * DSP_BLOCKS_PER_CHUNK
+        for k in 0u64..DSP_BLOCKS_PER_CHUNK {
+            let blk: [u8; 8] = make_adpcm_block(b_base + k)
+            let (ny1, ny2) = decode_adpcm_block(blk, coefs, yn1, yn2, mut adpcm_out)
+            yn1 = ny1
+            yn2 = ny2
+        }
+        let f_base: u64 = chunk * DT_FRAMES_PER_CHUNK
+        for fk in 0u64..DT_FRAMES_PER_CHUNK {
+            let f: u64 = f_base + fk
+            src[((f * 997) % px_count) * 4 + 3] = ((f * 37) & 0xFF).to_u8()
+            let dst_s = dst.slice_mut(0u64, dst.len())
+            display_transfer_rgba8_to_rgb565(src.view_of(), mut dst_s, DT_WIDTH, DT_HEIGHT, true)
+        }
+        let dt: u64 = std.sys.Clock.now() - t0
+        total_ns += dt
+        samples.push(dt)
+    }
+
+    let chk: u64 = dsp_transfer_checksum(adpcm_out.view_of(), dst.view_of())
+    let (p50, p99) = dust_common.percentiles_ns(mut samples)
+    dust_common.BenchResult {
+        console: "3ds",
+        name: "ctr_dsp_adpcm_transfer",
+        unit: "Mpx/s",
+        ns: total_ns,
+        ops: DT_TOTAL_PIXELS,
+        p50_ns: p50,
+        p99_ns: p99,
+        checksum: chk
+    }
+}
+
+pub fn run_ctr_benches() -> Vec<dust_common.BenchResult> needs { std.sys.Clock } {
+    let out: Vec<dust_common.BenchResult> = Vec.with_capacity(3u64)
+    out.push(bench_arm11_interp())
+    out.push(bench_pica_vs_tev_wgsl())
+    out.push(bench_dsp_adpcm_transfer())
+    out
+}
+
+/// Fast deterministic verification across all 3 workloads (safe for Blood VM and native).
+@overflow(wrap)
+pub fn verify_ctr() -> (bool, str) {
+    let vm: Arm11Vm = arm11_setup_bench()
+    let ran: u64 = arm11_run_cycles(mut vm, 256u64)
+    if ran != 256u64 || vm.r[15] != 0u32 {
+        return (false, "arm11 loop cycle/pc mismatch")
+    }
+    if vm.vfp_s[0] != std.f32.to_bits(17.0f32) {
+        return (false, "arm11 vfp accumulator mismatch")
+    }
+
+    let cmdlist: Vec<u32> = build_pica_cmdlist()
+    let st: PicaState = pica_state_new()
+    process_command_list(mut st, cmdlist.view_of())
+    let vs_wgsl = translate_vs_to_wgsl(st.shader)
+    let fs_wgsl = generate_tev_fragment_wgsl(st.regs)
+    let vs_ok = (vs_wgsl.to_str() ?? "").contains("@vertex fn vs_main")
+    let fs_ok = (fs_wgsl.to_str() ?? "").contains("next_rgb_5")
+    if !vs_ok || !fs_ok {
+        return (false, "pica wgsl emitter missing markers")
+    }
+    let chk_pica: u64 = pica_step_checksum(mut st, cmdlist.view_of(), 0u64, dust_common.fnv1a_init())
+    if chk_pica == 0u64 {
+        return (false, "pica checksum unexpectedly zero")
+    }
+
+    let coefs: [i16; 16] = adpcm_coefs()
+    let out_s: Vec<i16> = Vec.with_capacity(224u64)
+    let y1: i16 = 0
+    let y2: i16 = 0
+    for b in 0u64..16u64 {
+        let (ny1, ny2) = decode_adpcm_block(make_adpcm_block(b), coefs, y1, y2, mut out_s)
+        y1 = ny1
+        y2 = ny2
+    }
+    if out_s.len() != 224u64 {
+        return (false, "dsp adpcm sample count mismatch")
+    }
+    let src: Vec<u8> = build_transfer_src(16u64, 8u64)
+    let dst: Vec<u8> = Vec.filled(16u64 * 8u64 * 2, 0u8)
+    let dst_s = dst.slice_mut(0u64, dst.len())
+    display_transfer_rgba8_to_rgb565(src.view_of(), mut dst_s, 16u64, 8u64, true)
+    if dst.len() != 256u64 {
+        return (false, "display_transfer output size mismatch")
+    }
+
+    (true, "ok")
+}
+
+/// Fast deterministic smoke checksum combining all 3 workloads (safe for Node V8 WASM).
+@overflow(wrap)
+pub fn wasm_smoke_checksum() -> u64 {
+    let vm: Arm11Vm = arm11_setup_bench()
+    let _ = arm11_run_cycles(mut vm, 128u64)
+    let h: u64 = dust_common.fnv1a_u64(dust_common.fnv1a_init(), arm11_checksum(vm))
+
+    let cmdlist: Vec<u32> = build_pica_cmdlist()
+    let st: PicaState = pica_state_new()
+    h = pica_step_checksum(mut st, cmdlist.view_of(), 0u64, h)
+
+    let coefs: [i16; 16] = adpcm_coefs()
+    let out_s: Vec<i16> = Vec.with_capacity(112u64)
+    let y1: i16 = 0
+    let y2: i16 = 0
+    for b in 0u64..8u64 {
+        let (ny1, ny2) = decode_adpcm_block(make_adpcm_block(b), coefs, y1, y2, mut out_s)
+        y1 = ny1
+        y2 = ny2
+    }
+    let src: Vec<u8> = build_transfer_src(16u64, 8u64)
+    let dst: Vec<u8> = Vec.filled(16u64 * 8u64 * 2, 0u8)
+    let dst_s = dst.slice_mut(0u64, dst.len())
+    display_transfer_rgba8_to_rgb565(src.view_of(), mut dst_s, 16u64, 8u64, true)
+    dust_common.fnv1a_u64(h, dsp_transfer_checksum(out_s.view_of(), dst.view_of()))
+}

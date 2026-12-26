@@ -1,0 +1,1347 @@
+namespace dust_ctr
+
+// PICA200 command list parser, register file, vertex shader interpreter, 6-stage TEV evaluator,
+// and byte-exact WGSL emitters matching `render/pica200-wgpu/src/{cmdlist,regs,shader,tev}.rs`.
+
+pub const PICA_REG_COUNT: u64 = 0x300
+pub const PICA_CHUNKS: u64 = 10
+pub const PICA_ITERS_PER_CHUNK: u64 = 200
+pub const PICA_TOTAL_ITERS: u64 = 2_000
+
+@overflow(wrap)
+pub fn float24_to_f32(raw_in: u32) -> f32 {
+    let raw: u32 = raw_in & 0x00FF_FFFF
+    let sign: u32 = (raw >> 23) & 1
+    let exp: u32 = (raw >> 16) & 0x7F
+    let mant: u32 = raw & 0xFFFF
+    if exp == 0 && mant == 0 {
+        return if sign != 0 { -0.0f32 } else { 0.0f32 }
+    }
+    let f32_bits: u32 = if exp == 0 {
+        let m: u32 = mant
+        let e: i32 = 127 - 62
+        while (m & 0x1_0000) == 0 {
+            m = m << 1
+            e -= 1
+        }
+        m = m & 0xFFFF
+        (sign << 31) | (e.to_u32() << 23) | (m << 7)
+    } else if exp == 0x7F {
+        (sign << 31) | (0xFFu32 << 23) | (mant << 7)
+    } else {
+        let f32_exp: i32 = exp.to_i32() - 63 + 127
+        (sign << 31) | (f32_exp.to_u32() << 23) | (mant << 7)
+    }
+    std.f32.from_bits(f32_bits)
+}
+
+pub struct PicaRegs {
+    pub regs: Vec<u32>
+}
+
+pub fn pica_regs_new() -> PicaRegs {
+    PicaRegs { regs: Vec.filled(PICA_REG_COUNT, 0u32) }
+}
+
+pub fn pica_regs_read(r: PicaRegs, id: u32) -> u32 {
+    let idx: u64 = id.to_u64()
+    if idx < PICA_REG_COUNT { r.regs[idx] } else { 0 }
+}
+
+pub fn pica_regs_write_masked(mut r: PicaRegs, id: u32, value: u32, mask: u32) {
+    let idx: u64 = id.to_u64()
+    if idx >= PICA_REG_COUNT {
+        return
+    }
+    let bitmask: u32 = 0
+    if (mask & 0x1) != 0 { bitmask |= 0x0000_00FF }
+    if (mask & 0x2) != 0 { bitmask |= 0x0000_FF00 }
+    if (mask & 0x4) != 0 { bitmask |= 0x00FF_0000 }
+    if (mask & 0x8) != 0 { bitmask |= 0xFF00_0000 }
+    r.regs[idx] = (r.regs[idx] & ~bitmask) | (value & bitmask)
+}
+
+priv fn pica_regs_reset(mut r: PicaRegs) {
+    for i in 0u64..PICA_REG_COUNT {
+        r.regs[i] = 0
+    }
+}
+
+pub struct ShaderUnit {
+    pub program: Vec<u32>
+    pub swizzles: Vec<u32>
+    pub float_uniforms: Vec<f32>
+    pub int_uniforms: [u8; 16]
+    pub bool_uniforms: u16
+    pub entry_point: u16
+    pub outmap: [u32; 7]
+    pub outmap_count: u32
+    pub prog_idx: u64
+    pub swizzle_idx: u64
+    pub uniform_idx: u64
+    pub uniform_is_f32: bool
+    pub uniform_words: [u32; 4]
+    pub uniform_word_pos: u64
+}
+
+pub fn shader_unit_new() -> ShaderUnit {
+    ShaderUnit {
+        program: Vec.filled(1024u64, 0u32),
+        swizzles: Vec.filled(128u64, 0u32),
+        float_uniforms: Vec.filled(384u64, 0.0f32),
+        int_uniforms: [0; 16],
+        bool_uniforms: 0,
+        entry_point: 0,
+        outmap: [0; 7],
+        outmap_count: 2,
+        prog_idx: 0,
+        swizzle_idx: 0,
+        uniform_idx: 0,
+        uniform_is_f32: false,
+        uniform_words: [0; 4],
+        uniform_word_pos: 0
+    }
+}
+
+priv fn shader_unit_reset(mut sh: ShaderUnit) {
+    for i in 0u64..1024u64 { sh.program[i] = 0 }
+    for i in 0u64..128u64 { sh.swizzles[i] = 0 }
+    for i in 0u64..384u64 { sh.float_uniforms[i] = 0.0f32 }
+    for i in 0u64..16u64 { sh.int_uniforms[i] = 0 }
+    sh.bool_uniforms = 0
+    sh.entry_point = 0
+    for i in 0u64..7u64 { sh.outmap[i] = 0 }
+    sh.outmap_count = 2
+    sh.prog_idx = 0
+    sh.swizzle_idx = 0
+    sh.uniform_idx = 0
+    sh.uniform_is_f32 = false
+    sh.uniform_words = [0; 4]
+    sh.uniform_word_pos = 0
+}
+
+@overflow(wrap)
+pub fn shader_write_register(mut sh: ShaderUnit, id: u32, value: u32) {
+    if id == 0x004F {
+        let c: u32 = value & 0xF
+        sh.outmap_count = if c < 1 { 1 } else { c }
+    } else if id >= 0x0050 && id <= 0x0056 {
+        sh.outmap[(id - 0x0050).to_u64()] = value
+    } else if id == 0x02B0 {
+        sh.bool_uniforms = (value & 0xFFFF).to_u16()
+    } else if id >= 0x02B1 && id <= 0x02B4 {
+        let base: u64 = (id - 0x02B1).to_u64() * 4
+        sh.int_uniforms[base] = (value & 0xFF).to_u8()
+        sh.int_uniforms[base + 1] = ((value >> 8) & 0xFF).to_u8()
+        sh.int_uniforms[base + 2] = ((value >> 16) & 0xFF).to_u8()
+        sh.int_uniforms[base + 3] = ((value >> 24) & 0xFF).to_u8()
+    } else if id == 0x02BA {
+        sh.entry_point = (value & 0xFFFF).to_u16()
+    } else if id == 0x02C0 {
+        sh.uniform_idx = (value & 0xFF).to_u64()
+        sh.uniform_is_f32 = (value & 0x8000_0000) != 0
+        sh.uniform_word_pos = 0
+    } else if id >= 0x02C1 && id <= 0x02C8 {
+        sh.uniform_words[sh.uniform_word_pos] = value
+        sh.uniform_word_pos += 1
+        if sh.uniform_is_f32 {
+            if sh.uniform_word_pos == 4 {
+                if sh.uniform_idx < 96 {
+                    let base: u64 = sh.uniform_idx * 4
+                    sh.float_uniforms[base] = std.f32.from_bits(sh.uniform_words[3])
+                    sh.float_uniforms[base + 1] = std.f32.from_bits(sh.uniform_words[2])
+                    sh.float_uniforms[base + 2] = std.f32.from_bits(sh.uniform_words[1])
+                    sh.float_uniforms[base + 3] = std.f32.from_bits(sh.uniform_words[0])
+                }
+                sh.uniform_idx += 1
+                sh.uniform_word_pos = 0
+            }
+        } else if sh.uniform_word_pos == 3 {
+            let w0: u32 = sh.uniform_words[0]
+            let w1: u32 = sh.uniform_words[1]
+            let w2: u32 = sh.uniform_words[2]
+            let f_w: f32 = float24_to_f32(w0 & 0x00FF_FFFF)
+            let f_z: f32 = float24_to_f32(((w0 >> 24) & 0xFF) | ((w1 & 0xFFFF) << 8))
+            let f_y: f32 = float24_to_f32(((w1 >> 16) & 0xFFFF) | ((w2 & 0xFF) << 16))
+            let f_x: f32 = float24_to_f32((w2 >> 8) & 0x00FF_FFFF)
+            if sh.uniform_idx < 96 {
+                let base: u64 = sh.uniform_idx * 4
+                sh.float_uniforms[base] = f_x
+                sh.float_uniforms[base + 1] = f_y
+                sh.float_uniforms[base + 2] = f_z
+                sh.float_uniforms[base + 3] = f_w
+            }
+            sh.uniform_idx += 1
+            sh.uniform_word_pos = 0
+        }
+    } else if id == 0x02CB {
+        sh.prog_idx = (value & 0x3FF).to_u64()
+    } else if id >= 0x02CC && id <= 0x02D3 {
+        if sh.prog_idx < 1024 {
+            sh.program[sh.prog_idx] = value
+            sh.prog_idx += 1
+        }
+    } else if id == 0x02D5 {
+        sh.swizzle_idx = (value & 0x7F).to_u64()
+    } else if id >= 0x02D6 && id <= 0x02DD {
+        if sh.swizzle_idx < 128 {
+            sh.swizzles[sh.swizzle_idx] = value
+            sh.swizzle_idx += 1
+        }
+    }
+}
+
+pub struct PicaState {
+    pub regs: PicaRegs
+    pub shader: ShaderUnit
+    pub draw_count: u32
+    pub finalized: bool
+}
+
+pub fn pica_state_new() -> PicaState {
+    PicaState {
+        regs: pica_regs_new(),
+        shader: shader_unit_new(),
+        draw_count: 0,
+        finalized: false
+    }
+}
+
+priv fn pica_state_reset(mut st: PicaState) {
+    pica_regs_reset(mut st.regs)
+    shader_unit_reset(mut st.shader)
+    st.draw_count = 0
+    st.finalized = false
+}
+
+@overflow(wrap)
+pub fn process_command_list(mut st: PicaState, words: [u32]) {
+    let n: u64 = words.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        let param0: u32 = words[i]
+        let header: u32 = words[i + 1]
+        i += 2
+
+        let id: u32 = header & 0xFFFF
+        let mask: u32 = (header >> 16) & 0xF
+        let extra: u64 = ((header >> 20) & 0xFF).to_u64()
+        let consecutive = (header >> 31) != 0
+
+        pica_regs_write_masked(mut st.regs, id, param0, mask)
+        shader_write_register(mut st.shader, id, pica_regs_read(st.regs, id))
+        if id == 0x022E || id == 0x022F {
+            st.draw_count += 1
+        } else if id == 0x023D {
+            st.finalized = true
+        }
+
+        for k in 0u64..extra {
+            if i >= n {
+                break
+            }
+            let val: u32 = words[i]
+            i += 1
+            let reg_id: u32 = if consecutive { id + 1 + k.to_u32() } else { id }
+            pica_regs_write_masked(mut st.regs, reg_id, val, mask)
+            shader_write_register(mut st.shader, reg_id, pica_regs_read(st.regs, reg_id))
+            if reg_id == 0x022E || reg_id == 0x022F {
+                st.draw_count += 1
+            } else if reg_id == 0x023D {
+                st.finalized = true
+            }
+        }
+
+        if (extra & 1) != 0 && i < n {
+            i += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn read_vs_src(sh: ShaderUnit, reg: u32, idx: u32, addr0: i32, addr1: i32, inputs: [f32; 64], temps: [f32; 64]) -> (f32, f32, f32, f32) {
+    let r_i: i32 = reg.to_i32()
+    if idx == 1 {
+        r_i = r_i + addr0
+    } else if idx == 2 {
+        r_i = r_i + addr1
+    }
+    if r_i < 0 { r_i = 0 }
+    if r_i > 127 { r_i = 127 }
+    let r: u64 = r_i.to_u64()
+    if r < 16 {
+        let b: u64 = r * 4
+        (inputs[b], inputs[b + 1], inputs[b + 2], inputs[b + 3])
+    } else if r < 32 {
+        let b: u64 = (r - 16) * 4
+        (temps[b], temps[b + 1], temps[b + 2], temps[b + 3])
+    } else if r >= 32 && r - 32 < 96 {
+        let b: u64 = (r - 32) * 4
+        (sh.float_uniforms[b], sh.float_uniforms[b + 1], sh.float_uniforms[b + 2], sh.float_uniforms[b + 3])
+    } else {
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+priv fn vec_comp(v: (f32, f32, f32, f32), sel: u32) -> f32 {
+    match sel & 3 {
+        0 => v.0
+        1 => v.1
+        2 => v.2
+        _ => v.3
+    }
+}
+
+priv fn apply_swizzle(v: (f32, f32, f32, f32), swiz: u32, negate: bool) -> (f32, f32, f32, f32) {
+    let c0: f32 = vec_comp(v, (swiz >> 6) & 3)
+    let c1: f32 = vec_comp(v, (swiz >> 4) & 3)
+    let c2: f32 = vec_comp(v, (swiz >> 2) & 3)
+    let c3: f32 = vec_comp(v, swiz & 3)
+    if negate { (-c0, -c1, -c2, -c3) } else { (c0, c1, c2, c3) }
+}
+
+@overflow(wrap)
+pub fn run_vertex_shader(sh: ShaderUnit, inputs: [f32; 64]) -> [f32; 64] {
+    let outputs: [f32; 64] = [0.0f32; 64]
+    let temps: [f32; 64] = [0.0f32; 64]
+    let addr0: i32 = 0
+    let addr1: i32 = 0
+    let pc: u64 = sh.entry_point.to_u64()
+    if pc > 1023 { pc = 1023 }
+    let steps: u64 = 0
+
+    while pc < 1024 && steps < 8192 {
+        steps += 1
+        let instr: u32 = sh.program[pc]
+        let opcode: u32 = (instr >> 26) & 0x3F
+        let next_pc: u64 = pc + 1
+
+        if opcode == 0x21 {
+            // NOP
+        } else if opcode == 0x22 {
+            // END
+            break
+        } else if opcode >= 0x30 {
+            let desc_idx: u64 = (instr & 0x1F).to_u64()
+            let desc: u32 = if desc_idx < 128 { sh.swizzles[desc_idx] } else { 0 }
+            let mask: u32 = desc & 0xF
+            let neg1 = ((desc >> 4) & 1) != 0
+            let swiz1: u32 = (desc >> 5) & 0xFF
+            let neg2 = ((desc >> 13) & 1) != 0
+            let swiz2: u32 = (desc >> 14) & 0xFF
+            let neg3 = ((desc >> 22) & 1) != 0
+            let swiz3: u32 = (desc >> 23) & 0xFF
+
+            let is_madi = ((instr >> 29) & 1) == 0
+            let s1: u32 = (instr >> 17) & 0x1F
+            let idx: u32 = (instr >> 22) & 0x3
+            let dst_reg: u32 = (instr >> 24) & 0x1F
+            let s2: u32 = if !is_madi { (instr >> 10) & 0x7F } else { (instr >> 12) & 0x1F }
+            let s3: u32 = if !is_madi { (instr >> 5) & 0x1F } else { (instr >> 5) & 0x7F }
+
+            let a = apply_swizzle(read_vs_src(sh, s1, 0, addr0, addr1, inputs, temps), swiz1, neg1)
+            let b = apply_swizzle(read_vs_src(sh, s2, if !is_madi { idx } else { 0 }, addr0, addr1, inputs, temps), swiz2, neg2)
+            let c = apply_swizzle(read_vs_src(sh, s3, if is_madi { idx } else { 0 }, addr0, addr1, inputs, temps), swiz3, neg3)
+            let res = (
+                a.0 * b.0 + c.0,
+                a.1 * b.1 + c.1,
+                a.2 * b.2 + c.2,
+                a.3 * b.3 + c.3
+            )
+            // Inline destination write to avoid passing two `mut` arrays.
+            let dr: u64 = dst_reg.to_u64()
+            if dr < 16 {
+                let db: u64 = dr * 4
+                if (mask & 8) != 0 { outputs[db] = res.0 }
+                if (mask & 4) != 0 { outputs[db + 1] = res.1 }
+                if (mask & 2) != 0 { outputs[db + 2] = res.2 }
+                if (mask & 1) != 0 { outputs[db + 3] = res.3 }
+            } else if dr < 32 {
+                let db: u64 = (dr - 16) * 4
+                if (mask & 8) != 0 { temps[db] = res.0 }
+                if (mask & 4) != 0 { temps[db + 1] = res.1 }
+                if (mask & 2) != 0 { temps[db + 2] = res.2 }
+                if (mask & 1) != 0 { temps[db + 3] = res.3 }
+            }
+        } else {
+            let desc_idx: u64 = (instr & 0x7F).to_u64()
+            let desc: u32 = if desc_idx < 128 { sh.swizzles[desc_idx] } else { 0 }
+            let mask: u32 = desc & 0xF
+            let neg1 = ((desc >> 4) & 1) != 0
+            let swiz1: u32 = (desc >> 5) & 0xFF
+            let neg2 = ((desc >> 13) & 1) != 0
+            let swiz2: u32 = (desc >> 14) & 0xFF
+
+            let src2_reg: u32 = (instr >> 7) & 0x1F
+            let src1_reg: u32 = (instr >> 12) & 0x7F
+            let idx: u32 = (instr >> 19) & 0x3
+            let dst_reg: u32 = (instr >> 21) & 0x1F
+
+            let s1 = apply_swizzle(read_vs_src(sh, src1_reg, idx, addr0, addr1, inputs, temps), swiz1, neg1)
+            let s2 = apply_swizzle(read_vs_src(sh, src2_reg, 0, addr0, addr1, inputs, temps), swiz2, neg2)
+
+            let write_flag = false
+            let res = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            match opcode {
+                0x00 => {
+                    res = (s1.0 + s2.0, s1.1 + s2.1, s1.2 + s2.2, s1.3 + s2.3)
+                    write_flag = true
+                }
+                0x01 => {
+                    let d: f32 = s1.0 * s2.0 + s1.1 * s2.1 + s1.2 * s2.2
+                    res = (d, d, d, d)
+                    write_flag = true
+                }
+                0x02 => {
+                    let d: f32 = s1.0 * s2.0 + s1.1 * s2.1 + s1.2 * s2.2 + s1.3 * s2.3
+                    res = (d, d, d, d)
+                    write_flag = true
+                }
+                0x03 => {
+                    let d: f32 = s1.0 * s2.0 + s1.1 * s2.1 + s1.2 * s2.2 + s2.3
+                    res = (d, d, d, d)
+                    write_flag = true
+                }
+                0x08 => {
+                    res = (s1.0 * s2.0, s1.1 * s2.1, s1.2 * s2.2, s1.3 * s2.3)
+                    write_flag = true
+                }
+                0x0C => {
+                    res = (std.f32.max(s1.0, s2.0), std.f32.max(s1.1, s2.1), std.f32.max(s1.2, s2.2), std.f32.max(s1.3, s2.3))
+                    write_flag = true
+                }
+                0x0D => {
+                    res = (std.f32.min(s1.0, s2.0), std.f32.min(s1.1, s2.1), std.f32.min(s1.2, s2.2), std.f32.min(s1.3, s2.3))
+                    write_flag = true
+                }
+                0x12 => {
+                    if (mask & 8) != 0 {
+                        addr0 = s1.0.to_i32()
+                    }
+                }
+                0x13 => {
+                    res = s1
+                    write_flag = true
+                }
+                _ => {}
+            }
+            if write_flag {
+                let dr: u64 = dst_reg.to_u64()
+                if dr < 16 {
+                    let db: u64 = dr * 4
+                    if (mask & 8) != 0 { outputs[db] = res.0 }
+                    if (mask & 4) != 0 { outputs[db + 1] = res.1 }
+                    if (mask & 2) != 0 { outputs[db + 2] = res.2 }
+                    if (mask & 1) != 0 { outputs[db + 3] = res.3 }
+                } else if dr < 32 {
+                    let db: u64 = (dr - 16) * 4
+                    if (mask & 8) != 0 { temps[db] = res.0 }
+                    if (mask & 4) != 0 { temps[db + 1] = res.1 }
+                    if (mask & 2) != 0 { temps[db + 2] = res.2 }
+                    if (mask & 1) != 0 { temps[db + 3] = res.3 }
+                }
+            }
+        }
+        pc = next_pc
+    }
+    outputs
+}
+
+// --- WGSL vertex shader emitter (byte-for-byte identical to `shader.rs`) ---
+
+priv fn comp_byte(idx: u32) -> u8 {
+    match idx & 3 {
+        0 => 'x'
+        1 => 'y'
+        2 => 'z'
+        _ => 'w'
+    }
+}
+
+priv fn push_wgsl_src(mut out: std.bytes.Bytes, reg: u32, swiz: u32, negate: bool) {
+    if negate {
+        out.push_str("-(")
+    }
+    if reg < 0x10 {
+        out.push_str("v[")
+        out.push_u64(reg.to_u64())
+        out.push_byte(']')
+    } else if reg < 0x20 {
+        out.push_str("r[")
+        out.push_u64((reg - 0x10).to_u64())
+        out.push_byte(']')
+    } else if reg >= 0x20 && reg - 0x20 < 96 {
+        out.push_str("u.c[")
+        out.push_u64((reg - 0x20).to_u64())
+        out.push_byte(']')
+    } else {
+        out.push_str("vec4<f32>(0.0)")
+    }
+    out.push_byte('.')
+    out.push_byte(comp_byte((swiz >> 6) & 3))
+    out.push_byte(comp_byte((swiz >> 4) & 3))
+    out.push_byte(comp_byte((swiz >> 2) & 3))
+    out.push_byte(comp_byte(swiz & 3))
+    if negate {
+        out.push_byte(')')
+    }
+}
+
+priv fn push_wgsl_dst(mut out: std.bytes.Bytes, reg: u32) -> bool {
+    if reg < 0x10 {
+        out.push_str("o[")
+        out.push_u64(reg.to_u64())
+        out.push_byte(']')
+        true
+    } else if reg < 0x20 {
+        out.push_str("r[")
+        out.push_u64((reg - 0x10).to_u64())
+        out.push_byte(']')
+        true
+    } else {
+        false
+    }
+}
+
+priv fn push_wgsl_mask(mut out: std.bytes.Bytes, mask: u32) {
+    if (mask & 8) != 0 { out.push_byte('x') }
+    if (mask & 4) != 0 { out.push_byte('y') }
+    if (mask & 2) != 0 { out.push_byte('z') }
+    if (mask & 1) != 0 { out.push_byte('w') }
+}
+
+priv fn push_wgsl_expr(
+    mut out: std.bytes.Bytes,
+    opcode: u32,
+    src1_reg: u32,
+    swiz1: u32,
+    neg1: bool,
+    src2_reg: u32,
+    swiz2: u32,
+    neg2: bool
+) {
+    match opcode {
+        0x00 => {
+            out.push_byte('(')
+            push_wgsl_src(mut out, src1_reg, swiz1, neg1)
+            out.push_str(" + ")
+            push_wgsl_src(mut out, src2_reg, swiz2, neg2)
+            out.push_byte(')')
+        }
+        0x01 => {
+            out.push_str("vec4<f32>(dot((")
+            push_wgsl_src(mut out, src1_reg, swiz1, neg1)
+            out.push_str(").xyz, (")
+            push_wgsl_src(mut out, src2_reg, swiz2, neg2)
+            out.push_str(").xyz))")
+        }
+        0x02 => {
+            out.push_str("vec4<f32>(dot(")
+            push_wgsl_src(mut out, src1_reg, swiz1, neg1)
+            out.push_str(", ")
+            push_wgsl_src(mut out, src2_reg, swiz2, neg2)
+            out.push_str("))")
+        }
+        0x03 => {
+            out.push_str("vec4<f32>(dot((")
+            push_wgsl_src(mut out, src1_reg, swiz1, neg1)
+            out.push_str(").xyz, (")
+            push_wgsl_src(mut out, src2_reg, swiz2, neg2)
+            out.push_str(").xyz) + (")
+            push_wgsl_src(mut out, src2_reg, swiz2, neg2)
+            out.push_str(").w)")
+        }
+        0x08 => {
+            out.push_byte('(')
+            push_wgsl_src(mut out, src1_reg, swiz1, neg1)
+            out.push_str(" * ")
+            push_wgsl_src(mut out, src2_reg, swiz2, neg2)
+            out.push_byte(')')
+        }
+        0x0C => {
+            out.push_str("max(")
+            push_wgsl_src(mut out, src1_reg, swiz1, neg1)
+            out.push_str(", ")
+            push_wgsl_src(mut out, src2_reg, swiz2, neg2)
+            out.push_byte(')')
+        }
+        0x0D => {
+            out.push_str("min(")
+            push_wgsl_src(mut out, src1_reg, swiz1, neg1)
+            out.push_str(", ")
+            push_wgsl_src(mut out, src2_reg, swiz2, neg2)
+            out.push_byte(')')
+        }
+        _ => {
+            push_wgsl_src(mut out, src1_reg, swiz1, neg1)
+        }
+    }
+}
+
+pub fn translate_vs_to_wgsl(sh: ShaderUnit) -> std.bytes.Bytes {
+    let wgsl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    wgsl.push_str("struct VsInput {\n@location(0) v0: vec4<f32>,\n@location(1) v1: vec4<f32>,\n@location(2) v2: vec4<f32>,\n@location(3) v3: vec4<f32>,\n};\nstruct VsUniforms {\nc: array<vec4<f32>, 96>,\n};\n@group(0) @binding(0) var<uniform> u: VsUniforms;\nstruct VsOutput {\n@builtin(position) pos: vec4<f32>,\n@location(0) color: vec4<f32>,\n@location(1) uv0: vec2<f32>,\n@location(2) uv1: vec2<f32>,\n@location(3) uv2: vec2<f32>,\n};\n@vertex fn vs_main(inp: VsInput) -> VsOutput {\nvar v: array<vec4<f32>, 16>;\nvar r: array<vec4<f32>, 16>;\nvar o: array<vec4<f32>, 16>;\nv[0] = inp.v0; v[1] = inp.v1; v[2] = inp.v2; v[3] = inp.v3;\n")
+
+    let start: u64 = sh.entry_point.to_u64()
+    if start > 1023 { start = 1023 }
+    for pc in start..1024u64 {
+        let instr: u32 = sh.program[pc]
+        let opcode: u32 = (instr >> 26) & 0x3F
+        if opcode == 0x22 {
+            break
+        }
+        if opcode == 0x21 || instr == 0 {
+            continue
+        }
+        if opcode < 0x20 {
+            let desc_idx: u64 = (instr & 0x7F).to_u64()
+            let desc: u32 = if desc_idx < 128 { sh.swizzles[desc_idx] } else { 0 }
+            let mask: u32 = desc & 0xF
+            let neg1 = ((desc >> 4) & 1) != 0
+            let swiz1: u32 = (desc >> 5) & 0xFF
+            let neg2 = ((desc >> 13) & 1) != 0
+            let swiz2: u32 = (desc >> 14) & 0xFF
+            let src2_reg: u32 = (instr >> 7) & 0x1F
+            let src1_reg: u32 = (instr >> 12) & 0x7F
+            let dst_reg: u32 = (instr >> 21) & 0x1F
+
+            let supported = opcode == 0x00 || opcode == 0x01 || opcode == 0x02 || opcode == 0x03 || opcode == 0x08 || opcode == 0x0C || opcode == 0x0D || opcode == 0x13
+            if !supported {
+                continue
+            }
+            if mask != 0 && push_wgsl_dst(mut wgsl, dst_reg) {
+                if mask == 0xF {
+                    wgsl.push_str(" = ")
+                    push_wgsl_expr(mut wgsl, opcode, src1_reg, swiz1, neg1, src2_reg, swiz2, neg2)
+                    wgsl.push_str(";\n")
+                } else {
+                    wgsl.push_byte('.')
+                    push_wgsl_mask(mut wgsl, mask)
+                    wgsl.push_str(" = (")
+                    push_wgsl_expr(mut wgsl, opcode, src1_reg, swiz1, neg1, src2_reg, swiz2, neg2)
+                    wgsl.push_str(").")
+                    push_wgsl_mask(mut wgsl, mask)
+                    wgsl.push_str(";\n")
+                }
+            }
+        }
+    }
+
+    wgsl.push_str("var out: VsOutput;\nout.pos = o[0];\nout.color = o[1];\nout.uv0 = o[2].xy;\nout.uv1 = o[3].xy;\nout.uv2 = o[4].xy;\nreturn out;\n}\n")
+    wgsl
+}
+
+// --- 6-stage TEV evaluator & WGSL emitter (byte-for-byte identical to `tev.rs`) ---
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+}
+
+priv fn decode_tev_scale(raw: u32) -> f32 {
+    match raw & 3 {
+        1 => 2.0f32
+        2 => 4.0f32
+        _ => 1.0f32
+    }
+}
+
+priv fn push_f32_6(mut out: std.bytes.Bytes, x: f32) {
+    // Matches Rust `format!("{:.6}", x)` for all 256 `b as f32 / 255.0` values via round-ties-even.
+    let scaled: u64 = std.f64.round_ties_even(x.to_f64() * 1_000_000.0).to_u64()
+    let whole: u64 = scaled / 1_000_000
+    let frac: u64 = scaled % 1_000_000
+    let z: u64 = '0'
+    out.push_u64(whole)
+    out.push_byte('.')
+    out.push_byte((z + (frac / 100_000) % 10).to_u8())
+    out.push_byte((z + (frac / 10_000) % 10).to_u8())
+    out.push_byte((z + (frac / 1_000) % 10).to_u8())
+    out.push_byte((z + (frac / 100) % 10).to_u8())
+    out.push_byte((z + (frac / 10) % 10).to_u8())
+    out.push_byte((z + frac % 10).to_u8())
+}
+
+priv fn push_scale_1(mut out: std.bytes.Bytes, raw: u32) {
+    match raw & 3 {
+        1 => out.push_str("2.0")
+        2 => out.push_str("4.0")
+        _ => out.push_str("1.0")
+    }
+}
+
+priv fn tev_stage_base(stage: u64) -> u32 {
+    if stage < 4 {
+        (0x0C0u64 + stage * 8).to_u32()
+    } else {
+        (0x0F0u64 + (stage - 4) * 8).to_u32()
+    }
+}
+
+priv fn norm_tev_source(raw: u32) -> u32 {
+    match raw & 0xF {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 13 | 14 | 15 => raw & 0xF
+        _ => 0
+    }
+}
+
+priv fn select_tev_source(
+    src: u32,
+    primary: (f32, f32, f32, f32),
+    t0: (f32, f32, f32, f32),
+    t1: (f32, f32, f32, f32),
+    t2: (f32, f32, f32, f32),
+    prev: (f32, f32, f32, f32),
+    prev_buf: (f32, f32, f32, f32),
+    const_col: (f32, f32, f32, f32)
+) -> (f32, f32, f32, f32) {
+    match src {
+        0 | 1 => primary
+        2 => (0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        3 => t0
+        4 => t1
+        5 | 6 => t2
+        13 => prev_buf
+        14 => const_col
+        15 => prev
+        _ => primary
+    }
+}
+
+priv fn apply_color_op(op_raw: u32, c: (f32, f32, f32, f32)) -> (f32, f32, f32) {
+    match op_raw & 0xF {
+        0 => (c.0, c.1, c.2)
+        1 => (1.0f32 - c.0, 1.0f32 - c.1, 1.0f32 - c.2)
+        2 => (c.3, c.3, c.3)
+        3 => { let v: f32 = 1.0f32 - c.3; (v, v, v) }
+        4 => (c.0, c.0, c.0)
+        5 => { let v: f32 = 1.0f32 - c.0; (v, v, v) }
+        8 => (c.1, c.1, c.1)
+        9 => { let v: f32 = 1.0f32 - c.1; (v, v, v) }
+        12 => (c.2, c.2, c.2)
+        13 => { let v: f32 = 1.0f32 - c.2; (v, v, v) }
+        _ => (c.0, c.1, c.2)
+    }
+}
+
+priv fn apply_alpha_op(op_raw: u32, c: (f32, f32, f32, f32)) -> f32 {
+    match op_raw & 7 {
+        0 => c.3
+        1 => 1.0f32 - c.3
+        2 => c.0
+        3 => 1.0f32 - c.0
+        4 => c.1
+        5 => 1.0f32 - c.1
+        6 => c.2
+        _ => 1.0f32 - c.2
+    }
+}
+
+priv fn combine_rgb(op_raw: u32, c0: (f32, f32, f32), c1: (f32, f32, f32), c2: (f32, f32, f32)) -> (f32, f32, f32) {
+    match op_raw & 0xF {
+        0 => c0
+        1 => (c0.0 * c1.0, c0.1 * c1.1, c0.2 * c1.2)
+        2 => (c0.0 + c1.0, c0.1 + c1.1, c0.2 + c1.2)
+        3 => (c0.0 + c1.0 - 0.5f32, c0.1 + c1.1 - 0.5f32, c0.2 + c1.2 - 0.5f32)
+        4 => (
+            c0.0 * c2.0 + c1.0 * (1.0f32 - c2.0),
+            c0.1 * c2.1 + c1.1 * (1.0f32 - c2.1),
+            c0.2 * c2.2 + c1.2 * (1.0f32 - c2.2)
+        )
+        5 => (c0.0 - c1.0, c0.1 - c1.1, c0.2 - c1.2)
+        6 | 7 => {
+            let d: f32 = 4.0f32 * ((c0.0 - 0.5f32) * (c1.0 - 0.5f32) + (c0.1 - 0.5f32) * (c1.1 - 0.5f32) + (c0.2 - 0.5f32) * (c1.2 - 0.5f32))
+            (d, d, d)
+        }
+        8 => (c0.0 * c1.0 + c2.0, c0.1 * c1.1 + c2.1, c0.2 * c1.2 + c2.2)
+        9 => ((c0.0 + c1.0) * c2.0, (c0.1 + c1.1) * c2.1, (c0.2 + c1.2) * c2.2)
+        _ => c0
+    }
+}
+
+priv fn combine_alpha(op_raw: u32, a0: f32, a1: f32, a2: f32, rgb_r: f32) -> f32 {
+    match op_raw & 0xF {
+        0 => a0
+        1 => a0 * a1
+        2 => a0 + a1
+        3 => a0 + a1 - 0.5f32
+        4 => a0 * a2 + a1 * (1.0f32 - a2)
+        5 => a0 - a1
+        6 | 7 => rgb_r
+        8 => a0 * a1 + a2
+        9 => (a0 + a1) * a2
+        _ => a0
+    }
+}
+
+pub fn evaluate_tev_soft(
+    r: PicaRegs,
+    primary: (f32, f32, f32, f32),
+    t0: (f32, f32, f32, f32),
+    t1: (f32, f32, f32, f32),
+    t2: (f32, f32, f32, f32)
+) -> Option<(f32, f32, f32, f32)> {
+    let prev = primary
+    let buf_raw: u32 = pica_regs_read(r, 0x00FD)
+    let prev_buf = (
+        (buf_raw & 0xFF).to_f32() / 255.0f32,
+        ((buf_raw >> 8) & 0xFF).to_f32() / 255.0f32,
+        ((buf_raw >> 16) & 0xFF).to_f32() / 255.0f32,
+        ((buf_raw >> 24) & 0xFF).to_f32() / 255.0f32
+    )
+    let buf_ctrl: u32 = pica_regs_read(r, 0x00E0)
+
+    for i in 0u64..6u64 {
+        let base: u32 = tev_stage_base(i)
+        let src_reg: u32 = pica_regs_read(r, base)
+        let op_reg: u32 = pica_regs_read(r, base + 1)
+        let comb_reg: u32 = pica_regs_read(r, base + 2)
+        let const_reg: u32 = pica_regs_read(r, base + 3)
+        let scale_reg: u32 = pica_regs_read(r, base + 4)
+
+        let const_col = (
+            (const_reg & 0xFF).to_f32() / 255.0f32,
+            ((const_reg >> 8) & 0xFF).to_f32() / 255.0f32,
+            ((const_reg >> 16) & 0xFF).to_f32() / 255.0f32,
+            ((const_reg >> 24) & 0xFF).to_f32() / 255.0f32
+        )
+
+        let c0 = apply_color_op(op_reg & 0xF, select_tev_source(norm_tev_source(src_reg & 0xF), primary, t0, t1, t2, prev, prev_buf, const_col))
+        let c1 = apply_color_op((op_reg >> 4) & 0xF, select_tev_source(norm_tev_source((src_reg >> 4) & 0xF), primary, t0, t1, t2, prev, prev_buf, const_col))
+        let c2 = apply_color_op((op_reg >> 8) & 0xF, select_tev_source(norm_tev_source((src_reg >> 8) & 0xF), primary, t0, t1, t2, prev, prev_buf, const_col))
+
+        let a0: f32 = apply_alpha_op((op_reg >> 12) & 7, select_tev_source(norm_tev_source((src_reg >> 16) & 0xF), primary, t0, t1, t2, prev, prev_buf, const_col))
+        let a1: f32 = apply_alpha_op((op_reg >> 16) & 7, select_tev_source(norm_tev_source((src_reg >> 20) & 0xF), primary, t0, t1, t2, prev, prev_buf, const_col))
+        let a2: f32 = apply_alpha_op((op_reg >> 20) & 7, select_tev_source(norm_tev_source((src_reg >> 24) & 0xF), primary, t0, t1, t2, prev, prev_buf, const_col))
+
+        let rgb = combine_rgb(comb_reg & 0xF, c0, c1, c2)
+        let alpha: f32 = combine_alpha((comb_reg >> 16) & 0xF, a0, a1, a2, rgb.0)
+        let cscale: f32 = decode_tev_scale(scale_reg & 3)
+        let ascale: f32 = decode_tev_scale((scale_reg >> 16) & 3)
+
+        let next = (
+            clamp01(rgb.0 * cscale),
+            clamp01(rgb.1 * cscale),
+            clamp01(rgb.2 * cscale),
+            clamp01(alpha * ascale)
+        )
+
+        if i < 4 && ((buf_ctrl >> (8 + i.to_u32())) & 1) != 0 {
+            prev_buf = (prev.0, prev.1, prev.2, prev_buf.3)
+        }
+        if i < 4 && ((buf_ctrl >> (12 + i.to_u32())) & 1) != 0 {
+            prev_buf = (prev_buf.0, prev_buf.1, prev_buf.2, prev.3)
+        }
+        prev = next
+    }
+
+    let at_raw: u32 = pica_regs_read(r, 0x0104)
+    if (at_raw & 1) != 0 {
+        let a_u8: u8 = std.f32.round(clamp01(prev.3) * 255.0f32).to_u8()
+        let ref_u8: u8 = ((at_raw >> 8) & 0xFF).to_u8()
+        let func: u32 = (at_raw >> 4) & 7
+        let pass = match func {
+            0 => false
+            1 => true
+            2 => a_u8 == ref_u8
+            3 => a_u8 != ref_u8
+            4 => a_u8 < ref_u8
+            5 => a_u8 <= ref_u8
+            6 => a_u8 > ref_u8
+            _ => a_u8 >= ref_u8
+        }
+        if !pass {
+            return .None
+        }
+    }
+
+    .Some((clamp01(prev.0), clamp01(prev.1), clamp01(prev.2), clamp01(prev.3)))
+}
+
+priv fn push_tev_src(mut out: std.bytes.Bytes, src_raw: u32, stage_idx: u64) {
+    match norm_tev_source(src_raw) {
+        0 | 1 => out.push_str("primary")
+        2 => out.push_str("vec4<f32>(0.0, 0.0, 0.0, 1.0)")
+        3 => out.push_str("t0")
+        4 => out.push_str("t1")
+        5 | 6 => out.push_str("t2")
+        13 => out.push_str("prev_buf")
+        14 => {
+            out.push_str("c_const_")
+            out.push_u64(stage_idx)
+        }
+        _ => out.push_str("prev")
+    }
+}
+
+priv fn push_color_op_wgsl(mut out: std.bytes.Bytes, op_raw: u32, src_raw: u32, stage_idx: u64) {
+    match op_raw & 0xF {
+        1 => {
+            out.push_str("(vec3<f32>(1.0) - ")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".rgb)")
+        }
+        2 => {
+            out.push_str("vec3<f32>(")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".a)")
+        }
+        3 => {
+            out.push_str("vec3<f32>(1.0 - ")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".a)")
+        }
+        4 => {
+            out.push_str("vec3<f32>(")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".r)")
+        }
+        5 => {
+            out.push_str("vec3<f32>(1.0 - ")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".r)")
+        }
+        8 => {
+            out.push_str("vec3<f32>(")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".g)")
+        }
+        9 => {
+            out.push_str("vec3<f32>(1.0 - ")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".g)")
+        }
+        12 => {
+            out.push_str("vec3<f32>(")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".b)")
+        }
+        13 => {
+            out.push_str("vec3<f32>(1.0 - ")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".b)")
+        }
+        _ => {
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".rgb")
+        }
+    }
+}
+
+priv fn push_alpha_op_wgsl(mut out: std.bytes.Bytes, op_raw: u32, src_raw: u32, stage_idx: u64) {
+    match op_raw & 7 {
+        0 => {
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".a")
+        }
+        1 => {
+            out.push_str("(1.0 - ")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".a)")
+        }
+        2 => {
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".r")
+        }
+        3 => {
+            out.push_str("(1.0 - ")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".r)")
+        }
+        4 => {
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".g")
+        }
+        5 => {
+            out.push_str("(1.0 - ")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".g)")
+        }
+        6 => {
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".b")
+        }
+        _ => {
+            out.push_str("(1.0 - ")
+            push_tev_src(mut out, src_raw, stage_idx)
+            out.push_str(".b)")
+        }
+    }
+}
+
+priv fn push_color_combiner_wgsl(mut out: std.bytes.Bytes, op_raw: u32, i: u64) {
+    match op_raw & 0xF {
+        1 => {
+            out.push_str("(c_")
+            out.push_u64(i)
+            out.push_str("_0 * c_")
+            out.push_u64(i)
+            out.push_str("_1)")
+        }
+        2 => {
+            out.push_str("(c_")
+            out.push_u64(i)
+            out.push_str("_0 + c_")
+            out.push_u64(i)
+            out.push_str("_1)")
+        }
+        3 => {
+            out.push_str("(c_")
+            out.push_u64(i)
+            out.push_str("_0 + c_")
+            out.push_u64(i)
+            out.push_str("_1 - vec3<f32>(0.5))")
+        }
+        4 => {
+            out.push_str("mix(c_")
+            out.push_u64(i)
+            out.push_str("_1, c_")
+            out.push_u64(i)
+            out.push_str("_0, c_")
+            out.push_u64(i)
+            out.push_str("_2)")
+        }
+        5 => {
+            out.push_str("(c_")
+            out.push_u64(i)
+            out.push_str("_0 - c_")
+            out.push_u64(i)
+            out.push_str("_1)")
+        }
+        6 | 7 => {
+            out.push_str("vec3<f32>(4.0 * dot(c_")
+            out.push_u64(i)
+            out.push_str("_0 - vec3<f32>(0.5), c_")
+            out.push_u64(i)
+            out.push_str("_1 - vec3<f32>(0.5)))")
+        }
+        8 => {
+            out.push_str("(c_")
+            out.push_u64(i)
+            out.push_str("_0 * c_")
+            out.push_u64(i)
+            out.push_str("_1 + c_")
+            out.push_u64(i)
+            out.push_str("_2)")
+        }
+        9 => {
+            out.push_str("((c_")
+            out.push_u64(i)
+            out.push_str("_0 + c_")
+            out.push_u64(i)
+            out.push_str("_1) * c_")
+            out.push_u64(i)
+            out.push_str("_2)")
+        }
+        _ => {
+            out.push_str("c_")
+            out.push_u64(i)
+            out.push_str("_0")
+        }
+    }
+}
+
+priv fn push_alpha_combiner_wgsl(mut out: std.bytes.Bytes, op_raw: u32, i: u64) {
+    match op_raw & 0xF {
+        1 => {
+            out.push_str("(a_")
+            out.push_u64(i)
+            out.push_str("_0 * a_")
+            out.push_u64(i)
+            out.push_str("_1)")
+        }
+        2 => {
+            out.push_str("(a_")
+            out.push_u64(i)
+            out.push_str("_0 + a_")
+            out.push_u64(i)
+            out.push_str("_1)")
+        }
+        3 => {
+            out.push_str("(a_")
+            out.push_u64(i)
+            out.push_str("_0 + a_")
+            out.push_u64(i)
+            out.push_str("_1 - 0.5)")
+        }
+        4 => {
+            out.push_str("mix(a_")
+            out.push_u64(i)
+            out.push_str("_1, a_")
+            out.push_u64(i)
+            out.push_str("_0, a_")
+            out.push_u64(i)
+            out.push_str("_2)")
+        }
+        5 => {
+            out.push_str("(a_")
+            out.push_u64(i)
+            out.push_str("_0 - a_")
+            out.push_u64(i)
+            out.push_str("_1)")
+        }
+        6 | 7 => {
+            out.push_str("next_rgb_")
+            out.push_u64(i)
+            out.push_str(".r")
+        }
+        8 => {
+            out.push_str("(a_")
+            out.push_u64(i)
+            out.push_str("_0 * a_")
+            out.push_u64(i)
+            out.push_str("_1 + a_")
+            out.push_u64(i)
+            out.push_str("_2)")
+        }
+        9 => {
+            out.push_str("((a_")
+            out.push_u64(i)
+            out.push_str("_0 + a_")
+            out.push_u64(i)
+            out.push_str("_1) * a_")
+            out.push_u64(i)
+            out.push_str("_2)")
+        }
+        _ => {
+            out.push_str("a_")
+            out.push_u64(i)
+            out.push_str("_0")
+        }
+    }
+}
+
+pub fn generate_tev_fragment_wgsl(r: PicaRegs) -> std.bytes.Bytes {
+    let wgsl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let buf_raw: u32 = pica_regs_read(r, 0x00FD)
+    let buf_ctrl: u32 = pica_regs_read(r, 0x00E0)
+    wgsl.push_str("@group(1) @binding(0) var tex0: texture_2d<f32>;\n@group(1) @binding(1) var samp0: sampler;\n@group(1) @binding(2) var tex1: texture_2d<f32>;\n@group(1) @binding(3) var samp1: sampler;\n@group(1) @binding(4) var tex2: texture_2d<f32>;\n@group(1) @binding(5) var samp2: sampler;\nstruct FsInput {\n@location(0) color: vec4<f32>,\n@location(1) uv0: vec2<f32>,\n@location(2) uv1: vec2<f32>,\n@location(3) uv2: vec2<f32>,\n};\n@fragment fn fs_main(inp: FsInput) -> @location(0) vec4<f32> {\nlet t0 = textureSample(tex0, samp0, inp.uv0);\nlet t1 = textureSample(tex1, samp1, inp.uv1);\nlet t2 = textureSample(tex2, samp2, inp.uv2);\nlet primary = inp.color;\nvar prev = primary;\nvar prev_buf = vec4<f32>(")
+    push_f32_6(mut wgsl, (buf_raw & 0xFF).to_f32() / 255.0f32)
+    wgsl.push_str(", ")
+    push_f32_6(mut wgsl, ((buf_raw >> 8) & 0xFF).to_f32() / 255.0f32)
+    wgsl.push_str(", ")
+    push_f32_6(mut wgsl, ((buf_raw >> 16) & 0xFF).to_f32() / 255.0f32)
+    wgsl.push_str(", ")
+    push_f32_6(mut wgsl, ((buf_raw >> 24) & 0xFF).to_f32() / 255.0f32)
+    wgsl.push_str(");\n")
+
+    for i in 0u64..6u64 {
+        let base: u32 = tev_stage_base(i)
+        let src_reg: u32 = pica_regs_read(r, base)
+        let op_reg: u32 = pica_regs_read(r, base + 1)
+        let comb_reg: u32 = pica_regs_read(r, base + 2)
+        let const_reg: u32 = pica_regs_read(r, base + 3)
+        let scale_reg: u32 = pica_regs_read(r, base + 4)
+
+        wgsl.push_str("let c_const_")
+        wgsl.push_u64(i)
+        wgsl.push_str(" = vec4<f32>(")
+        push_f32_6(mut wgsl, (const_reg & 0xFF).to_f32() / 255.0f32)
+        wgsl.push_str(", ")
+        push_f32_6(mut wgsl, ((const_reg >> 8) & 0xFF).to_f32() / 255.0f32)
+        wgsl.push_str(", ")
+        push_f32_6(mut wgsl, ((const_reg >> 16) & 0xFF).to_f32() / 255.0f32)
+        wgsl.push_str(", ")
+        push_f32_6(mut wgsl, ((const_reg >> 24) & 0xFF).to_f32() / 255.0f32)
+        wgsl.push_str(");\n")
+
+        for j in 0u64..3u64 {
+            let j32: u32 = j.to_u32()
+            wgsl.push_str("let c_")
+            wgsl.push_u64(i)
+            wgsl.push_byte('_')
+            wgsl.push_u64(j)
+            wgsl.push_str(" = ")
+            push_color_op_wgsl(mut wgsl, (op_reg >> (j32 * 4)) & 0xF, (src_reg >> (j32 * 4)) & 0xF, i)
+            wgsl.push_str(";\n")
+
+            wgsl.push_str("let a_")
+            wgsl.push_u64(i)
+            wgsl.push_byte('_')
+            wgsl.push_u64(j)
+            wgsl.push_str(" = ")
+            push_alpha_op_wgsl(mut wgsl, (op_reg >> (12 + j32 * 4)) & 7, (src_reg >> (16 + j32 * 4)) & 0xF, i)
+            wgsl.push_str(";\n")
+        }
+
+        wgsl.push_str("let next_rgb_")
+        wgsl.push_u64(i)
+        wgsl.push_str(" = clamp((")
+        push_color_combiner_wgsl(mut wgsl, comb_reg & 0xF, i)
+        wgsl.push_str(") * ")
+        push_scale_1(mut wgsl, scale_reg & 3)
+        wgsl.push_str(", vec3<f32>(0.0), vec3<f32>(1.0));\n")
+
+        wgsl.push_str("let next_a_")
+        wgsl.push_u64(i)
+        wgsl.push_str(" = clamp((")
+        push_alpha_combiner_wgsl(mut wgsl, (comb_reg >> 16) & 0xF, i)
+        wgsl.push_str(") * ")
+        push_scale_1(mut wgsl, (scale_reg >> 16) & 3)
+        wgsl.push_str(", 0.0, 1.0);\n")
+
+        if i < 4 && ((buf_ctrl >> (8 + i.to_u32())) & 1) != 0 {
+            wgsl.push_str("prev_buf = vec4<f32>(prev.rgb, prev_buf.a);\n")
+        }
+        if i < 4 && ((buf_ctrl >> (12 + i.to_u32())) & 1) != 0 {
+            wgsl.push_str("prev_buf = vec4<f32>(prev_buf.rgb, prev.a);\n")
+        }
+
+        wgsl.push_str("prev = vec4<f32>(next_rgb_")
+        wgsl.push_u64(i)
+        wgsl.push_str(", next_a_")
+        wgsl.push_u64(i)
+        wgsl.push_str(");\n")
+    }
+
+    let at_raw: u32 = pica_regs_read(r, 0x0104)
+    if (at_raw & 1) != 0 {
+        let ref_f: f32 = ((at_raw >> 8) & 0xFF).to_f32() / 255.0f32
+        let func: u32 = (at_raw >> 4) & 7
+        wgsl.push_str("if (!(")
+        match func {
+            0 => wgsl.push_str("false")
+            1 => wgsl.push_str("true")
+            2 => {
+                wgsl.push_str("abs(prev.a - ")
+                push_f32_6(mut wgsl, ref_f)
+                wgsl.push_str(") < 0.002")
+            }
+            3 => {
+                wgsl.push_str("abs(prev.a - ")
+                push_f32_6(mut wgsl, ref_f)
+                wgsl.push_str(") >= 0.002")
+            }
+            4 => {
+                wgsl.push_str("prev.a < ")
+                push_f32_6(mut wgsl, ref_f)
+            }
+            5 => {
+                wgsl.push_str("prev.a <= ")
+                push_f32_6(mut wgsl, ref_f)
+            }
+            6 => {
+                wgsl.push_str("prev.a > ")
+                push_f32_6(mut wgsl, ref_f)
+            }
+            _ => {
+                wgsl.push_str("prev.a >= ")
+                push_f32_6(mut wgsl, ref_f)
+            }
+        }
+        wgsl.push_str(")) { discard; }\n")
+    }
+
+    wgsl.push_str("return prev;\n}\n")
+    wgsl
+}
+
+pub fn build_pica_cmdlist() -> Vec<u32> {
+    let c: Vec<u32> = Vec.with_capacity(96u64)
+    // c[0] as packed float24 [1.0, 0.5, 2.0, -0.5] (uploaded w, z, y, x)
+    c.push(0x0000_0000); c.push((0xF << 16) | 0x02C0)
+    c.push(0x00BE_0000); c.push(0x802F_02C1)
+    c.push(0x0000_4000); c.push(0x3F00_003E)
+    // c[1] as f32 [0.25, 0.75, 1.5, 1.0] (extra=3 consecutive, 1 pad word)
+    c.push(0x8000_0001); c.push((0xF << 16) | 0x02C0)
+    c.push(0x3F80_0000); c.push(0x803F_02C1)
+    c.push(0x3FC0_0000); c.push(0x3F40_0000)
+    c.push(0x3E80_0000); c.push(0x0000_0000)
+    // c[2] as f32 [0.5, -0.25, 0.125, 1.0]
+    c.push(0x8000_0002); c.push((0xF << 16) | 0x02C0)
+    c.push(0x3F80_0000); c.push(0x803F_02C1)
+    c.push(0x3E00_0000); c.push(0xBE80_0000)
+    c.push(0x3F00_0000); c.push(0x0000_0000)
+    // Swizzles 0, 1, 2 (extra=2 consecutive)
+    c.push(0x0000_0000); c.push((0xF << 16) | 0x02D5)
+    c.push(0x0006_C36F); c.push(0x802F_02D6)
+    c.push(0x0000_1C9F); c.push(0x0DAC_6C67)
+    // Vertex shader program: MOV/ADD/MUL/DP4/MAD/MOV/ADD/END (extra=7, non-consec, 1 pad word)
+    c.push(0x0000_0000); c.push((0xF << 16) | 0x02CB)
+    c.push(0x4E00_0000); c.push((0x7 << 20) | (0xF << 16) | 0x02CC) // MOV r0, v0 (desc 0)
+    c.push(0x0222_0800); c.push(0x2022_1081) // ADD r1, c0, r0; MUL o1, c1, v1 (desc 1)
+    c.push(0x0802_2880); c.push(0xE200_8222) // DP4 o0, c2, r1; MAD o2, v0, c0, r1 (desc 2)
+    c.push(0x4C61_1002); c.push(0x0080_2180) // MOV o3, r1 (desc 2); ADD o4, v2, v3 (desc 0)
+    c.push(0x8800_0000); c.push(0x0000_0000) // END + pad
+    // TEV buffer color & mask
+    c.push(0xFF40_80C0); c.push((0xF << 16) | 0x00FD)
+    c.push(0x0000_2200); c.push((0xF << 16) | 0x00E0)
+    // Stage 0 (0x0C0): Modulate Primary * Constant, const 0xFFFF_8050
+    c.push(0x00E0_00E0); c.push(0x804F_00C0)
+    c.push(0x0000_0000); c.push(0x0001_0001)
+    c.push(0xFFFF_8050); c.push(0x0000_0000)
+    // Stage 1 (0x0C8): Add Previous + (1-Constant), scale 2.0, const 0xC020_8340
+    c.push(0x00EF_00EF); c.push(0x804F_00C8)
+    c.push(0x0000_0010); c.push(0x0002_0002)
+    c.push(0xC020_8340); c.push(0x0000_0001)
+    // Stage 2 (0x0D0): Interpolate Texture1, Previous, Constant, const 0xA0B6_6030
+    c.push(0x0EF4_0EF4); c.push(0x804F_00D0)
+    c.push(0x0000_3002); c.push(0x0004_0004)
+    c.push(0xA0B6_6030); c.push(0x0000_0000)
+    // Stage 3 (0x0D8): Subtract Previous - PrevBuf, alpha AddSigned, scale 4.0
+    c.push(0x00DF_00DF); c.push(0x804F_00D8)
+    c.push(0x0000_0000); c.push(0x0003_0005)
+    c.push(0x8040_2010); c.push(0x0000_0002)
+    // Stage 4 (0x0F0): MultiplyThenAdd Previous * Texture2 + Constant
+    c.push(0x0E5F_0E5F); c.push(0x804F_00F0)
+    c.push(0x0001_0004); c.push(0x0008_0008)
+    c.push(0xE07F_3F1F); c.push(0x0000_0000)
+    // Stage 5 (0x0F8): AddThenMultiply (Previous + Primary) * Constant
+    c.push(0x0E0F_0E0F); c.push(0x804F_00F8)
+    c.push(0x0000_0000); c.push(0x0009_0009)
+    c.push(0xFFCC_AA88); c.push(0x0000_0000)
+    // Alpha test: enabled, GreaterOrEqual (7), ref 0x20
+    c.push(0x0000_2071); c.push((0xF << 16) | 0x0104)
+    c
+}
+
+pub fn pica_step_checksum(mut st: PicaState, cmdlist: [u32], iter: u64, h_in: u64) -> u64 {
+    pica_state_reset(mut st)
+    process_command_list(mut st, cmdlist)
+
+    let delta: f32 = (iter & 7).to_f32() * 0.125f32
+    let inputs: [f32; 64] = [0.0f32; 64]
+    inputs[0] = 0.25f32 + delta
+    inputs[1] = -0.5f32
+    inputs[2] = 0.75f32
+    inputs[3] = 1.0f32
+    inputs[4] = 0.5f32
+    inputs[5] = 0.25f32
+    inputs[6] = 0.875f32 - delta * 0.5f32
+    inputs[7] = 1.0f32
+    inputs[8] = 0.125f32
+    inputs[9] = 0.625f32
+    inputs[10] = 0.0f32
+    inputs[11] = 1.0f32
+    inputs[12] = 0.375f32
+    inputs[13] = 0.125f32
+    inputs[14] = 0.5f32
+    inputs[15] = 1.0f32
+
+    let vs_out = run_vertex_shader(st.shader, inputs)
+    let h: u64 = h_in
+    for k in 0u64..20u64 {
+        h = dust_common.fnv1a_u32(h, std.f32.to_bits(vs_out[k]))
+    }
+
+    let primary = (0.5f32 + delta * 0.25f32, 0.75f32, 0.625f32, 1.0f32)
+    let t0 = (0.875f32, 0.5f32, 0.75f32, 0.875f32)
+    let t1 = (0.625f32, 0.875f32, 0.5f32, 0.75f32)
+    let t2 = (0.5f32, 0.625f32, 0.875f32, 1.0f32)
+    match evaluate_tev_soft(st.regs, primary, t0, t1, t2) {
+        .Some(col) => {
+            h = dust_common.fnv1a_u32(h, std.f32.to_bits(col.0))
+            h = dust_common.fnv1a_u32(h, std.f32.to_bits(col.1))
+            h = dust_common.fnv1a_u32(h, std.f32.to_bits(col.2))
+            h = dust_common.fnv1a_u32(h, std.f32.to_bits(col.3))
+        }
+        .None => {
+            h = dust_common.fnv1a_u32(h, 0xDEAD_BEEF)
+        }
+    }
+
+    let vs_wgsl = translate_vs_to_wgsl(st.shader)
+    h = dust_common.fnv1a_bytes(h, vs_wgsl.view_of())
+    let fs_wgsl = generate_tev_fragment_wgsl(st.regs)
+    h = dust_common.fnv1a_bytes(h, fs_wgsl.view_of())
+    h
+}

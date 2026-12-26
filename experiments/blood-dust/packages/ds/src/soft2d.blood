@@ -1,0 +1,455 @@
+namespace dust_ds
+
+// Exact DS Engine A Mode 0 2D software renderer matching `dust-soft-2d-base`.
+pub const SOFT2D_WIDTH: u64 = 256u64
+pub const SOFT2D_HEIGHT: u64 = 192u64
+pub const SOFT2D_PIXELS: u64 = 49152u64 // 256 * 192
+pub const SOFT2D_FRAMES: u64 = 200u64
+pub const SOFT2D_SUB_RUNS: u64 = 10u64
+pub const SOFT2D_FRAMES_PER_RUN: u64 = 20u64
+pub const SOFT2D_TOTAL_OPS: u64 = 9830400u64 // 200 * 256 * 192
+
+const BG0_MAP_BASE: u64 = 0x2000u64
+const BG0_TILE_BASE: u64 = 0x0000u64
+const BG1_MAP_BASE: u64 = 0x3000u64
+const BG1_TILE_BASE: u64 = 0x4000u64
+
+@overflow(wrap)
+fn rgb5_to_rgb6_64(val: u16) -> u64 {
+    let v = val.to_u64()
+    ((v << 1u64) & 0x3Eu64) | ((v << 2u64) & 0xF80u64) | ((v << 3u64) & 0x3_E000u64)
+}
+
+@overflow(wrap)
+fn rgb6_to_rgba8(val: u32) -> u32 {
+    let rgb6_8 = (val & 0x3Fu32) | ((val << 2u32) & 0x3F00u32) | ((val << 4u32) & 0x3F_0000u32)
+    0xFF00_0000u32 | (rgb6_8 << 2u32) | ((rgb6_8 >> 4u32) & 0x0003_0303u32)
+}
+
+@overflow(wrap)
+fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    read_u32_le(buf, off).to_u64() | (read_u32_le(buf, off + 4u64).to_u64() << 32u64)
+}
+
+@overflow(wrap)
+fn write_u16_le(mut buf: Vec<u8>, off: u64, val: u16) {
+    buf[off] = (val & 0xFFu16).to_u8()
+    buf[off + 1u64] = (val >> 8u16).to_u8()
+}
+
+@overflow(wrap)
+fn bswap32(v: u32) -> u32 {
+    ((v & 0x0000_00FFu32) << 24u32)
+        | ((v & 0x0000_FF00u32) << 8u32)
+        | ((v & 0x00FF_0000u32) >> 8u32)
+        | ((v & 0xFF00_0000u32) >> 24u32)
+}
+
+@overflow(wrap)
+fn bswap64(v: u64) -> u64 {
+    let lo = bswap32((v & 0xFFFF_FFFFu64).to_u32()).to_u64()
+    let hi = bswap32((v >> 32u64).to_u32()).to_u64()
+    (lo << 32u64) | hi
+}
+
+@overflow(wrap)
+fn blend_pixel(pixel: u64, coeff_a: u32, coeff_b: u32) -> u64 {
+    let top = (pixel & 0xFFFF_FFFFu64).to_u32()
+    let bot = (pixel >> 32u64).to_u32()
+    let r = (top & 0x3Fu32) * coeff_a + (bot & 0x3Fu32) * coeff_b
+    if r > 0x3F0u32 { r = 0x3F0u32 }
+    let g = (top & 0xFC0u32) * coeff_a + (bot & 0xFC0u32) * coeff_b
+    if g > 0xFC00u32 { g = 0xFC00u32 }
+    g = g & 0xFC00u32
+    let b = (top & 0x3_F000u32) * coeff_a + (bot & 0x3_F000u32) * coeff_b
+    if b > 0x3F_0000u32 { b = 0x3F_0000u32 }
+    b = b & 0x3F_0000u32
+    ((r | g | b) >> 4u32).to_u64()
+}
+
+pub struct Soft2dScene {
+    pub bg_vram: Vec<u8>
+    pub obj_vram: Vec<u8>
+    pub bg_palette: Vec<u8>
+    pub obj_palette: Vec<u8>
+    pub oam: Vec<u8>
+    pub obj_scanline: Vec<u32>
+    pub bg_obj_scanline: Vec<u64>
+    pub fb: Vec<u32>
+}
+
+@overflow(wrap)
+pub fn soft2d_new() -> Soft2dScene {
+    let bg_vram = Vec.filled<u8>(0x5000u64, 0u8)
+    let obj_vram = Vec.filled<u8>(0x400u64, 0u8)
+    let bg_palette = Vec.filled<u8>(0x200u64, 0u8)
+    let obj_palette = Vec.filled<u8>(0x200u64, 0u8)
+    let oam = Vec.filled<u8>(0x400u64, 0u8)
+
+    // BG palette: entry 0 = backdrop 0x2463
+    write_u16_le(mut bg_palette, 0u64, 0x2463u16)
+    for c in 1u64..256u64 {
+        let r = (c * 7u64 + 5u64) & 31u64
+        let g = (c * 11u64 + 13u64) & 31u64
+        let b = (c * 5u64 + 19u64) & 31u64
+        let col = (0x8000u64 | r | (g << 5u64) | (b << 10u64)).to_u16()
+        write_u16_le(mut bg_palette, c * 2u64, col)
+    }
+
+    // OBJ palette
+    for c in 1u64..256u64 {
+        let r = (c * 13u64 + 3u64) & 31u64
+        let g = (c * 7u64 + 21u64) & 31u64
+        let b = (c * 9u64 + 11u64) & 31u64
+        let col = (0x8000u64 | r | (g << 5u64) | (b << 10u64)).to_u16()
+        write_u16_le(mut obj_palette, c * 2u64, col)
+    }
+
+    // BG0 4bpp tiles (32 tiles * 32 bytes @ 0x0000)
+    for t in 0u64..32u64 {
+        for y in 0u64..8u64 {
+            for b in 0u64..4u64 {
+                let v0 = if ((t + y + b * 2u64) & 3u64) == 0u64 {
+                    0u64
+                } else {
+                    1u64 + ((t * 5u64 + y * 3u64 + b * 2u64) % 15u64)
+                }
+                let v1 = if ((t + y + b * 2u64 + 1u64) & 3u64) == 0u64 {
+                    0u64
+                } else {
+                    1u64 + ((t * 7u64 + y * 2u64 + b * 3u64) % 15u64)
+                }
+                bg_vram[BG0_TILE_BASE + t * 32u64 + y * 4u64 + b] = (v0 | (v1 << 4u64)).to_u8()
+            }
+        }
+    }
+
+    // BG1 8bpp tiles (32 tiles * 64 bytes @ 0x4000)
+    for t in 0u64..32u64 {
+        for y in 0u64..8u64 {
+            for x in 0u64..8u64 {
+                let val = if ((t + x + y) & 7u64) == 0u64 {
+                    0u64
+                } else {
+                    1u64 + ((t * 17u64 + y * 9u64 + x * 5u64) % 255u64)
+                }
+                bg_vram[BG1_TILE_BASE + t * 64u64 + y * 8u64 + x] = val.to_u8()
+            }
+        }
+    }
+
+    // BG0 map (32x32 @ 0x2000)
+    for ty in 0u64..32u64 {
+        for tx in 0u64..32u64 {
+            let tile = if ((tx + ty * 2u64) & 7u64) == 0u64 {
+                0u64
+            } else {
+                (tx * 3u64 + ty * 5u64) & 31u64
+            }
+            let hflip = (tx & 1u64) << 10u64
+            let vflip = (ty & 1u64) << 11u64
+            let pal = ((tx + ty) & 15u64) << 12u64
+            let entry = (tile | hflip | vflip | pal).to_u16()
+            write_u16_le(mut bg_vram, BG0_MAP_BASE + (ty * 32u64 + tx) * 2u64, entry)
+        }
+    }
+
+    // BG1 map (32x32 @ 0x3000)
+    for ty in 0u64..32u64 {
+        for tx in 0u64..32u64 {
+            let tile = (tx * 7u64 + ty * 3u64) & 31u64
+            let hflip = ((tx >> 1u64) & 1u64) << 10u64
+            let vflip = ((ty >> 1u64) & 1u64) << 11u64
+            let entry = (tile | hflip | vflip).to_u16()
+            write_u16_le(mut bg_vram, BG1_MAP_BASE + (ty * 32u64 + tx) * 2u64, entry)
+        }
+    }
+
+    // OBJ 4bpp tiles (16 tiles * 32 bytes @ 0x0000)
+    for t in 0u64..16u64 {
+        for y in 0u64..8u64 {
+            for b in 0u64..4u64 {
+                let v0 = if ((t + y + b) & 3u64) == 0u64 {
+                    0u64
+                } else {
+                    1u64 + ((t * 3u64 + y * 5u64 + b * 7u64) % 15u64)
+                }
+                let v1 = if ((t + y + b + 2u64) & 3u64) == 0u64 {
+                    0u64
+                } else {
+                    1u64 + ((t * 11u64 + y * 2u64 + b * 3u64) % 15u64)
+                }
+                obj_vram[t * 32u64 + y * 4u64 + b] = (v0 | (v1 << 4u64)).to_u8()
+            }
+        }
+    }
+
+    // 16 active 8x8 4bpp OBJs, remaining 112 disabled (attr0 = 0x0200)
+    for i in 0u64..16u64 {
+        let off = i * 8u64
+        let y = (i * 11u64 + 7u64) % 180u64
+        let x = (i * 15u64 + 13u64) % 244u64
+        let mode = if (i & 1u64) == 0u64 { 0u64 } else { 1u64 }
+        let attr0 = (y | (mode << 10u64)).to_u16()
+        let xflip = (i & 2u64) << 11u64
+        let yflip = (i & 4u64) << 11u64
+        let attr1 = (x | xflip | yflip).to_u16()
+        let prio = i % 3u64
+        let pal = i & 15u64
+        let attr2 = (i | (prio << 10u64) | (pal << 12u64)).to_u16()
+        write_u16_le(mut oam, off, attr0)
+        write_u16_le(mut oam, off + 2u64, attr1)
+        write_u16_le(mut oam, off + 4u64, attr2)
+    }
+    for i in 16u64..128u64 {
+        write_u16_le(mut oam, i * 8u64, 0x0200u16)
+    }
+
+    Soft2dScene {
+        bg_vram,
+        obj_vram,
+        bg_palette,
+        obj_palette,
+        oam,
+        obj_scanline: Vec.filled<u32>(SOFT2D_WIDTH, 0x1000_0000u32),
+        bg_obj_scanline: Vec.filled<u64>(SOFT2D_WIDTH, 0u64),
+        fb: Vec.filled<u32>(SOFT2D_PIXELS, 0u32),
+    }
+}
+
+@overflow(wrap)
+fn prerender_objs_line(mut s: Soft2dScene, line: u32) {
+    for i in 0u64..SOFT2D_WIDTH {
+        s.obj_scanline[i] = 4u32 << 26u32
+    }
+
+    for p_inv in 0u32..4u32 {
+        let priority = 3u32 - p_inv
+        for obj_inv in 0u64..128u64 {
+            let obj_i = 127u64 - obj_inv
+            let oam_start = obj_i * 8u64
+            let attr2 = read_u16_le(s.oam, oam_start + 4u64).to_u32()
+            if ((attr2 >> 10u32) & 3u32) != priority {
+                continue
+            }
+            let attr0 = read_u16_le(s.oam, oam_start).to_u32()
+            if (attr0 & 0x0300u32) == 0x0200u32 {
+                // Normal disabled OBJ
+                continue
+            }
+            let y_start = attr0 & 0xFFu32
+            let y_in_obj = (line - y_start) & 0xFFu32
+            if y_in_obj >= 8u32 {
+                continue
+            }
+            let attr1 = read_u16_le(s.oam, oam_start + 2u64).to_u32()
+            let x_start_raw = (attr1 & 0x1FFu32).to_i32()
+            let x_start = (x_start_raw << 23i32) >> 23i32
+            if x_start <= -8i32 || x_start >= 256i32 {
+                continue
+            }
+            let y_eff = if (attr1 & 0x2000u32) != 0u32 { y_in_obj ^ 7u32 } else { y_in_obj }
+            let x_flip = (attr1 & 0x1000u32) != 0u32
+            let tile_num = attr2 & 0x3FFu32
+            let tile_base = ((tile_num << 5u32) + (y_eff << 2u32)).to_u64() & 0x3_FFFCu64
+            let pixels = read_u32_le(s.obj_vram, tile_base)
+            let pal_base = ((attr2 >> 12u32) & 0xFu32) << 4u32
+            let force_blend = if ((attr0 >> 10u32) & 3u32) == 1u32 { 0x0100_0000u32 } else { 0u32 }
+            let base_attr = (priority << 26u32) | force_blend
+
+            let start_x: i32 = if x_start < 0i32 { 0i32 } else { x_start }
+            let end_x: i32 = if x_start + 8i32 > 256i32 { 256i32 } else { x_start + 8i32 }
+            let x_in_obj: u32 = if x_start < 0i32 { (-x_start).to_u32() } else { 0u32 }
+            if x_flip {
+                x_in_obj = 7u32 - x_in_obj
+            }
+            let x = start_x
+            while x < end_x {
+                let ci = (pixels >> (x_in_obj << 2u32)) & 0xFu32
+                if ci != 0u32 {
+                    s.obj_scanline[x.to_u64()] = base_attr | pal_base | ci
+                }
+                if x_flip {
+                    x_in_obj = x_in_obj - 1u32
+                } else {
+                    x_in_obj = x_in_obj + 1u32
+                }
+                x = x + 1i32
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn render_bg0_text_4bpp(mut s: Soft2dScene, vcount: u32, scroll_x: u32, scroll_y: u32) {
+    let y = scroll_y + vcount
+    let map_row = BG0_MAP_BASE + (((y & 0xF8u32) << 3u32).to_u64())
+    let y_in_tile = y & 7u32
+    let pixel_attrs: u64 = 1u64 << 26u64 // color_effects_mask = 1 << 0
+    let x = scroll_x
+    let pixels = 0u32
+    let pal_base = 0u64
+
+    for i in 0u64..SOFT2D_WIDTH {
+        if i == 0u64 || (x & 7u32) == 0u32 {
+            let tx = ((x >> 3u32) & 31u32).to_u64()
+            let tile = read_u16_le(s.bg_vram, map_row + tx * 2u64).to_u32()
+            let y_eff = if (tile & 0x0800u32) == 0u32 { y_in_tile } else { 7u32 ^ y_in_tile }
+            let taddr = BG0_TILE_BASE + (((tile & 0x3FFu32) << 5u32) | (y_eff << 2u32)).to_u64()
+            pal_base = ((tile >> 12u32) << 5u32).to_u64()
+            pixels = read_u32_le(s.bg_vram, taddr)
+            if (tile & 0x0400u32) != 0u32 {
+                pixels = bswap32(pixels)
+                pixels = ((pixels >> 4u32) & 0x0F0F_0F0Fu32) | ((pixels << 4u32) & 0xF0F0_F0F0u32)
+            }
+        }
+        let ci = (pixels >> ((x & 7u32) << 2u32)) & 0xFu32
+        if ci != 0u32 {
+            let color = read_u16_le(s.bg_palette, pal_base | (ci.to_u64() << 1u64))
+            s.bg_obj_scanline[i] = (s.bg_obj_scanline[i] << 32u64) | rgb5_to_rgb6_64(color) | pixel_attrs
+        }
+        x = x + 1u32
+    }
+}
+
+@overflow(wrap)
+fn render_bg1_text_8bpp(mut s: Soft2dScene, vcount: u32, scroll_x: u32, scroll_y: u32) {
+    let y = scroll_y + vcount
+    let map_row = BG1_MAP_BASE + (((y & 0xF8u32) << 3u32).to_u64())
+    let y_in_tile = y & 7u32
+    let pixel_attrs: u64 = 1u64 << 27u64 // color_effects_mask = 1 << 1
+    let x = scroll_x
+    let pixels = 0u64
+
+    for i in 0u64..SOFT2D_WIDTH {
+        if i == 0u64 || (x & 7u32) == 0u32 {
+            let tx = ((x >> 3u32) & 31u32).to_u64()
+            let tile = read_u16_le(s.bg_vram, map_row + tx * 2u64).to_u32()
+            let y_eff = if (tile & 0x0800u32) == 0u32 { y_in_tile } else { 7u32 ^ y_in_tile }
+            let taddr = BG1_TILE_BASE + (((tile & 0x3FFu32) << 6u32) | (y_eff << 3u32)).to_u64()
+            pixels = read_u64_le(s.bg_vram, taddr)
+            if (tile & 0x0400u32) != 0u32 {
+                pixels = bswap64(pixels)
+            }
+        }
+        let ci = ((pixels >> (((x & 7u32) << 3u32).to_u64())) & 0xFFu64)
+        if ci != 0u64 {
+            let color = read_u16_le(s.bg_palette, ci << 1u64)
+            s.bg_obj_scanline[i] = (s.bg_obj_scanline[i] << 32u64) | rgb5_to_rgb6_64(color) | pixel_attrs
+        }
+        x = x + 1u32
+    }
+}
+
+@overflow(wrap)
+fn composite_objs_prio(mut s: Soft2dScene, priority: u32) {
+    let obj_mask: u64 = 1u64 << 30u64 // color_effects_mask = 1 << 4
+    for i in 0u64..SOFT2D_WIDTH {
+        let obj_pixel = s.obj_scanline[i]
+        if ((obj_pixel >> 26u32) & 7u32) == priority {
+            let pixel_attrs = (obj_pixel & 0x03FC_0000u32).to_u64() | obj_mask
+            let pal_idx = (obj_pixel & 0xFFFu32).to_u64()
+            let color = read_u16_le(s.obj_palette, pal_idx << 1u64)
+            s.bg_obj_scanline[i] = (s.bg_obj_scanline[i] << 32u64) | rgb5_to_rgb6_64(color) | pixel_attrs
+        }
+    }
+}
+
+@overflow(wrap)
+fn finish_scanline(mut s: Soft2dScene, vcount: u64, b_mode: u32, b_factor: u32) {
+    let target_1_mask: u64 = 0x11u64 // BG0 | OBJ
+    let target_2_mask: u64 = 0x22u64 // BG1 | Backdrop
+    let coeff_a: u32 = 10u32
+    let coeff_b: u32 = 8u32
+    let row_off = vcount * SOFT2D_WIDTH
+
+    for i in 0u64..SOFT2D_WIDTH {
+        let p = s.bg_obj_scanline[i]
+        let bot_matches = (((p >> 58u64) & 0x3Fu64) & target_2_mask) != 0u64
+        let force_blend = (p & (1u64 << 24u64)) != 0u64
+        let top_matches = (((p >> 26u64) & 0x3Fu64) & target_1_mask) != 0u64
+
+        let blended = if (force_blend && bot_matches) || (top_matches && bot_matches) {
+            blend_pixel(p, coeff_a, coeff_b)
+        } else {
+            p
+        }
+
+        let px = (blended & 0x3_FFFFu64).to_u32()
+        let out_px = if b_mode == 1u32 && b_factor != 0u32 {
+            let comp = 0x3_FFFFu32 ^ px
+            let inc = ((((comp & 0x3_F03Fu32) * b_factor) & 0x3F_03F0u32)
+                | (((comp & 0xFC0u32) * b_factor) & 0xFC00u32)) >> 4u32
+            rgb6_to_rgba8(px + inc)
+        } else if b_mode == 2u32 && b_factor != 0u32 {
+            let dec = ((((px & 0x3_F03Fu32) * b_factor) & 0x3F_03F0u32)
+                | (((px & 0xFC0u32) * b_factor) & 0xFC00u32)) >> 4u32
+            rgb6_to_rgba8(px - dec)
+        } else {
+            rgb6_to_rgba8(px)
+        }
+        s.fb[row_off + i] = out_px
+    }
+}
+
+@overflow(wrap)
+pub fn soft2d_render_frame(mut s: Soft2dScene, frame: u64) {
+    let backdrop = read_u16_le(s.bg_palette, 0u64)
+    let backdrop_pixel = rgb5_to_rgb6_64(backdrop) | (1u64 << 31u64) // mask = 1 << 5
+
+    let s0x = ((frame * 3u64) & 0x1FFu64).to_u32()
+    let s0y = ((frame * 2u64) & 0xFFu64).to_u32()
+    let s1x = (frame & 0x1FFu64).to_u32()
+    let s1y = ((frame * 3u64) & 0xFFu64).to_u32()
+
+    let phase = (frame % 34u64).to_u32()
+    let b_mode: u32 = if phase < 17u32 { 1u32 } else { 2u32 }
+    let b_factor: u32 = if phase < 17u32 { phase } else { phase - 17u32 }
+
+    for vcount in 0u64..SOFT2D_HEIGHT {
+        for i in 0u64..SOFT2D_WIDTH {
+            s.bg_obj_scanline[i] = backdrop_pixel
+        }
+        prerender_objs_line(mut s, vcount.to_u32())
+        // Priority 3: OBJs only
+        composite_objs_prio(mut s, 3u32)
+        // Priority 2: BG1 then OBJs
+        render_bg1_text_8bpp(mut s, vcount.to_u32(), s1x, s1y)
+        composite_objs_prio(mut s, 2u32)
+        // Priority 1: BG0 then OBJs
+        render_bg0_text_4bpp(mut s, vcount.to_u32(), s0x, s0y)
+        composite_objs_prio(mut s, 1u32)
+        // Priority 0: OBJs only
+        composite_objs_prio(mut s, 0u32)
+        finish_scanline(mut s, vcount, b_mode, b_factor)
+    }
+}
+
+pub fn soft2d_checksum(s: Soft2dScene) -> u64 {
+    let h = dust_common.fnv1a_init()
+    for i in 0u64..SOFT2D_PIXELS {
+        h = dust_common.fnv1a_u32(h, s.fb[i])
+    }
+    h
+}
+
+pub fn run_soft2d_frames(frames: u64) -> u64 {
+    let s = soft2d_new()
+    for f in 0u64..frames {
+        soft2d_render_frame(mut s, f)
+    }
+    soft2d_checksum(s)
+}
