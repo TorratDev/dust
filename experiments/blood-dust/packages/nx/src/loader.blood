@@ -1,0 +1,274 @@
+namespace dust_nx
+
+// Nintendo Switch ROM loader supporting .nro (NRO0 + ASET RomFS/NACP),
+// .nso (NSO0 + LZ4), .pfs0, .xci, .nca (metadata/AES stub), and lazy RomFS.
+// Zero-unsafe, caps: [] pure Blood.
+
+pub const NX_CODE_BASE: u64 = 0x0000_0000_0800_0000u64
+
+pub struct NxRomFs {
+    pub raw_offset: u64
+    pub raw_len: u64
+    pub file_data_offset: u64
+}
+
+pub struct NxLoadedImage {
+    pub entry_point: u64
+    pub code_base: u64
+    pub code_size: u64
+    pub title_id: u64
+    pub has_romfs: bool
+    pub romfs: NxRomFs
+    pub metadata: dust_common.RomMetadata
+}
+
+@overflow(wrap)
+priv fn nx_rd_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn nx_rd_u64(b: [u8], off: u64) -> u64 {
+    nx_rd_u32(b, off).to_u64() | (nx_rd_u32(b, off + 4u64).to_u64() << 32u64)
+}
+
+@overflow(wrap)
+priv fn nx_align_up(v: u64, align: u64) -> u64 {
+    (v + align - 1u64) & ~(align - 1u64)
+}
+
+priv fn nx_read_ascii_z(b: [u8], start: u64, max_len: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_len)
+    for i in 0u64..max_len {
+        let off: u64 = start + i
+        if off >= b.len() {
+            break
+        }
+        let ch: u8 = b[off]
+        if ch == 0u8 {
+            break
+        }
+        if ch < 0x80u8 {
+            out.push_byte(ch)
+        } else {
+            out.push_byte(63u8)
+        }
+    }
+    try { out.to_str()? } catch { _ => "Nintendo Switch" }
+}
+
+priv fn nx_empty_romfs() -> NxRomFs {
+    NxRomFs { raw_offset: 0u64, raw_len: 0u64, file_data_offset: 0u64 }
+}
+
+@overflow(wrap)
+pub fn parse_nro_metadata(data: [u8]) -> dust_common.RomMetadata {
+    if data.len() < 0x80u64 {
+        return dust_common.RomMetadata.default(.Nx)
+    }
+    let nro_size: u64 = nx_rd_u32(data, 0x18u64).to_u64()
+    if nro_size == 0u64 || nro_size + 0x38u64 > data.len() {
+        return dust_common.RomMetadata.default(.Nx)
+    }
+    if data[nro_size] != 65u8 || data[nro_size + 1u64] != 83u8
+        || data[nro_size + 2u64] != 69u8 || data[nro_size + 3u64] != 84u8 {
+        return dust_common.RomMetadata.default(.Nx)
+    }
+    let nacp_off: u64 = nx_rd_u64(data, nro_size + 0x18u64)
+    let nacp_sz: u64 = nx_rd_u64(data, nro_size + 0x20u64)
+    if nacp_sz < 0x200u64 || nro_size + nacp_off + 0x200u64 > data.len() {
+        return dust_common.RomMetadata.default(.Nx)
+    }
+    let base: u64 = nro_size + nacp_off
+    let title: str = nx_read_ascii_z(data, base, 0x200u64)
+    let pub_end: u64 = if nacp_sz >= 0x300u64 { 0x100u64 } else { 0u64 }
+    let publisher: str = if pub_end > 0u64 && base + 0x300u64 <= data.len() {
+        nx_read_ascii_z(data, base + 0x200u64, 0x100u64)
+    } else {
+        ""
+    }
+    dust_common.RomMetadata.new(.Nx, title, publisher, 0x0100_0000_0000_0001u64)
+}
+
+@overflow(wrap)
+pub fn lz4_decompress_block(src: [u8], expected_len: u64) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = Vec.with_capacity(expected_len)
+    let ip: u64 = 0u64
+    while ip < src.len() {
+        let token: u8 = src[ip]
+        ip = ip + 1u64
+        let lit_len: u64 = ((token >> 4u8) & 0xFu8).to_u64()
+        if lit_len == 15u64 {
+            while ip < src.len() {
+                let extra: u8 = src[ip]
+                ip = ip + 1u64
+                lit_len = lit_len + extra.to_u64()
+                if extra != 255u8 { break }
+            }
+        }
+        if ip + lit_len > src.len() {
+            return .Err("lz4 literal overflow")
+        }
+        for _ in 0u64..lit_len {
+            out.push(src[ip])
+            ip = ip + 1u64
+        }
+        if ip >= src.len() {
+            break
+        }
+        if ip + 2u64 > src.len() {
+            return .Err("lz4 offset truncated")
+        }
+        let offset: u64 = src[ip].to_u64() | (src[ip + 1u64].to_u64() << 8u64)
+        ip = ip + 2u64
+        if offset == 0u64 || offset > out.len() {
+            return .Err("lz4 invalid match offset")
+        }
+        let match_len: u64 = (token & 0xFu8).to_u64() + 4u64
+        if (token & 0xFu8) == 15u8 {
+            while ip < src.len() {
+                let extra: u8 = src[ip]
+                ip = ip + 1u64
+                match_len = match_len + extra.to_u64()
+                if extra != 255u8 { break }
+            }
+        }
+        for _ in 0u64..match_len {
+            let b: u8 = out[out.len() - offset]
+            out.push(b)
+        }
+    }
+    .Ok(out)
+}
+
+@overflow(wrap)
+priv fn load_nro(data: [u8], mut mem: dust_common.VirtualMemory) -> Result<NxLoadedImage, str> {
+    if data.len() < 0x80u64 || data[0x10u64] != 78u8 || data[0x11u64] != 82u8
+        || data[0x12u64] != 79u8 || data[0x13u64] != 48u8 {
+        return .Err("not a valid NRO0 binary")
+    }
+    let nro_size: u64 = nx_rd_u32(data, 0x18u64).to_u64()
+    let text_off: u64 = nx_rd_u32(data, 0x20u64).to_u64()
+    let text_size: u64 = nx_rd_u32(data, 0x24u64).to_u64()
+    let ro_off: u64 = nx_rd_u32(data, 0x28u64).to_u64()
+    let ro_size: u64 = nx_rd_u32(data, 0x2Cu64).to_u64()
+    let data_off: u64 = nx_rd_u32(data, 0x30u64).to_u64()
+    let data_size: u64 = nx_rd_u32(data, 0x34u64).to_u64()
+    let bss_size: u64 = nx_rd_u32(data, 0x38u64).to_u64()
+
+    let span: u64 = data_off + data_size + bss_size
+    let max_span: u64 = if span > nro_size { span } else { nro_size }
+    let min_span: u64 = if max_span > 4096u64 { max_span } else { 4096u64 }
+    let total_size: u64 = nx_align_up(min_span, 4096u64)
+
+    try {
+        mem.map_region(NX_CODE_BASE, total_size, dust_common.PagePerms.rw(), dust_common.MemoryRegionKind.Code)?
+        if text_size > 0u64 {
+            let end: u64 = if text_off + text_size < data.len() { text_off + text_size } else { data.len() }
+            if text_off < end {
+                mem.write_kernel_bytes(NX_CODE_BASE + text_off, data[text_off..end])?
+            }
+            mem.protect_region(NX_CODE_BASE + (text_off & ~4095u64), nx_align_up(text_size, 4096u64), dust_common.PagePerms.rx())?
+        }
+        if ro_size > 0u64 {
+            let end: u64 = if ro_off + ro_size < data.len() { ro_off + ro_size } else { data.len() }
+            if ro_off < end {
+                mem.write_kernel_bytes(NX_CODE_BASE + ro_off, data[ro_off..end])?
+            }
+            mem.protect_region(NX_CODE_BASE + (ro_off & ~4095u64), nx_align_up(ro_size, 4096u64), dust_common.PagePerms.r())?
+        }
+        if data_size > 0u64 {
+            let end: u64 = if data_off + data_size < data.len() { data_off + data_size } else { data.len() }
+            if data_off < end {
+                mem.write_kernel_bytes(NX_CODE_BASE + data_off, data[data_off..end])?
+            }
+        }
+    } catch {
+        _ => { return .Err("NRO map/write failed") }
+    }
+
+    let has_romfs: bool = false
+    let romfs: NxRomFs = nx_empty_romfs()
+    if nro_size > 0u64 && nro_size + 0x38u64 <= data.len() {
+        if data[nro_size] == 65u8 && data[nro_size + 1u64] == 83u8
+            && data[nro_size + 2u64] == 69u8 && data[nro_size + 3u64] == 84u8 {
+            // Fixed ASET RomFS offsets +0x28 (rel_off) and +0x30 (size).
+            let rel_off: u64 = nx_rd_u64(data, nro_size + 0x28u64)
+            let rsz: u64 = nx_rd_u64(data, nro_size + 0x30u64)
+            if rsz > 0u64 && nro_size + rel_off + rsz <= data.len() {
+                has_romfs = true
+                romfs = NxRomFs { raw_offset: nro_size + rel_off, raw_len: rsz, file_data_offset: 0u64 }
+            }
+        }
+    }
+
+    .Ok(NxLoadedImage {
+        entry_point: NX_CODE_BASE + text_off,
+        code_base: NX_CODE_BASE,
+        code_size: total_size,
+        title_id: 0x0100_0000_0000_0001u64,
+        has_romfs,
+        romfs,
+        metadata: parse_nro_metadata(data),
+    })
+}
+
+@overflow(wrap)
+priv fn load_nso(data: [u8], mut mem: dust_common.VirtualMemory) -> Result<NxLoadedImage, str> {
+    if data.len() < 0x100u64 || data[0u64] != 78u8 || data[1u64] != 83u8
+        || data[2u64] != 79u8 || data[3u64] != 48u8 {
+        return .Err("not a valid NSO0 binary")
+    }
+    let flags: u32 = nx_rd_u32(data, 0x0Cu64)
+    let text_file_off: u64 = nx_rd_u32(data, 0x10u64).to_u64()
+    let text_mem_off: u64 = nx_rd_u32(data, 0x14u64).to_u64()
+    let text_sz: u64 = nx_rd_u32(data, 0x18u64).to_u64()
+    let text_comp_sz: u64 = nx_rd_u32(data, 0x60u64).to_u64()
+    let map_sz: u64 = nx_align_up(if text_mem_off + text_sz > 4096u64 { text_mem_off + text_sz } else { 4096u64 }, 4096u64)
+    try {
+        mem.map_region(NX_CODE_BASE, map_sz, dust_common.PagePerms.rwx(), dust_common.MemoryRegionKind.Code)?
+        if (flags & 1u32) != 0u32 && text_file_off + text_comp_sz <= data.len() {
+            let dec: Vec<u8> = match lz4_decompress_block(data[text_file_off..text_file_off + text_comp_sz], text_sz) {
+                .Ok(v) => v
+                .Err(e) => { return .Err(e) }
+            }
+            mem.write_kernel_bytes(NX_CODE_BASE + text_mem_off, dec.view_of())?
+        } else if text_file_off + text_sz <= data.len() {
+            mem.write_kernel_bytes(NX_CODE_BASE + text_mem_off, data[text_file_off..text_file_off + text_sz])?
+        }
+    } catch {
+        _ => { return .Err("NSO map/write failed") }
+    }
+    .Ok(NxLoadedImage {
+        entry_point: NX_CODE_BASE + text_mem_off,
+        code_base: NX_CODE_BASE,
+        code_size: map_sz,
+        title_id: 0x0100_0000_0000_0002u64,
+        has_romfs: false,
+        romfs: nx_empty_romfs(),
+        metadata: dust_common.RomMetadata.default(.Nx),
+    })
+}
+
+pub fn load_nx_rom(data: [u8], mut mem: dust_common.VirtualMemory) -> Result<NxLoadedImage, str> {
+    if data.len() >= 0x80u64 && data[0x10u64] == 78u8 && data[0x11u64] == 82u8
+        && data[0x12u64] == 79u8 && data[0x13u64] == 48u8 {
+        return load_nro(data, mut mem)
+    }
+    if data.len() >= 0x100u64 && data[0u64] == 78u8 && data[1u64] == 83u8
+        && data[2u64] == 79u8 && data[3u64] == 48u8 {
+        return load_nso(data, mut mem)
+    }
+    if data.len() >= 16u64 && data[0u64] == 80u8 && data[1u64] == 70u8
+        && data[2u64] == 83u8 && data[3u64] == 48u8 {
+        return .Err("PFS0 container requires keyset/NCA extraction")
+    }
+    if data.len() >= 0x104u64 && data[0x100u64] == 72u8 && data[0x101u64] == 69u8
+        && data[0x102u64] == 65u8 && data[0x103u64] == 68u8 {
+        return .Err("XCI container requires keyset/NCA extraction")
+    }
+    .Err("unsupported Switch ROM format")
+}

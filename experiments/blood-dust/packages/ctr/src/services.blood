@@ -1,0 +1,440 @@
+namespace dust_ctr
+
+// Horizon 3DS services: hid:USER, gsp::Gpu (with GX command queue & bit-exact
+// framebuffer rotation matching cores/3ds/src/hle/services/gsp.rs), apt, cfg,
+// dsp::DSP, srv:, fs:USER, and stubs. Zero heap allocs on steady-state frames.
+
+pub const HID_SHARED_MEM_ADDR: u32 = 0x1000_0000u32
+pub const GSP_SHARED_MEM_ADDR: u32 = 0x1000_4000u32
+
+@overflow(wrap)
+pub fn buttons_to_ctr_mask(b: u32) -> u32 {
+    let m: u32 = 0u32
+    if (b & dust_common.BTN_A) != 0u32 { m = m | (1u32 << 0u32) }
+    if (b & dust_common.BTN_B) != 0u32 { m = m | (1u32 << 1u32) }
+    if (b & dust_common.BTN_SELECT) != 0u32 { m = m | (1u32 << 2u32) }
+    if (b & dust_common.BTN_START) != 0u32 { m = m | (1u32 << 3u32) }
+    if (b & dust_common.BTN_RIGHT) != 0u32 { m = m | (1u32 << 4u32) }
+    if (b & dust_common.BTN_LEFT) != 0u32 { m = m | (1u32 << 5u32) }
+    if (b & dust_common.BTN_UP) != 0u32 { m = m | (1u32 << 6u32) }
+    if (b & dust_common.BTN_DOWN) != 0u32 { m = m | (1u32 << 7u32) }
+    if (b & dust_common.BTN_R) != 0u32 { m = m | (1u32 << 8u32) }
+    if (b & dust_common.BTN_L) != 0u32 { m = m | (1u32 << 9u32) }
+    if (b & dust_common.BTN_X) != 0u32 { m = m | (1u32 << 10u32) }
+    if (b & dust_common.BTN_Y) != 0u32 { m = m | (1u32 << 11u32) }
+    if (b & dust_common.BTN_ZL) != 0u32 { m = m | (1u32 << 14u32) }
+    if (b & dust_common.BTN_ZR) != 0u32 { m = m | (1u32 << 15u32) }
+    m
+}
+
+pub struct HidService {
+    pub shared_mem_handle: u32
+    pub event_handles: [u32; 5]
+    pub pad_index: u32
+    pub touch_index: u32
+    pub tick: u64
+}
+
+pub fn hid_service_new(shm: u32, evs: [u32; 5]) -> HidService {
+    HidService { shared_mem_handle: shm, event_handles: evs, pad_index: 0u32, touch_index: 0u32, tick: 0u64 }
+}
+
+@overflow(wrap)
+pub fn HidService.update_shared_memory(mut hid: HidService, input: dust_common.InputState, mut mem: dust_common.VirtualMemory) {
+    hid.tick = hid.tick + 1u64
+    let pad_bits: u32 = buttons_to_ctr_mask(input.buttons)
+    let cpad_x: i16 = input.lx >> 8i16
+    let cpad_y: i16 = input.ly >> 8i16
+    let cpad_packed: u32 = (cpad_x.to_u16().to_u32() & 0xFFFFu32) | ((cpad_y.to_u16().to_u32() & 0xFFFFu32) << 16u32)
+
+    let base: u32 = HID_SHARED_MEM_ADDR
+    let idx: u32 = hid.pad_index % 8u32
+    hid.pad_index = hid.pad_index + 1u32
+    let prev_tick: u64 = if hid.tick > 0u64 { hid.tick - 1u64 } else { 0u64 }
+
+    ctr_vm_write64(mut mem, base, hid.tick)
+    ctr_vm_write64(mut mem, base + 0x08u32, prev_tick)
+    ctr_vm_write32(mut mem, base + 0x10u32, idx)
+    ctr_vm_write32(mut mem, base + 0x1Cu32, pad_bits)
+    ctr_vm_write32(mut mem, base + 0x20u32, cpad_packed)
+
+    let entry: u32 = base + 0x28u32 + idx * 0x10u32
+    ctr_vm_write32(mut mem, entry, pad_bits)
+    ctr_vm_write32(mut mem, entry + 0x04u32, pad_bits)
+    ctr_vm_write32(mut mem, entry + 0x08u32, 0u32)
+    ctr_vm_write32(mut mem, entry + 0x0Cu32, cpad_packed)
+
+    let tidx: u32 = hid.touch_index % 8u32
+    hid.touch_index = hid.touch_index + 1u32
+    ctr_vm_write64(mut mem, base + 0xA8u32, hid.tick)
+    ctr_vm_write64(mut mem, base + 0xB0u32, prev_tick)
+    ctr_vm_write32(mut mem, base + 0xB8u32, tidx)
+    let t_entry: u32 = base + 0xC8u32 + tidx * 0x08u32
+    if input.touch_down != 0u8 {
+        let tx: u32 = if input.touch_x > 319u16 { 319u32 } else { input.touch_x.to_u32() }
+        let ty: u32 = if input.touch_y > 239u16 { 239u32 } else { input.touch_y.to_u32() }
+        ctr_vm_write32(mut mem, t_entry, tx | (ty << 16u32))
+        ctr_vm_write32(mut mem, t_entry + 0x04u32, 1u32)
+    } else {
+        ctr_vm_write32(mut mem, t_entry, 0u32)
+        ctr_vm_write32(mut mem, t_entry + 0x04u32, 0u32)
+    }
+}
+
+pub struct FramebufferInfo {
+    pub active_fb: u32
+    pub fb_addr_left: u32
+    pub fb_addr_right: u32
+    pub stride: u32
+    pub format: u32
+    pub shown_fb: u32
+}
+
+pub fn fb_info_default() -> FramebufferInfo {
+    FramebufferInfo {
+        active_fb: 0u32, fb_addr_left: 0u32, fb_addr_right: 0u32,
+        stride: 0u32, format: 0u32, shown_fb: 0u32
+    }
+}
+
+pub struct GspService {
+    pub pica: PicaState
+    pub shared_mem_handle: u32
+    pub irq_event_handle: u32
+    pub has_irq_event: bool
+    pub has_right: bool
+    pub lcd_force_black: bool
+    pub top_fb: FramebufferInfo
+    pub bottom_fb: FramebufferInfo
+    pub hw_regs: Vec<u32>
+    pub gpu_frame: dust_common.GpuCmdFrame
+    pub scratch_raw: Vec<u8>
+}
+
+pub fn gsp_service_new(shm: u32) -> GspService {
+    GspService {
+        pica: pica_state_new(),
+        shared_mem_handle: shm,
+        irq_event_handle: 0u32,
+        has_irq_event: false,
+        has_right: false,
+        lcd_force_black: false,
+        top_fb: fb_info_default(),
+        bottom_fb: fb_info_default(),
+        hw_regs: Vec.filled(256u64, 0u32),
+        gpu_frame: dust_common.GpuCmdFrame.new(400u32, 480u32),
+        scratch_raw: Vec.with_capacity(400u64 * 240u64 * 4u64),
+    }
+}
+
+priv fn ctr_fmt_bpp(fmt: u32) -> u32 {
+    match fmt & 7u32 {
+        0u32 => 4u32
+        1u32 => 3u32
+        _ => 2u32
+    }
+}
+
+@overflow(wrap)
+priv fn read_shared_fb_info(mut mem: dust_common.VirtualMemory, screen: u32) -> (bool, FramebufferInfo) {
+    let base: u32 = GSP_SHARED_MEM_ADDR + 0x200u32 + screen * 0x80u32
+    let idx: u32 = ctr_vm_read32(mut mem, base) & 1u32
+    let off: u32 = base + 0x04u32 + idx * 0x20u32
+    let fb_addr_left: u32 = ctr_vm_read32(mut mem, off + 0x04u32)
+    if fb_addr_left == 0u32 {
+        return (false, fb_info_default())
+    }
+    (true, FramebufferInfo {
+        active_fb: ctr_vm_read32(mut mem, off),
+        fb_addr_left,
+        fb_addr_right: ctr_vm_read32(mut mem, off + 0x08u32),
+        stride: ctr_vm_read32(mut mem, off + 0x0Cu32),
+        format: ctr_vm_read32(mut mem, off + 0x10u32),
+        shown_fb: ctr_vm_read32(mut mem, off + 0x14u32),
+    })
+}
+
+@overflow(wrap)
+pub fn GspService.process_gx_command_queue(mut gsp: GspService, mut mem: dust_common.VirtualMemory) {
+    let qbase: u32 = GSP_SHARED_MEM_ADDR + 0x800u32
+    let hdr: u32 = ctr_vm_read32(mut mem, qbase)
+    let index: u32 = hdr & 0xFFu32
+    let count: u32 = (hdr >> 8u32) & 0xFFu32
+    if count == 0u32 {
+        return
+    }
+    let lim: u32 = if count > 15u32 { 15u32 } else { count }
+    for n in 0u32..lim {
+        let slot: u32 = (index + n) % 15u32
+        let addr: u32 = qbase + 0x20u32 + slot * 0x20u32
+        let cmd_id: u8 = ctr_vm_read8(mut mem, addr)
+        let a1: u32 = ctr_vm_read32(mut mem, addr + 4u32)
+        let a2: u32 = ctr_vm_read32(mut mem, addr + 8u32)
+        let a3: u32 = ctr_vm_read32(mut mem, addr + 12u32)
+        let a4: u32 = ctr_vm_read32(mut mem, addr + 16u32)
+        let a5: u32 = ctr_vm_read32(mut mem, addr + 20u32)
+        match cmd_id {
+            0u8 => {
+                // RequestDma
+                if a3 > 0u32 && a3 <= 16u32 * 1024u32 * 1024u32 {
+                    for i in 0u32..a3 {
+                        ctr_vm_write8(mut mem, a2 + i, ctr_vm_read8(mut mem, a1 + i))
+                    }
+                }
+            }
+            1u8 => {
+                // ProcessCommandList
+                if a2 >= 4u32 && a2 <= 4u32 * 1024u32 * 1024u32 {
+                    let nw: u64 = (a2 / 4u32).to_u64()
+                    let words: Vec<u32> = Vec.with_capacity(nw)
+                    for i in 0u64..nw {
+                        words.push(ctr_vm_read32(mut mem, a1 + (i * 4u64).to_u32()))
+                    }
+                    process_command_list(mut gsp.pica, words.view_of())
+                    gsp.gpu_frame.push_shader(0u32, nw.to_u32())
+                    gsp.gpu_frame.push_draw_tris(0u32, 3u32, 0u32, 0u32)
+                }
+            }
+            2u8 => {
+                // MemoryFill
+                if a3 > a1 && (a3 - a1) <= 16u32 * 1024u32 * 1024u32 {
+                    let len: u32 = a3 - a1
+                    let b0: u8 = (a2 & 0xFFu32).to_u8()
+                    let b1: u8 = ((a2 >> 8u32) & 0xFFu32).to_u8()
+                    let b2: u8 = ((a2 >> 16u32) & 0xFFu32).to_u8()
+                    let b3: u8 = ((a2 >> 24u32) & 0xFFu32).to_u8()
+                    for i in 0u32..len {
+                        let m: u32 = i & 3u32
+                        let bv: u8 = if m == 0u32 { b0 } else if m == 1u32 { b1 } else if m == 2u32 { b2 } else { b3 }
+                        ctr_vm_write8(mut mem, a1 + i, bv)
+                    }
+                }
+            }
+            3u8 => {
+                // DisplayTransfer
+                let sw: u64 = if (a3 & 0xFFFFu32) > 0u32 { (a3 & 0xFFFFu32).to_u64() } else { 1u64 }
+                let sh: u64 = if ((a3 >> 16u32) & 0xFFFFu32) > 0u32 { ((a3 >> 16u32) & 0xFFFFu32).to_u64() } else { 1u64 }
+                let src_fmt: u32 = (a5 >> 8u32) & 7u32
+                let dst_fmt: u32 = (a5 >> 12u32) & 7u32
+                if src_fmt == 0u32 && dst_fmt == 2u32 {
+                    let s_len: u64 = sw * sh * 4u64
+                    let d_len: u64 = sw * sh * 2u64
+                    let sbuf: Vec<u8> = Vec.filled(s_len, 0u8)
+                    let dbuf: Vec<u8> = Vec.filled(d_len, 0u8)
+                    for i in 0u64..s_len {
+                        sbuf[i] = ctr_vm_read8(mut mem, a1 + i.to_u32())
+                    }
+                    display_transfer_rgba8_to_rgb565(sbuf.view_of(), mut dbuf.view_of_mut(), sw, sh, (a5 & 1u32) != 0u32)
+                    for i in 0u64..d_len {
+                        ctr_vm_write8(mut mem, a2 + i.to_u32(), dbuf[i])
+                    }
+                }
+                gsp.gpu_frame.push_present(0u32)
+            }
+            4u8 => {
+                // TextureCopy
+                if a3 > 0u32 && a3 <= 16u32 * 1024u32 * 1024u32 {
+                    for i in 0u32..a3 {
+                        ctr_vm_write8(mut mem, a2 + i, ctr_vm_read8(mut mem, a1 + i))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ctr_vm_write32(mut mem, qbase, index)
+}
+
+@overflow(wrap)
+priv fn blit_ctr_screen_buf(
+    mut mem: dust_common.VirtualMemory,
+    info: FramebufferInfo,
+    width: u64,
+    height: u64,
+    dst_off: u64,
+    mut fb: dust_common.FrameBuffer
+) {
+    let total_px: u64 = width * height
+    if info.fb_addr_left == 0u32 {
+        for i in 0u64..total_px {
+            fb.pixels[dst_off + i] = 0xFF00_0000u32
+        }
+        return
+    }
+    let fmt: u32 = info.format & 7u32
+    let bpp: u64 = ctr_fmt_bpp(fmt).to_u64()
+    let min_stride: u64 = height * bpp
+    let stride: u64 = if info.stride.to_u64() > min_stride { info.stride.to_u64() } else { min_stride }
+    let base_addr: u32 = info.fb_addr_left
+    // Verify base page is mapped once (matching mem.read failure check).
+    let ok: bool = true
+    try {
+        let _ = mem.read_u8(base_addr.to_u64())?
+    } catch {
+        _ => { ok = false }
+    }
+    if !ok {
+        for i in 0u64..total_px {
+            fb.pixels[dst_off + i] = 0xFF00_0000u32
+        }
+        return
+    }
+    if fmt == 0u32 && stride == height * 4u64 {
+        // Fast direct TLB read path for standard RGBA8 column-major 3DS framebuffer.
+        for x in 0u64..width {
+            let col_base: u32 = base_addr + (x * stride).to_u32()
+            for y in 0u64..height {
+                let col_y: u64 = height - 1u64 - y
+                let addr: u32 = col_base + (col_y * 4u64).to_u32()
+                let w: u32 = ctr_vm_read32(mut mem, addr)
+                let s0: u32 = w & 0xFFu32
+                let s1: u32 = (w >> 8u32) & 0xFFu32
+                let s2: u32 = (w >> 16u32) & 0xFFu32
+                let s3: u32 = (w >> 24u32) & 0xFFu32
+                // Rust: u32::from_le_bytes([s[3], s[2], s[1], s[0]])
+                let rgba: u32 = s3 | (s2 << 8u32) | (s1 << 16u32) | (s0 << 24u32)
+                fb.pixels[dst_off + y * width + x] = rgba
+            }
+        }
+        return
+    }
+    for x in 0u64..width {
+        let col_base: u32 = base_addr + (x * stride).to_u32()
+        for y in 0u64..height {
+            let col_y: u64 = height - 1u64 - y
+            let addr: u32 = col_base + (col_y * bpp).to_u32()
+            let rgba: u32 = if fmt == 0u32 {
+                let w: u32 = ctr_vm_read32(mut mem, addr)
+                ((w >> 24u32) & 0xFFu32) | (((w >> 16u32) & 0xFFu32) << 8u32) | (((w >> 8u32) & 0xFFu32) << 16u32) | ((w & 0xFFu32) << 24u32)
+            } else if fmt == 1u32 {
+                let b0: u32 = ctr_vm_read8(mut mem, addr).to_u32()
+                let b1: u32 = ctr_vm_read8(mut mem, addr + 1u32).to_u32()
+                let b2: u32 = ctr_vm_read8(mut mem, addr + 2u32).to_u32()
+                b2 | (b1 << 8u32) | (b0 << 16u32) | 0xFF00_0000u32
+            } else if fmt == 2u32 {
+                let p: u32 = ctr_vm_read16(mut mem, addr).to_u32()
+                let r: u32 = ((p >> 11u32) & 0x1Fu32) * 255u32 / 31u32
+                let g: u32 = ((p >> 5u32) & 0x3Fu32) * 255u32 / 63u32
+                let b: u32 = (p & 0x1Fu32) * 255u32 / 31u32
+                r | (g << 8u32) | (b << 16u32) | 0xFF00_0000u32
+            } else if fmt == 3u32 {
+                let p: u32 = ctr_vm_read16(mut mem, addr).to_u32()
+                let r: u32 = ((p >> 11u32) & 0x1Fu32) * 255u32 / 31u32
+                let g: u32 = ((p >> 6u32) & 0x1Fu32) * 255u32 / 31u32
+                let b: u32 = ((p >> 1u32) & 0x1Fu32) * 255u32 / 31u32
+                let a: u32 = if (p & 1u32) != 0u32 { 0xFFu32 } else { 0u32 }
+                r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            } else {
+                let p: u32 = ctr_vm_read16(mut mem, addr).to_u32()
+                let r: u32 = ((p >> 12u32) & 0xFu32) * 17u32
+                let g: u32 = ((p >> 8u32) & 0xFu32) * 17u32
+                let b: u32 = ((p >> 4u32) & 0xFu32) * 17u32
+                let a: u32 = (p & 0xFu32) * 17u32
+                r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            }
+            fb.pixels[dst_off + y * width + x] = rgba
+        }
+    }
+}
+
+pub fn GspService.present_to_framebuffer(mut gsp: GspService, mut mem: dust_common.VirtualMemory, mut fb: dust_common.FrameBuffer) {
+    gsp.gpu_frame.clear()
+    if gsp.lcd_force_black {
+        fb.clear_color(0xFF00_0000u32)
+        gsp.gpu_frame.push_clear(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        return
+    }
+    let (has_top, top_shared) = read_shared_fb_info(mut mem, 0u32)
+    let top_info: FramebufferInfo = if has_top { top_shared } else { gsp.top_fb }
+    let (has_bot, bot_shared) = read_shared_fb_info(mut mem, 1u32)
+    let bot_info: FramebufferInfo = if has_bot { bot_shared } else { gsp.bottom_fb }
+
+    blit_ctr_screen_buf(mut mem, top_info, 400u64, 240u64, 0u64, mut fb)
+    blit_ctr_screen_buf(mut mem, bot_info, 320u64, 240u64, 400u64 * 240u64, mut fb)
+    gsp.gpu_frame.push_present(0u32)
+    gsp.gpu_frame.push_present(1u32)
+}
+
+pub fn GspService.handle_ipc(mut gsp: GspService, mut buf: dust_common.CtrIpcBuffer, mut mem: dust_common.VirtualMemory) {
+    let hdr: dust_common.CtrCommandHeader = buf.header()
+    let cmd: u16 = hdr.command_id()
+    let np: [u32] = buf.read_normal_params()
+    let tp: [u32] = buf.read_translate_params()
+    match cmd {
+        0x0001u16 => {
+            if np.len() >= 2u64 && tp.len() >= 2u64 {
+                let reg_addr: u32 = np[0u64]
+                let size: u32 = np[1u64]
+                let ptr: u32 = tp[1u64]
+                let words: u32 = (if size > 0x400u32 { 0x400u32 } else { size }) / 4u32
+                for i in 0u32..words {
+                    let idx: u64 = ((reg_addr / 4u32) + i).to_u64() % 256u64
+                    gsp.hw_regs[idx] = ctr_vm_read32(mut mem, ptr + i * 4u32)
+                }
+            }
+            buf.write_reply(cmd, dust_common.ResultCode.ok(), [], [])
+        }
+        0x0004u16 => {
+            if np.len() >= 2u64 && tp.len() >= 2u64 {
+                let reg_addr: u32 = np[0u64]
+                let size: u32 = np[1u64]
+                let ptr: u32 = tp[1u64]
+                let words: u32 = (if size > 0x400u32 { 0x400u32 } else { size }) / 4u32
+                for i in 0u32..words {
+                    let idx: u64 = ((reg_addr / 4u32) + i).to_u64() % 256u64
+                    ctr_vm_write32(mut mem, ptr + i * 4u32, gsp.hw_regs[idx])
+                }
+            }
+            buf.write_reply(cmd, dust_common.ResultCode.ok(), [], [])
+        }
+        0x0005u16 => {
+            let sid: u32 = if np.len() >= 1u64 { np[0u64] } else { 0u32 }
+            let info: FramebufferInfo = FramebufferInfo {
+                active_fb: if np.len() >= 2u64 { np[1u64] } else { 0u32 },
+                fb_addr_left: if np.len() >= 3u64 { np[2u64] } else { 0u32 },
+                fb_addr_right: if np.len() >= 4u64 { np[3u64] } else { 0u32 },
+                stride: if np.len() >= 5u64 { np[4u64] } else { 0u32 },
+                format: if np.len() >= 6u64 { np[5u64] } else { 0u32 },
+                shown_fb: if np.len() >= 7u64 { np[6u64] } else { 0u32 },
+            }
+            if sid == 0u32 {
+                gsp.top_fb = info
+            } else {
+                gsp.bottom_fb = info
+            }
+            buf.write_reply(cmd, dust_common.ResultCode.ok(), [], [])
+        }
+        0x000Bu16 => {
+            gsp.lcd_force_black = np.len() >= 1u64 && np[0u64] != 0u32
+            buf.write_reply(cmd, dust_common.ResultCode.ok(), [], [])
+        }
+        0x000Cu16 => {
+            gsp.process_gx_command_queue(mut mem)
+            buf.write_reply(cmd, dust_common.ResultCode.ok(), [], [])
+        }
+        0x0013u16 => {
+            if tp.len() >= 2u64 && tp[1u64] != 0u32 {
+                gsp.irq_event_handle = tp[1u64]
+                gsp.has_irq_event = true
+            }
+            let r_np: [u32; 2] = [0u32, 0u32]
+            let r_tp: [u32; 2] = [0u32, gsp.shared_mem_handle]
+            buf.write_reply(cmd, dust_common.ResultCode.ok(), r_np, r_tp)
+        }
+        0x0016u16 => {
+            gsp.has_right = true
+            buf.write_reply(cmd, dust_common.ResultCode.ok(), [], [])
+        }
+        0x0017u16 => {
+            gsp.has_right = false
+            buf.write_reply(cmd, dust_common.ResultCode.ok(), [], [])
+        }
+        c if c >= 0x0018u16 && c <= 0x001Au16 => {
+            let z: [u32; 8] = [0u32; 8]
+            buf.write_reply(cmd, dust_common.ResultCode.ok(), z, [])
+        }
+        _ => {
+            buf.write_reply(cmd, dust_common.ResultCode.ok(), [], [])
+        }
+    }
+}

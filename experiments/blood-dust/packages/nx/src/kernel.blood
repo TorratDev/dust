@@ -1,0 +1,203 @@
+namespace dust_nx
+
+// 64-bit Horizon NX HLE kernel matching cores/switch/src/hle/kernel.rs.
+// Zero-unsafe, caps: [] pure Blood.
+
+pub const NX_MAIN_SP: u64 = 0x0000_0000_0F00_0000u64
+pub const NX_STACK_SIZE: u64 = 0x20_0000u64
+pub const NX_TLS_BASE_ADDR: u64 = 0x0000_0000_1000_0000u64
+pub const NX_HEAP_BASE_ADDR: u64 = 0x0000_0000_2000_0000u64
+
+pub enum NxKernelObject {
+    Thread { tid: u32 }
+    Event { idx: u64 }
+    Mutex { idx: u64 }
+    Session { name: str }
+    SharedMemory { addr: u64, size: u64 }
+    TransferMemory { addr: u64, size: u64 }
+}
+
+pub struct NxKernel {
+    pub mem: dust_common.VirtualMemory
+    pub handles: dust_common.HandleTable<NxKernelObject>
+    pub scheduler: dust_common.Scheduler
+    pub arbiter: dust_common.AddressArbiter
+    pub events: Vec<dust_common.HleEvent>
+    pub mutexes: Vec<dust_common.HleMutex>
+    pub main_thread_handle: u32
+    pub process_exited: bool
+    pub title_id: u64
+    pub heap_size: u64
+    pub tls_counter: u64
+    pub hid: NxHidState
+    pub gpu: SwitchGpu
+    pub audout: AudoutDevice
+}
+
+pub fn nx_kernel_new(title_id: u64) -> Result<NxKernel, str> {
+    let mem: dust_common.VirtualMemory = dust_common.VirtualMemory.new()
+    try {
+        mem.map_region(NX_MAIN_SP - NX_STACK_SIZE, NX_STACK_SIZE, dust_common.PagePerms.rw(), dust_common.MemoryRegionKind.Stack)?
+        mem.map_region(NX_TLS_BASE_ADDR, dust_common.PAGE_SIZE * 4u64, dust_common.PagePerms.rw(), dust_common.MemoryRegionKind.Tls)?
+    } catch {
+        _ => { return .Err("failed to map NX system regions") }
+    }
+    let scheduler: dust_common.Scheduler = dust_common.Scheduler.new()
+    let main_tid: u32 = scheduler.spawn("main", 0x2Cu8, 0u64, NX_MAIN_SP, NX_TLS_BASE_ADDR)
+    let _ = scheduler.schedule()
+    let handles: dust_common.HandleTable<NxKernelObject> = dust_common.HandleTable.new()
+    let main_h: u32 = handles.insert(.Thread { tid: main_tid })
+    let hid: NxHidState = nx_hid_new()
+    hid.ensure_shared_mem(mut mem)
+    .Ok(NxKernel {
+        mem,
+        handles,
+        scheduler,
+        arbiter: dust_common.AddressArbiter.new(),
+        events: Vec.new(),
+        mutexes: Vec.new(),
+        main_thread_handle: main_h,
+        process_exited: false,
+        title_id,
+        heap_size: 0u64,
+        tls_counter: 1u64,
+        hid,
+        gpu: switch_gpu_new(),
+        audout: audout_new(),
+    })
+}
+
+@overflow(wrap)
+pub fn NxKernel.handle_svc(mut k: NxKernel, svc_id: u16, mut cpu: Arm64State) {
+    match svc_id {
+        0x01u16 => {
+            // SetHeapSize
+            let req: u64 = (cpu.x[1u64] + 4095u64) & ~4095u64
+            if req > k.heap_size {
+                let delta: u64 = req - k.heap_size
+                let addr: u64 = NX_HEAP_BASE_ADDR + k.heap_size
+                try {
+                    k.mem.map_region(addr, delta, dust_common.PagePerms.rw(), dust_common.MemoryRegionKind.Heap)?
+                    k.heap_size = req
+                } catch { _ => {} }
+            }
+            cpu.x[0u64] = 0u64
+            cpu.x[1u64] = NX_HEAP_BASE_ADDR
+        }
+        0x02u16 => {
+            let perm: dust_common.PagePerms = match cpu.x[2u64] & 7u64 {
+                1u64 => dust_common.PagePerms.r()
+                5u64 => dust_common.PagePerms.rx()
+                _ => dust_common.PagePerms.rw()
+            }
+            let sz: u64 = if cpu.x[1u64] > 4096u64 { cpu.x[1u64] } else { 4096u64 }
+            try { k.mem.protect_region(cpu.x[0u64], sz, perm)? } catch { _ => {} }
+            cpu.x[0u64] = 0u64
+        }
+        0x06u16 => {
+            // QueryMemory
+            let info_ptr: u64 = cpu.x[0u64]
+            let addr: u64 = cpu.x[2u64]
+            let info: dust_common.MemoryInfo = k.mem.query_memory(addr)
+            let state: u32 = if info.mapped { 5u32 } else { 0u32 }
+            let perm: u32 = if info.mapped { 3u32 } else { 0u32 }
+            vm_write_u64(mut k.mem, info_ptr, addr & ~4095u64)
+            vm_write_u64(mut k.mem, info_ptr + 8u64, 4096u64)
+            vm_write_u32(mut k.mem, info_ptr + 16u64, state)
+            vm_write_u32(mut k.mem, info_ptr + 24u64, perm)
+            cpu.x[0u64] = 0u64
+            cpu.x[1u64] = 0u64
+        }
+        0x07u16 => {
+            // ExitProcess
+            k.process_exited = true
+            cpu.halted = 1u8
+        }
+        0x0Au16 => {
+            cpu.halted = 1u8
+        }
+        0x09u16 | 0x0Bu16 => {
+            cpu.x[0u64] = 0u64
+        }
+        0x0Cu16 => {
+            cpu.x[0u64] = 0u64
+            cpu.x[1u64] = 0x2Cu64
+        }
+        0x0Eu16 => {
+            cpu.x[0u64] = 0u64
+            cpu.x[1u64] = 0u64
+            cpu.x[2u64] = 0xFu64
+        }
+        0x16u16 => {
+            let _ = k.handles.close(cpu.x[0u64].to_u32())
+            cpu.x[0u64] = 0u64
+        }
+        0x18u16 => {
+            cpu.x[0u64] = 0u64
+            cpu.x[1u64] = 0u64
+        }
+        0x1Eu16 => {
+            // GetSystemTick -> deterministic cpu.cycles
+            cpu.x[0u64] = cpu.cycles
+        }
+        0x1Fu16 => {
+            // ConnectToNamedPort
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+            let p: u64 = cpu.x[1u64]
+            for i in 0u64..64u64 {
+                let ch: u8 = vm_read_u8(mut k.mem, p + i)
+                if ch == 0u8 { break }
+                out.push_byte(ch)
+            }
+            let pname: str = try { out.to_str()? } catch { _ => "" }
+            let h: u32 = k.handles.insert(.Session { name: pname })
+            cpu.x[0u64] = 0u64
+            cpu.x[1u64] = h.to_u64()
+        }
+        0x21u16 | 0x22u16 => {
+            // SendSyncRequest / SendSyncRequestWithUserBuffer
+            let addr: u64 = if svc_id == 0x21u16 { cpu.tpidrro_el0 } else { cpu.x[0u64] }
+            let raw: [u8; 256] = [0u8; 256]
+            for i in 0u64..256u64 {
+                raw[i] = vm_read_u8(mut k.mem, addr + i)
+            }
+            let ipc: dust_common.NxIpcBuffer = dust_common.NxIpcBuffer.from_bytes(raw)
+            ipc.write_cmif_response(dust_common.ResultCode.ok(), [])
+            let out_b: Vec<u8> = ipc.to_bytes()
+            for i in 0u64..256u64 {
+                vm_write_u8(mut k.mem, addr + i, out_b[i])
+            }
+            cpu.x[0u64] = 0u64
+        }
+        0x25u16 => {
+            cpu.x[0u64] = 0u64
+            cpu.x[1u64] = 1u64
+        }
+        0x26u16 => {
+            cpu.halted = 1u8
+        }
+        0x29u16 => {
+            let it: u64 = cpu.x[1u64]
+            let val: u64 = match it {
+                2u64 => 0x0800_0000u64
+                3u64 => 0x10_0000_0000u64
+                4u64 => NX_HEAP_BASE_ADDR
+                5u64 => 0x10_0000_0000u64
+                6u64 => 0x0400_0000u64
+                7u64 => k.heap_size
+                11u64 => 0xFFFF_FFFF_FFFF_FFFEu64
+                12u64 => 0x0800_0000u64
+                13u64 => 0x7F_0000_0000u64
+                14u64 => 0x0800_0000u64
+                15u64 => 0x10_0000_0000u64
+                18u64 => k.title_id
+                _ => 0u64
+            }
+            cpu.x[0u64] = 0u64
+            cpu.x[1u64] = val
+        }
+        _ => {
+            cpu.x[0u64] = 0u64
+        }
+    }
+}

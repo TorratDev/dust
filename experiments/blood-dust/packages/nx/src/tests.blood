@@ -124,3 +124,37 @@ test "verify_nx and wasm_smoke_checksum succeed" {
     assert c1 == c2
     assert c1 != 0
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_one_nx_frame_zero_alloc(mut core: NxCore, mut fb: dust_common.FrameBuffer) -> dust_common.FrameOutcome {
+    core.run_frame(mut fb)
+}
+
+test "nx core boot savestate roundtrip and zero alloc frame" {
+    let rom: Vec<u8> = build_synthetic_nro()
+    let core: NxCore = match NxCore.from_bytes(rom.view_of(), NX_E2E_CYCLES_PER_FRAME) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert core.metadata.title == "DustBenchNX"
+    let saved: Vec<u8> = core.save_state()
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Nx)
+    core.set_input(nx_schedule_input(0u64))
+    let out1: dust_common.FrameOutcome = core.run_frame(mut fb)
+    assert out1 == .Finished
+    let out2: dust_common.FrameOutcome = run_one_nx_frame_zero_alloc(mut core, mut fb)
+    assert out2 == .Finished
+    assert core.cpu.cycles == 40_000u64
+    let r_load: Result<(), str> = core.load_state(saved.view_of())
+    assert r_load.is_ok()
+    assert core.cpu.cycles == 0u64
+    let info: dust_common.MemoryInfo = core.kernel.mem.query_memory(NX_CODE_BASE + 0x80u64)
+    assert info.mapped
+    assert info.kind == dust_common.MemoryRegionKind.Code
+}
+
+test "nx e2e 600 frames matches rust fnv1a checksum" {
+    let chk: u64 = run_nx_e2e_checksum(NX_E2E_FRAMES)
+    assert chk == NX_E2E_EXPECTED_CHECKSUM
+}
+

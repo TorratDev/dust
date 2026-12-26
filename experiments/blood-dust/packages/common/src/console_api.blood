@@ -1,0 +1,725 @@
+namespace dust_common
+
+// Supported console targets mirroring common/emu-api/src/console.rs.
+@repr(C, u32) @derive(Copy, Eq, Show)
+pub enum ConsoleKind {
+    Ds
+    Ctr
+    Nx
+}
+
+pub fn ConsoleKind.to_u32(k: ConsoleKind) -> u32 {
+    match k {
+        .Ds => 0u32
+        .Ctr => 1u32
+        .Nx => 2u32
+    }
+}
+
+pub fn ConsoleKind.from_u32(v: u32) -> Option<ConsoleKind> {
+    match v {
+        0u32 => .Some(.Ds)
+        1u32 => .Some(.Ctr)
+        2u32 => .Some(.Nx)
+        _ => .None
+    }
+}
+
+pub fn ConsoleKind.short_name(k: ConsoleKind) -> str {
+    match k {
+        .Ds => "DS"
+        .Ctr => "3DS"
+        .Nx => "Switch"
+    }
+}
+
+pub fn ConsoleKind.display_name(k: ConsoleKind) -> str {
+    match k {
+        .Ds => "Nintendo DS"
+        .Ctr => "Nintendo 3DS"
+        .Nx => "Nintendo Switch"
+    }
+}
+
+pub fn ConsoleKind.detect_from_header(header: [u8]) -> Option<ConsoleKind> {
+    let n: u64 = header.len()
+    // 3DSX magic at 0x00
+    if n >= 4u64 && header[0u64] == 0x33u8 && header[1u64] == 0x44u8 && header[2u64] == 0x53u8 && header[3u64] == 0x58u8 {
+        return .Some(.Ctr)
+    }
+    // Switch PFS0 (NSP) magic at 0x00
+    if n >= 4u64 && header[0u64] == 0x50u8 && header[1u64] == 0x46u8 && header[2u64] == 0x53u8 && header[3u64] == 0x30u8 {
+        return .Some(.Nx)
+    }
+    // Switch NRO0 magic at 0x10
+    if n >= 0x14u64 && header[0x10u64] == 0x4Eu8 && header[0x11u64] == 0x52u8 && header[0x12u64] == 0x4Fu8 && header[0x13u64] == 0x30u8 {
+        return .Some(.Nx)
+    }
+    // Switch XCI ("HEAD") magic at 0x100
+    if n >= 0x104u64 && header[0x100u64] == 0x48u8 && header[0x101u64] == 0x45u8 && header[0x102u64] == 0x41u8 && header[0x103u64] == 0x44u8 {
+        return .Some(.Nx)
+    }
+    // 3DS NCSD / NCCH magic at 0x100
+    if n >= 0x104u64 && header[0x100u64] == 0x4Eu8 && header[0x101u64] == 0x43u8 {
+        let b2: u8 = header[0x102u64]
+        let b3: u8 = header[0x103u64]
+        if (b2 == 0x53u8 && b3 == 0x44u8) || (b2 == 0x43u8 && b3 == 0x48u8) {
+            return .Some(.Ctr)
+        }
+    }
+    // NDS header: Nintendo logo CRC16 at 0x15C..0x15E is 0xCF56 (little-endian)
+    if n >= 0x15Eu64 && header[0x15Cu64] == 0x56u8 && header[0x15Du64] == 0xCFu8 {
+        return .Some(.Ds)
+    }
+    .None
+}
+
+// Outcome of running a single emulated frame.
+@repr(C, u32) @derive(Copy, Eq, Show)
+pub enum FrameOutcome {
+    Finished
+    Shutdown
+}
+
+pub fn FrameOutcome.to_u32(o: FrameOutcome) -> u32 {
+    match o {
+        .Finished => 0u32
+        .Shutdown => 1u32
+    }
+}
+
+pub fn FrameOutcome.from_u32(v: u32) -> Option<FrameOutcome> {
+    match v {
+        0u32 => .Some(.Finished)
+        1u32 => .Some(.Shutdown)
+        _ => .None
+    }
+}
+
+// Unified digital button bitmask across DS, 3DS, and Switch.
+pub const BTN_A: u32 = 1u32 << 0u32
+pub const BTN_B: u32 = 1u32 << 1u32
+pub const BTN_X: u32 = 1u32 << 2u32
+pub const BTN_Y: u32 = 1u32 << 3u32
+pub const BTN_L: u32 = 1u32 << 4u32
+pub const BTN_R: u32 = 1u32 << 5u32
+pub const BTN_ZL: u32 = 1u32 << 6u32
+pub const BTN_ZR: u32 = 1u32 << 7u32
+pub const BTN_UP: u32 = 1u32 << 8u32
+pub const BTN_DOWN: u32 = 1u32 << 9u32
+pub const BTN_LEFT: u32 = 1u32 << 10u32
+pub const BTN_RIGHT: u32 = 1u32 << 11u32
+pub const BTN_START: u32 = 1u32 << 12u32
+pub const BTN_SELECT: u32 = 1u32 << 13u32
+pub const BTN_L3: u32 = 1u32 << 14u32
+pub const BTN_R3: u32 = 1u32 << 15u32
+pub const BTN_HOME: u32 = 1u32 << 16u32
+pub const BTN_CAPTURE: u32 = 1u32 << 17u32
+pub const BTN_DEBUG: u32 = 1u32 << 18u32
+
+// Per-frame unified controller and touch input snapshot.
+@repr(C) @derive(Copy, Eq, bind.Pack)
+pub struct InputState {
+    pub buttons: u32 = 0u32
+    pub lx: i16 = 0i16
+    pub ly: i16 = 0i16
+    pub rx: i16 = 0i16
+    pub ry: i16 = 0i16
+    pub touch_down: u8 = 0u8
+    pub touch_x: u16 = 0u16
+    pub touch_y: u16 = 0u16
+}
+
+pub fn InputState.default() -> InputState {
+    InputState {
+        buttons: 0u32
+        lx: 0i16
+        ly: 0i16
+        rx: 0i16
+        ry: 0i16
+        touch_down: 0u8
+        touch_x: 0u16
+        touch_y: 0u16
+    }
+}
+
+pub fn InputState.has_button(s: InputState, mask: u32) -> bool {
+    (s.buttons & mask) != 0u32
+}
+
+pub fn InputState.is_touching(s: InputState) -> bool {
+    s.touch_down != 0u8
+}
+
+// Screen arrangement descriptor for DS, 3DS, and Switch.
+@repr(C) @derive(Copy, Eq, bind.Pack)
+pub struct ScreenLayout {
+    pub top_w: u32 = 0u32
+    pub top_h: u32 = 0u32
+    pub bottom_w: u32 = 0u32
+    pub bottom_h: u32 = 0u32
+    pub screen_count: u32 = 1u32
+}
+
+pub fn ScreenLayout.ds() -> ScreenLayout {
+    ScreenLayout {
+        top_w: 256u32
+        top_h: 192u32
+        bottom_w: 256u32
+        bottom_h: 192u32
+        screen_count: 2u32
+    }
+}
+
+pub fn ScreenLayout.ctr() -> ScreenLayout {
+    ScreenLayout {
+        top_w: 400u32
+        top_h: 240u32
+        bottom_w: 320u32
+        bottom_h: 240u32
+        screen_count: 2u32
+    }
+}
+
+pub fn ScreenLayout.nx() -> ScreenLayout {
+    ScreenLayout {
+        top_w: 1280u32
+        top_h: 720u32
+        bottom_w: 0u32
+        bottom_h: 0u32
+        screen_count: 1u32
+    }
+}
+
+pub fn ScreenLayout.nx_docked() -> ScreenLayout {
+    ScreenLayout {
+        top_w: 1920u32
+        top_h: 1080u32
+        bottom_w: 0u32
+        bottom_h: 0u32
+        screen_count: 1u32
+    }
+}
+
+pub fn ScreenLayout.for_console(kind: ConsoleKind) -> ScreenLayout {
+    match kind {
+        .Ds => ScreenLayout.ds()
+        .Ctr => ScreenLayout.ctr()
+        .Nx => ScreenLayout.nx()
+    }
+}
+
+pub fn ScreenLayout.total_pixels(l: ScreenLayout) -> u64 {
+    let top_px: u64 = l.top_w.to_u64() * l.top_h.to_u64()
+    if l.screen_count >= 2u32 {
+        top_px + l.bottom_w.to_u64() * l.bottom_h.to_u64()
+    } else {
+        top_px
+    }
+}
+
+pub fn ScreenLayout.canvas_size(l: ScreenLayout) -> (u32, u32) {
+    if l.screen_count >= 2u32 {
+        let w: u32 = if l.top_w >= l.bottom_w { l.top_w } else { l.bottom_w }
+        (w, l.top_h + l.bottom_h)
+    } else {
+        (l.top_w, l.top_h)
+    }
+}
+
+pub fn ScreenLayout.screen_dims(l: ScreenLayout, index: u32) -> Option<(u32, u32)> {
+    match index {
+        0u32 => if l.screen_count >= 1u32 { .Some((l.top_w, l.top_h)) } else { .None }
+        1u32 => if l.screen_count >= 2u32 { .Some((l.bottom_w, l.bottom_h)) } else { .None }
+        _ => .None
+    }
+}
+
+// Returns (start_pixel_offset, pixel_count) for the requested screen.
+pub fn ScreenLayout.screen_offset(l: ScreenLayout, index: u32) -> Option<(u64, u64)> {
+    let top_px: u64 = l.top_w.to_u64() * l.top_h.to_u64()
+    match index {
+        0u32 => if l.screen_count >= 1u32 { .Some((0u64, top_px)) } else { .None }
+        1u32 => {
+            if l.screen_count >= 2u32 {
+                .Some((top_px, l.bottom_w.to_u64() * l.bottom_h.to_u64()))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+// Dynamic multi-console framebuffer storing packed RGBA8 (0xAABBGGRR in LE bytes).
+pub struct FrameBuffer {
+    pub layout: ScreenLayout
+    pub pixels: Vec<u32>
+}
+
+pub fn FrameBuffer.new(layout: ScreenLayout) -> FrameBuffer {
+    let total: u64 = layout.total_pixels()
+    FrameBuffer {
+        layout: layout
+        pixels: Vec.filled<u32>(total, 0u32)
+    }
+}
+
+pub fn FrameBuffer.for_console(kind: ConsoleKind) -> FrameBuffer {
+    FrameBuffer.new(ScreenLayout.for_console(kind))
+}
+
+pub fn FrameBuffer.resize(mut fb: FrameBuffer, layout: ScreenLayout) {
+    fb.layout = layout
+    let total: u64 = layout.total_pixels()
+    let cur: u64 = fb.pixels.len()
+    if cur > total {
+        fb.pixels.truncate(total)
+    } else if cur < total {
+        fb.pixels.reserve(total - cur)
+        for _ in cur..total {
+            fb.pixels.push(0u32)
+        }
+    }
+}
+
+pub fn FrameBuffer.clear(mut fb: FrameBuffer) {
+    fb.clear_color(0u32)
+}
+
+pub fn FrameBuffer.clear_color(mut fb: FrameBuffer, rgba: u32) {
+    for p in mut fb.pixels {
+        p = rgba
+    }
+}
+
+pub fn FrameBuffer.pixel_count(fb: FrameBuffer) -> u64 {
+    fb.pixels.len()
+}
+
+pub fn FrameBuffer.screen_offset(fb: FrameBuffer, index: u32) -> Option<(u64, u64)> {
+    fb.layout.screen_offset(index)
+}
+
+pub fn FrameBuffer.screen_pixel_offset(fb: FrameBuffer, index: u32, x: u32, y: u32) -> Option<u64> {
+    let .Some((w, h)) = fb.layout.screen_dims(index) else { return .None }
+    if x >= w || y >= h {
+        return .None
+    }
+    let .Some((start, _)) = fb.layout.screen_offset(index) else { return .None }
+    .Some(start + y.to_u64() * w.to_u64() + x.to_u64())
+}
+
+pub fn FrameBuffer.get_pixel(fb: FrameBuffer, index: u32, x: u32, y: u32) -> u32 {
+    let .Some(off) = fb.screen_pixel_offset(index, x, y) else { return 0u32 }
+    if off < fb.pixels.len() {
+        fb.pixels[off]
+    } else {
+        0u32
+    }
+}
+
+pub fn FrameBuffer.set_pixel(mut fb: FrameBuffer, index: u32, x: u32, y: u32, rgba: u32) {
+    let .Some(off) = fb.screen_pixel_offset(index, x, y) else { return }
+    if off < fb.pixels.len() {
+        fb.pixels[off] = rgba
+    }
+}
+
+priv fn blit_row_rgba_le(src: [u32], src_start: u64, count: u64, mut dst: Vec<u8>, dst_byte_start: u64) {
+    for i in 0u64..count {
+        let px: u32 = src[src_start + i]
+        let di: u64 = dst_byte_start + i * 4u64
+        dst[di] = (px & 0xFFu32).to_u8()
+        dst[di + 1u64] = ((px >> 8u32) & 0xFFu32).to_u8()
+        dst[di + 2u64] = ((px >> 16u32) & 0xFFu32).to_u8()
+        dst[di + 3u64] = ((px >> 24u32) & 0xFFu32).to_u8()
+    }
+}
+
+// Writes the framebuffer into an RGBA8 canvas buffer and returns (width, height).
+// Narrower secondary screens are centered horizontally over opaque black [0, 0, 0, 255].
+pub fn FrameBuffer.write_to_rgba_canvas(fb: FrameBuffer, mut out: Vec<u8>) -> (u32, u32) {
+    let (canvas_w, canvas_h) = fb.layout.canvas_size()
+    let total_px: u64 = canvas_w.to_u64() * canvas_h.to_u64()
+    let byte_len: u64 = total_px * 4u64
+    out.resize_u8(byte_len, 0u8)
+
+    if fb.layout.screen_count < 2u32 || fb.layout.top_w == fb.layout.bottom_w {
+        let n: u64 = if fb.pixels.len() < total_px { fb.pixels.len() } else { total_px }
+        blit_row_rgba_le(fb.pixels, 0u64, n, mut out, 0u64)
+        return (canvas_w, canvas_h)
+    }
+
+    // Fill opaque black background for pillarbox margins.
+    for i in 0u64..total_px {
+        let di: u64 = i * 4u64
+        out[di] = 0u8
+        out[di + 1u64] = 0u8
+        out[di + 2u64] = 0u8
+        out[di + 3u64] = 0xFFu8
+    }
+
+    let cw: u64 = canvas_w.to_u64()
+    let tw: u64 = fb.layout.top_w.to_u64()
+    let th: u64 = fb.layout.top_h.to_u64()
+    let tx_off: u64 = (cw - tw) / 2u64
+    for y in 0u64..th {
+        let s_off: u64 = y * tw
+        if s_off + tw <= fb.pixels.len() {
+            let d_off: u64 = (y * cw + tx_off) * 4u64
+            blit_row_rgba_le(fb.pixels, s_off, tw, mut out, d_off)
+        }
+    }
+
+    let bw: u64 = fb.layout.bottom_w.to_u64()
+    let bh: u64 = fb.layout.bottom_h.to_u64()
+    let bx_off: u64 = (cw - bw) / 2u64
+    let b_base: u64 = tw * th
+    for y in 0u64..bh {
+        let s_off: u64 = b_base + y * bw
+        if s_off + bw <= fb.pixels.len() {
+            let d_off: u64 = ((th + y) * cw + bx_off) * 4u64
+            blit_row_rgba_le(fb.pixels, s_off, bw, mut out, d_off)
+        }
+    }
+
+    (canvas_w, canvas_h)
+}
+
+// Interleaved stereo i16 PCM audio buffer.
+pub struct AudioBuffer {
+    pub sample_rate: u32
+    pub samples: Vec<i16>
+}
+
+pub fn AudioBuffer.new(sample_rate: u32) -> AudioBuffer {
+    let rate: u32 = if sample_rate == 0u32 { 48000u32 } else { sample_rate }
+    AudioBuffer {
+        sample_rate: rate
+        samples: Vec.new<i16>()
+    }
+}
+
+pub fn AudioBuffer.default() -> AudioBuffer {
+    AudioBuffer.new(48000u32)
+}
+
+pub fn AudioBuffer.clear(mut ab: AudioBuffer) {
+    ab.samples.clear()
+}
+
+pub fn AudioBuffer.push_stereo(mut ab: AudioBuffer, left: i16, right: i16) {
+    ab.samples.push(left)
+    ab.samples.push(right)
+}
+
+pub fn AudioBuffer.len(ab: AudioBuffer) -> u64 {
+    ab.samples.len()
+}
+
+pub fn AudioBuffer.frame_count(ab: AudioBuffer) -> u64 {
+    ab.samples.len() / 2u64
+}
+
+pub fn AudioBuffer.is_empty(ab: AudioBuffer) -> bool {
+    ab.samples.len() == 0u64
+}
+
+// Flat GPU command buffer kinds for zero-readback host wgpu replay.
+@repr(C, u32) @derive(Copy, Eq, Show)
+pub enum GpuCmdKind {
+    Clear
+    SetViewport
+    SetShader
+    DrawTris
+    Present
+}
+
+pub fn GpuCmdKind.to_u32(k: GpuCmdKind) -> u32 {
+    match k {
+        .Clear => 0u32
+        .SetViewport => 1u32
+        .SetShader => 2u32
+        .DrawTris => 3u32
+        .Present => 4u32
+    }
+}
+
+pub fn GpuCmdKind.from_u32(v: u32) -> Option<GpuCmdKind> {
+    match v {
+        0u32 => .Some(.Clear)
+        1u32 => .Some(.SetViewport)
+        2u32 => .Some(.SetShader)
+        3u32 => .Some(.DrawTris)
+        4u32 => .Some(.Present)
+        _ => .None
+    }
+}
+
+// Fixed 36-byte command record for host replay.
+@repr(C) @derive(Copy, Eq, bind.Pack)
+pub struct GpuCmd {
+    pub kind: u32 = 0u32
+    pub a0: u32 = 0u32
+    pub a1: u32 = 0u32
+    pub a2: u32 = 0u32
+    pub a3: u32 = 0u32
+    pub f0: f32 = 0.0f32
+    pub f1: f32 = 0.0f32
+    pub f2: f32 = 0.0f32
+    pub f3: f32 = 0.0f32
+}
+
+pub fn GpuCmd.cmd_kind(c: GpuCmd) -> Option<GpuCmdKind> {
+    GpuCmdKind.from_u32(c.kind)
+}
+
+pub fn GpuCmd.clear(r: f32, g: f32, b: f32, a: f32) -> GpuCmd {
+    GpuCmd {
+        kind: GpuCmdKind.to_u32(.Clear)
+        a0: 0u32
+        a1: 0u32
+        a2: 0u32
+        a3: 0u32
+        f0: r
+        f1: g
+        f2: b
+        f3: a
+    }
+}
+
+pub fn GpuCmd.set_viewport(x: u32, y: u32, w: u32, h: u32) -> GpuCmd {
+    GpuCmd {
+        kind: GpuCmdKind.to_u32(.SetViewport)
+        a0: x
+        a1: y
+        a2: w
+        a3: h
+        f0: 0.0f32
+        f1: 0.0f32
+        f2: 0.0f32
+        f3: 0.0f32
+    }
+}
+
+pub fn GpuCmd.set_shader(shader_id: u32, flags: u32) -> GpuCmd {
+    GpuCmd {
+        kind: GpuCmdKind.to_u32(.SetShader)
+        a0: shader_id
+        a1: flags
+        a2: 0u32
+        a3: 0u32
+        f0: 0.0f32
+        f1: 0.0f32
+        f2: 0.0f32
+        f3: 0.0f32
+    }
+}
+
+pub fn GpuCmd.draw_tris(first_vertex: u32, vertex_count: u32, texture_id: u32, flags: u32) -> GpuCmd {
+    GpuCmd {
+        kind: GpuCmdKind.to_u32(.DrawTris)
+        a0: first_vertex
+        a1: vertex_count
+        a2: texture_id
+        a3: flags
+        f0: 0.0f32
+        f1: 0.0f32
+        f2: 0.0f32
+        f3: 0.0f32
+    }
+}
+
+pub fn GpuCmd.present(screen_index: u32) -> GpuCmd {
+    GpuCmd {
+        kind: GpuCmdKind.to_u32(.Present)
+        a0: screen_index
+        a1: 0u32
+        a2: 0u32
+        a3: 0u32
+        f0: 0.0f32
+        f1: 0.0f32
+        f2: 0.0f32
+        f3: 0.0f32
+    }
+}
+
+pub struct GpuCmdFrame {
+    pub width: u32
+    pub height: u32
+    pub frame_index: u64
+    pub cmds: Vec<GpuCmd>
+    pub vertex_bytes: Vec<u8>
+}
+
+pub fn GpuCmdFrame.new(width: u32, height: u32) -> GpuCmdFrame {
+    GpuCmdFrame {
+        width: width
+        height: height
+        frame_index: 0u64
+        cmds: Vec.new<GpuCmd>()
+        vertex_bytes: Vec.new<u8>()
+    }
+}
+
+pub fn GpuCmdFrame.clear(mut f: GpuCmdFrame) {
+    f.cmds.clear()
+    f.vertex_bytes.clear()
+}
+
+pub fn GpuCmdFrame.len(f: GpuCmdFrame) -> u64 {
+    f.cmds.len()
+}
+
+pub fn GpuCmdFrame.is_empty(f: GpuCmdFrame) -> bool {
+    f.cmds.len() == 0u64
+}
+
+pub fn GpuCmdFrame.push_cmd(mut f: GpuCmdFrame, cmd: GpuCmd) {
+    f.cmds.push(cmd)
+}
+
+pub fn GpuCmdFrame.push_clear(mut f: GpuCmdFrame, r: f32, g: f32, b: f32, a: f32) {
+    f.cmds.push(GpuCmd.clear(r, g, b, a))
+}
+
+pub fn GpuCmdFrame.push_viewport(mut f: GpuCmdFrame, x: u32, y: u32, w: u32, h: u32) {
+    f.cmds.push(GpuCmd.set_viewport(x, y, w, h))
+}
+
+pub fn GpuCmdFrame.push_shader(mut f: GpuCmdFrame, shader_id: u32, flags: u32) {
+    f.cmds.push(GpuCmd.set_shader(shader_id, flags))
+}
+
+pub fn GpuCmdFrame.push_draw_tris(mut f: GpuCmdFrame, first_vertex: u32, vertex_count: u32, texture_id: u32, flags: u32) {
+    f.cmds.push(GpuCmd.draw_tris(first_vertex, vertex_count, texture_id, flags))
+}
+
+pub fn GpuCmdFrame.push_present(mut f: GpuCmdFrame, screen_index: u32) {
+    f.cmds.push(GpuCmd.present(screen_index))
+}
+
+pub const GPU_CMD_MAGIC: u32 = 0x55504744u32 // "DGPU" little-endian
+pub const GPU_CMD_VERSION: u32 = 1u32
+
+// Appends a binary little-endian command stream for host replay.
+pub fn GpuCmdFrame.encode_bytes(f: GpuCmdFrame, mut out: Vec<u8>) {
+    let header_bytes: u64 = 32u64
+    let cmd_bytes: u64 = f.cmds.len() * 36u64
+    let vtx_bytes: u64 = f.vertex_bytes.len()
+    out.reserve(header_bytes + cmd_bytes + vtx_bytes)
+
+    out.push_u32_le(GPU_CMD_MAGIC)
+    out.push_u32_le(GPU_CMD_VERSION)
+    out.push_u32_le(f.width)
+    out.push_u32_le(f.height)
+    out.push_u64_le(f.frame_index)
+    out.push_u32_le(f.cmds.len().to_u32())
+    out.push_u32_le(vtx_bytes.to_u32())
+
+    for c in f.cmds {
+        out.push_u32_le(c.kind)
+        out.push_u32_le(c.a0)
+        out.push_u32_le(c.a1)
+        out.push_u32_le(c.a2)
+        out.push_u32_le(c.a3)
+        out.push_u32_le(c.f0.to_bits())
+        out.push_u32_le(c.f1.to_bits())
+        out.push_u32_le(c.f2.to_bits())
+        out.push_u32_le(c.f3.to_bits())
+    }
+    if vtx_bytes > 0u64 {
+        out.push_bytes(f.vertex_bytes)
+    }
+}
+
+pub fn GpuCmdFrame.to_bytes(f: GpuCmdFrame) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64 + f.cmds.len() * 36u64 + f.vertex_bytes.len())
+    f.encode_bytes(mut out)
+    out
+}
+
+pub fn GpuCmdFrame.decode_bytes(src: [u8]) -> Option<GpuCmdFrame> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(src)
+    let .Some(magic) = r.u32_le() else { return .None }
+    let .Some(ver) = r.u32_le() else { return .None }
+    if magic != GPU_CMD_MAGIC || ver != GPU_CMD_VERSION {
+        return .None
+    }
+    let .Some(width) = r.u32_le() else { return .None }
+    let .Some(height) = r.u32_le() else { return .None }
+    let .Some(frame_index) = r.u64_le() else { return .None }
+    let .Some(cmd_count_u32) = r.u32_le() else { return .None }
+    let .Some(vtx_len_u32) = r.u32_le() else { return .None }
+    let cmd_count: u64 = cmd_count_u32.to_u64()
+    let vtx_len: u64 = vtx_len_u32.to_u64()
+
+    if r.remaining() < cmd_count * 36u64 + vtx_len {
+        return .None
+    }
+
+    let cmds: Vec<GpuCmd> = Vec.with_capacity<GpuCmd>(cmd_count)
+    for _ in 0u64..cmd_count {
+        let .Some(kind) = r.u32_le() else { return .None }
+        let .Some(a0) = r.u32_le() else { return .None }
+        let .Some(a1) = r.u32_le() else { return .None }
+        let .Some(a2) = r.u32_le() else { return .None }
+        let .Some(a3) = r.u32_le() else { return .None }
+        let .Some(b0) = r.u32_le() else { return .None }
+        let .Some(b1) = r.u32_le() else { return .None }
+        let .Some(b2) = r.u32_le() else { return .None }
+        let .Some(b3) = r.u32_le() else { return .None }
+        cmds.push(GpuCmd {
+            kind: kind
+            a0: a0
+            a1: a1
+            a2: a2
+            a3: a3
+            f0: std.f32.from_bits(b0)
+            f1: std.f32.from_bits(b1)
+            f2: std.f32.from_bits(b2)
+            f3: std.f32.from_bits(b3)
+        })
+    }
+
+    let .Some(vtx_slice) = r.take(vtx_len) else { return .None }
+    let vtx: Vec<u8> = Vec.with_capacity<u8>(vtx_len)
+    if vtx_len > 0u64 {
+        vtx.push_bytes(vtx_slice)
+    }
+
+    .Some(GpuCmdFrame {
+        width: width
+        height: height
+        frame_index: frame_index
+        cmds: cmds
+        vertex_bytes: vtx
+    })
+}
+
+// ROM metadata extracted for frontend display.
+pub struct RomMetadata {
+    pub console: ConsoleKind
+    pub title: str
+    pub publisher: str
+    pub title_id: u64
+}
+
+pub fn RomMetadata.new(console: ConsoleKind, title: str, publisher: str, title_id: u64) -> RomMetadata {
+    RomMetadata {
+        console: console
+        title: title.clone()
+        publisher: publisher.clone()
+        title_id: title_id
+    }
+}
+
+pub fn RomMetadata.default(console: ConsoleKind) -> RomMetadata {
+    RomMetadata {
+        console: console
+        title: ""
+        publisher: ""
+        title_id: 0u64
+    }
+}

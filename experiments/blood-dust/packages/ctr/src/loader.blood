@@ -1,0 +1,369 @@
+namespace dust_ctr
+
+// Horizon 3DS ROM loader supporting .3dsx (segments + relocs + SMDH), .elf,
+// decrypted .ncch, and lazy-offset RomFS. Zero-unsafe, caps: [] pure Blood.
+
+pub const CTR_CODE_BASE: u32 = 0x0010_0000u32
+
+pub struct CtrRomFs {
+    pub raw_offset: u64
+    pub raw_len: u64
+    pub file_data_offset: u64
+}
+
+pub struct CtrLoadedProgram {
+    pub entry_point: u32
+    pub title_id: u64
+    pub has_romfs: bool
+    pub romfs: CtrRomFs
+    pub metadata: dust_common.RomMetadata
+}
+
+@overflow(wrap)
+priv fn rd_u16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+priv fn rd_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn rd_u64(b: [u8], off: u64) -> u64 {
+    rd_u32(b, off).to_u64() | (rd_u32(b, off + 4u64).to_u64() << 32u64)
+}
+
+@overflow(wrap)
+priv fn align_up_u64(v: u64, align: u64) -> u64 {
+    (v + align - 1u64) & ~(align - 1u64)
+}
+
+priv fn parse_utf16le_ascii(b: [u8], start: u64, max_chars: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_chars)
+    for i in 0u64..max_chars {
+        let off: u64 = start + i * 2u64
+        if off + 2u64 > b.len() {
+            break
+        }
+        let unit: u16 = rd_u16(b, off)
+        if unit == 0u16 {
+            break
+        }
+        if unit < 0x80u16 {
+            out.push_byte(unit.to_u8())
+        } else {
+            out.push_byte(63u8)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        _ => "Nintendo 3DS"
+    }
+}
+
+pub fn parse_3dsx_metadata(bytes: [u8]) -> dust_common.RomMetadata {
+    if bytes.len() < 0x28u64 {
+        return dust_common.RomMetadata.default(dust_common.ConsoleKind.Ctr)
+    }
+    let smdh_off: u64 = rd_u32(bytes, 0x20u64).to_u64()
+    let smdh_sz: u64 = rd_u32(bytes, 0x24u64).to_u64()
+    if smdh_sz < 0x2000u64 || smdh_off + 0x400u64 > bytes.len() {
+        return dust_common.RomMetadata.default(dust_common.ConsoleKind.Ctr)
+    }
+    if bytes[smdh_off] != 83u8 || bytes[smdh_off + 1u64] != 77u8
+        || bytes[smdh_off + 2u64] != 68u8 || bytes[smdh_off + 3u64] != 72u8 {
+        return dust_common.RomMetadata.default(dust_common.ConsoleKind.Ctr)
+    }
+    let title: str = parse_utf16le_ascii(bytes, smdh_off + 0x208u64, 64u64)
+    let publisher: str = parse_utf16le_ascii(bytes, smdh_off + 0x388u64, 64u64)
+    dust_common.RomMetadata.new(dust_common.ConsoleKind.Ctr, title, publisher, 0x0004_0000_0FF0_0000u64)
+}
+
+@overflow(wrap)
+priv fn parse_romfs_lazy(bytes: [u8], off: u64) -> (bool, CtrRomFs) {
+    let empty: CtrRomFs = CtrRomFs { raw_offset: 0u64, raw_len: 0u64, file_data_offset: 0u64 }
+    if off + 0x28u64 > bytes.len() {
+        return (false, empty)
+    }
+    let hdr_len: u64 = rd_u32(bytes, off).to_u64()
+    if hdr_len < 0x28u64 {
+        return (false, empty)
+    }
+    let data_off: u64 = rd_u32(bytes, off + 0x24u64).to_u64()
+    (true, CtrRomFs { raw_offset: off, raw_len: bytes.len() - off, file_data_offset: data_off })
+}
+
+@overflow(wrap)
+priv fn load_3dsx(bytes: [u8], mut mem: dust_common.VirtualMemory) -> Result<CtrLoadedProgram, str> {
+    if bytes.len() < 0x20u64 || bytes[0u64] != 51u8 || bytes[1u64] != 68u8
+        || bytes[2u64] != 83u8 || bytes[3u64] != 88u8 {
+        return .Err("invalid 3DSX magic")
+    }
+    let header_size: u64 = rd_u16(bytes, 0x04u64).to_u64()
+    let reloc_hdr_size: u64 = rd_u16(bytes, 0x06u64).to_u64()
+    let code_seg_size: u64 = rd_u32(bytes, 0x10u64).to_u64()
+    let rodata_seg_size: u64 = rd_u32(bytes, 0x14u64).to_u64()
+    let data_seg_size: u64 = rd_u32(bytes, 0x18u64).to_u64()
+    let bss_size: u64 = rd_u32(bytes, 0x1Cu64).to_u64()
+    if header_size < 0x20u64 || header_size > bytes.len() || reloc_hdr_size < 8u64 {
+        return .Err("invalid 3DSX header")
+    }
+
+    let code_map_sz: u64 = align_up_u64(if code_seg_size > 4096u64 { code_seg_size } else { 4096u64 }, 4096u64)
+    let ro_map_sz: u64 = align_up_u64(if rodata_seg_size > 4096u64 { rodata_seg_size } else { 4096u64 }, 4096u64)
+    let data_total: u64 = data_seg_size + bss_size
+    let data_map_sz: u64 = align_up_u64(if data_total > 4096u64 { data_total } else { 4096u64 }, 4096u64)
+
+    let code_addr: u64 = CTR_CODE_BASE.to_u64()
+    let ro_addr: u64 = code_addr + code_map_sz
+    let data_addr: u64 = ro_addr + ro_map_sz
+
+    let pos: u64 = header_size
+    let rel_abs: [u64; 3] = [0u64; 3]
+    let rel_rel: [u64; 3] = [0u64; 3]
+    for s in 0u64..3u64 {
+        if pos + reloc_hdr_size > bytes.len() {
+            return .Err("3DSX reloc header out of bounds")
+        }
+        rel_abs[s] = rd_u32(bytes, pos).to_u64()
+        rel_rel[s] = rd_u32(bytes, pos + 4u64).to_u64()
+        pos = pos + reloc_hdr_size
+    }
+
+    let data_file_size: u64 = if data_seg_size > bss_size { data_seg_size - bss_size } else { 0u64 }
+    if pos + code_seg_size + rodata_seg_size + data_file_size > bytes.len() {
+        return .Err("3DSX segments out of bounds")
+    }
+
+    let code_buf: Vec<u8> = Vec.filled(code_map_sz, 0u8)
+    for i in 0u64..code_seg_size {
+        code_buf[i] = bytes[pos + i]
+    }
+    pos = pos + code_seg_size
+
+    let ro_buf: Vec<u8> = Vec.filled(ro_map_sz, 0u8)
+    for i in 0u64..rodata_seg_size {
+        ro_buf[i] = bytes[pos + i]
+    }
+    pos = pos + rodata_seg_size
+
+    let data_buf: Vec<u8> = Vec.filled(data_map_sz, 0u8)
+    for i in 0u64..data_file_size {
+        data_buf[i] = bytes[pos + i]
+    }
+    pos = pos + data_file_size
+
+    // Apply relocations matching cores/3ds/src/loader/threedsx.rs
+    let seg_addrs: [u64; 3] = [code_addr, ro_addr, data_addr]
+    for seg_idx in 0u64..3u64 {
+        for mode in 0u64..2u64 {
+            let is_rel: bool = mode == 1u64
+            let count: u64 = if is_rel { rel_rel[seg_idx] } else { rel_abs[seg_idx] }
+            let cursor: u64 = 0u64
+            for _ in 0u64..count {
+                if pos + 4u64 > bytes.len() {
+                    break
+                }
+                let skip: u64 = rd_u16(bytes, pos).to_u64()
+                let patch: u64 = rd_u16(bytes, pos + 2u64).to_u64()
+                pos = pos + 4u64
+                cursor = cursor + skip
+                for _ in 0u64..patch {
+                    let byte_off: u64 = cursor * 4u64
+                    let orig: u32 = if seg_idx == 0u64 && byte_off + 4u64 <= code_buf.len() {
+                        rd_u32(code_buf.view_of(), byte_off)
+                    } else if seg_idx == 1u64 && byte_off + 4u64 <= ro_buf.len() {
+                        rd_u32(ro_buf.view_of(), byte_off)
+                    } else if seg_idx == 2u64 && byte_off + 4u64 <= data_buf.len() {
+                        rd_u32(data_buf.view_of(), byte_off)
+                    } else {
+                        cursor = cursor + 1u64
+                        continue
+                    }
+                    let off_v: u64 = (orig & 0x0FFF_FFFFu32).to_u64()
+                    let target: u32 = if off_v < code_seg_size {
+                        (code_addr + off_v).to_u32()
+                    } else if off_v - code_seg_size < rodata_seg_size {
+                        (ro_addr + (off_v - code_seg_size)).to_u32()
+                    } else {
+                        (data_addr + (off_v - code_seg_size - rodata_seg_size)).to_u32()
+                    }
+                    let patched: u32 = if is_rel {
+                        target - (seg_addrs[seg_idx] + byte_off).to_u32()
+                    } else {
+                        target
+                    }
+                    let p0: u8 = (patched & 0xFFu32).to_u8()
+                    let p1: u8 = ((patched >> 8u32) & 0xFFu32).to_u8()
+                    let p2: u8 = ((patched >> 16u32) & 0xFFu32).to_u8()
+                    let p3: u8 = ((patched >> 24u32) & 0xFFu32).to_u8()
+                    if seg_idx == 0u64 {
+                        code_buf[byte_off] = p0
+                        code_buf[byte_off + 1u64] = p1
+                        code_buf[byte_off + 2u64] = p2
+                        code_buf[byte_off + 3u64] = p3
+                    } else if seg_idx == 1u64 {
+                        ro_buf[byte_off] = p0
+                        ro_buf[byte_off + 1u64] = p1
+                        ro_buf[byte_off + 2u64] = p2
+                        ro_buf[byte_off + 3u64] = p3
+                    } else {
+                        data_buf[byte_off] = p0
+                        data_buf[byte_off + 1u64] = p1
+                        data_buf[byte_off + 2u64] = p2
+                        data_buf[byte_off + 3u64] = p3
+                    }
+                    cursor = cursor + 1u64
+                }
+            }
+        }
+    }
+
+    try {
+        mem.map_region(code_addr, code_map_sz, dust_common.PagePerms.rx(), dust_common.MemoryRegionKind.Code)?
+        mem.write_kernel_bytes(code_addr, code_buf.view_of())?
+        mem.map_region(ro_addr, ro_map_sz, dust_common.PagePerms.r(), dust_common.MemoryRegionKind.Code)?
+        mem.write_kernel_bytes(ro_addr, ro_buf.view_of())?
+        mem.map_region(data_addr, data_map_sz, dust_common.PagePerms.rw(), dust_common.MemoryRegionKind.Heap)?
+        mem.write_kernel_bytes(data_addr, data_buf.view_of())?
+    } catch {
+        _ => { return .Err("failed to map 3DSX segments") }
+    }
+
+    let (has_romfs, romfs) = if header_size >= 0x2Cu64 {
+        let fs_off: u64 = rd_u32(bytes, 0x28u64).to_u64()
+        if fs_off > 0u64 && fs_off < bytes.len() {
+            parse_romfs_lazy(bytes, fs_off)
+        } else {
+            (false, CtrRomFs { raw_offset: 0u64, raw_len: 0u64, file_data_offset: 0u64 })
+        }
+    } else {
+        (false, CtrRomFs { raw_offset: 0u64, raw_len: 0u64, file_data_offset: 0u64 })
+    }
+
+    .Ok(CtrLoadedProgram {
+        entry_point: code_addr.to_u32(),
+        title_id: 0x0004_0000_0FF0_0000u64,
+        has_romfs,
+        romfs,
+        metadata: parse_3dsx_metadata(bytes),
+    })
+}
+
+@overflow(wrap)
+priv fn load_elf32(bytes: [u8], mut mem: dust_common.VirtualMemory) -> Result<CtrLoadedProgram, str> {
+    if bytes.len() < 52u64 || bytes[0u64] != 0x7Fu8 || bytes[1u64] != 69u8
+        || bytes[2u64] != 76u8 || bytes[3u64] != 70u8 {
+        return .Err("invalid ELF magic")
+    }
+    let entry: u32 = rd_u32(bytes, 24u64)
+    let phoff: u64 = rd_u32(bytes, 28u64).to_u64()
+    let phentsize: u64 = rd_u16(bytes, 42u64).to_u64()
+    let phnum: u64 = rd_u16(bytes, 44u64).to_u64()
+    for i in 0u64..phnum {
+        let off: u64 = phoff + i * phentsize
+        if off + 32u64 > bytes.len() {
+            break
+        }
+        let p_type: u32 = rd_u32(bytes, off)
+        if p_type != 1u32 {
+            continue
+        }
+        let p_offset: u64 = rd_u32(bytes, off + 4u64).to_u64()
+        let p_vaddr: u64 = rd_u32(bytes, off + 8u64).to_u64()
+        let p_filesz: u64 = rd_u32(bytes, off + 16u64).to_u64()
+        let p_memsz: u64 = rd_u32(bytes, off + 20u64).to_u64()
+        let p_flags: u32 = rd_u32(bytes, off + 24u64)
+        let page_start: u64 = p_vaddr & ~0xFFFu64
+        let page_end: u64 = align_up_u64(p_vaddr + p_memsz, 4096u64)
+        let map_sz: u64 = page_end - page_start
+        if map_sz == 0u64 {
+            continue
+        }
+        let perms: dust_common.PagePerms = if (p_flags & 1u32) != 0u32 {
+            dust_common.PagePerms.rwx()
+        } else {
+            dust_common.PagePerms.rw()
+        }
+        try {
+            mem.map_region(page_start, map_sz, perms, dust_common.MemoryRegionKind.Code)?
+            if p_offset + p_filesz <= bytes.len() && p_filesz > 0u64 {
+                mem.write_kernel_bytes(p_vaddr, bytes[p_offset..p_offset + p_filesz])?
+            }
+        } catch {
+            _ => { return .Err("failed to map ELF segment") }
+        }
+    }
+    .Ok(CtrLoadedProgram {
+        entry_point: entry,
+        title_id: 0x0004_0000_0E1F_0000u64,
+        has_romfs: false,
+        romfs: CtrRomFs { raw_offset: 0u64, raw_len: 0u64, file_data_offset: 0u64 },
+        metadata: dust_common.RomMetadata.default(dust_common.ConsoleKind.Ctr),
+    })
+}
+
+@overflow(wrap)
+priv fn load_ncch(bytes: [u8], mut mem: dust_common.VirtualMemory) -> Result<CtrLoadedProgram, str> {
+    if bytes.len() < 0x200u64 {
+        return .Err("NCCH image too small")
+    }
+    let tid: u64 = rd_u64(bytes, 0x118u64)
+    let exefs_off: u64 = rd_u32(bytes, 0x1A0u64).to_u64() * 0x200u64
+    let romfs_off: u64 = rd_u32(bytes, 0x1B0u64).to_u64() * 0x200u64
+    let (has_romfs, romfs) = if romfs_off > 0u64 && romfs_off < bytes.len() {
+        parse_romfs_lazy(bytes, romfs_off)
+    } else {
+        (false, CtrRomFs { raw_offset: 0u64, raw_len: 0u64, file_data_offset: 0u64 })
+    }
+    // Map decrypted .code if present in ExeFS
+    if exefs_off > 0u64 && exefs_off + 0x200u64 <= bytes.len() {
+        let code_off: u64 = exefs_off + 0x200u64 + rd_u32(bytes, exefs_off + 8u64).to_u64()
+        let code_sz: u64 = rd_u32(bytes, exefs_off + 12u64).to_u64()
+        if code_sz > 0u64 && code_off + code_sz <= bytes.len() {
+            let map_sz: u64 = align_up_u64(code_sz, 4096u64)
+            try {
+                mem.map_region(CTR_CODE_BASE.to_u64(), map_sz, dust_common.PagePerms.rwx(), dust_common.MemoryRegionKind.Code)?
+                mem.write_kernel_bytes(CTR_CODE_BASE.to_u64(), bytes[code_off..code_off + code_sz])?
+            } catch {
+                _ => { return .Err("failed to map NCCH code") }
+            }
+        }
+    }
+    .Ok(CtrLoadedProgram {
+        entry_point: CTR_CODE_BASE,
+        title_id: tid,
+        has_romfs,
+        romfs,
+        metadata: dust_common.RomMetadata.new(dust_common.ConsoleKind.Ctr, "NCCH", "", tid),
+    })
+}
+
+pub fn load_ctr_rom(bytes: [u8], mut mem: dust_common.VirtualMemory) -> Result<CtrLoadedProgram, str> {
+    if bytes.len() >= 4u64 && bytes[0u64] == 51u8 && bytes[1u64] == 68u8
+        && bytes[2u64] == 83u8 && bytes[3u64] == 88u8 {
+        return load_3dsx(bytes, mut mem)
+    }
+    if bytes.len() >= 4u64 && bytes[0u64] == 0x7Fu8 && bytes[1u64] == 69u8
+        && bytes[2u64] == 76u8 && bytes[3u64] == 70u8 {
+        return load_elf32(bytes, mut mem)
+    }
+    if bytes.len() >= 0x104u64 && bytes[0x100u64] == 78u8 && bytes[0x101u64] == 67u8
+        && bytes[0x102u64] == 67u8 && bytes[0x103u64] == 72u8 {
+        return load_ncch(bytes, mut mem)
+    }
+    if bytes.len() >= 0x104u64 && bytes[0x100u64] == 78u8 && bytes[0x101u64] == 67u8
+        && bytes[0x102u64] == 83u8 && bytes[0x103u64] == 68u8 {
+        let part0_off: u64 = rd_u32(bytes, 0x120u64).to_u64() * 0x200u64
+        let part0_sz: u64 = rd_u32(bytes, 0x124u64).to_u64() * 0x200u64
+        if part0_off + part0_sz <= bytes.len() && part0_sz >= 0x200u64 {
+            return load_ncch(bytes[part0_off..part0_off + part0_sz], mut mem)
+        }
+    }
+    .Err("unsupported 3DS ROM format")
+}

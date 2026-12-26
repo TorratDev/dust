@@ -1,0 +1,361 @@
+namespace dust_nx
+
+// Top-level headless zero-unsafe Nintendo Switch core (`NxCore`) and the exact
+// 600-frame synthetic .nro E2E benchmark matching dust-rust-bench bit-for-bit.
+
+pub const NX_DEFAULT_CYCLES_PER_FRAME: u64 = 100_000u64
+pub const NX_E2E_CYCLES_PER_FRAME: u64 = 20_000u64
+pub const NX_E2E_FRAMES: u64 = 600u64
+pub const NX_E2E_EXPECTED_CHECKSUM: u64 = 13917332555936755513u64
+
+pub struct NxCore {
+    pub rom_bytes: Vec<u8>
+    pub cycles_per_frame: u64
+    pub cpu: Arm64State
+    pub kernel: NxKernel
+    pub input: dust_common.InputState
+    pub audio: dust_common.AudioBuffer
+    pub metadata: dust_common.RomMetadata
+    pub entry_point: u64
+    pub code_base: u64
+    pub code_size: u64
+}
+
+pub fn NxCore.from_bytes(rom_bytes: [u8], cycles_per_frame: u64) -> Result<NxCore, str> {
+    let kernel: NxKernel = match nx_kernel_new(0u64) {
+        .Ok(k) => k
+        .Err(e) => { return .Err(e) }
+    }
+    let loaded: NxLoadedImage = match load_nx_rom(rom_bytes, mut kernel.mem) {
+        .Ok(img) => img
+        .Err(e) => { return .Err(e) }
+    }
+    kernel.title_id = loaded.title_id
+
+    let cpu: Arm64State = Arm64State.new()
+    cpu.sp = NX_MAIN_SP
+    cpu.pc = loaded.entry_point
+    cpu.tpidrro_el0 = NX_TLS_BASE_ADDR
+    cpu.x[0u64] = 0u64
+    cpu.x[1u64] = kernel.main_thread_handle.to_u64()
+
+    let rom_copy: Vec<u8> = Vec.with_capacity(rom_bytes.len())
+    for i in 0u64..rom_bytes.len() {
+        rom_copy.push(rom_bytes[i])
+    }
+
+    .Ok(NxCore {
+        rom_bytes: rom_copy,
+        cycles_per_frame,
+        cpu,
+        kernel,
+        input: dust_common.InputState.default(),
+        audio: dust_common.AudioBuffer.new(NX_SAMPLE_RATE),
+        metadata: loaded.metadata,
+        entry_point: loaded.entry_point,
+        code_base: loaded.code_base,
+        code_size: loaded.code_size,
+    })
+}
+
+pub fn NxCore.set_input(mut c: NxCore, input: dust_common.InputState) {
+    c.input = input
+    c.kernel.hid.update_shared_memory(input, mut c.kernel.mem)
+}
+
+@overflow(wrap)
+pub fn NxCore.run_frame(mut c: NxCore, mut fb: dust_common.FrameBuffer) -> dust_common.FrameOutcome {
+    c.kernel.hid.update_shared_memory(c.input, mut c.kernel.mem)
+    c.kernel.gpu.begin_frame()
+
+    let remaining: u64 = c.cycles_per_frame
+    while remaining > 0u64 && c.cpu.halted == 0u8 && !c.kernel.process_exited {
+        let (out, svc_imm, executed) = vm_run_cycles(mut c.cpu, mut c.kernel.mem, remaining)
+        if executed >= remaining {
+            remaining = 0u64
+        } else {
+            remaining = remaining - executed
+        }
+        if out == 1u8 {
+            c.kernel.handle_svc(svc_imm, mut c.cpu)
+        } else if out == 2u8 {
+            break
+        } else if executed == 0u64 {
+            break
+        }
+    }
+
+    c.kernel.gpu.present_to_framebuffer(mut c.kernel.mem, mut fb)
+    if c.kernel.process_exited { .Shutdown } else { .Finished }
+}
+
+pub fn NxCore.reset(mut c: NxCore) -> Result<(), str> {
+    let fresh: NxCore = match NxCore.from_bytes(c.rom_bytes.view_of(), c.cycles_per_frame) {
+        .Ok(nc) => nc
+        .Err(e) => { return .Err(e) }
+    }
+    c.cpu = fresh.cpu
+    c.kernel = fresh.kernel
+    c.audio.clear()
+    c.entry_point = fresh.entry_point
+    .Ok(())
+}
+
+pub fn NxCore.save_state(c: NxCore) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(65536u64)
+    // Magic "DNXB" v1
+    out.push_byte(68u8)
+    out.push_byte(78u8)
+    out.push_byte(88u8)
+    out.push_byte(66u8)
+    out.push_u32_le(1u32)
+    let cpu_bytes: Vec<u8> = c.cpu.save_state()
+    out.push_u64_le(cpu_bytes.len())
+    for i in 0u64..cpu_bytes.len() {
+        out.push_byte(cpu_bytes[i])
+    }
+    let mem_bytes: Vec<u8> = c.kernel.mem.save_to_bytes()
+    out.push_u64_le(mem_bytes.len())
+    for i in 0u64..mem_bytes.len() {
+        out.push_byte(mem_bytes[i])
+    }
+    out.push_byte(if c.kernel.process_exited { 1u8 } else { 0u8 })
+    out.push_u64_le(c.kernel.heap_size)
+    out.push_u64_le(c.kernel.hid.sample_counter)
+    out
+}
+
+pub fn NxCore.load_state(mut c: NxCore, data: [u8]) -> Result<(), str> {
+    if data.len() < 16u64 || data[0u64] != 68u8 || data[1u64] != 78u8
+        || data[2u64] != 88u8 || data[3u64] != 66u8 {
+        return .Err("invalid NX savestate magic")
+    }
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    let _ = r.skip(8u64)
+    let .Some(cpu_len) = r.u64_le() else { return .Err("missing NX cpu len") }
+    let .Some(cpu_slice) = r.take(cpu_len) else { return .Err("truncated NX cpu") }
+    let cpu: Arm64State = Arm64State.new()
+    match cpu.load_state(cpu_slice) {
+        .Ok(_) => ()
+        .Err(_) => { return .Err("corrupt NX cpu state") }
+    }
+    let .Some(mem_len) = r.u64_le() else { return .Err("missing NX mem len") }
+    let .Some(mem_slice) = r.take(mem_len) else { return .Err("truncated NX mem") }
+    let mem: dust_common.VirtualMemory = try {
+        dust_common.VirtualMemory.load_from_bytes(mem_slice)?
+    } catch {
+        _ => { return .Err("corrupt NX mem snapshot") }
+    }
+    let .Some(ex_b) = r.u8() else { return .Err("truncated NX tail") }
+    let .Some(hs) = r.u64_le() else { return .Err("truncated NX tail") }
+    let .Some(sc) = r.u64_le() else { return .Err("truncated NX tail") }
+    c.cpu = cpu
+    c.kernel.mem = mem
+    c.kernel.process_exited = ex_b != 0u8
+    c.kernel.heap_size = hs
+    c.kernel.hid.sample_counter = sc
+    .Ok(())
+}
+
+pub fn NxCore.read_memory(mut c: NxCore, addr: u64, mut dst: [u8]) -> bool {
+    try {
+        c.kernel.mem.read_bytes(addr, mut dst)?
+        true
+    } catch { _ => false }
+}
+
+pub fn NxCore.write_memory(mut c: NxCore, addr: u64, src: [u8]) -> bool {
+    try {
+        c.kernel.mem.write_bytes(addr, src)?
+        true
+    } catch { _ => false }
+}
+
+pub fn NxCore.rom_metadata(c: NxCore) -> dust_common.RomMetadata {
+    c.metadata.clone()
+}
+
+pub fn NxCore.gpu_frame(c: NxCore) -> view dust_common.GpuCmdFrame {
+    c.kernel.gpu.gpu_frame
+}
+
+pub fn NxCore.audio_samples(c: NxCore) -> [i16] {
+    c.audio.samples.view_of()
+}
+
+@overflow(wrap)
+pub fn build_synthetic_nro() -> Vec<u8> {
+    let code: [u32; 105] = [
+        0xD2800001u32, 0xF2A30001u32, 0xD29E000Bu32, 0xF2A1DFEBu32, 0xD28ACF04u32, 0xF2A24684u32, 0xD2800005u32, 0xD28F3627u32,
+        0xF2B3C6E7u32, 0xD297DDE8u32, 0xF2B95FC8u32, 0xF9000168u32, 0x4E040C80u32, 0x4E040CE1u32, 0xD2800009u32, 0xD280000Au32,
+        0xF9400422u32, 0xF9400823u32, 0x910004A5u32, 0xCA020084u32, 0x8B030084u32, 0x8B050084u32, 0xCB070088u32, 0xAA020109u32,
+        0x8A07012Au32, 0xF9400166u32, 0x8B0A00C6u32, 0xF9000166u32, 0x4E040C80u32, 0x4EA18402u32, 0xD40003C1u32, 0x9400001Cu32,
+        0x9400001Bu32, 0x9400001Au32, 0x94000019u32, 0x94000018u32, 0x94000017u32, 0x94000016u32, 0x8B080084u32, 0xCA090084u32,
+        0x8B0A0084u32, 0xCB050084u32, 0x14000001u32, 0x8B080084u32, 0xCA090084u32, 0xCB0A0108u32, 0x91001D08u32, 0xCA040129u32,
+        0x8B080129u32, 0xAA09014Au32, 0x9100354Au32, 0xD1000D29u32, 0xCA04014Au32, 0x8B0A0084u32, 0xD1000484u32, 0x8B040108u32,
+        0xCA0A0108u32, 0x91001484u32, 0x17FFFFD6u32, 0xAA1F03D6u32, 0x9400000Cu32, 0x9400000Bu32, 0x9400000Au32, 0x94000009u32,
+        0x94000008u32, 0x94000007u32, 0x94000006u32, 0x94000005u32, 0x94000004u32, 0x94000003u32, 0x94000002u32, 0xD61F02C0u32,
+        0xAA1F03D5u32, 0x94000011u32, 0x94000010u32, 0x9400000Fu32, 0x9400000Eu32, 0x9400000Du32, 0x9400000Cu32, 0x9400000Bu32,
+        0x9400000Au32, 0x94000009u32, 0x94000008u32, 0x94000007u32, 0x94000006u32, 0x94000005u32, 0x94000004u32, 0x94000003u32,
+        0x94000002u32, 0xD61F02A0u32, 0x8B080084u32, 0xCA090084u32, 0xCB0A0108u32, 0x91001D08u32, 0xCA040129u32, 0x8B080129u32,
+        0xAA09014Au32, 0x9100354Au32, 0xD1000D29u32, 0xCA04014Au32, 0x8B0A0084u32, 0xD1000484u32, 0x8B040108u32, 0xCA0A0108u32,
+        0xD61F03C0u32
+    ]
+    let nro_size: u64 = 0x1080u64
+    let total: u64 = 0x13B8u64
+    let out: Vec<u8> = Vec.filled(total, 0u8)
+    // "NRO0" at 0x10
+    out[0x10u64] = 78u8
+    out[0x11u64] = 82u8
+    out[0x12u64] = 79u8
+    out[0x13u64] = 48u8
+    // nro_size = 0x1080 at 0x18
+    out[0x18u64] = 0x80u8
+    out[0x19u64] = 0x10u8
+    // text_off = 0x80 at 0x20, text_size = 0x1000 at 0x24
+    out[0x20u64] = 0x80u8
+    out[0x25u64] = 0x10u8
+    for i in 0u64..105u64 {
+        let w: u32 = code[i]
+        let off: u64 = 0x80u64 + i * 4u64
+        out[off] = (w & 0xFFu32).to_u8()
+        out[off + 1u64] = ((w >> 8u32) & 0xFFu32).to_u8()
+        out[off + 2u64] = ((w >> 16u32) & 0xFFu32).to_u8()
+        out[off + 3u64] = ((w >> 24u32) & 0xFFu32).to_u8()
+    }
+    // "ASET" at 0x1080
+    out[nro_size] = 65u8
+    out[nro_size + 1u64] = 83u8
+    out[nro_size + 2u64] = 69u8
+    out[nro_size + 3u64] = 84u8
+    // nacp_offset = 0x38 at +0x18, nacp_size = 0x300 at +0x20
+    out[nro_size + 0x18u64] = 0x38u8
+    out[nro_size + 0x21u64] = 0x03u8
+    let title: str = "DustBenchNX"
+    for i in 0u64..title.len() {
+        out[nro_size + 0x38u64 + i] = title.byte(i)
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn nx_e2e_checksum(fb: dust_common.FrameBuffer, cpu: Arm64State) -> u64 {
+    let h: u64 = dust_common.fnv1a_init()
+    for i in 0u64..fb.pixels.len() {
+        h = dust_common.fnv1a_u32(h, fb.pixels[i])
+    }
+    for i in 0u64..31u64 {
+        h = dust_common.fnv1a_u64(h, cpu.x[i])
+    }
+    h = dust_common.fnv1a_u64(h, cpu.pc)
+    for i in 0u64..4u64 {
+        let lanes: [u32; 4] = cpu.v[i].to_array()
+        let lo: u64 = lanes[0u64].to_u64() | (lanes[1u64].to_u64() << 32u64)
+        let hi: u64 = lanes[2u64].to_u64() | (lanes[3u64].to_u64() << 32u64)
+        h = dust_common.fnv1a_u64(h, lo)
+        h = dust_common.fnv1a_u64(h, hi)
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn nx_schedule_input(frame_idx: u64) -> dust_common.InputState {
+    let inp: dust_common.InputState = dust_common.InputState.default()
+    inp.buttons = match frame_idx % 6u64 {
+        0u64 => dust_common.BTN_A
+        1u64 => dust_common.BTN_B
+        2u64 => dust_common.BTN_X
+        3u64 => dust_common.BTN_Y
+        4u64 => dust_common.BTN_LEFT
+        _ => dust_common.BTN_RIGHT
+    }
+    let f: i32 = frame_idx.to_i32()
+    inp.lx = (((f * 1024i32) % 32768i32) - 16384i32).to_i16()
+    inp.ly = (((f * 768i32) % 32768i32) - 16384i32).to_i16()
+    inp
+}
+
+pub fn run_nx_e2e_600f() -> dust_common.BenchResult needs { std.sys.Clock } {
+    let rom: Vec<u8> = build_synthetic_nro()
+    let core: NxCore = match NxCore.from_bytes(rom.view_of(), NX_E2E_CYCLES_PER_FRAME) {
+        .Ok(c) => c
+        .Err(_) => {
+            return dust_common.BenchResult {
+                console: "switch", name: "nx_e2e_nro_600f", unit: "fps",
+                ns: 0u64, ops: 0u64, p50_ns: 0u64, p99_ns: 0u64, checksum: 0u64
+            }
+        }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Nx)
+    let samples: Vec<u64> = Vec.with_capacity(NX_E2E_FRAMES)
+    let t_total_0: u64 = std.sys.Clock.now()
+    for f in 0u64..NX_E2E_FRAMES {
+        core.set_input(nx_schedule_input(f))
+        let t0: u64 = std.sys.Clock.now()
+        let _ = core.run_frame(mut fb)
+        let t1: u64 = std.sys.Clock.now()
+        samples.push(t1 - t0)
+    }
+    let total_ns: u64 = std.sys.Clock.now() - t_total_0
+    let (p50, p99) = dust_common.percentiles_ns(mut samples)
+    let chk: u64 = nx_e2e_checksum(fb, core.cpu)
+    dust_common.BenchResult {
+        console: "switch",
+        name: "nx_e2e_nro_600f",
+        unit: "fps",
+        ns: total_ns,
+        ops: NX_E2E_FRAMES,
+        p50_ns: p50,
+        p99_ns: p99,
+        checksum: chk,
+    }
+}
+
+pub fn run_nx_e2e_checksum(frames: u64) -> u64 {
+    let rom: Vec<u8> = build_synthetic_nro()
+    let core: NxCore = match NxCore.from_bytes(rom.view_of(), NX_E2E_CYCLES_PER_FRAME) {
+        .Ok(c) => c
+        .Err(_) => { return 0u64 }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Nx)
+    for f in 0u64..frames {
+        core.set_input(nx_schedule_input(f))
+        let _ = core.run_frame(mut fb)
+    }
+    nx_e2e_checksum(fb, core.cpu)
+}
+
+pub fn run_nx_rom(rom_bytes: [u8], frames: u64) -> Result<dust_common.BenchResult, str> needs { std.sys.Clock } {
+    let core: NxCore = match NxCore.from_bytes(rom_bytes, NX_E2E_CYCLES_PER_FRAME) {
+        .Ok(c) => c
+        .Err(e) => { return .Err(e) }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Nx)
+    let samples: Vec<u64> = Vec.with_capacity(frames)
+    let ran: u64 = 0u64
+    let t_total_0: u64 = std.sys.Clock.now()
+    for f in 0u64..frames {
+        core.set_input(nx_schedule_input(f))
+        let t0: u64 = std.sys.Clock.now()
+        let out: dust_common.FrameOutcome = core.run_frame(mut fb)
+        let t1: u64 = std.sys.Clock.now()
+        samples.push(t1 - t0)
+        ran = ran + 1u64
+        if out == .Shutdown {
+            break
+        }
+    }
+    let total_ns: u64 = std.sys.Clock.now() - t_total_0
+    let (p50, p99) = dust_common.percentiles_ns(mut samples)
+    let chk: u64 = nx_e2e_checksum(fb, core.cpu)
+    .Ok(dust_common.BenchResult {
+        console: "switch",
+        name: "nx_rom",
+        unit: "fps",
+        ns: total_ns,
+        ops: ran,
+        p50_ns: p50,
+        p99_ns: p99,
+        checksum: chk,
+    })
+}

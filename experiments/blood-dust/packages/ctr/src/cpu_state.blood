@@ -1,0 +1,207 @@
+namespace dust_ctr
+
+// Full ARM11 (ARMv6K + VFPv2) CPU state matching cores/3ds/src/cpu/state.rs.
+// Zero-unsafe, caps: [] pure Blood implementation compatible with wasm32-unknown-unknown.
+
+pub const ARM11_CPSR_N: u32 = 0x8000_0000u32
+pub const ARM11_CPSR_Z: u32 = 0x4000_0000u32
+pub const ARM11_CPSR_C: u32 = 0x2000_0000u32
+pub const ARM11_CPSR_V: u32 = 0x1000_0000u32
+pub const ARM11_CPSR_Q: u32 = 0x0800_0000u32
+pub const ARM11_CPSR_E: u32 = 0x0000_0200u32
+pub const ARM11_CPSR_T: u32 = 0x0000_0020u32
+pub const ARM11_CPSR_MODE_USER: u32 = 0x0000_0010u32
+
+@repr(C) @derive(Copy, Eq)
+pub struct Arm11State {
+    pub r: [u32; 16]
+    pub cpsr: u32
+    pub s: [u32; 32]
+    pub fpscr: u32
+    pub fpexc: u32
+    pub tls_base: u32
+    pub tpidrurw: u32
+    pub cycles: u64
+    pub halted: u8
+    pub has_pending_svc: u8
+    pub pending_svc_num: u8
+    pub excl_valid: u8
+    pub excl_addr: u32
+}
+
+pub fn Arm11State.new() -> Arm11State {
+    Arm11State {
+        r: [0u32; 16]
+        cpsr: ARM11_CPSR_MODE_USER
+        s: [0u32; 32]
+        fpscr: 0u32
+        fpexc: 0x4000_0000u32
+        tls_base: 0u32
+        tpidrurw: 0u32
+        cycles: 0u64
+        halted: 0u8
+        has_pending_svc: 0u8
+        pending_svc_num: 0u8
+        excl_valid: 0u8
+        excl_addr: 0u32
+    }
+}
+
+pub fn Arm11State.is_thumb(cpu: Arm11State) -> bool {
+    (cpu.cpsr & ARM11_CPSR_T) != 0u32
+}
+
+pub fn Arm11State.set_thumb(mut cpu: Arm11State, thumb: bool) {
+    if thumb {
+        cpu.cpsr = cpu.cpsr | ARM11_CPSR_T
+    } else {
+        cpu.cpsr = cpu.cpsr & ~ARM11_CPSR_T
+    }
+}
+
+pub fn Arm11State.flag(cpu: Arm11State, mask: u32) -> bool {
+    (cpu.cpsr & mask) != 0u32
+}
+
+pub fn Arm11State.set_flag(mut cpu: Arm11State, mask: u32, set: bool) {
+    if set {
+        cpu.cpsr = cpu.cpsr | mask
+    } else {
+        cpu.cpsr = cpu.cpsr & ~mask
+    }
+}
+
+pub fn Arm11State.set_nz(mut cpu: Arm11State, val: u32) {
+    let z: u32 = if val == 0u32 { ARM11_CPSR_Z } else { 0u32 }
+    cpu.cpsr = (cpu.cpsr & ~(ARM11_CPSR_N | ARM11_CPSR_Z)) | (val & ARM11_CPSR_N) | z
+}
+
+pub fn Arm11State.pc(cpu: Arm11State) -> u32 {
+    cpu.r[15u64]
+}
+
+pub fn Arm11State.set_pc(mut cpu: Arm11State, pc: u32) {
+    cpu.r[15u64] = pc
+}
+
+@overflow(wrap)
+pub fn Arm11State.read_reg_pc_offset(cpu: Arm11State, reg: u32) -> u32 {
+    if reg == 15u32 {
+        let off: u32 = if (cpu.cpsr & ARM11_CPSR_T) != 0u32 { 4u32 } else { 8u32 }
+        cpu.r[15u64] + off
+    } else {
+        cpu.r[reg.to_u64()]
+    }
+}
+
+pub fn Arm11State.write_pc_interwork(mut cpu: Arm11State, addr: u32) {
+    let is_t: bool = (addr & 1u32) != 0u32
+    cpu.set_thumb(is_t)
+    cpu.r[15u64] = if is_t { addr & ~1u32 } else { addr & ~3u32 }
+}
+
+pub fn Arm11State.vfp_read_f32(cpu: Arm11State, idx: u32) -> f32 {
+    std.f32.from_bits(cpu.s[(idx & 31u32).to_u64()])
+}
+
+pub fn Arm11State.vfp_write_f32(mut cpu: Arm11State, idx: u32, val: f32) {
+    cpu.s[(idx & 31u32).to_u64()] = std.f32.to_bits(val)
+}
+
+@overflow(wrap)
+pub fn Arm11State.vfp_read_f64(cpu: Arm11State, d: u32) -> f64 {
+    let base: u64 = ((d & 15u32) * 2u32).to_u64()
+    let lo: u64 = cpu.s[base].to_u64()
+    let hi: u64 = cpu.s[base + 1u64].to_u64()
+    std.f64.from_bits(lo | (hi << 32u64))
+}
+
+@overflow(wrap)
+pub fn Arm11State.vfp_write_f64(mut cpu: Arm11State, d: u32, val: f64) {
+    let base: u64 = ((d & 15u32) * 2u32).to_u64()
+    let bits: u64 = std.f64.to_bits(val)
+    cpu.s[base] = (bits & 0xFFFF_FFFFu64).to_u32()
+    cpu.s[base + 1u64] = (bits >> 32u64).to_u32()
+}
+
+pub fn arm11_cond_passed(cpsr: u32, cond: u32) -> bool {
+    let n: bool = (cpsr & ARM11_CPSR_N) != 0u32
+    let z: bool = (cpsr & ARM11_CPSR_Z) != 0u32
+    let c: bool = (cpsr & ARM11_CPSR_C) != 0u32
+    let v: bool = (cpsr & ARM11_CPSR_V) != 0u32
+    match cond & 0xFu32 {
+        0x0u32 => z
+        0x1u32 => !z
+        0x2u32 => c
+        0x3u32 => !c
+        0x4u32 => n
+        0x5u32 => !n
+        0x6u32 => v
+        0x7u32 => !v
+        0x8u32 => c && !z
+        0x9u32 => !c || z
+        0xAu32 => n == v
+        0xBu32 => n != v
+        0xCu32 => !z && (n == v)
+        0xDu32 => z || (n != v)
+        _ => true
+    }
+}
+
+// Explicit little-endian serialization matching bind.Pack semantics for savestates.
+@overflow(wrap)
+pub fn Arm11State.pack_to_vec(cpu: Arm11State, mut out: Vec<u8>) {
+    for i in 0u64..16u64 {
+        out.push_u32_le(cpu.r[i])
+    }
+    out.push_u32_le(cpu.cpsr)
+    for i in 0u64..32u64 {
+        out.push_u32_le(cpu.s[i])
+    }
+    out.push_u32_le(cpu.fpscr)
+    out.push_u32_le(cpu.fpexc)
+    out.push_u32_le(cpu.tls_base)
+    out.push_u32_le(cpu.tpidrurw)
+    out.push_u64_le(cpu.cycles)
+    out.push_byte(cpu.halted)
+    out.push_byte(cpu.has_pending_svc)
+    out.push_byte(cpu.pending_svc_num)
+    out.push_byte(cpu.excl_valid)
+    out.push_u32_le(cpu.excl_addr)
+}
+
+@overflow(wrap)
+pub fn Arm11State.unpack_from_reader(mut r: std.bytes.Reader) -> Option<Arm11State> {
+    let cpu: Arm11State = Arm11State.new()
+    for i in 0u64..16u64 {
+        let .Some(v) = r.u32_le() else { return .None }
+        cpu.r[i] = v
+    }
+    let .Some(cpsr) = r.u32_le() else { return .None }
+    cpu.cpsr = cpsr
+    for i in 0u64..32u64 {
+        let .Some(sv) = r.u32_le() else { return .None }
+        cpu.s[i] = sv
+    }
+    let .Some(fpscr) = r.u32_le() else { return .None }
+    let .Some(fpexc) = r.u32_le() else { return .None }
+    let .Some(tls_base) = r.u32_le() else { return .None }
+    let .Some(tpidrurw) = r.u32_le() else { return .None }
+    let .Some(cycles) = r.u64_le() else { return .None }
+    let .Some(halted) = r.u8() else { return .None }
+    let .Some(has_pending_svc) = r.u8() else { return .None }
+    let .Some(pending_svc_num) = r.u8() else { return .None }
+    let .Some(excl_valid) = r.u8() else { return .None }
+    let .Some(excl_addr) = r.u32_le() else { return .None }
+    cpu.fpscr = fpscr
+    cpu.fpexc = fpexc
+    cpu.tls_base = tls_base
+    cpu.tpidrurw = tpidrurw
+    cpu.cycles = cycles
+    cpu.halted = halted
+    cpu.has_pending_svc = has_pending_svc
+    cpu.pending_svc_num = pending_svc_num
+    cpu.excl_valid = excl_valid
+    cpu.excl_addr = excl_addr
+    .Some(cpu)
+}

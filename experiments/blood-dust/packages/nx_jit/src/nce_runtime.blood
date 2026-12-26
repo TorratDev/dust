@@ -1,0 +1,40 @@
+namespace dust_nx_jit
+
+// Native Code Execution (NCE) runtime integrating dust_nx trap scanning
+// with 4 KiB / 16 KiB page-size-aware alignment and dust_sys_shim trampoline entry.
+
+pub struct NceRuntime {
+    pub page_size: u64
+    pub is_arm64_host: bool
+    pub trap_count: u64
+    pub entry_va: u64
+}
+
+@overflow(wrap)
+pub fn align_code_size(raw_bytes: u64, page_size: u64) -> u64 {
+    let ps: u64 = if page_size >= 16384u64 { 16384u64 } else { 4096u64 }
+    (raw_bytes + ps - 1u64) & ~(ps - 1u64)
+}
+
+pub fn NceRuntime.new(entry_va: u64, words: [u32], page_size: u64) -> NceRuntime needs { dust_sys_shim.DustShim } {
+    let ps: u64 = if page_size >= 16384u64 { 16384u64 } else { 4096u64 }
+    let traps: u64 = dust_nx.scan_text(entry_va, words).len()
+    let arm64: bool = dust_sys_shim.nce_host_is_arm64()
+    NceRuntime {
+        page_size: ps,
+        is_arm64_host: arm64,
+        trap_count: traps,
+        entry_va,
+    }
+}
+
+pub fn NceRuntime.enter_guest(rt: NceRuntime, sp: u64, x0: u64, x1: u64, tpidrro: u64, mut out_regs: [u64]) -> Result<i32, str> needs { dust_sys_shim.DustShim } {
+    if !rt.is_arm64_host {
+        return .Err("NCE requires ARM64 host")
+    }
+    let rc: i32 = dust_sys_shim.nce_enter_guest_slice(rt.entry_va, sp, x0, x1, tpidrro, mut out_regs)
+    if rc < 0i32 {
+        return .Err("NCE trampoline entry failed")
+    }
+    .Ok(rc)
+}

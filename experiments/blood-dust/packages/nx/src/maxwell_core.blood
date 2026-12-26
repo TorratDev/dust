@@ -1,0 +1,87 @@
+namespace dust_nx
+
+// Switch Maxwell GPU command processor, SoftwareMaxwellBackend, and flat GpuCmdFrame
+// recorder for host wgpu replay (0 readback). Zero-unsafe, caps: [] pure Blood.
+
+pub const SWITCH_WIDTH: u32 = 1280u32
+pub const SWITCH_HEIGHT: u32 = 720u32
+
+pub struct SwitchGpu {
+    pub gpu_frame: dust_common.GpuCmdFrame
+    pub draw_count: u64
+    pub clear_count: u64
+    pub last_fb_addr: u64
+    pub last_fb_width: u32
+    pub last_fb_height: u32
+    pub color_buf: Vec<u32>
+}
+
+pub fn switch_gpu_new() -> SwitchGpu {
+    let total: u64 = SWITCH_WIDTH.to_u64() * SWITCH_HEIGHT.to_u64()
+    SwitchGpu {
+        gpu_frame: dust_common.GpuCmdFrame.new(SWITCH_WIDTH, SWITCH_HEIGHT),
+        draw_count: 0u64,
+        clear_count: 0u64,
+        last_fb_addr: 0u64,
+        last_fb_width: SWITCH_WIDTH,
+        last_fb_height: SWITCH_HEIGHT,
+        color_buf: Vec.filled(total, 0xFF00_0000u32),
+    }
+}
+
+pub fn SwitchGpu.begin_frame(mut g: SwitchGpu) {
+    g.gpu_frame.clear()
+}
+
+@overflow(wrap)
+priv fn f32_to_u8_clamped(v: f32) -> u32 {
+    let clamped: f32 = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+    (clamped * 255.0f32 + 0.5f32).to_u32() & 0xFFu32
+}
+
+@overflow(wrap)
+pub fn SwitchGpu.submit_clear(mut g: SwitchGpu, r: f32, gr: f32, b: f32, a: f32) {
+    g.clear_count = g.clear_count + 1u64
+    let rb: u32 = f32_to_u8_clamped(r)
+    let gb: u32 = f32_to_u8_clamped(gr)
+    let bb: u32 = f32_to_u8_clamped(b)
+    let ab: u32 = f32_to_u8_clamped(a)
+    let rgba: u32 = rb | (gb << 8u32) | (bb << 16u32) | (ab << 24u32)
+    let n: u64 = g.color_buf.len()
+    for i in 0u64..n {
+        g.color_buf[i] = rgba
+    }
+    g.gpu_frame.push_clear(r, gr, b, a)
+}
+
+pub fn SwitchGpu.submit_draw(mut g: SwitchGpu, shader_id: u32, vert_count: u32) {
+    g.draw_count = g.draw_count + 1u64
+    g.gpu_frame.push_shader(shader_id, 0u32)
+    g.gpu_frame.push_draw_tris(0u32, vert_count, 0u32, 0u32)
+}
+
+pub fn SwitchGpu.present_to_framebuffer(mut g: SwitchGpu, mut mem: dust_common.VirtualMemory, mut fb: dust_common.FrameBuffer) {
+    let total: u64 = SWITCH_WIDTH.to_u64() * SWITCH_HEIGHT.to_u64()
+    let copied_guest: bool = false
+    if g.last_fb_addr != 0u64 {
+        let ok: bool = true
+        try {
+            let _ = mem.read_u8(g.last_fb_addr)?
+        } catch {
+            _ => { ok = false }
+        }
+        if ok {
+            for i in 0u64..total {
+                fb.pixels[i] = vm_read_u32(mut mem, g.last_fb_addr + i * 4u64)
+            }
+            copied_guest = true
+        }
+    }
+    if !copied_guest {
+        let n: u64 = if fb.pixels.len() < g.color_buf.len() { fb.pixels.len() } else { g.color_buf.len() }
+        for i in 0u64..n {
+            fb.pixels[i] = g.color_buf[i]
+        }
+    }
+    g.gpu_frame.push_present(0u32)
+}

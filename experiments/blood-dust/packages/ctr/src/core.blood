@@ -1,0 +1,346 @@
+namespace dust_ctr
+
+// Top-level headless zero-unsafe Nintendo 3DS core (`CtrCore`) and the exact
+// 600-frame synthetic .3dsx E2E benchmark matching dust-rust-bench bit-for-bit.
+
+pub const CTR_DEFAULT_CYCLES_PER_FRAME: u64 = 100_000u64
+pub const CTR_E2E_CYCLES_PER_FRAME: u64 = 20_000u64
+pub const CTR_E2E_FRAMES: u64 = 600u64
+pub const CTR_E2E_EXPECTED_CHECKSUM: u64 = 14257892178382940064u64
+
+pub struct CtrCore {
+    pub rom_bytes: Vec<u8>
+    pub cycles_per_frame: u64
+    pub cpu: Arm11State
+    pub kernel: CtrKernel
+    pub input: dust_common.InputState
+    pub audio: dust_common.AudioBuffer
+    pub metadata: dust_common.RomMetadata
+    pub entry_point: u32
+}
+
+pub fn CtrCore.from_bytes(rom_bytes: [u8], cycles_per_frame: u64) -> Result<CtrCore, str> {
+    let mem: dust_common.VirtualMemory = dust_common.VirtualMemory.new()
+    match ctr_map_system_regions(mut mem) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    let loaded: CtrLoadedProgram = match load_ctr_rom(rom_bytes, mut mem) {
+        .Ok(p) => p
+        .Err(e) => { return .Err(e) }
+    }
+    let kernel: CtrKernel = ctr_kernel_with_memory(move mem, loaded.title_id)
+    let cpu: Arm11State = Arm11State.new()
+    cpu.r[13u64] = CTR_MAIN_SP
+    cpu.r[15u64] = loaded.entry_point & ~1u32
+    cpu.set_thumb((loaded.entry_point & 1u32) != 0u32)
+    cpu.tls_base = CTR_TLS_BASE_ADDR
+
+    let rom_copy: Vec<u8> = Vec.with_capacity(rom_bytes.len())
+    for i in 0u64..rom_bytes.len() {
+        rom_copy.push(rom_bytes[i])
+    }
+
+    .Ok(CtrCore {
+        rom_bytes: rom_copy,
+        cycles_per_frame,
+        cpu,
+        kernel,
+        input: dust_common.InputState.default(),
+        audio: dust_common.AudioBuffer.new(CTR_SAMPLE_RATE),
+        metadata: loaded.metadata,
+        entry_point: loaded.entry_point,
+    })
+}
+
+pub fn CtrCore.set_input(mut c: CtrCore, input: dust_common.InputState) {
+    c.input = input
+}
+
+pub fn CtrCore.run_frame(mut c: CtrCore, mut fb: dust_common.FrameBuffer) -> dust_common.FrameOutcome {
+    if c.kernel.exited || c.cpu.halted != 0u8 {
+        return .Shutdown
+    }
+    c.kernel.hid.update_shared_memory(c.input, mut c.kernel.mem)
+
+    let budget: u64 = c.cycles_per_frame
+    let start: u64 = c.cpu.cycles
+    while (c.cpu.cycles - start) < budget && !c.kernel.exited && c.cpu.halted == 0u8 {
+        let rem: u64 = budget - (c.cpu.cycles - start)
+        let slice: u64 = if rem > 4096u64 { 4096u64 } else { rem }
+        let _ = arm11_full_run_cycles(mut c.cpu, mut c.kernel.mem, slice)
+        if c.cpu.has_pending_svc != 0u8 {
+            let _ = c.kernel.handle_svc(mut c.cpu)
+        }
+    }
+
+    c.kernel.gsp.process_gx_command_queue(mut c.kernel.mem)
+    c.kernel.signal_vblank()
+    c.kernel.dsp.step_frame(mut c.kernel.mem, mut c.audio)
+    c.kernel.gsp.present_to_framebuffer(mut c.kernel.mem, mut fb)
+
+    if c.kernel.exited { .Shutdown } else { .Finished }
+}
+
+pub fn CtrCore.reset(mut c: CtrCore) -> Result<(), str> {
+    let fresh: CtrCore = match CtrCore.from_bytes(c.rom_bytes.view_of(), c.cycles_per_frame) {
+        .Ok(nc) => nc
+        .Err(e) => { return .Err(e) }
+    }
+    c.cpu = fresh.cpu
+    c.kernel = fresh.kernel
+    c.audio.clear()
+    c.entry_point = fresh.entry_point
+    .Ok(())
+}
+
+pub fn CtrCore.save_state(c: CtrCore) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(65536u64)
+    // Magic "D3DB" v1
+    out.push_byte(68u8)
+    out.push_byte(51u8)
+    out.push_byte(68u8)
+    out.push_byte(66u8)
+    out.push_u32_le(1u32)
+    c.cpu.pack_to_vec(mut out)
+    let mem_bytes: Vec<u8> = c.kernel.mem.save_to_bytes()
+    out.push_u64_le(mem_bytes.len())
+    for i in 0u64..mem_bytes.len() {
+        out.push_byte(mem_bytes[i])
+    }
+    out.push_byte(if c.kernel.exited { 1u8 } else { 0u8 })
+    out.push_u32_le(c.kernel.next_heap_addr)
+    out.push_u32_le(c.kernel.next_linear_addr)
+    out.push_u32_le(c.kernel.hid.pad_index)
+    out.push_u32_le(c.kernel.hid.touch_index)
+    out.push_u64_le(c.kernel.hid.tick)
+    out
+}
+
+pub fn CtrCore.load_state(mut c: CtrCore, data: [u8]) -> Result<(), str> {
+    if data.len() < 16u64 || data[0u64] != 68u8 || data[1u64] != 51u8
+        || data[2u64] != 68u8 || data[3u64] != 66u8 {
+        return .Err("invalid CTR savestate magic")
+    }
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    let _ = r.skip(8u64)
+    let .Some(cpu) = Arm11State.unpack_from_reader(mut r) else {
+        return .Err("corrupt CTR cpu state")
+    }
+    let .Some(mem_len) = r.u64_le() else {
+        return .Err("missing CTR mem length")
+    }
+    let .Some(mem_slice) = r.take(mem_len) else {
+        return .Err("truncated CTR mem snapshot")
+    }
+    let mem: dust_common.VirtualMemory = try {
+        dust_common.VirtualMemory.load_from_bytes(mem_slice)?
+    } catch {
+        _ => { return .Err("corrupt CTR mem snapshot") }
+    }
+    let .Some(ex_b) = r.u8() else { return .Err("truncated CTR tail") }
+    let .Some(nh) = r.u32_le() else { return .Err("truncated CTR tail") }
+    let .Some(nl) = r.u32_le() else { return .Err("truncated CTR tail") }
+    let .Some(pi) = r.u32_le() else { return .Err("truncated CTR tail") }
+    let .Some(ti) = r.u32_le() else { return .Err("truncated CTR tail") }
+    let .Some(ht) = r.u64_le() else { return .Err("truncated CTR tail") }
+    c.cpu = cpu
+    c.kernel.mem = mem
+    c.kernel.exited = ex_b != 0u8
+    c.kernel.next_heap_addr = nh
+    c.kernel.next_linear_addr = nl
+    c.kernel.hid.pad_index = pi
+    c.kernel.hid.touch_index = ti
+    c.kernel.hid.tick = ht
+    .Ok(())
+}
+
+pub fn CtrCore.read_memory(mut c: CtrCore, addr: u64, mut dst: [u8]) -> bool {
+    try {
+        c.kernel.mem.read_bytes(addr, mut dst)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn CtrCore.write_memory(mut c: CtrCore, addr: u64, src: [u8]) -> bool {
+    try {
+        c.kernel.mem.write_bytes(addr, src)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn CtrCore.rom_metadata(c: CtrCore) -> dust_common.RomMetadata {
+    c.metadata.clone()
+}
+
+pub fn CtrCore.gpu_frame(c: CtrCore) -> view dust_common.GpuCmdFrame {
+    c.kernel.gsp.gpu_frame
+}
+
+pub fn CtrCore.audio_samples(c: CtrCore) -> [i16] {
+    c.audio.samples.view_of()
+}
+
+@overflow(wrap)
+pub fn build_synthetic_3dsx() -> Vec<u8> {
+    let code: [u32; 64] = [
+        0xE3A04201u32, 0xE3A0241Fu32, 0xE3A0C201u32, 0xE28CCB10u32, 0xE28CCC02u32, 0xE3A00000u32, 0xE58C0000u32, 0xE58C0004u32,
+        0xE58C2008u32, 0xE58C000Cu32, 0xE3A01D0Fu32, 0xE58C1010u32, 0xE58C0014u32, 0xE58C0018u32, 0xE3A005FEu32, 0xEE000A10u32,
+        0xE3A0043Fu32, 0xEE000A90u32, 0xE3A00101u32, 0xEE010A10u32, 0xE3A05412u32, 0xE3855834u32, 0xE3855C56u32, 0xE3855078u32,
+        0xE3A0749Eu32, 0xE3877837u32, 0xE3877C79u32, 0xE38770B1u32, 0xE50D5004u32, 0xE3A0E801u32, 0xE24EE004u32, 0xE3A08000u32,
+        0xE594301Cu32, 0xE2888001u32, 0xE0255003u32, 0xE0855008u32, 0xE0050795u32, 0xE51D9004u32, 0xE0899005u32, 0xE50D9004u32,
+        0xEE302A20u32, 0xEE622A01u32, 0xEE320AC0u32, 0xEE120A90u32, 0xE0256000u32, 0xE38660FFu32, 0xE00AA00Eu32, 0xE082B00Au32,
+        0xE58B6000u32, 0xE0866009u32, 0xE38660FFu32, 0xE58B6004u32, 0xE0266003u32, 0xE38660FFu32, 0xE58B6008u32, 0xE0866008u32,
+        0xE38660FFu32, 0xE58B600Cu32, 0xE28AA010u32, 0xE0455009u32, 0xE3A00000u32, 0xE3A01000u32, 0xEF00000Au32, 0xEAFFFFDFu32
+    ]
+    let smdh_off: u64 = 0x144u64
+    let smdh_sz: u64 = 0x36C0u64
+    let out: Vec<u8> = Vec.filled(smdh_off + smdh_sz, 0u8)
+    // "3DSX"
+    out[0u64] = 51u8
+    out[1u64] = 68u8
+    out[2u64] = 83u8
+    out[3u64] = 88u8
+    out[4u64] = 0x2Cu8
+    out[6u64] = 0x08u8
+    // code_seg_size = 256
+    out[0x10u64] = 0x00u8
+    out[0x11u64] = 0x01u8
+    // smdh_offset = 0x144, smdh_size = 0x36C0
+    out[0x20u64] = 0x44u8
+    out[0x21u64] = 0x01u8
+    out[0x24u64] = 0xC0u8
+    out[0x25u64] = 0x36u8
+    for i in 0u64..64u64 {
+        let w: u32 = code[i]
+        let off: u64 = 0x44u64 + i * 4u64
+        out[off] = (w & 0xFFu32).to_u8()
+        out[off + 1u64] = ((w >> 8u32) & 0xFFu32).to_u8()
+        out[off + 2u64] = ((w >> 16u32) & 0xFFu32).to_u8()
+        out[off + 3u64] = ((w >> 24u32) & 0xFFu32).to_u8()
+    }
+    // "SMDH"
+    out[smdh_off] = 83u8
+    out[smdh_off + 1u64] = 77u8
+    out[smdh_off + 2u64] = 68u8
+    out[smdh_off + 3u64] = 72u8
+    let title: str = "DustBench3DS"
+    for i in 0u64..title.len() {
+        out[smdh_off + 0x208u64 + i * 2u64] = title.byte(i)
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn ctr_e2e_checksum(fb: dust_common.FrameBuffer, cpu: Arm11State) -> u64 {
+    let h: u64 = dust_common.fnv1a_init()
+    for i in 0u64..fb.pixels.len() {
+        h = dust_common.fnv1a_u32(h, fb.pixels[i])
+    }
+    for i in 0u64..16u64 {
+        h = dust_common.fnv1a_u32(h, cpu.r[i])
+    }
+    dust_common.fnv1a_u32(h, cpu.cpsr)
+}
+
+priv fn ctr_schedule_input(frame_idx: u64) -> dust_common.InputState {
+    let inp: dust_common.InputState = dust_common.InputState.default()
+    inp.buttons = match frame_idx % 6u64 {
+        0u64 => dust_common.BTN_A
+        1u64 => dust_common.BTN_B
+        2u64 => dust_common.BTN_LEFT
+        3u64 => dust_common.BTN_RIGHT
+        4u64 => dust_common.BTN_UP
+        _ => dust_common.BTN_DOWN
+    }
+    inp
+}
+
+pub fn run_ctr_e2e_600f() -> dust_common.BenchResult needs { std.sys.Clock } {
+    let rom: Vec<u8> = build_synthetic_3dsx()
+    let core: CtrCore = match CtrCore.from_bytes(rom.view_of(), CTR_E2E_CYCLES_PER_FRAME) {
+        .Ok(c) => c
+        .Err(_) => {
+            return dust_common.BenchResult {
+                console: "3ds", name: "ctr_e2e_3dsx_600f", unit: "fps",
+                ns: 0u64, ops: 0u64, p50_ns: 0u64, p99_ns: 0u64, checksum: 0u64
+            }
+        }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ctr)
+    let samples: Vec<u64> = Vec.with_capacity(CTR_E2E_FRAMES)
+    let t_total_0: u64 = std.sys.Clock.now()
+    for f in 0u64..CTR_E2E_FRAMES {
+        core.set_input(ctr_schedule_input(f))
+        let t0: u64 = std.sys.Clock.now()
+        let _ = core.run_frame(mut fb)
+        let t1: u64 = std.sys.Clock.now()
+        samples.push(t1 - t0)
+    }
+    let total_ns: u64 = std.sys.Clock.now() - t_total_0
+    let (p50, p99) = dust_common.percentiles_ns(mut samples)
+    let chk: u64 = ctr_e2e_checksum(fb, core.cpu)
+    dust_common.BenchResult {
+        console: "3ds",
+        name: "ctr_e2e_3dsx_600f",
+        unit: "fps",
+        ns: total_ns,
+        ops: CTR_E2E_FRAMES,
+        p50_ns: p50,
+        p99_ns: p99,
+        checksum: chk,
+    }
+}
+
+pub fn run_ctr_e2e_checksum(frames: u64) -> u64 {
+    let rom: Vec<u8> = build_synthetic_3dsx()
+    let core: CtrCore = match CtrCore.from_bytes(rom.view_of(), CTR_E2E_CYCLES_PER_FRAME) {
+        .Ok(c) => c
+        .Err(_) => { return 0u64 }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ctr)
+    for f in 0u64..frames {
+        core.set_input(ctr_schedule_input(f))
+        let _ = core.run_frame(mut fb)
+    }
+    ctr_e2e_checksum(fb, core.cpu)
+}
+
+pub fn run_ctr_rom(rom_bytes: [u8], frames: u64) -> Result<dust_common.BenchResult, str> needs { std.sys.Clock } {
+    let core: CtrCore = match CtrCore.from_bytes(rom_bytes, CTR_E2E_CYCLES_PER_FRAME) {
+        .Ok(c) => c
+        .Err(e) => { return .Err(e) }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ctr)
+    let samples: Vec<u64> = Vec.with_capacity(frames)
+    let ran: u64 = 0u64
+    let t_total_0: u64 = std.sys.Clock.now()
+    for f in 0u64..frames {
+        core.set_input(ctr_schedule_input(f))
+        let t0: u64 = std.sys.Clock.now()
+        let out: dust_common.FrameOutcome = core.run_frame(mut fb)
+        let t1: u64 = std.sys.Clock.now()
+        samples.push(t1 - t0)
+        ran = ran + 1u64
+        if out == .Shutdown {
+            break
+        }
+    }
+    let total_ns: u64 = std.sys.Clock.now() - t_total_0
+    let (p50, p99) = dust_common.percentiles_ns(mut samples)
+    let chk: u64 = ctr_e2e_checksum(fb, core.cpu)
+    .Ok(dust_common.BenchResult {
+        console: "3ds",
+        name: "ctr_rom",
+        unit: "fps",
+        ns: total_ns,
+        ops: ran,
+        p50_ns: p50,
+        p99_ns: p99,
+        checksum: chk,
+    })
+}

@@ -1,0 +1,270 @@
+// Fast zero-alloc TLB-accelerated memory access helpers over `dust_common.VirtualMemory`.
+namespace dust_nx
+
+@inline
+@overflow(wrap)
+pub fn vm_fetch_u32(mut vm: dust_common.VirtualMemory, addr: u64) -> u32 {
+    let off: u64 = addr & dust_common.PAGE_MASK
+    if off <= dust_common.PAGE_SIZE - 4u64 {
+        let page_idx: u64 = addr >> dust_common.PAGE_SHIFT
+        let idx: u64 = page_idx & dust_common.TLB_MASK
+        if vm.tlb_tags[idx] == page_idx && (vm.tlb_perms[idx] & dust_common.PERM_X) == dust_common.PERM_X {
+            vm.tlb_hits = vm.tlb_hits + 1u64
+            let base: u64 = vm.tlb_slots[idx] * dust_common.PAGE_SIZE + off
+            return std.bytes.load_u32_le(vm.data.view_of(), base)
+        }
+    }
+    try {
+        vm.fetch_u32(addr)?
+    } catch {
+        _ => 0u32
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vm_read_u8(mut vm: dust_common.VirtualMemory, addr: u64) -> u8 {
+    let page_idx: u64 = addr >> dust_common.PAGE_SHIFT
+    let idx: u64 = page_idx & dust_common.TLB_MASK
+    if vm.tlb_tags[idx] == page_idx && (vm.tlb_perms[idx] & dust_common.PERM_R) == dust_common.PERM_R {
+        vm.tlb_hits = vm.tlb_hits + 1u64
+        let base: u64 = vm.tlb_slots[idx] * dust_common.PAGE_SIZE + (addr & dust_common.PAGE_MASK)
+        return vm.data[base]
+    }
+    try {
+        vm.read_u8(addr)?
+    } catch {
+        _ => 0u8
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vm_read_u16(mut vm: dust_common.VirtualMemory, addr: u64) -> u16 {
+    let off: u64 = addr & dust_common.PAGE_MASK
+    if off <= dust_common.PAGE_SIZE - 2u64 {
+        let page_idx: u64 = addr >> dust_common.PAGE_SHIFT
+        let idx: u64 = page_idx & dust_common.TLB_MASK
+        if vm.tlb_tags[idx] == page_idx && (vm.tlb_perms[idx] & dust_common.PERM_R) == dust_common.PERM_R {
+            vm.tlb_hits = vm.tlb_hits + 1u64
+            let base: u64 = vm.tlb_slots[idx] * dust_common.PAGE_SIZE + off
+            return std.bytes.load_u16_le(vm.data.view_of(), base)
+        }
+    }
+    try {
+        vm.read_u16(addr)?
+    } catch {
+        _ => 0u16
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vm_read_u32(mut vm: dust_common.VirtualMemory, addr: u64) -> u32 {
+    let off: u64 = addr & dust_common.PAGE_MASK
+    if off <= dust_common.PAGE_SIZE - 4u64 {
+        let page_idx: u64 = addr >> dust_common.PAGE_SHIFT
+        let idx: u64 = page_idx & dust_common.TLB_MASK
+        if vm.tlb_tags[idx] == page_idx && (vm.tlb_perms[idx] & dust_common.PERM_R) == dust_common.PERM_R {
+            vm.tlb_hits = vm.tlb_hits + 1u64
+            let base: u64 = vm.tlb_slots[idx] * dust_common.PAGE_SIZE + off
+            return std.bytes.load_u32_le(vm.data.view_of(), base)
+        }
+    }
+    try {
+        vm.read_u32(addr)?
+    } catch {
+        _ => 0u32
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vm_read_u64(mut vm: dust_common.VirtualMemory, addr: u64) -> u64 {
+    let off: u64 = addr & dust_common.PAGE_MASK
+    if off <= dust_common.PAGE_SIZE - 8u64 {
+        let page_idx: u64 = addr >> dust_common.PAGE_SHIFT
+        let idx: u64 = page_idx & dust_common.TLB_MASK
+        if vm.tlb_tags[idx] == page_idx && (vm.tlb_perms[idx] & dust_common.PERM_R) == dust_common.PERM_R {
+            vm.tlb_hits = vm.tlb_hits + 1u64
+            let base: u64 = vm.tlb_slots[idx] * dust_common.PAGE_SIZE + off
+            return std.bytes.load_u64_le(vm.data.view_of(), base)
+        }
+    }
+    try {
+        vm.read_u64(addr)?
+    } catch {
+        _ => 0u64
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vm_read_u128(mut vm: dust_common.VirtualMemory, addr: u64) -> simd<u32, 4> {
+    let off: u64 = addr & dust_common.PAGE_MASK
+    if off <= dust_common.PAGE_SIZE - 16u64 {
+        let page_idx: u64 = addr >> dust_common.PAGE_SHIFT
+        let idx: u64 = page_idx & dust_common.TLB_MASK
+        if vm.tlb_tags[idx] == page_idx && (vm.tlb_perms[idx] & dust_common.PERM_R) == dust_common.PERM_R {
+            vm.tlb_hits = vm.tlb_hits + 1u64
+            let base: u64 = vm.tlb_slots[idx] * dust_common.PAGE_SIZE + off
+            return std.simd.u32x4.load(vm.data.view_of(), base)
+        }
+    }
+    let lo: u64 = vm_read_u64(mut vm, addr)
+    let hi: u64 = vm_read_u64(mut vm, addr + 8u64)
+    std.simd.u32x4.from_array([
+        (lo & 0xFFFFFFFFu64).to_u32(),
+        ((lo >> 32u64) & 0xFFFFFFFFu64).to_u32(),
+        (hi & 0xFFFFFFFFu64).to_u32(),
+        ((hi >> 32u64) & 0xFFFFFFFFu64).to_u32(),
+    ])
+}
+
+@inline
+@overflow(wrap)
+pub fn vm_write_u8(mut vm: dust_common.VirtualMemory, addr: u64, val: u8) {
+    let page_idx: u64 = addr >> dust_common.PAGE_SHIFT
+    let idx: u64 = page_idx & dust_common.TLB_MASK
+    if vm.tlb_tags[idx] == page_idx && (vm.tlb_perms[idx] & dust_common.PERM_W) == dust_common.PERM_W {
+        vm.tlb_hits = vm.tlb_hits + 1u64
+        let base: u64 = vm.tlb_slots[idx] * dust_common.PAGE_SIZE + (addr & dust_common.PAGE_MASK)
+        vm.data[base] = val
+        return
+    }
+    try {
+        vm.write_u8(addr, val)?
+    } catch {
+        _ => {}
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vm_write_u16(mut vm: dust_common.VirtualMemory, addr: u64, val: u16) {
+    let off: u64 = addr & dust_common.PAGE_MASK
+    if off <= dust_common.PAGE_SIZE - 2u64 {
+        let page_idx: u64 = addr >> dust_common.PAGE_SHIFT
+        let idx: u64 = page_idx & dust_common.TLB_MASK
+        if vm.tlb_tags[idx] == page_idx && (vm.tlb_perms[idx] & dust_common.PERM_W) == dust_common.PERM_W {
+            vm.tlb_hits = vm.tlb_hits + 1u64
+            let base: u64 = vm.tlb_slots[idx] * dust_common.PAGE_SIZE + off
+            let dst: [u8] = vm.data.slice_mut(base, base + 2u64)
+            std.bytes.store_u16_le_slice(mut dst, 0u64, val)
+            return
+        }
+    }
+    try {
+        vm.write_u16(addr, val)?
+    } catch {
+        _ => {}
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vm_write_u32(mut vm: dust_common.VirtualMemory, addr: u64, val: u32) {
+    let off: u64 = addr & dust_common.PAGE_MASK
+    if off <= dust_common.PAGE_SIZE - 4u64 {
+        let page_idx: u64 = addr >> dust_common.PAGE_SHIFT
+        let idx: u64 = page_idx & dust_common.TLB_MASK
+        if vm.tlb_tags[idx] == page_idx && (vm.tlb_perms[idx] & dust_common.PERM_W) == dust_common.PERM_W {
+            vm.tlb_hits = vm.tlb_hits + 1u64
+            let base: u64 = vm.tlb_slots[idx] * dust_common.PAGE_SIZE + off
+            let dst: [u8] = vm.data.slice_mut(base, base + 4u64)
+            std.bytes.store_u32_le_slice(mut dst, 0u64, val)
+            return
+        }
+    }
+    try {
+        vm.write_u32(addr, val)?
+    } catch {
+        _ => {}
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vm_write_u64(mut vm: dust_common.VirtualMemory, addr: u64, val: u64) {
+    let off: u64 = addr & dust_common.PAGE_MASK
+    if off <= dust_common.PAGE_SIZE - 8u64 {
+        let page_idx: u64 = addr >> dust_common.PAGE_SHIFT
+        let idx: u64 = page_idx & dust_common.TLB_MASK
+        if vm.tlb_tags[idx] == page_idx && (vm.tlb_perms[idx] & dust_common.PERM_W) == dust_common.PERM_W {
+            vm.tlb_hits = vm.tlb_hits + 1u64
+            let base: u64 = vm.tlb_slots[idx] * dust_common.PAGE_SIZE + off
+            let dst: [u8] = vm.data.slice_mut(base, base + 8u64)
+            std.bytes.store_u64_le_slice(mut dst, 0u64, val)
+            return
+        }
+    }
+    try {
+        vm.write_u64(addr, val)?
+    } catch {
+        _ => {}
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vm_write_u128(mut vm: dust_common.VirtualMemory, addr: u64, val: simd<u32, 4>) {
+    let off: u64 = addr & dust_common.PAGE_MASK
+    if off <= dust_common.PAGE_SIZE - 16u64 {
+        let page_idx: u64 = addr >> dust_common.PAGE_SHIFT
+        let idx: u64 = page_idx & dust_common.TLB_MASK
+        if vm.tlb_tags[idx] == page_idx && (vm.tlb_perms[idx] & dust_common.PERM_W) == dust_common.PERM_W {
+            vm.tlb_hits = vm.tlb_hits + 1u64
+            let base: u64 = vm.tlb_slots[idx] * dust_common.PAGE_SIZE + off
+            let dst: [u8] = vm.data.slice_mut(base, base + 16u64)
+            std.simd.u32x4.store(val, mut dst, 0u64)
+            return
+        }
+    }
+    let lanes: [u32; 4] = val.to_array()
+    let lo: u64 = lanes[0u64].to_u64() | (lanes[1u64].to_u64() << 32u64)
+    let hi: u64 = lanes[2u64].to_u64() | (lanes[3u64].to_u64() << 32u64)
+    vm_write_u64(mut vm, addr, lo)
+    vm_write_u64(mut vm, addr + 8u64, hi)
+}
+
+@inline
+pub fn vm_read_bytes_ok(mut vm: dust_common.VirtualMemory, addr: u64, mut dst: [u8]) -> bool {
+    try {
+        vm.read_bytes(addr, mut dst)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+@inline
+pub fn vm_write_bytes_ok(mut vm: dust_common.VirtualMemory, addr: u64, src: [u8]) -> bool {
+    try {
+        vm.write_bytes(addr, src)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+@inline
+pub fn vm_read_u64_pair(mut vm: dust_common.VirtualMemory, addr: u64) -> (u64, u64) {
+    (vm_read_u64(mut vm, addr), vm_read_u64(mut vm, addr + 8u64))
+}
+
+@inline
+pub fn vm_read_cstr(mut vm: dust_common.VirtualMemory, addr: u64, max_len: u64) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(max_len)
+    for i in 0u64..max_len {
+        let b: u8 = try {
+            vm.read_u8(addr + i)?
+        } catch {
+            _ => break
+        }
+        if b == 0u8 {
+            break
+        }
+        bytes.push(b)
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}

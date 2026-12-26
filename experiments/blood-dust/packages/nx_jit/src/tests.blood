@@ -27,3 +27,31 @@ test "x86-64 emitter compiles alu hot loop block of 16 instructions" {
     let lbytes = loop_code.view_of()
     assert lbytes[lbytes.len() - 1] == 0xC3
 }
+
+test "nce align_code_size respects 4k and 16k page sizes" {
+    assert align_code_size(1u64, 4096u64) == 4096u64
+    assert align_code_size(4096u64, 4096u64) == 4096u64
+    assert align_code_size(4097u64, 4096u64) == 8192u64
+    assert align_code_size(1u64, 16384u64) == 16384u64
+    assert align_code_size(16385u64, 16384u64) == 32768u64
+}
+
+test "nce runtime scans traps and fails cleanly on non-arm64 host" {
+    let words: Vec<u32> = [
+        0xD503201F, // NOP
+        0xD4000141, // SVC #0x0A
+        0xD53BD060, // MRS X0, TPIDRRO_EL0
+        0xD65F03C0, // RET
+    ]
+    provide { dust_sys_shim.DustShim } {
+        let rt = NceRuntime.new(0x80000000u64, words.view_of(), 16384u64)
+        assert rt.page_size == 16384u64
+        assert rt.trap_count >= 2u64
+        if !rt.is_arm64_host {
+            let out_regs: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+            let res = rt.enter_guest(0u64, 0u64, 0u64, 0u64, mut out_regs.slice_mut(0u64, 4u64))
+            assert res.is_err()
+        }
+    }
+}
+

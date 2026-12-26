@@ -45,3 +45,438 @@ test "percentiles_ns edge cases and sorting" {
     assert p50 == 50u64
     assert p99 == 99u64
 }
+
+test "console kind and frame outcome conversions" {
+    assert ConsoleKind.to_u32(.Ds) == 0u32
+    assert ConsoleKind.to_u32(.Ctr) == 1u32
+    assert ConsoleKind.to_u32(.Nx) == 2u32
+    assert ConsoleKind.from_u32(0u32) == .Some(.Ds)
+    assert ConsoleKind.from_u32(1u32) == .Some(.Ctr)
+    assert ConsoleKind.from_u32(2u32) == .Some(.Nx)
+    assert ConsoleKind.from_u32(3u32) == .None
+    assert ConsoleKind.short_name(.Ds) == "DS"
+    assert ConsoleKind.short_name(.Ctr) == "3DS"
+    assert ConsoleKind.short_name(.Nx) == "Switch"
+
+    assert FrameOutcome.to_u32(.Finished) == 0u32
+    assert FrameOutcome.to_u32(.Shutdown) == 1u32
+    assert FrameOutcome.from_u32(0u32) == .Some(.Finished)
+    assert FrameOutcome.from_u32(1u32) == .Some(.Shutdown)
+    assert FrameOutcome.from_u32(9u32) == .None
+
+    let hdr_3dsx: [u8; 4] = [0x33u8, 0x44u8, 0x53u8, 0x58u8]
+    assert ConsoleKind.detect_from_header(hdr_3dsx) == .Some(.Ctr)
+    let hdr_pfs0: [u8; 4] = [0x50u8, 0x46u8, 0x53u8, 0x30u8]
+    assert ConsoleKind.detect_from_header(hdr_pfs0) == .Some(.Nx)
+}
+
+test "input state and screen layout bind.Pack round trip" {
+    let inp = InputState {
+        buttons: BTN_A | BTN_UP | BTN_START
+        lx: -1234i16
+        ly: 5678i16
+        rx: 320i16
+        ry: -900i16
+        touch_down: 1u8
+        touch_x: 120u16
+        touch_y: 88u16
+    }
+    assert inp.has_button(BTN_A)
+    assert inp.has_button(BTN_START)
+    assert !inp.has_button(BTN_B)
+    assert inp.is_touching()
+
+    let out_buf: buf<u8> = std.buf.new<u8>()
+    inp.pack(mut out_buf)
+    let out_slice: [u8] = out_buf.view_of()
+    let r = bind.reader(out_slice)?
+    let unpacked: InputState = bind.Pack.unpack(out_slice, mut r)?
+    bind.finished(out_slice, r)?
+    assert unpacked == inp
+
+    let ds = ScreenLayout.ds()
+    assert ds.total_pixels() == 256u64 * 192u64 * 2u64
+    assert ds.canvas_size() == (256u32, 384u32)
+    assert ds.screen_offset(0u32) == .Some((0u64, 49152u64))
+    assert ds.screen_offset(1u32) == .Some((49152u64, 49152u64))
+    assert ds.screen_offset(2u32) == .None
+
+    let ctr = ScreenLayout.ctr()
+    assert ctr.total_pixels() == 400u64 * 240u64 + 320u64 * 240u64
+    assert ctr.canvas_size() == (400u32, 480u32)
+
+    let nx = ScreenLayout.nx()
+    assert nx.total_pixels() == 1280u64 * 720u64
+    assert nx.canvas_size() == (1280u32, 720u32)
+    assert nx.screen_offset(1u32) == .None
+
+    let lbuf: buf<u8> = std.buf.new<u8>()
+    ctr.pack(mut lbuf)
+    let lslice: [u8] = lbuf.view_of()
+    let lr = bind.reader(lslice)?
+    let l2: ScreenLayout = bind.Pack.unpack(lslice, mut lr)?
+    bind.finished(lslice, lr)?
+    assert l2 == ctr
+}
+
+test "framebuffer audio buffer and gpu command frame round trip" {
+    let custom_layout = ScreenLayout {
+        top_w: 4u32
+        top_h: 2u32
+        bottom_w: 2u32
+        bottom_h: 2u32
+        screen_count: 2u32
+    }
+    let fb = FrameBuffer.new(custom_layout)
+    assert fb.pixel_count() == 12u64
+    fb.set_pixel(0u32, 0u32, 0u32, 0xFF332211u32)
+    fb.set_pixel(1u32, 0u32, 0u32, 0xFF776655u32)
+    assert fb.get_pixel(0u32, 0u32, 0u32) == 0xFF332211u32
+    assert fb.get_pixel(1u32, 0u32, 0u32) == 0xFF776655u32
+    let canvas: Vec<u8> = Vec.new<u8>()
+    let (cw, ch) = fb.write_to_rgba_canvas(mut canvas)
+    assert cw == 4u32
+    assert ch == 4u32
+    assert canvas.len() == 64u64
+    // Top-left pixel (0, 0) -> R=0x11, G=0x22, B=0x33, A=0xFF
+    assert canvas[0u64] == 0x11u8
+    assert canvas[1u64] == 0x22u8
+    assert canvas[2u64] == 0x33u8
+    assert canvas[3u64] == 0xFFu8
+    // Bottom screen is centered at x_offset = 1, y = 2 -> pixel index 2*4 + 1 = 9 -> byte 36
+    assert canvas[32u64] == 0u8
+    assert canvas[35u64] == 0xFFu8
+    assert canvas[36u64] == 0x55u8
+    assert canvas[37u64] == 0x66u8
+    assert canvas[38u64] == 0x77u8
+    assert canvas[39u64] == 0xFFu8
+
+    let ab = AudioBuffer.default()
+    assert ab.sample_rate == 48000u32
+    ab.push_stereo(-100i16, 200i16)
+    ab.push_stereo(300i16, -400i16)
+    assert ab.len() == 4u64
+    assert ab.frame_count() == 2u64
+    ab.clear()
+    assert ab.is_empty()
+
+    let gf = GpuCmdFrame.new(1280u32, 720u32)
+    gf.frame_index = 7u64
+    gf.push_clear(0.25f32, 0.5f32, 0.75f32, 1.0f32)
+    gf.push_viewport(0u32, 0u32, 1280u32, 720u32)
+    gf.push_shader(42u32, 1u32)
+    gf.push_draw_tris(0u32, 36u32, 3u32, 0u32)
+    gf.push_present(0u32)
+    gf.vertex_bytes.push_bytes([1u8, 2u8, 3u8, 4u8])
+
+    let encoded: Vec<u8> = gf.to_bytes()
+    let .Some(decoded) = GpuCmdFrame.decode_bytes(encoded) else {
+        assert false
+        return
+    }
+    assert decoded.width == 1280u32
+    assert decoded.height == 720u32
+    assert decoded.frame_index == 7u64
+    assert decoded.len() == 5u64
+    assert decoded.cmds[0u64].cmd_kind() == .Some(.Clear)
+    assert decoded.cmds[0u64].f1 == 0.5f32
+    assert decoded.cmds[2u64].cmd_kind() == .Some(.SetShader)
+    assert decoded.cmds[2u64].a0 == 42u32
+    assert decoded.cmds[3u64].cmd_kind() == .Some(.DrawTris)
+    assert decoded.cmds[3u64].a1 == 36u32
+    assert decoded.cmds[4u64].cmd_kind() == .Some(.Present)
+    assert decoded.vertex_bytes.len() == 4u64
+    assert decoded.vertex_bytes[3u64] == 4u8
+
+    // Check bind.Pack round-trip on GpuCmd
+    let gcmd = gf.cmds[0u64]
+    let gbuf: buf<u8> = std.buf.new<u8>()
+    gcmd.pack(mut gbuf)
+    let gslice: [u8] = gbuf.view_of()
+    let gr = bind.reader(gslice)?
+    let gcmd2: GpuCmd = bind.Pack.unpack(gslice, mut gr)?
+    bind.finished(gslice, gr)?
+    assert gcmd2 == gcmd
+
+    let meta = RomMetadata.new(.Ctr, "Demo", "Dust", 0x0004000000123400u64)
+    assert meta.console == .Ctr
+    assert meta.title == "Demo"
+    assert meta.title_id == 0x0004000000123400u64
+}
+
+test "virtual memory tlb cross page unmap and snapshot" {
+    let vm = VirtualMemory.new()
+    vm.map_region(0x1000u64, PAGE_SIZE * 2u64, PagePerms.rw(), .Heap)?
+    assert vm.mapped_page_count() == 2u64
+
+    // Duplicate map fails
+    let dup_err: MemoryError = try {
+        vm.map_region(0x2000u64, PAGE_SIZE, PagePerms.rw(), .Heap)?
+        .InvalidSnapshot
+    } catch {
+        e => e
+    }
+    assert dup_err == .AlreadyMapped
+
+    // Cross-page write & read at 0x1FFE..0x2002
+    vm.write_u32(0x1FFEu64, 0xDEADBEEFu32)?
+    let rval: u32 = vm.read_u32(0x1FFEu64)?
+    assert rval == 0xDEADBEEFu32
+
+    // TLB miss/hit tracking: subsequent single-page read hits TLB
+    let hits_before: u64 = vm.tlb_hits
+    let misses_before: u64 = vm.tlb_misses
+    let _ = vm.read_u32(0x1FF0u64)?
+    assert vm.tlb_hits == hits_before + 1u64
+    assert vm.tlb_misses == misses_before
+
+    // Exec denied on RW page
+    let fetch_err: MemoryError = try {
+        let _ = vm.fetch_u32(0x1FFEu64)?
+        .InvalidSnapshot
+    } catch {
+        e => e
+    }
+    assert fetch_err == .PermissionDenied
+
+    // Protect to RX updates TLB perms immediately
+    vm.protect_region(0x1000u64, PAGE_SIZE * 2u64, PagePerms.rx())?
+    let fetched: u32 = vm.fetch_u32(0x1FFEu64)?
+    assert fetched == 0xDEADBEEFu32
+    let write_denied: MemoryError = try {
+        vm.write_u32(0x1FFEu64, 0x12345678u32)?
+        .InvalidSnapshot
+    } catch {
+        e => e
+    }
+    assert write_denied == .PermissionDenied
+
+    // query_memory coalesces contiguous pages with same perms/kind
+    let info = vm.query_memory(0x1020u64)
+    assert info.mapped
+    assert info.base_addr == 0x1000u64
+    assert info.size == PAGE_SIZE * 2u64
+    assert info.kind == .Heap
+    assert info.perms == PagePerms.rx()
+
+    let free_info = vm.query_memory(0x9000u64)
+    assert !free_info.mapped
+    assert free_info.kind == .Free
+
+    // Cross-page u64 write via kernel bypass + snapshot round-trip
+    vm.map_region(0x4000u64, PAGE_SIZE, PagePerms.rw(), .Code)?
+    vm.write_u64(0x4008u64, 0x0123456789ABCDEFu64)?
+    let patch: [u8; 2] = [0xAAu8, 0xBBu8]
+    vm.write_kernel_bytes(0x1000u64, patch)?
+
+    let pages = vm.mapped_page_list()
+    assert pages.len() == 3u64
+    assert pages[0u64] == 0x1000u64
+    assert pages[1u64] == 0x2000u64
+    assert pages[2u64] == 0x4000u64
+
+    let snap: Vec<u8> = vm.save_to_bytes()
+    let restored: VirtualMemory = VirtualMemory.load_from_bytes(snap)?
+    assert restored.mapped_page_count() == 3u64
+    assert restored.fetch_u32(0x1FFEu64)? == 0xDEADBEEFu32
+    assert restored.read_u8(0x1000u64)? == 0xAAu8
+    assert restored.read_u8(0x1001u64)? == 0xBBu8
+    assert restored.read_u64(0x4008u64)? == 0x0123456789ABCDEFu64
+
+    // Unmap invalidates TLB so reads fail with Unmapped
+    vm.unmap_region(0x4000u64, PAGE_SIZE)?
+    assert vm.mapped_page_count() == 2u64
+    let unmap_err: MemoryError = try {
+        let _ = vm.read_u64(0x4008u64)?
+        .InvalidSnapshot
+    } catch {
+        e => e
+    }
+    assert unmap_err == .Unmapped
+    // Slot reuse works cleanly
+    vm.map_region(0x5000u64, PAGE_SIZE, PagePerms.rw(), .Stack)?
+    assert vm.read_u64(0x5008u64)? == 0u64
+}
+
+test "handle table alloc lookup close and generation reuse" {
+    assert is_pseudo_handle(CURRENT_THREAD_HANDLE)
+    assert is_pseudo_handle(CURRENT_PROCESS_HANDLE)
+    assert !is_pseudo_handle(0u32)
+
+    let table: HandleTable<str> = HandleTable.new<str>()
+    let h1: u32 = table.insert("obj_a")
+    let h2: u32 = table.insert("obj_b")
+    assert h1 != h2
+    assert table.len() == 2u64
+    assert table.contains(h1)
+    assert table.get_view(h1) == .Some("obj_a")
+
+    let closed: Option<str> = table.close(h1)
+    assert closed == .Some("obj_a")
+    assert !table.contains(h1)
+    assert table.get_view(h1) == .None
+    assert table.len() == 1u64
+
+    // Reuses slot with bumped generation, rejecting stale h1
+    let h3: u32 = table.insert("obj_c")
+    assert h3 != h1
+    assert table.get_view(h3) == .Some("obj_c")
+    assert table.get_view(h1) == .None
+    assert table.close(h1) == .None
+}
+
+test "ctr and nx ipc buffer encode decode" {
+    let ctr = CtrIpcBuffer.new()
+    let normal: [u32; 2] = [41u32, 99u32]
+    let translate: [u32; 1] = [0x00000020u32]
+    ctr.write_request(0x0005u16, normal, translate)
+    assert ctr.header().command_id() == 0x0005u16
+    assert ctr.header().normal_params() == 2u64
+    assert ctr.header().translate_params() == 1u64
+    let rn: [u32] = ctr.read_normal_params()
+    assert rn.len() == 2u64
+    assert rn[0u64] == 41u32
+    assert rn[1u64] == 99u32
+    let rt: [u32] = ctr.read_translate_params()
+    assert rt.len() == 1u64
+    assert rt[0u64] == 0x00000020u32
+
+    let raw_ctr: Vec<u8> = ctr.to_bytes()
+    let ctr2 = CtrIpcBuffer.from_bytes(raw_ctr)
+    assert ctr2.header().command_id() == 0x0005u16
+
+    let extra: [u32; 1] = [42u32]
+    let no_t: Vec<u32> = []
+    ctr.write_reply(0x0005u16, ResultCode.ok(), extra, no_t)
+    assert ctr.result_code().is_ok()
+    assert ctr.words[2u64] == 42u32
+
+    let nx = NxIpcBuffer.new()
+    let req_payload: [u8; 4] = [0x20u8, 0x00u8, 0x00u8, 0x00u8]
+    nx.write_cmif_request(10u32, req_payload)
+    let .Some((in_hdr, in_pay)) = nx.read_cmif_request() else {
+        assert false
+        return
+    }
+    assert in_hdr.magic == CMIF_IN_MAGIC
+    assert in_hdr.command_id == 10u32
+    assert in_pay[0u64] == 0x20u8
+
+    let resp_payload: [u8; 4] = [0x2Au8, 0x00u8, 0x00u8, 0x00u8]
+    nx.write_cmif_response(ResultCode.ok(), resp_payload)
+    let .Some((out_hdr, out_pay)) = nx.read_cmif_response() else {
+        assert false
+        return
+    }
+    assert out_hdr.magic == CMIF_OUT_MAGIC
+    assert out_hdr.result.is_ok()
+    assert out_pay[0u64] == 0x2Au8
+
+    let h = HipcHeader {
+        ty: 4u16
+        num_send_statics: 1u8
+        num_send_buffers: 2u8
+        num_recv_buffers: 3u8
+        num_exch_buffers: 1u8
+        data_words: 12u16
+        num_recv_statics: 2u8
+        has_special_header: true
+    }
+    let (hw0, hw1) = h.to_words()
+    assert HipcHeader.from_words(hw0, hw1) == h
+}
+
+test "scheduler events mutex semaphore and arbiter" {
+    let sched = Scheduler.new()
+    let low: u32 = sched.spawn("low", 40u8, 0x1000u64, 0x2000u64, 0x3000u64)
+    let high: u32 = sched.spawn("high", 10u8, 0x4000u64, 0x5000u64, 0x6000u64)
+
+    assert sched.schedule() == .Some(high)
+
+    let ev = HleEvent.new(.OneShot)
+    assert !sched.wait_event(mut ev, .None)
+    assert sched.thread_state(high) == .Some(.Waiting(.Event))
+
+    assert sched.schedule() == .Some(low)
+
+    let mtx = HleMutex.new()
+    assert sched.lock_mutex(mut mtx, .None)
+    assert sched.lock_mutex(mut mtx, .None)
+
+    assert sched.signal_event(mut ev) == 1u64
+    assert sched.schedule() == .Some(high)
+
+    assert !sched.lock_mutex(mut mtx, .None)
+    assert sched.schedule() == .Some(low)
+
+    sched.unlock_mutex(mut mtx)?
+    assert mtx.owner == .Some(low)
+
+    sched.unlock_mutex(mut mtx)?
+    assert mtx.owner == .Some(high)
+    assert sched.schedule() == .Some(high)
+
+    // Semaphore test
+    let sem = HleSemaphore.new(1i32, 2i32)
+    assert sched.acquire_semaphore(mut sem, .None)
+    assert !sched.acquire_semaphore(mut sem, .None)
+    assert sched.thread_state(high) == .Some(.Waiting(.Semaphore))
+    let prev: i32 = sched.release_semaphore(mut sem, 1i32) ?? -1i32
+    assert prev == 0i32
+    assert sched.schedule() == .Some(high)
+
+    // Timeout + arbiter test while low is still Ready: low runs next
+    let arb = AddressArbiter.new()
+    sched.arbitrate_wait(mut arb, 0x10000000u64, .Some(50u64))
+    assert arb.waiter_count(0x10000000u64) == 1u64
+    assert sched.schedule() == .Some(low)
+    let woken = sched.advance_time(50u64)
+    assert woken.len() == 1u64
+    assert woken[0u64] == high
+    assert sched.schedule() == .Some(high)
+
+    let exited = sched.exit_current()
+    assert exited == .Some(high)
+    assert sched.thread_state(high) == .Some(.Exited)
+
+    // Fresh scheduler: single thread blocks -> schedule() returns None until timeout or signal
+    let s2 = Scheduler.new()
+    let t1: u32 = s2.spawn("t1", 20u8, 0u64, 0u64, 0u64)
+    let t2: u32 = s2.spawn("t2", 20u8, 0u64, 0u64, 0u64)
+    let arb2 = AddressArbiter.new()
+    assert s2.schedule() == .Some(t1)
+    s2.arbitrate_wait(mut arb2, 0x2000u64, .None)
+    assert s2.schedule() == .Some(t2)
+    s2.arbitrate_wait(mut arb2, 0x2000u64, .None)
+    assert arb2.waiter_count(0x2000u64) == 2u64
+    assert s2.schedule() == .None
+    assert s2.arbitrate_signal(mut arb2, 0x2000u64, .Some(1u64)) == 1u64
+    assert arb2.waiter_count(0x2000u64) == 1u64
+    assert s2.arbitrate_signal(mut arb2, 0x2000u64, .None) == 1u64
+    assert arb2.waiter_count(0x2000u64) == 0u64
+    assert s2.schedule() == .Some(t1)
+
+    // Sticky & Pulse events + Semaphore overflow
+    let sticky = HleEvent.new(.Sticky)
+    assert !sticky.try_wait(1u32)
+    let sw = sticky.signal()
+    assert sw.len() == 1u64
+    assert sticky.try_wait(2u32)
+    sticky.clear()
+    assert !sticky.try_wait(3u32)
+
+    let pulse = HleEvent.new(.Pulse)
+    assert !pulse.try_wait(1u32)
+    assert !pulse.try_wait(2u32)
+    let pw = pulse.signal()
+    assert pw.len() == 2u64
+    assert !pulse.signaled
+
+    let ovf: SyncError = try {
+        let _ = sem.release(5i32)?
+        .InvalidCount
+    } catch {
+        e => e
+    }
+    assert ovf == .Overflow
+}

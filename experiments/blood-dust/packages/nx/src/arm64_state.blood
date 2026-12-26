@@ -1,32 +1,58 @@
 /// Shared AArch64 + NEON architectural state, code memory, RAM bus, checksums, and deterministic benchmark programs.
 namespace dust_nx
 
-/// Architectural state subset laid out with `@repr(C)` so native JIT code can access integer fields directly:
-/// - `x[0..31]`: offsets 0..248 (`8 * i`)
-/// - `sp`:       offset 248
-/// - `pc`:       offset 256
-/// - `nzcv`:     offset 264
-/// - `_pad0`:    offset 268
-/// - `cycles`:   offset 272
-/// - `_pad1`:    offset 280 (aligns `v` to 16 bytes)
-/// - `v[0..32]`: offset 288..800 (`simd<u32, 4>` per vector register)
+// Architectural state subset laid out with `@repr(C)` so native JIT code can access integer fields directly:
+// - `x[0..31]`: offsets 0..248 (`8 * i`)
+// - `sp`:       offset 248
+// - `pc`:       offset 256
+// - `nzcv`:     offset 264
+// - `_pad0`:    offset 268
+// - `cycles`:   offset 272
+// - `_pad1`:    offset 280 (aligns `v` to 16 bytes)
+// - `v[0..32]`: offset 288..800 (`simd<u32, 4>` per vector register)
+// - appended fields (`tpidr_el0`..`_pad4`): offsets 800..848
 @repr(C)
 pub struct Arm64State {
-    pub x: [u64; 31] = [0; 31]
-    pub sp: u64 = 0
-    pub pc: u64 = 0
-    pub nzcv: u32 = 0
-    pub _pad0: u32 = 0
-    pub cycles: u64 = 0
-    pub _pad1: u64 = 0
-    pub v: [simd<u32, 4>; 32] = [std.simd.u32x4.splat(0); 32]
+    pub x: [u64; 31] = [0u64; 31]
+    pub sp: u64 = 0u64
+    pub pc: u64 = 0u64
+    pub nzcv: u32 = 0u32
+    pub _pad0: u32 = 0u32
+    pub cycles: u64 = 0u64
+    pub _pad1: u64 = 0u64
+    pub v: [simd<u32, 4>; 32] = [std.simd.u32x4.splat(0u32); 32]
+    pub tpidr_el0: u64 = 0u64
+    pub tpidrro_el0: u64 = 0u64
+    pub fpcr: u32 = 0u32
+    pub fpsr: u32 = 0u32
+    pub has_exclusive: u8 = 0u8
+    pub halted: u8 = 0u8
+    pub _pad2: u16 = 0u16
+    pub _pad3: u32 = 0u32
+    pub exclusive_addr: u64 = 0u64
+    pub _pad4: u64 = 0u64
 }
 
-pub const OFF_X: u32 = 0
-pub const OFF_SP: u32 = 248
-pub const OFF_PC: u32 = 256
-pub const OFF_NZCV: u32 = 264
-pub const OFF_CYCLES: u32 = 272
+pub const OFF_X: u32 = 0u32
+pub const OFF_SP: u32 = 248u32
+pub const OFF_PC: u32 = 256u32
+pub const OFF_NZCV: u32 = 264u32
+pub const OFF_CYCLES: u32 = 272u32
+
+pub const FLAG_N: u32 = 1u32 << 31u32
+pub const FLAG_Z: u32 = 1u32 << 30u32
+pub const FLAG_C: u32 = 1u32 << 29u32
+pub const FLAG_V: u32 = 1u32 << 28u32
+
+pub const ARM64_STATE_MAGIC: u32 = 0x3141584Eu32 // "NXA1" LE
+pub const ARM64_STATE_VERSION: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+pub enum StepOutcome {
+    Continue
+    Svc(u16)
+    Halted
+}
 
 pub const BENCH_BASE_ADDR: u64 = 0x1000
 pub const BENCH_LOOP_BUDGET: u64 = 16000004
@@ -52,22 +78,179 @@ pub fn Arm64State.new() -> Arm64State {
 
 @inline
 pub fn Arm64State.get_x(s: Arm64State, i: u32) -> u64 {
-    if i >= 31 { 0 } else { s.x[i.to_u64()] }
+    if i >= 31u32 { 0u64 } else { s.x[i.to_u64()] }
 }
 
 @inline
 pub fn Arm64State.set_x(mut s: Arm64State, i: u32, v: u64) {
-    if i < 31 { s.x[i.to_u64()] = v }
+    if i < 31u32 { s.x[i.to_u64()] = v }
 }
 
 @inline
 pub fn Arm64State.get_x_or_sp(s: Arm64State, i: u32) -> u64 {
-    if i >= 31 { s.sp } else { s.x[i.to_u64()] }
+    if i >= 31u32 { s.sp } else { s.x[i.to_u64()] }
 }
 
 @inline
 pub fn Arm64State.set_x_or_sp(mut s: Arm64State, i: u32, v: u64) {
-    if i >= 31 { s.sp = v } else { s.x[i.to_u64()] = v }
+    if i >= 31u32 { s.sp = v } else { s.x[i.to_u64()] = v }
+}
+
+@inline
+pub fn Arm64State.flag_n(s: Arm64State) -> bool {
+    (s.nzcv & FLAG_N) != 0u32
+}
+
+@inline
+pub fn Arm64State.flag_z(s: Arm64State) -> bool {
+    (s.nzcv & FLAG_Z) != 0u32
+}
+
+@inline
+pub fn Arm64State.flag_c(s: Arm64State) -> bool {
+    (s.nzcv & FLAG_C) != 0u32
+}
+
+@inline
+pub fn Arm64State.flag_v(s: Arm64State) -> bool {
+    (s.nzcv & FLAG_V) != 0u32
+}
+
+@inline
+pub fn Arm64State.set_nzcv(mut s: Arm64State, n: bool, z: bool, c: bool, v: bool) {
+    let bits: u32 = 0u32
+    if n { bits = bits | FLAG_N }
+    if z { bits = bits | FLAG_Z }
+    if c { bits = bits | FLAG_C }
+    if v { bits = bits | FLAG_V }
+    s.nzcv = bits
+}
+
+@inline
+pub fn Arm64State.eval_cond(s: Arm64State, cond: u32) -> bool {
+    let base: u32 = cond & 0xEu32
+    let res: bool = match base {
+        0x0u32 => s.flag_z()
+        0x2u32 => s.flag_c()
+        0x4u32 => s.flag_n()
+        0x6u32 => s.flag_v()
+        0x8u32 => s.flag_c() && !s.flag_z()
+        0xAu32 => s.flag_n() == s.flag_v()
+        0xCu32 => !s.flag_z() && (s.flag_n() == s.flag_v())
+        0xEu32 => true
+        _ => false
+    }
+    if (cond & 1u32) != 0u32 && (cond & 0xFu32) != 0xEu32 {
+        !res
+    } else {
+        res
+    }
+}
+
+@inline
+pub fn Arm64State.is_halted(s: Arm64State) -> bool {
+    s.halted != 0u8
+}
+
+@inline
+pub fn Arm64State.set_halted(mut s: Arm64State, h: bool) {
+    s.halted = if h { 1u8 } else { 0u8 }
+}
+
+@inline
+pub fn Arm64State.set_exclusive(mut s: Arm64State, addr: u64) {
+    s.has_exclusive = 1u8
+    s.exclusive_addr = addr
+}
+
+@inline
+pub fn Arm64State.clear_exclusive(mut s: Arm64State) {
+    s.has_exclusive = 0u8
+    s.exclusive_addr = 0u64
+}
+
+@inline
+pub fn Arm64State.matches_exclusive(s: Arm64State, addr: u64) -> bool {
+    s.has_exclusive != 0u8 && s.exclusive_addr == addr
+}
+
+@overflow(wrap)
+pub fn Arm64State.save_state(s: Arm64State) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(848u64)
+    out.push_u32_le(ARM64_STATE_MAGIC)
+    out.push_u32_le(ARM64_STATE_VERSION)
+    for i in 0u64..31u64 {
+        out.push_u64_le(s.x[i])
+    }
+    out.push_u64_le(s.sp)
+    out.push_u64_le(s.pc)
+    out.push_u32_le(s.nzcv)
+    out.push_u64_le(s.cycles)
+    out.push_u64_le(s.tpidr_el0)
+    out.push_u64_le(s.tpidrro_el0)
+    out.push_u32_le(s.fpcr)
+    out.push_u32_le(s.fpsr)
+    out.push_byte(s.has_exclusive)
+    out.push_byte(s.halted)
+    out.push_u16_le(0u16)
+    out.push_u64_le(s.exclusive_addr)
+    for i in 0u64..32u64 {
+        let lanes: [u32; 4] = s.v[i].to_array()
+        out.push_u32_le(lanes[0u64])
+        out.push_u32_le(lanes[1u64])
+        out.push_u32_le(lanes[2u64])
+        out.push_u32_le(lanes[3u64])
+    }
+    move out
+}
+
+@overflow(wrap)
+pub fn Arm64State.load_state(mut s: Arm64State, data: [u8]) -> Result<(), str> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    let .Some(magic) = r.u32_le() else { return .Err("Arm64State buffer too small") }
+    let .Some(ver) = r.u32_le() else { return .Err("Arm64State buffer too small") }
+    if magic != ARM64_STATE_MAGIC || ver != ARM64_STATE_VERSION {
+        return .Err("invalid Arm64State header")
+    }
+    let expected_rem: u64 = 31u64 * 8u64 + 8u64 + 8u64 + 4u64 + 8u64 + 8u64 + 8u64 + 4u64 + 4u64 + 4u64 + 8u64 + 32u64 * 16u64
+    if r.remaining() < expected_rem {
+        return .Err("Arm64State buffer truncated")
+    }
+    for i in 0u64..31u64 {
+        let .Some(val) = r.u64_le() else { return .Err("Arm64State truncated x") }
+        s.x[i] = val
+    }
+    let .Some(sp) = r.u64_le() else { return .Err("Arm64State truncated sp") }
+    let .Some(pc) = r.u64_le() else { return .Err("Arm64State truncated pc") }
+    let .Some(nzcv) = r.u32_le() else { return .Err("Arm64State truncated nzcv") }
+    let .Some(cycles) = r.u64_le() else { return .Err("Arm64State truncated cycles") }
+    let .Some(tpidr) = r.u64_le() else { return .Err("Arm64State truncated tpidr") }
+    let .Some(tpidrro) = r.u64_le() else { return .Err("Arm64State truncated tpidrro") }
+    let .Some(fpcr) = r.u32_le() else { return .Err("Arm64State truncated fpcr") }
+    let .Some(fpsr) = r.u32_le() else { return .Err("Arm64State truncated fpsr") }
+    let .Some(has_ex) = r.u8() else { return .Err("Arm64State truncated excl") }
+    let .Some(halted) = r.u8() else { return .Err("Arm64State truncated halted") }
+    let .Some(_) = r.u16_le() else { return .Err("Arm64State truncated pad") }
+    let .Some(ex_addr) = r.u64_le() else { return .Err("Arm64State truncated ex_addr") }
+    s.sp = sp
+    s.pc = pc
+    s.nzcv = nzcv
+    s.cycles = cycles
+    s.tpidr_el0 = tpidr
+    s.tpidrro_el0 = tpidrro
+    s.fpcr = fpcr
+    s.fpsr = fpsr
+    s.has_exclusive = has_ex
+    s.halted = halted
+    s.exclusive_addr = ex_addr
+    for i in 0u64..32u64 {
+        let .Some(l0) = r.u32_le() else { return .Err("Arm64State truncated v") }
+        let .Some(l1) = r.u32_le() else { return .Err("Arm64State truncated v") }
+        let .Some(l2) = r.u32_le() else { return .Err("Arm64State truncated v") }
+        let .Some(l3) = r.u32_le() else { return .Err("Arm64State truncated v") }
+        s.v[i] = std.simd.u32x4.from_array([l0, l1, l2, l3])
+    }
+    .Ok(())
 }
 
 @overflow(wrap)

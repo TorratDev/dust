@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "dust_common", source: .Path { path: "../common" } },
         Dep { name: "dust_nx", source: .Path { path: "../nx" } },
+        Dep { name: "dust_sys_shim", source: .Path { path: "../sys_shim" }, allow_ffi: true },
     ]
     ffi: Ffi {
         symbols: [
