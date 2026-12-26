@@ -483,7 +483,7 @@ mod platform {
     pub fn ensure_fault_handler_installed() {
         HANDLER_INIT.call_once(|| unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = sigsegv_handler as usize;
+            sa.sa_sigaction = sigsegv_handler as *const () as usize;
             sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
             libc::sigemptyset(&mut sa.sa_mask);
             libc::sigaction(libc::SIGSEGV, &sa, ptr::null_mut());

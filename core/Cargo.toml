@@ -16,6 +16,7 @@ bft-w = []
 
 jit = [
     "bft-w",
+    "dep:ahash",
     "dep:cranelift-codegen",
     "dep:cranelift-frontend",
     "dep:cranelift-jit",
@@ -47,6 +48,7 @@ bitflags = "2.6"
 cfg-if = "1.0"
 slog = { version = "2.7", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
+ahash = { version = "0.8", optional = true }
 cranelift-codegen = { version = "0.116", optional = true }
 cranelift-frontend = { version = "0.116", optional = true }
 cranelift-jit = { version = "0.116", optional = true }

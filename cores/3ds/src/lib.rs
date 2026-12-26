@@ -5,7 +5,9 @@ pub mod hle;
 pub mod loader;
 
 pub use core::{CtrConfig, CtrCore};
-pub use cpu::{Arm11Jit, Arm11State, CpuMode};
+#[cfg(feature = "jit")]
+pub use cpu::Arm11Jit;
+pub use cpu::{Arm11State, CpuMode};
 pub use emu_api::{ConsoleCore, ConsoleKind, FrameBuffer, FrameOutcome, InputState};
 
 #[cfg(test)]
@@ -104,6 +106,7 @@ mod tests {
         assert!((cpu.vfp_read_f32(2) - 3.75).abs() < 1e-6);
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn differential_jit_vs_interpreter_arm_thumb_vfp_and_invalidation() {
         let mut bus_interp = FlatBus::new(0x10000);

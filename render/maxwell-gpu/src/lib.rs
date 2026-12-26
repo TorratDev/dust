@@ -7,8 +7,10 @@ pub mod regs;
 pub mod shader;
 
 pub use backend::{
-    MaxwellBackend, SoftwareMaxwellBackend, Vertex, WgpuMaxwellBackend, SWITCH_HEIGHT, SWITCH_WIDTH,
+    MaxwellBackend, SoftwareMaxwellBackend, Vertex, SWITCH_HEIGHT, SWITCH_WIDTH,
 };
+#[cfg(feature = "wgpu")]
+pub use backend::WgpuMaxwellBackend;
 pub use dma::{block_linear_offset, block_linear_to_linear, linear_to_block_linear};
 pub use gpfifo::{
     decode_pushbuffer, CommandHeader, CommandMode, EngineClass, GpfifoEntry, MethodWrite,
@@ -298,6 +300,7 @@ mod tests {
         assert_eq!(center, 0xFF00_00FF); // Red=255, Alpha=255
     }
 
+    #[cfg(feature = "wgpu")]
     #[test]
     fn wgpu_backend_clear_draw_and_shader_binding() {
         let mut proc = MaxwellProcessor::new(Box::new(WgpuMaxwellBackend::new(64, 64)));

@@ -131,6 +131,7 @@ source = "git+https://github.com/kelpsyberry/arm-decoder#f853ca666532cc2fbd58e57
 name = "arm-jit"
 version = "0.0.0"
 dependencies = [
+ "ahash",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
@@ -1225,6 +1226,7 @@ dependencies = [
 name = "dust-core"
 version = "0.0.0"
 dependencies = [
+ "ahash",
  "arm-decoder",
  "bitflags 2.10.0",
  "cfg-if",
@@ -1880,6 +1882,7 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 name = "horizon-hle"
 version = "0.0.0"
 dependencies = [
+ "ahash",
  "bitflags 2.10.0",
 ]
 

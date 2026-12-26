@@ -262,37 +262,24 @@ pub fn generate_tev_fragment_wgsl(regs: &PicaRegs) -> String {
             stage.const_color[0], stage.const_color[1], stage.const_color[2], stage.const_color[3]
         );
         for j in 0..3 {
-            let cs = wgsl_tev_src(stage.color_sources[j], &format!("c_const_{i}"));
-            let cop = wgsl_color_op(stage.color_ops[j], &cs);
-            let _ = writeln!(wgsl, "let c_{i}_{j} = {cop};");
+            let _ = write!(wgsl, "let c_{i}_{j} = ");
+            write_color_op(&mut wgsl, stage.color_ops[j], stage.color_sources[j], i);
+            wgsl.push_str(";\n");
 
-            let asrc = wgsl_tev_src(stage.alpha_sources[j], &format!("c_const_{i}"));
-            let aop = wgsl_alpha_op(stage.alpha_ops[j], &asrc);
-            let _ = writeln!(wgsl, "let a_{i}_{j} = {aop};");
+            let _ = write!(wgsl, "let a_{i}_{j} = ");
+            write_alpha_op(&mut wgsl, stage.alpha_ops[j], stage.alpha_sources[j], i);
+            wgsl.push_str(";\n");
         }
-        let ccomb = wgsl_color_combiner(
-            stage.color_combiner,
-            &format!("c_{i}_0"),
-            &format!("c_{i}_1"),
-            &format!("c_{i}_2"),
-        );
-        let acomb = wgsl_alpha_combiner(
-            stage.alpha_combiner,
-            &format!("a_{i}_0"),
-            &format!("a_{i}_1"),
-            &format!("a_{i}_2"),
-            &format!("next_rgb_{i}"),
-        );
+        let _ = write!(wgsl, "let next_rgb_{i} = clamp((");
+        write_color_combiner(&mut wgsl, stage.color_combiner, i);
         let _ = writeln!(
             wgsl,
-            "let next_rgb_{i} = clamp(({ccomb}) * {:.1}, vec3<f32>(0.0), vec3<f32>(1.0));",
+            ") * {:.1}, vec3<f32>(0.0), vec3<f32>(1.0));",
             stage.color_scale
         );
-        let _ = writeln!(
-            wgsl,
-            "let next_a_{i} = clamp(({acomb}) * {:.1}, 0.0, 1.0);",
-            stage.alpha_scale
-        );
+        let _ = write!(wgsl, "let next_a_{i} = clamp((");
+        write_alpha_combiner(&mut wgsl, stage.alpha_combiner, i);
+        let _ = writeln!(wgsl, ") * {:.1}, 0.0, 1.0);", stage.alpha_scale);
         if stage.writes_color_buf {
             wgsl.push_str("prev_buf = vec4<f32>(prev.rgb, prev_buf.a);\n");
         }
@@ -305,90 +292,163 @@ pub fn generate_tev_fragment_wgsl(regs: &PicaRegs) -> String {
     let alpha_test = regs.alpha_test();
     if alpha_test.enabled {
         let ref_f = alpha_test.reference as f32 / 255.0;
-        let cond = match alpha_test.func {
-            CompareFunc::Never => "false".to_string(),
-            CompareFunc::Always => "true".to_string(),
-            CompareFunc::Equal => format!("abs(prev.a - {ref_f:.6}) < 0.002"),
-            CompareFunc::NotEqual => format!("abs(prev.a - {ref_f:.6}) >= 0.002"),
-            CompareFunc::Less => format!("prev.a < {ref_f:.6}"),
-            CompareFunc::LessOrEqual => format!("prev.a <= {ref_f:.6}"),
-            CompareFunc::Greater => format!("prev.a > {ref_f:.6}"),
-            CompareFunc::GreaterOrEqual => format!("prev.a >= {ref_f:.6}"),
+        wgsl.push_str("if (!(");
+        let _ = match alpha_test.func {
+            CompareFunc::Never => write!(wgsl, "false"),
+            CompareFunc::Always => write!(wgsl, "true"),
+            CompareFunc::Equal => write!(wgsl, "abs(prev.a - {ref_f:.6}) < 0.002"),
+            CompareFunc::NotEqual => write!(wgsl, "abs(prev.a - {ref_f:.6}) >= 0.002"),
+            CompareFunc::Less => write!(wgsl, "prev.a < {ref_f:.6}"),
+            CompareFunc::LessOrEqual => write!(wgsl, "prev.a <= {ref_f:.6}"),
+            CompareFunc::Greater => write!(wgsl, "prev.a > {ref_f:.6}"),
+            CompareFunc::GreaterOrEqual => write!(wgsl, "prev.a >= {ref_f:.6}"),
         };
-        let _ = writeln!(wgsl, "if (!({cond})) {{ discard; }}");
+        wgsl.push_str(")) { discard; }\n");
     }
 
     wgsl.push_str("return prev;\n}\n");
     wgsl
 }
 
-fn wgsl_tev_src(src: TevSource, const_name: &str) -> String {
+fn write_tev_src(out: &mut String, src: TevSource, stage_idx: usize) {
     match src {
-        TevSource::PrimaryColor | TevSource::PrimaryFragmentColor => "primary".to_string(),
-        TevSource::SecondaryFragmentColor => "vec4<f32>(0.0, 0.0, 0.0, 1.0)".to_string(),
-        TevSource::Texture0 => "t0".to_string(),
-        TevSource::Texture1 => "t1".to_string(),
-        TevSource::Texture2 | TevSource::Texture3 => "t2".to_string(),
-        TevSource::PreviousBuffer => "prev_buf".to_string(),
-        TevSource::Constant => const_name.to_string(),
-        TevSource::Previous => "prev".to_string(),
-    }
-}
-
-fn wgsl_color_op(op: TevColorOp, src: &str) -> String {
-    match op {
-        TevColorOp::SrcColor => format!("{src}.rgb"),
-        TevColorOp::OneMinusSrcColor => format!("(vec3<f32>(1.0) - {src}.rgb)"),
-        TevColorOp::SrcAlpha => format!("vec3<f32>({src}.a)"),
-        TevColorOp::OneMinusSrcAlpha => format!("vec3<f32>(1.0 - {src}.a)"),
-        TevColorOp::SrcR => format!("vec3<f32>({src}.r)"),
-        TevColorOp::OneMinusSrcR => format!("vec3<f32>(1.0 - {src}.r)"),
-        TevColorOp::SrcG => format!("vec3<f32>({src}.g)"),
-        TevColorOp::OneMinusSrcG => format!("vec3<f32>(1.0 - {src}.g)"),
-        TevColorOp::SrcB => format!("vec3<f32>({src}.b)"),
-        TevColorOp::OneMinusSrcB => format!("vec3<f32>(1.0 - {src}.b)"),
-    }
-}
-
-fn wgsl_alpha_op(op: TevAlphaOp, src: &str) -> String {
-    match op {
-        TevAlphaOp::SrcAlpha => format!("{src}.a"),
-        TevAlphaOp::OneMinusSrcAlpha => format!("(1.0 - {src}.a)"),
-        TevAlphaOp::SrcR => format!("{src}.r"),
-        TevAlphaOp::OneMinusSrcR => format!("(1.0 - {src}.r)"),
-        TevAlphaOp::SrcG => format!("{src}.g"),
-        TevAlphaOp::OneMinusSrcG => format!("(1.0 - {src}.g)"),
-        TevAlphaOp::SrcB => format!("{src}.b"),
-        TevAlphaOp::OneMinusSrcB => format!("(1.0 - {src}.b)"),
-    }
-}
-
-fn wgsl_color_combiner(op: TevCombinerOp, c0: &str, c1: &str, c2: &str) -> String {
-    match op {
-        TevCombinerOp::Replace => c0.to_string(),
-        TevCombinerOp::Modulate => format!("({c0} * {c1})"),
-        TevCombinerOp::Add => format!("({c0} + {c1})"),
-        TevCombinerOp::AddSigned => format!("({c0} + {c1} - vec3<f32>(0.5))"),
-        TevCombinerOp::Interpolate => format!("mix({c1}, {c0}, {c2})"),
-        TevCombinerOp::Subtract => format!("({c0} - {c1})"),
-        TevCombinerOp::Dot3Rgb | TevCombinerOp::Dot3Rgba => {
-            format!("vec3<f32>(4.0 * dot({c0} - vec3<f32>(0.5), {c1} - vec3<f32>(0.5)))")
+        TevSource::PrimaryColor | TevSource::PrimaryFragmentColor => out.push_str("primary"),
+        TevSource::SecondaryFragmentColor => out.push_str("vec4<f32>(0.0, 0.0, 0.0, 1.0)"),
+        TevSource::Texture0 => out.push_str("t0"),
+        TevSource::Texture1 => out.push_str("t1"),
+        TevSource::Texture2 | TevSource::Texture3 => out.push_str("t2"),
+        TevSource::PreviousBuffer => out.push_str("prev_buf"),
+        TevSource::Constant => {
+            let _ = write!(out, "c_const_{stage_idx}");
         }
-        TevCombinerOp::MultiplyThenAdd => format!("({c0} * {c1} + {c2})"),
-        TevCombinerOp::AddThenMultiply => format!("(({c0} + {c1}) * {c2})"),
+        TevSource::Previous => out.push_str("prev"),
     }
 }
 
-fn wgsl_alpha_combiner(op: TevCombinerOp, a0: &str, a1: &str, a2: &str, rgb_var: &str) -> String {
+fn write_color_op(out: &mut String, op: TevColorOp, src: TevSource, stage_idx: usize) {
     match op {
-        TevCombinerOp::Replace => a0.to_string(),
-        TevCombinerOp::Modulate => format!("({a0} * {a1})"),
-        TevCombinerOp::Add => format!("({a0} + {a1})"),
-        TevCombinerOp::AddSigned => format!("({a0} + {a1} - 0.5)"),
-        TevCombinerOp::Interpolate => format!("mix({a1}, {a0}, {a2})"),
-        TevCombinerOp::Subtract => format!("({a0} - {a1})"),
-        TevCombinerOp::Dot3Rgb | TevCombinerOp::Dot3Rgba => format!("{rgb_var}.r"),
-        TevCombinerOp::MultiplyThenAdd => format!("({a0} * {a1} + {a2})"),
-        TevCombinerOp::AddThenMultiply => format!("(({a0} + {a1}) * {a2})"),
+        TevColorOp::SrcColor => {
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".rgb");
+        }
+        TevColorOp::OneMinusSrcColor => {
+            out.push_str("(vec3<f32>(1.0) - ");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".rgb)");
+        }
+        TevColorOp::SrcAlpha => {
+            out.push_str("vec3<f32>(");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".a)");
+        }
+        TevColorOp::OneMinusSrcAlpha => {
+            out.push_str("vec3<f32>(1.0 - ");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".a)");
+        }
+        TevColorOp::SrcR => {
+            out.push_str("vec3<f32>(");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".r)");
+        }
+        TevColorOp::OneMinusSrcR => {
+            out.push_str("vec3<f32>(1.0 - ");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".r)");
+        }
+        TevColorOp::SrcG => {
+            out.push_str("vec3<f32>(");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".g)");
+        }
+        TevColorOp::OneMinusSrcG => {
+            out.push_str("vec3<f32>(1.0 - ");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".g)");
+        }
+        TevColorOp::SrcB => {
+            out.push_str("vec3<f32>(");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".b)");
+        }
+        TevColorOp::OneMinusSrcB => {
+            out.push_str("vec3<f32>(1.0 - ");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".b)");
+        }
     }
+}
+
+fn write_alpha_op(out: &mut String, op: TevAlphaOp, src: TevSource, stage_idx: usize) {
+    match op {
+        TevAlphaOp::SrcAlpha => {
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".a");
+        }
+        TevAlphaOp::OneMinusSrcAlpha => {
+            out.push_str("(1.0 - ");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".a)");
+        }
+        TevAlphaOp::SrcR => {
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".r");
+        }
+        TevAlphaOp::OneMinusSrcR => {
+            out.push_str("(1.0 - ");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".r)");
+        }
+        TevAlphaOp::SrcG => {
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".g");
+        }
+        TevAlphaOp::OneMinusSrcG => {
+            out.push_str("(1.0 - ");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".g)");
+        }
+        TevAlphaOp::SrcB => {
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".b");
+        }
+        TevAlphaOp::OneMinusSrcB => {
+            out.push_str("(1.0 - ");
+            write_tev_src(out, src, stage_idx);
+            out.push_str(".b)");
+        }
+    }
+}
+
+fn write_color_combiner(out: &mut String, op: TevCombinerOp, i: usize) {
+    let _ = match op {
+        TevCombinerOp::Replace => write!(out, "c_{i}_0"),
+        TevCombinerOp::Modulate => write!(out, "(c_{i}_0 * c_{i}_1)"),
+        TevCombinerOp::Add => write!(out, "(c_{i}_0 + c_{i}_1)"),
+        TevCombinerOp::AddSigned => write!(out, "(c_{i}_0 + c_{i}_1 - vec3<f32>(0.5))"),
+        TevCombinerOp::Interpolate => write!(out, "mix(c_{i}_1, c_{i}_0, c_{i}_2)"),
+        TevCombinerOp::Subtract => write!(out, "(c_{i}_0 - c_{i}_1)"),
+        TevCombinerOp::Dot3Rgb | TevCombinerOp::Dot3Rgba => {
+            write!(
+                out,
+                "vec3<f32>(4.0 * dot(c_{i}_0 - vec3<f32>(0.5), c_{i}_1 - vec3<f32>(0.5)))"
+            )
+        }
+        TevCombinerOp::MultiplyThenAdd => write!(out, "(c_{i}_0 * c_{i}_1 + c_{i}_2)"),
+        TevCombinerOp::AddThenMultiply => write!(out, "((c_{i}_0 + c_{i}_1) * c_{i}_2)"),
+    };
+}
+
+fn write_alpha_combiner(out: &mut String, op: TevCombinerOp, i: usize) {
+    let _ = match op {
+        TevCombinerOp::Replace => write!(out, "a_{i}_0"),
+        TevCombinerOp::Modulate => write!(out, "(a_{i}_0 * a_{i}_1)"),
+        TevCombinerOp::Add => write!(out, "(a_{i}_0 + a_{i}_1)"),
+        TevCombinerOp::AddSigned => write!(out, "(a_{i}_0 + a_{i}_1 - 0.5)"),
+        TevCombinerOp::Interpolate => write!(out, "mix(a_{i}_1, a_{i}_0, a_{i}_2)"),
+        TevCombinerOp::Subtract => write!(out, "(a_{i}_0 - a_{i}_1)"),
+        TevCombinerOp::Dot3Rgb | TevCombinerOp::Dot3Rgba => write!(out, "next_rgb_{i}.r"),
+        TevCombinerOp::MultiplyThenAdd => write!(out, "(a_{i}_0 * a_{i}_1 + a_{i}_2)"),
+        TevCombinerOp::AddThenMultiply => write!(out, "((a_{i}_0 + a_{i}_1) * a_{i}_2)"),
+    };
 }

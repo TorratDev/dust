@@ -1,42 +1,57 @@
 //! Cranelift 0.116 JIT compiler for ARM11 (ARMv6K + VFPv2) using `common/arm-jit`.
 
+#[cfg(feature = "jit")]
 use crate::cpu::interp::step_one;
+#[cfg(feature = "jit")]
 use crate::cpu::state::{Arm11State, MemoryBus};
+#[cfg(feature = "jit")]
 use arm_jit::{BlockCache, BlockKey, CompiledBlock, JitContext, JitContextBuilder};
+#[cfg(feature = "jit")]
 use cranelift_codegen::ir::condcodes::IntCC;
+#[cfg(feature = "jit")]
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags};
+#[cfg(feature = "jit")]
 use cranelift_module::{FuncId, Module};
+#[cfg(feature = "jit")]
 use std::mem::offset_of;
 
+#[cfg(feature = "jit")]
 #[repr(C)]
 pub struct JitBusCtx {
     bus: *mut dyn MemoryBus,
 }
 
+#[cfg(feature = "jit")]
 extern "C" fn ctr_jit_read8(ctx: *mut JitBusCtx, addr: u32) -> u8 {
     unsafe { (&mut *(*ctx).bus).read8(addr) }
 }
 
+#[cfg(feature = "jit")]
 extern "C" fn ctr_jit_read16(ctx: *mut JitBusCtx, addr: u32) -> u16 {
     unsafe { (&mut *(*ctx).bus).read16(addr) }
 }
 
+#[cfg(feature = "jit")]
 extern "C" fn ctr_jit_read32(ctx: *mut JitBusCtx, addr: u32) -> u32 {
     unsafe { (&mut *(*ctx).bus).read32(addr) }
 }
 
+#[cfg(feature = "jit")]
 extern "C" fn ctr_jit_write8(ctx: *mut JitBusCtx, addr: u32, val: u8) {
     unsafe { (&mut *(*ctx).bus).write8(addr, val) }
 }
 
+#[cfg(feature = "jit")]
 extern "C" fn ctr_jit_write16(ctx: *mut JitBusCtx, addr: u32, val: u16) {
     unsafe { (&mut *(*ctx).bus).write16(addr, val) }
 }
 
+#[cfg(feature = "jit")]
 extern "C" fn ctr_jit_write32(ctx: *mut JitBusCtx, addr: u32, val: u32) {
     unsafe { (&mut *(*ctx).bus).write32(addr, val) }
 }
 
+#[cfg(feature = "jit")]
 extern "C" fn ctr_jit_interp_one(state: *mut Arm11State, ctx: *mut JitBusCtx) -> u32 {
     unsafe { step_one(&mut *state, &mut *(*ctx).bus) }
 }
@@ -48,6 +63,7 @@ pub enum CpuMode {
     Jit,
 }
 
+#[cfg(feature = "jit")]
 pub struct Arm11Jit {
     ctx: JitContext,
     pub cache: BlockCache,
@@ -58,8 +74,10 @@ pub struct Arm11Jit {
 }
 
 // `Arm11Jit` is owned exclusively by `CtrCore` and never shared across threads concurrently.
+#[cfg(feature = "jit")]
 unsafe impl Send for Arm11Jit {}
 
+#[cfg(feature = "jit")]
 impl Arm11Jit {
     pub fn new() -> Result<Self, String> {
         let mut ctx = JitContextBuilder::new()
@@ -108,7 +126,7 @@ impl Arm11Jit {
     }
 
     pub fn invalidate_all(&mut self) {
-        self.cache = BlockCache::default();
+        self.cache.flush_all();
     }
 
     pub fn run_cycles(&mut self, state: &mut Arm11State, bus: &mut dyn MemoryBus, budget: u64) -> u64 {
@@ -321,16 +339,19 @@ impl Arm11Jit {
     }
 }
 
+#[cfg(feature = "jit")]
 #[inline]
 fn reg_offset(reg: usize) -> i32 {
     (offset_of!(Arm11State, r) + reg * 4) as i32
 }
 
+#[cfg(feature = "jit")]
 #[inline]
 fn vfp_s_offset(s: usize) -> i32 {
     (offset_of!(Arm11State, vfp_s) + (s & 31) * 4) as i32
 }
 
+#[cfg(feature = "jit")]
 fn load_arm_reg(
     builder: &mut cranelift_frontend::FunctionBuilder,
     state_ptr: cranelift_codegen::ir::Value,
@@ -348,6 +369,7 @@ fn load_arm_reg(
 
 /// Emits Cranelift IR for hot unconditional ARMv6K + VFPv2 instructions.
 /// Returns `Some(terminated)` if emitted inline, or `None` to fall back to `interp_one`.
+#[cfg(feature = "jit")]
 fn emit_arm_uncond(
     builder: &mut cranelift_frontend::FunctionBuilder,
     state_ptr: cranelift_codegen::ir::Value,

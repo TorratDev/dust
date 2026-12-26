@@ -1,8 +1,18 @@
-use super::{helpers, state::CpuState, Jit};
+use super::{
+    compiler::{declare_helpers, HelperIds},
+    helpers,
+    state::CpuState,
+    Jit,
+};
 use crate::emu::Emu;
-use cranelift_codegen::settings::{self, Configurable};
+use ahash::AHashMap;
+use cranelift_codegen::{
+    settings::{self, Configurable},
+    Context,
+};
+use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
-use std::collections::HashMap;
+use cranelift_module::Module;
 
 pub type BlockFn = extern "C" fn(emu: *mut Emu<Jit>, state: *mut CpuState) -> u32;
 
@@ -20,8 +30,11 @@ pub struct BlockCache {
     is_arm9: bool,
     max_cached_blocks: usize,
     module: Option<JITModule>,
-    blocks: HashMap<u32, CompiledBlock>,
-    page_blocks: HashMap<u32, Vec<u32>>,
+    helpers: Option<HelperIds>,
+    ctx: Context,
+    fb_ctx: FunctionBuilderContext,
+    blocks: AHashMap<u32, CompiledBlock>,
+    page_blocks: AHashMap<u32, Vec<u32>>,
     pub pages_to_reenable: Vec<u32>,
     pub needs_enable_all: bool,
 }
@@ -38,8 +51,11 @@ impl BlockCache {
             is_arm9,
             max_cached_blocks: MAX_CACHED_BLOCKS,
             module: None,
-            blocks: HashMap::new(),
-            page_blocks: HashMap::new(),
+            helpers: None,
+            ctx: Context::new(),
+            fb_ctx: FunctionBuilderContext::new(),
+            blocks: AHashMap::new(),
+            page_blocks: AHashMap::new(),
             pages_to_reenable: Vec::new(),
             needs_enable_all: false,
         }
@@ -93,12 +109,31 @@ impl BlockCache {
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         helpers::register_symbols(&mut builder);
         self.module = Some(JITModule::new(builder));
+        self.helpers = None;
         Ok(())
     }
 
     pub fn ensure_module(&mut self) -> &mut JITModule {
         self.try_init().expect("failed to build Cranelift ISA");
         self.module.as_mut().unwrap()
+    }
+
+    pub(super) fn prepare_codegen(
+        &mut self,
+    ) -> (
+        &mut JITModule,
+        &HelperIds,
+        &mut Context,
+        &mut FunctionBuilderContext,
+    ) {
+        self.try_init().expect("failed to build Cranelift ISA");
+        let module = self.module.as_mut().unwrap();
+        let ptr_ty = module.target_config().pointer_type();
+        let is_arm9 = self.is_arm9;
+        let helpers = self
+            .helpers
+            .get_or_insert_with(|| declare_helpers(module, ptr_ty, is_arm9));
+        (module, helpers, &mut self.ctx, &mut self.fb_ctx)
     }
 
     #[inline]
@@ -126,6 +161,8 @@ impl BlockCache {
         self.blocks.clear();
         self.page_blocks.clear();
         self.pages_to_reenable.clear();
+        self.ctx.clear();
+        self.helpers = None;
         self.module = None;
         self.needs_enable_all = true;
     }

@@ -20,6 +20,7 @@ pub use cpu::state::{Arm64State, StepOutcome};
 mod tests {
     use super::*;
     use crate::cpu::interp::int::step_instruction;
+    #[cfg(feature = "jit")]
     use crate::cpu::jit::Arm64Jit;
     use crate::cpu::state::MemoryBus64;
     use crate::hle::services::hid::HID_SHARED_MEM_ADDR;
@@ -102,6 +103,7 @@ mod tests {
         rom
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn jit_matches_interpreter_on_aarch64_alu_and_branch() {
         let code = [
@@ -229,5 +231,103 @@ mod tests {
         assert_eq!(traps.len(), 2);
         assert_eq!(traps[0].kind, TrapKind::Svc(0x21));
         assert_eq!(traps[1].kind, TrapKind::MrsTpidrro);
+    }
+
+    #[test]
+    fn savestate_preserves_memory_region_kinds() {
+        use crate::hle::kernel::{HEAP_BASE_ADDR, MAIN_SP};
+        use crate::loader::nro::CODE_BASE;
+        use horizon_hle::{MemoryRegionKind, PagePerms, PAGE_SIZE};
+
+        let nro = make_test_nro(&[0xD420_0000]); // BRK #0
+        let mut core = NxCore::from_bytes(
+            nro,
+            NxConfig {
+                cpu_mode: CpuMode::Interpreter,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let stack_page = MAIN_SP - PAGE_SIZE as u64;
+        let linear_addr = 0x3000_0000u64;
+        core.kernel
+            .mem
+            .map(HEAP_BASE_ADDR, PAGE_SIZE, PagePerms::RW, MemoryRegionKind::Heap)
+            .unwrap();
+        core.kernel
+            .mem
+            .map(linear_addr, PAGE_SIZE, PagePerms::RW, MemoryRegionKind::Linear)
+            .unwrap();
+        core.kernel.mem.write(HEAP_BASE_ADDR, &[0xAB]).unwrap();
+        core.kernel.mem.write(linear_addr, &[0xCD]).unwrap();
+
+        let state = core.save_state().unwrap();
+
+        // Unmap all four regions so load_state must recreate them using serialized kind tags.
+        core.kernel.mem.unmap(CODE_BASE, PAGE_SIZE).unwrap();
+        core.kernel.mem.unmap(HEAP_BASE_ADDR, PAGE_SIZE).unwrap();
+        core.kernel.mem.unmap(linear_addr, PAGE_SIZE).unwrap();
+        core.kernel.mem.unmap(stack_page, PAGE_SIZE).unwrap();
+
+        core.load_state(&state).unwrap();
+
+        assert_eq!(core.kernel.mem.query(CODE_BASE).unwrap().kind, MemoryRegionKind::Code);
+        assert_eq!(core.kernel.mem.query(HEAP_BASE_ADDR).unwrap().kind, MemoryRegionKind::Heap);
+        assert_eq!(core.kernel.mem.query(linear_addr).unwrap().kind, MemoryRegionKind::Linear);
+        assert_eq!(core.kernel.mem.query(stack_page).unwrap().kind, MemoryRegionKind::Stack);
+        assert_eq!(core.read_memory(HEAP_BASE_ADDR, 1), vec![0xAB]);
+        assert_eq!(core.read_memory(linear_addr, 1), vec![0xCD]);
+    }
+
+    #[test]
+    fn nro_aset_loads_romfs_from_offset_0x28() {
+        let make_romfs = |file_name: &str, payload: &[u8]| -> Vec<u8> {
+            let name = file_name.as_bytes();
+            let file_meta_size = 0x20 + name.len();
+            let data_off = 0x50 + 0x18 + file_meta_size;
+            let mut buf = vec![0u8; data_off + payload.len()];
+            buf[0x00..0x08].copy_from_slice(&0x50u64.to_le_bytes());
+            buf[0x18..0x20].copy_from_slice(&0x50u64.to_le_bytes());
+            buf[0x20..0x28].copy_from_slice(&0x18u64.to_le_bytes());
+            buf[0x38..0x40].copy_from_slice(&0x68u64.to_le_bytes());
+            buf[0x40..0x48].copy_from_slice(&(file_meta_size as u64).to_le_bytes());
+            buf[0x48..0x50].copy_from_slice(&(data_off as u64).to_le_bytes());
+            // Root directory entry at 0x50
+            buf[0x54..0x58].copy_from_slice(&u32::MAX.to_le_bytes());
+            buf[0x58..0x5C].copy_from_slice(&u32::MAX.to_le_bytes());
+            buf[0x5C..0x60].copy_from_slice(&0u32.to_le_bytes());
+            buf[0x64..0x68].copy_from_slice(&0u32.to_le_bytes());
+            // Single file entry at 0x68
+            buf[0x6C..0x70].copy_from_slice(&u32::MAX.to_le_bytes());
+            buf[0x70..0x78].copy_from_slice(&0u64.to_le_bytes());
+            buf[0x78..0x80].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            buf[0x84..0x88].copy_from_slice(&(name.len() as u32).to_le_bytes());
+            buf[0x88..0x88 + name.len()].copy_from_slice(name);
+            buf[data_off..].copy_from_slice(payload);
+            buf
+        };
+
+        let mut nro = make_test_nro(&[0xD420_0000]);
+        let nacp_decoy = make_romfs("wrong.txt", b"nacp");
+        let real_romfs = make_romfs("ok.txt", b"hello");
+        let nacp_off = 0x38usize;
+        let romfs_off = nacp_off + nacp_decoy.len();
+
+        let mut aset = vec![0u8; romfs_off + real_romfs.len()];
+        aset[0x00..0x04].copy_from_slice(b"ASET");
+        aset[0x18..0x20].copy_from_slice(&(nacp_off as u64).to_le_bytes());
+        aset[0x20..0x28].copy_from_slice(&(nacp_decoy.len() as u64).to_le_bytes());
+        aset[0x28..0x30].copy_from_slice(&(romfs_off as u64).to_le_bytes());
+        aset[0x30..0x38].copy_from_slice(&(real_romfs.len() as u64).to_le_bytes());
+        aset[nacp_off..romfs_off].copy_from_slice(&nacp_decoy);
+        aset[romfs_off..].copy_from_slice(&real_romfs);
+        nro.extend_from_slice(&aset);
+
+        let mut mem = horizon_hle::VirtualMemory::new();
+        let loaded = crate::loader::nro::load_nro(&nro, &mut mem).unwrap();
+        let romfs = loaded.romfs.expect("ASET RomFS should be parsed");
+        assert_eq!(romfs.get("/ok.txt"), Some(b"hello".as_slice()));
+        assert_eq!(romfs.get("/wrong.txt"), None);
     }
 }

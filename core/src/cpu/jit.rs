@@ -209,6 +209,11 @@ impl Arm9Data for Arm9State {
         self.t_bit_load_disabled = value;
     }
 
+    #[inline]
+    fn flush_icache(&mut self) {
+        self.cache.flush_all();
+    }
+
     cfg_if::cfg_if! {
         if #[cfg(feature = "debugger-hooks")] {
             fn set_prefetch_abort_hook(&mut self, _hook: &Option<debug::PrefetchAbortHook<Jit>>) {}
@@ -239,7 +244,12 @@ impl Arm9Data for Arm9State {
                 let pages = std::mem::take(&mut emu.arm9.engine_data.cache.pages_to_reenable);
                 for page in pages {
                     let addr = page << PAGE_SHIFT;
-                    emu.arm9.cp15.ptrs.enable_write(addr, w_disable_flags::JIT);
+                    for sub in 0..4u32 {
+                        emu.arm9
+                            .cp15
+                            .ptrs
+                            .enable_write(addr.wrapping_add(sub * 0x1000), w_disable_flags::JIT);
+                    }
                     emu.arm9.bus_ptrs.enable_write(addr, w_disable_flags::JIT);
                 }
             }
@@ -282,6 +292,11 @@ impl Arm9Data for Arm9State {
                 let block_fn = if let Some(f) = emu.arm9.engine_data.cache.get(key) {
                     f
                 } else {
+                    if emu.arm9.engine_data.cache.needs_enable_all {
+                        emu.arm9.engine_data.cache.needs_enable_all = false;
+                        emu.arm9.cp15.ptrs.enable_write_all(w_disable_flags::JIT);
+                        emu.arm9.bus_ptrs.enable_write_all(w_disable_flags::JIT);
+                    }
                     compiler::compile_block(emu, true, pc, thumb)
                 };
 
@@ -462,6 +477,10 @@ impl Arm7Data for Arm7State {
                 let block_fn = if let Some(f) = emu.arm7.engine_data.cache.get(key) {
                     f
                 } else {
+                    if emu.arm7.engine_data.cache.needs_enable_all {
+                        emu.arm7.engine_data.cache.needs_enable_all = false;
+                        emu.arm7.bus_ptrs.enable_write_all(w_disable_flags::JIT);
+                    }
                     compiler::compile_block(emu, false, pc, thumb)
                 };
 

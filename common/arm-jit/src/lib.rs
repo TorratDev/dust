@@ -1,19 +1,26 @@
 pub mod backend;
 pub mod cache;
+#[cfg(feature = "jit")]
 pub mod context;
+#[cfg(feature = "jit")]
 pub mod fastmem;
 
 pub use backend::{BackendKind, CpuBackend, CraneliftJitBackend, InterpreterBackend, StepOutcome};
 pub use cache::{BlockCache, BlockKey, ChainTable, CompiledBlock, DEFAULT_MAX_BLOCKS, DEFAULT_PAGE_SHIFT};
+#[cfg(feature = "jit")]
 pub use context::{JitContext, JitContextBuilder};
+#[cfg(feature = "jit")]
 pub use fastmem::{FastmemArena, FastmemError, MemProtect, SoftMmu};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "jit")]
     use cranelift_codegen::ir::{types, AbiParam, InstBuilder};
+    #[cfg(feature = "jit")]
     use std::collections::HashMap;
 
+    #[cfg(feature = "jit")]
     #[test]
     fn cranelift_context_compiles_and_executes_block() {
         let mut ctx = JitContext::new().expect("JIT context init");
@@ -94,6 +101,58 @@ mod tests {
     }
 
     #[test]
+    fn block_cache_l1_collision_overwrite_and_flush() {
+        let mut cache = BlockCache::new(12, 1024);
+        // Same L1 slot: (0x1000 >> 2) & 4095 == (0x5000 >> 2) & 4095
+        let k1 = BlockKey::new(0x1000, 0);
+        let k2 = BlockKey::new(0x5000, 0);
+        let k1_thumb = BlockKey::new(0x1000, 1);
+
+        cache.insert(
+            k1,
+            CompiledBlock {
+                code_ptr: 0x1001 as *const u8,
+                start_addr: 0x1000,
+                end_addr: 0x1010,
+                chain_slot: None,
+            },
+        );
+        cache.insert(
+            k2,
+            CompiledBlock {
+                code_ptr: 0x5001 as *const u8,
+                start_addr: 0x5000,
+                end_addr: 0x5010,
+                chain_slot: None,
+            },
+        );
+        // Flags must match exactly on L1 lookup
+        assert!(cache.get(k1_thumb).is_none());
+        assert_eq!(cache.get(k1).unwrap().code_ptr, 0x1001 as *const u8);
+        assert_eq!(cache.get(k2).unwrap().code_ptr, 0x5001 as *const u8);
+
+        // Overwriting k2 updates both L1 and the backing map
+        cache.insert(
+            k2,
+            CompiledBlock {
+                code_ptr: 0x5002 as *const u8,
+                start_addr: 0x5000,
+                end_addr: 0x5010,
+                chain_slot: None,
+            },
+        );
+        assert_eq!(cache.get(k2).unwrap().code_ptr, 0x5002 as *const u8);
+
+        // Invalidating k1 keeps colliding k2 intact; flushing clears both L1 and map
+        cache.invalidate_addr(0x1000, 4);
+        assert!(cache.get(k1).is_none());
+        assert_eq!(cache.get(k2).unwrap().code_ptr, 0x5002 as *const u8);
+
+        cache.flush_all();
+        assert!(cache.get(k2).is_none());
+    }
+
+    #[test]
     fn cpu_backend_trait_implementations() {
         let mut interp = InterpreterBackend::new(|budget| StepOutcome {
             cycles_executed: budget,
@@ -127,10 +186,12 @@ mod tests {
         assert_eq!(jit.cache.len(), 0);
     }
 
+    #[cfg(feature = "jit")]
     struct MockSoftMmu {
         mem: HashMap<u64, u64>,
     }
 
+    #[cfg(feature = "jit")]
     impl SoftMmu for MockSoftMmu {
         fn read(&mut self, addr: u64, _size: usize) -> Result<u64, FastmemError> {
             self.mem.get(&addr).copied().ok_or(FastmemError::Unmapped(addr))
@@ -142,6 +203,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn fastmem_read_write_fault_and_soft_mmu_fallback() {
         // Reserve 16 MiB arena

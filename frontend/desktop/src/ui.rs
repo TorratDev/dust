@@ -1036,6 +1036,8 @@ impl UiState {
 
             model: launch_config.model,
             skip_firmware: launch_config.skip_firmware,
+            #[cfg(feature = "jit")]
+            use_jit: config!(config.config, use_jit),
 
             save_path,
             save_interval_ms: config!(config.config, save_interval_ms),
@@ -1280,7 +1282,13 @@ impl FbTexture {
     }
 
     fn set_data(&mut self, window: &window::Window, fb: &emu_api::FrameBuffer) {
-        let (w, h) = fb.write_to_rgba_canvas(&mut self.rgba_buf);
+        let (w, h, data) = if let Some(bytes) = fb.as_rgba_bytes() {
+            let (w, h) = fb.layout.canvas_size();
+            (w, h, bytes)
+        } else {
+            let (w, h) = fb.write_to_rgba_canvas(&mut self.rgba_buf);
+            (w, h, self.rgba_buf.as_slice())
+        };
         if w != self.width || h != self.height {
             window.imgui_gfx.remove_texture(self.id);
             self.width = w;
@@ -1294,7 +1302,7 @@ impl FbTexture {
             .set_data(
                 window.gfx_device(),
                 window.gfx_queue(),
-                &self.rgba_buf,
+                data,
                 imgui_wgpu::TextureSetRange::default(),
             );
     }

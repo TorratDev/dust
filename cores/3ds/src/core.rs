@@ -1,7 +1,9 @@
 //! `CtrCore`: top-level Nintendo 3DS console core implementing `emu_api::ConsoleCore`.
 
 use crate::cpu::interp::run_cycles as interp_run_cycles;
-use crate::cpu::jit::{Arm11Jit, CpuMode};
+#[cfg(feature = "jit")]
+use crate::cpu::jit::Arm11Jit;
+use crate::cpu::jit::CpuMode;
 use crate::cpu::state::{Arm11State, MemoryBus};
 use crate::hle::kernel::{Kernel, MAIN_SP, TLS_BASE_ADDR};
 use crate::loader::load_rom_bytes;
@@ -34,15 +36,12 @@ impl Default for CtrConfig {
 
 struct KernelBus<'a> {
     mem: &'a mut VirtualMemory,
-    dirty_addrs: Vec<(u32, usize)>,
+    dirty_addrs: &'a mut Vec<(u32, usize)>,
 }
 
 impl<'a> KernelBus<'a> {
-    fn new(mem: &'a mut VirtualMemory) -> Self {
-        KernelBus {
-            mem,
-            dirty_addrs: Vec::new(),
-        }
+    fn new(mem: &'a mut VirtualMemory, dirty_addrs: &'a mut Vec<(u32, usize)>) -> Self {
+        KernelBus { mem, dirty_addrs }
     }
 }
 
@@ -106,7 +105,9 @@ pub struct CtrCore {
     rom_bytes: Vec<u8>,
     config: CtrConfig,
     pub cpu: Arm11State,
+    #[cfg(feature = "jit")]
     jit: Option<Arm11Jit>,
+    dirty_addrs: Vec<(u32, usize)>,
     pub kernel: Kernel,
     input: InputState,
     audio_sink: Box<dyn AudioSink>,
@@ -121,12 +122,10 @@ impl CtrCore {
     }
 
     pub fn from_bytes(rom_bytes: Vec<u8>, config: CtrConfig) -> Result<Self, String> {
-        let mut temp_mem = VirtualMemory::new();
-        let loaded = load_rom_bytes(&rom_bytes, &mut temp_mem)?;
-        let mut kernel = Kernel::new(loaded.title_id, loaded.romfs, config.save_root.clone())?;
-
-        // Load ROM into the kernel's VirtualMemory
-        let loaded = load_rom_bytes(&rom_bytes, &mut kernel.mem)?;
+        let mut mem = VirtualMemory::new();
+        Kernel::map_system_regions(&mut mem)?;
+        let loaded = load_rom_bytes(&rom_bytes, &mut mem)?;
+        let kernel = Kernel::with_memory(mem, loaded.title_id, loaded.romfs, config.save_root.clone());
 
         let mut cpu = Arm11State::new();
         cpu.r[13] = MAIN_SP;
@@ -134,6 +133,7 @@ impl CtrCore {
         cpu.set_thumb((loaded.entry_point & 1) != 0);
         cpu.tls_base = TLS_BASE_ADDR;
 
+        #[cfg(feature = "jit")]
         let jit = match config.cpu_mode {
             CpuMode::Jit => Some(Arm11Jit::new()?),
             CpuMode::Interpreter => None,
@@ -143,7 +143,9 @@ impl CtrCore {
             rom_bytes,
             config,
             cpu,
+            #[cfg(feature = "jit")]
             jit,
+            dirty_addrs: Vec::new(),
             kernel,
             input: InputState::default(),
             audio_sink: Box::new(NullAudioSink::new(32_728)),
@@ -191,8 +193,10 @@ impl ConsoleCore for CtrCore {
         while self.cpu.cycles - start < budget && !self.kernel.exited && self.cpu.halted == 0 {
             let rem = budget - (self.cpu.cycles - start);
             let slice = rem.min(4096);
+            self.dirty_addrs.clear();
             {
-                let mut bus = KernelBus::new(&mut self.kernel.mem);
+                let mut bus = KernelBus::new(&mut self.kernel.mem, &mut self.dirty_addrs);
+                #[cfg(feature = "jit")]
                 if let Some(jit) = &mut self.jit {
                     jit.run_cycles(&mut self.cpu, &mut bus, slice);
                     for (addr, sz) in bus.dirty_addrs.drain(..) {
@@ -201,12 +205,21 @@ impl ConsoleCore for CtrCore {
                 } else {
                     interp_run_cycles(&mut self.cpu, &mut bus, slice);
                 }
+                #[cfg(not(feature = "jit"))]
+                {
+                    interp_run_cycles(&mut self.cpu, &mut bus, slice);
+                }
             }
             if self.cpu.has_pending_svc != 0 {
-                self.kernel.handle_svc(&mut self.cpu);
-                if let Some(jit) = &mut self.jit {
-                    jit.invalidate_all();
+                let mem_dirty = self.kernel.handle_svc(&mut self.cpu);
+                #[cfg(feature = "jit")]
+                if mem_dirty {
+                    if let Some(jit) = &mut self.jit {
+                        jit.invalidate_all();
+                    }
                 }
+                #[cfg(not(feature = "jit"))]
+                let _ = mem_dirty;
             }
         }
 
@@ -226,7 +239,9 @@ impl ConsoleCore for CtrCore {
         let mut new_core =
             Self::from_bytes(self.rom_bytes.clone(), self.config.clone()).map_err(CoreError::InvalidState)?;
         std::mem::swap(&mut self.cpu, &mut new_core.cpu);
+        #[cfg(feature = "jit")]
         std::mem::swap(&mut self.jit, &mut new_core.jit);
+        self.dirty_addrs.clear();
         std::mem::swap(&mut self.kernel, &mut new_core.kernel);
         self.entry_point = new_core.entry_point;
         Ok(())
@@ -249,23 +264,24 @@ impl ConsoleCore for CtrCore {
         out.extend_from_slice(&self.cpu.cycles.to_le_bytes());
 
         // Snapshot mapped pages (0x0010_0000..0x2000_0000)
-        let mut pages = Vec::new();
-        let mut addr = 0x0010_0000u64;
-        while addr < 0x2000_0000 {
-            if let Some(info) = self.kernel.mem.query(addr) {
-                let mut page_data = [0u8; PAGE_SIZE];
-                if self.kernel.mem.read(addr, &mut page_data).is_ok() {
-                    pages.push((addr, info.perms.bits(), info.kind as u8, page_data));
-                }
-            }
-            addr += PAGE_SIZE as u64;
-        }
+        let pages: Vec<_> = self
+            .kernel
+            .mem
+            .mapped_pages()
+            .into_iter()
+            .filter(|&(addr, info, _)| {
+                addr >= 0x0010_0000
+                    && addr < 0x2000_0000
+                    && info.perms.contains(PagePerms::READ)
+            })
+            .collect();
+        out.reserve(4 + pages.len() * (8 + 1 + 1 + PAGE_SIZE));
         out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
-        for (p_addr, perms, kind, data) in pages {
+        for (p_addr, info, data) in pages {
             out.extend_from_slice(&p_addr.to_le_bytes());
-            out.push(perms);
-            out.push(kind);
-            out.extend_from_slice(&data);
+            out.push(info.perms.bits());
+            out.push(info.kind as u8);
+            out.extend_from_slice(data);
         }
         Ok(out)
     }
@@ -322,6 +338,7 @@ impl ConsoleCore for CtrCore {
             }
             let _ = self.kernel.mem.write_kernel(p_addr, page_data);
         }
+        #[cfg(feature = "jit")]
         if let Some(jit) = &mut self.jit {
             jit.invalidate_all();
         }

@@ -26,7 +26,7 @@ use arm_decoder::{
 use cranelift_codegen::ir::{
     condcodes::IntCC, types, AbiParam, Block, InstBuilder, MemFlags, Signature, Value,
 };
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Linkage, Module};
 use std::{mem::offset_of, sync::OnceLock};
 
@@ -61,7 +61,7 @@ const REG_CUR_OFFSET: i32 = (offset_of!(CpuState, regs) + offset_of!(Regs, cur))
 const CPSR_OFFSET: i32 = (offset_of!(CpuState, regs) + offset_of!(Regs, cpsr)) as i32;
 const T_BIT_DISABLED_OFFSET: i32 = offset_of!(CpuState, t_bit_load_disabled) as i32;
 
-struct HelperIds {
+pub(super) struct HelperIds {
     read_8: FuncId,
     read_16: FuncId,
     read_32: FuncId,
@@ -85,7 +85,7 @@ struct HelperIds {
     spsr_to_cpsr: FuncId,
 }
 
-fn declare_helpers(
+pub(super) fn declare_helpers(
     module: &mut cranelift_jit::JITModule,
     ptr_ty: types::Type,
     is_arm9: bool,
@@ -228,13 +228,30 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
         start_pc.wrapping_add((arm_instrs.len() as u32) * 4)
     };
 
+    // Flush before disabling writes so a cache reset doesn't leave needs_enable_all set to clear
+    // the new block's write-protection bits later.
+    if is_arm9 {
+        if emu.arm9.engine_data.cache.should_flush() {
+            emu.arm9.engine_data.cache.flush_all();
+            emu.arm9.engine_data.cache.needs_enable_all = false;
+            emu.arm9.cp15.ptrs.enable_write_all(w_disable_flags::JIT);
+            emu.arm9.bus_ptrs.enable_write_all(w_disable_flags::JIT);
+        }
+    } else if emu.arm7.engine_data.cache.should_flush() {
+        emu.arm7.engine_data.cache.flush_all();
+        emu.arm7.engine_data.cache.needs_enable_all = false;
+        emu.arm7.bus_ptrs.enable_write_all(w_disable_flags::JIT);
+    }
+
     // Disable fast writes on the page containing this block so self-modifying code invalidates it.
     let page_addr = start_page << PAGE_SHIFT;
     if is_arm9 {
-        emu.arm9
-            .cp15
-            .ptrs
-            .disable_write(page_addr, w_disable_flags::JIT);
+        for sub in 0..4u32 {
+            emu.arm9
+                .cp15
+                .ptrs
+                .disable_write(page_addr.wrapping_add(sub * 0x1000), w_disable_flags::JIT);
+        }
         emu.arm9
             .bus_ptrs
             .disable_write(page_addr, w_disable_flags::JIT);
@@ -248,10 +265,12 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
             .bus_ptrs
             .disable_write(page_addr, w_disable_flags::JIT);
         if matches!(page_addr >> 24, 0x02 | 0x03) {
-            emu.arm9
-                .cp15
-                .ptrs
-                .disable_write(page_addr, w_disable_flags::JIT);
+            for sub in 0..4u32 {
+                emu.arm9
+                    .cp15
+                    .ptrs
+                    .disable_write(page_addr.wrapping_add(sub * 0x1000), w_disable_flags::JIT);
+            }
             emu.arm9
                 .bus_ptrs
                 .disable_write(page_addr, w_disable_flags::JIT);
@@ -263,27 +282,20 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
     } else {
         &mut emu.arm7.engine_data.cache
     };
-    if cache.should_flush() {
-        cache.flush_all();
-    }
 
-    let module = cache.ensure_module();
+    let (module, helpers, ctx, fb_ctx) = cache.prepare_codegen();
     let ptr_ty = module.target_config().pointer_type();
     let cc = module.target_config().default_call_conv;
 
-    let helpers = declare_helpers(module, ptr_ty, is_arm9);
-
+    module.clear_context(ctx);
     let mut sig = Signature::new(cc);
     sig.params.push(AbiParam::new(ptr_ty)); // emu: *mut Emu<Jit>
     sig.params.push(AbiParam::new(ptr_ty)); // state: *mut CpuState
     sig.returns.push(AbiParam::new(types::I32)); // cycles
-
-    let mut ctx = module.make_context();
     ctx.func.signature = sig;
 
-    let mut fb_ctx = FunctionBuilderContext::new();
     {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
         let entry = builder.create_block();
         builder.append_block_params_for_function_params(entry);
         builder.switch_to_block(entry);
@@ -295,7 +307,7 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
         let mut cg = Codegen {
             builder,
             module,
-            helpers: &helpers,
+            helpers,
             emu_ptr,
             state_ptr,
             is_arm9,
@@ -344,9 +356,9 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
         .declare_anonymous_function(&ctx.func.signature)
         .expect("failed to declare block function");
     module
-        .define_function(func_id, &mut ctx)
+        .define_function(func_id, ctx)
         .expect("failed to define block function");
-    module.clear_context(&mut ctx);
+    module.clear_context(ctx);
     module
         .finalize_definitions()
         .expect("failed to finalize JIT definitions");

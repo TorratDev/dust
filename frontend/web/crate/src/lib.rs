@@ -184,6 +184,20 @@ impl EmuState {
             )
         })
     }
+
+    pub fn framebuffer_ptr(&self) -> *const u32 {
+        self.emu
+            .as_ref()
+            .unwrap()
+            .gpu
+            .renderer_2d()
+            .framebuffer()
+            .as_ptr() as *const u32
+    }
+
+    pub fn framebuffer_len(&self) -> usize {
+        SCREEN_WIDTH * SCREEN_HEIGHT * 2
+    }
 }
 
 // Wasm-bindgen creates invalid output using a constructor, for some reason

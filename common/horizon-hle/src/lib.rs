@@ -134,6 +134,23 @@ mod tests {
             mem.write_u32(0x1FFE, 0x1234_5678),
             Err(MemoryError::PermissionDenied)
         );
+
+        // Single-page fast paths and sorted mapped_pages() output
+        mem.map(0x4000, PAGE_SIZE, PagePerms::RW, MemoryRegionKind::Code)
+            .unwrap();
+        mem.write_u32(0x4004, 0xAABB_CCDD).unwrap();
+        assert_eq!(mem.read_u32(0x4004), Ok(0xAABB_CCDD));
+        assert_eq!(mem.write(0x4004, &[]), Ok(()));
+        assert_eq!(mem.read(0x4004, &mut []), Ok(()));
+        let pages = mem.mapped_pages();
+        assert_eq!(pages.len(), 3);
+        assert_eq!(
+            pages.iter().map(|&(base, _, _)| base).collect::<Vec<_>>(),
+            vec![0x1000, 0x2000, 0x4000]
+        );
+        assert_eq!(pages[0].1.perms, PagePerms::RX);
+        assert_eq!(pages[2].1.kind, MemoryRegionKind::Code);
+        assert_eq!(&pages[2].2[4..8], &0xAABB_CCDDu32.to_le_bytes());
     }
 
     #[test]
