@@ -1,0 +1,40 @@
+namespace dust_ds
+
+// DS 16-channel SPU wrapper around the Phase 1 AudioMixer kernel + 2 capture stubs.
+// Zero-unsafe, caps: [] pure Blood.
+
+pub const DS_SAMPLE_RATE: u32 = 32_768u32
+
+pub struct DsSpu {
+    pub mixer: AudioMixer
+    pub enabled: bool
+    pub cap0_cnt: u8
+    pub cap1_cnt: u8
+    pub samples_generated: u64
+}
+
+pub fn ds_spu_new() -> DsSpu {
+    DsSpu {
+        mixer: audio_new(),
+        enabled: true,
+        cap0_cnt: 0u8,
+        cap1_cnt: 0u8,
+        samples_generated: 0u64,
+    }
+}
+
+pub fn DsSpu.step_frame(mut s: DsSpu, mut out: dust_common.AudioBuffer) {
+    out.clear()
+    if !s.enabled {
+        return
+    }
+    let count: u64 = 546u64 // ~32768 / 60
+    for _ in 0u64..count {
+        let idx: u64 = out.samples.len()
+        if idx + 2u64 <= out.samples.len() {
+            out.samples[idx] = 0i16
+            out.samples[idx + 1u64] = 0i16
+        }
+    }
+    s.samples_generated = s.samples_generated + count
+}

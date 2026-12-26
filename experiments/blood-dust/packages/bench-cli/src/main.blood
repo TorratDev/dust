@@ -32,6 +32,10 @@ fn is_valid_suite(suite: str) -> bool {
     suite == "all" || suite == "ds" || suite == "3ds" || suite == "switch" || suite == "e2e"
 }
 
+fn is_ds_rom(path: str) -> bool {
+    path.ends_with(".nds") || path.ends_with(".NDS")
+}
+
 fn is_ctr_rom(path: str) -> bool {
     path.ends_with(".3dsx") || path.ends_with(".3DSX")
         || path.ends_with(".elf") || path.ends_with(".ELF")
@@ -145,13 +149,14 @@ fn run_cli() -> u8 needs {
         let ok_ctr = check_verify("3ds", dust_ctr.verify_ctr())
         let ok_nx = check_verify("switch", dust_nx.verify_nx())
         let ok_jit = check_verify("switch_jit", dust_nx_jit.verify_nx_jit())
+        let d_chk = dust_ds.run_ds_e2e_checksum(10u64)
         let c_chk = dust_ctr.run_ctr_e2e_checksum(10u64)
         let n_chk = dust_nx.run_nx_e2e_checksum(10u64)
-        let ok_e2e = (c_chk != 0u64) && (n_chk != 0u64)
+        let ok_e2e = (d_chk != 0u64) && (c_chk != 0u64) && (n_chk != 0u64)
         if ok_e2e {
-            print_line("VERIFY OK e2e: ctr10=${c_chk} nx10=${n_chk}")
+            print_line("VERIFY OK e2e: ds10=${d_chk} ctr10=${c_chk} nx10=${n_chk}")
         } else {
-            print_line("FAIL e2e: ctr10=${c_chk} nx10=${n_chk}")
+            print_line("FAIL e2e: ds10=${d_chk} ctr10=${c_chk} nx10=${n_chk}")
         }
         if ok_ds && ok_ctr && ok_nx && ok_jit && ok_e2e {
             return 0u8
@@ -168,7 +173,9 @@ fn run_cli() -> u8 needs {
                 return 1u8
             }
         }
-        let res: Result<dust_common.BenchResult, str> = if is_ctr_rom(rom_path) {
+        let res: Result<dust_common.BenchResult, str> = if is_ds_rom(rom_path) {
+            dust_ds.run_ds_rom(rom_bytes.view_of(), frames)
+        } else if is_ctr_rom(rom_path) {
             dust_ctr.run_ctr_rom(rom_bytes.view_of(), frames)
         } else if is_nx_rom(rom_path) {
             dust_nx.run_nx_rom(rom_bytes.view_of(), frames)
@@ -215,6 +222,7 @@ fn run_cli() -> u8 needs {
         }
     }
     if suite == "all" || suite == "e2e" {
+        print_bench_tier("e2e", dust_ds.run_ds_e2e_60f(), 0u64)
         print_bench_tier("e2e", dust_ctr.run_ctr_e2e_600f(), 0u64)
         print_bench_tier("e2e", dust_nx.run_nx_e2e_600f(), 0u64)
     }

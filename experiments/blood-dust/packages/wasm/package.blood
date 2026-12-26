@@ -1,0 +1,24 @@
+Package {
+    name: "dust_wasm"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "dust_wasm_create",
+            "dust_wasm_destroy",
+            "dust_wasm_set_input",
+            "dust_wasm_run_frame",
+            "dust_wasm_reset",
+            "ds_wasm_60f",
+            "ctr_wasm_60f",
+            "nx_wasm_60f"
+        ]
+        common: Link { ld_flags: ["--export-memory"] }
+    }
+    deps: [
+        Dep { name: "dust_common", source: .Path { path: "../common" } }
+        Dep { name: "dust_ds", source: .Path { path: "../ds" } }
+        Dep { name: "dust_ctr", source: .Path { path: "../ctr" } }
+        Dep { name: "dust_nx", source: .Path { path: "../nx" } }
+    ]
+}

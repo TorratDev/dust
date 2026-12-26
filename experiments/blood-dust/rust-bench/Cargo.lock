@@ -352,12 +352,21 @@ version = "0.1.0"
 dependencies = [
  "dust-3ds",
  "dust-core",
+ "dust-soft-2d",
  "dust-soft-2d-base",
  "dust-switch",
  "emu-api",
  "horizon-hle",
  "maxwell-gpu",
  "pica200-wgpu",
+]
+
+[[package]]
+name = "dust-soft-2d"
+version = "0.0.0"
+dependencies = [
+ "dust-core",
+ "dust-soft-2d-base",
 ]
 
 [[package]]

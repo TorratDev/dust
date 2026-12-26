@@ -1,0 +1,184 @@
+namespace dust_wasm
+
+// Zero-unsafe, zero-import WebAssembly bundle exposing DS, 3DS, and Switch
+// headless cores via opaque std.hot handles plus deterministic 60f/600f parity exports.
+
+pub enum WasmCoreKind {
+    Ds(dust_ds.DsCore)
+    Ctr(dust_ctr.CtrCore)
+    Nx(dust_nx.NxCore)
+}
+
+pub struct WasmInstance {
+    pub kind: WasmCoreKind
+    pub fb: dust_common.FrameBuffer
+}
+
+@export("dust_wasm_create")
+pub fn dust_wasm_create(console_kind: u32, rom: [u8]) -> u64 {
+    let inst_res: Result<WasmInstance, str> = match console_kind {
+        0u32 => {
+            match dust_ds.DsCore.from_bytes(rom) {
+                .Ok(c) => .Ok(WasmInstance { kind: .Ds(c), fb: dust_common.FrameBuffer.for_console(.Ds) })
+                .Err(e) => .Err(e)
+            }
+        }
+        1u32 => {
+            match dust_ctr.CtrCore.from_bytes(rom, dust_ctr.CTR_E2E_CYCLES_PER_FRAME) {
+                .Ok(c) => .Ok(WasmInstance { kind: .Ctr(c), fb: dust_common.FrameBuffer.for_console(.Ctr) })
+                .Err(e) => .Err(e)
+            }
+        }
+        2u32 => {
+            match dust_nx.NxCore.from_bytes(rom, dust_nx.NX_E2E_CYCLES_PER_FRAME) {
+                .Ok(c) => .Ok(WasmInstance { kind: .Nx(c), fb: dust_common.FrameBuffer.for_console(.Nx) })
+                .Err(e) => .Err(e)
+            }
+        }
+        _ => .Err("invalid console kind")
+    }
+    match inst_res {
+        .Ok(inst) => std.hot.box_new_shared(move inst)
+        .Err(_) => 0u64
+    }
+}
+
+@export("dust_wasm_destroy")
+pub fn dust_wasm_destroy(handle: u64) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    if std.hot.try_box_drop<WasmInstance>(handle) { 0i32 } else { -1i32 }
+}
+
+@export("dust_wasm_set_input")
+pub fn dust_wasm_set_input(
+    handle: u64,
+    buttons: u32,
+    lx: i32,
+    ly: i32,
+    rx: i32,
+    ry: i32,
+    touch_down: u32,
+    touch_x: u32,
+    touch_y: u32
+) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let inp: dust_common.InputState = dust_common.InputState {
+        buttons,
+        lx: lx.to_i16(),
+        ly: ly.to_i16(),
+        rx: rx.to_i16(),
+        ry: ry.to_i16(),
+        touch_down: if touch_down != 0u32 { 1u8 } else { 0u8 },
+        touch_x: touch_x.to_u16(),
+        touch_y: touch_y.to_u16(),
+    }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => {
+                c.set_input(inp)
+                .Ds(c)
+            }
+            .Ctr(c) => {
+                c.set_input(inp)
+                .Ctr(c)
+            }
+            .Nx(c) => {
+                c.set_input(inp)
+                .Nx(c)
+            }
+        }
+        inst.kind = updated
+        0i32
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
+@export("dust_wasm_run_frame")
+pub fn dust_wasm_run_frame(handle: u64, mut fb_out: [u32], mut audio_out: [i16]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let outcome: dust_common.FrameOutcome = .Finished
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => {
+                outcome = c.run_frame(mut inst.fb)
+                let aud_len: u64 = audio_out.len()
+                if aud_len > 0u64 {
+                    let s: [i16] = c.audio_samples()
+                    let n: u64 = if aud_len < s.len() { aud_len } else { s.len() }
+                    for i in 0u64..n { audio_out[i] = s[i] }
+                }
+                .Ds(c)
+            }
+            .Ctr(c) => {
+                outcome = c.run_frame(mut inst.fb)
+                let aud_len: u64 = audio_out.len()
+                if aud_len > 0u64 {
+                    let s: [i16] = c.audio_samples()
+                    let n: u64 = if aud_len < s.len() { aud_len } else { s.len() }
+                    for i in 0u64..n { audio_out[i] = s[i] }
+                }
+                .Ctr(c)
+            }
+            .Nx(c) => {
+                outcome = c.run_frame(mut inst.fb)
+                let aud_len: u64 = audio_out.len()
+                if aud_len > 0u64 {
+                    let s: [i16] = c.audio_samples()
+                    let n: u64 = if aud_len < s.len() { aud_len } else { s.len() }
+                    for i in 0u64..n { audio_out[i] = s[i] }
+                }
+                .Nx(c)
+            }
+        }
+        inst.kind = updated
+        let px_n: u64 = if fb_out.len() < inst.fb.pixels.len() { fb_out.len() } else { inst.fb.pixels.len() }
+        for i in 0u64..px_n {
+            fb_out[i] = inst.fb.pixels[i]
+        }
+        if outcome == .Shutdown { 1i32 } else { 0i32 }
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
+@export("dust_wasm_reset")
+pub fn dust_wasm_reset(handle: u64) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let ok: bool = false
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => { ok = c.reset().is_ok(); .Ds(c) }
+            .Ctr(c) => { ok = c.reset().is_ok(); .Ctr(c) }
+            .Nx(c) => { ok = c.reset().is_ok(); .Nx(c) }
+        }
+        inst.kind = updated
+        if ok { 0i32 } else { -1i32 }
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
+@export("ds_wasm_60f")
+pub fn ds_wasm_60f() -> u64 {
+    dust_ds.run_ds_e2e_checksum(dust_ds.DS_E2E_FRAMES)
+}
+
+@export("ctr_wasm_60f")
+pub fn ctr_wasm_60f() -> u64 {
+    dust_ctr.run_ctr_e2e_checksum(60u64)
+}
+
+@export("nx_wasm_60f")
+pub fn nx_wasm_60f() -> u64 {
+    dust_nx.run_nx_e2e_checksum(60u64)
+}

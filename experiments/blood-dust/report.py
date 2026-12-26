@@ -148,6 +148,11 @@ def main() -> int:
     parser.add_argument("--wasm-build-s", default="n/a")
     parser.add_argument("--wasm-size", type=int, default=0)
     parser.add_argument("--wasm-gzip-size", type=int, default=0)
+    parser.add_argument("--e2e-wasm-path", default="target/dust_blood.wasm")
+    parser.add_argument("--e2e-wasm-runner", default="packages/wasm/run_e2e_wasm.mjs")
+    parser.add_argument("--e2e-wasm-build-s", default="n/a")
+    parser.add_argument("--e2e-wasm-size", type=int, default=0)
+    parser.add_argument("--e2e-wasm-gzip-size", type=int, default=0)
     parser.add_argument("--skip-wasm", action="store_true")
     args = parser.parse_args()
 
@@ -219,19 +224,35 @@ def main() -> int:
     verify_tier("micro", all_micro_keys, blood_samples, rust_samples)
     verify_tier("e2e", all_e2e_keys, blood_e2e_samples, rust_e2e_samples)
 
-    if mismatches:
-        sys.stderr.write("FATAL: FNV-1a checksum mismatch detected!\n")
-        for m in mismatches:
-            sys.stderr.write(f"  - {m}\n")
-        return 2
-
     wasm_rows: List[Dict[str, str]] = []
+    wasm_e2e_rows: List[Dict[str, str]] = []
     if not args.skip_wasm and os.path.exists(args.wasm_path) and os.path.exists(args.wasm_runner):
         wasm_out, _ = run_with_rss(["node", args.wasm_runner, args.wasm_path])
         for line in wasm_out.splitlines():
             kv = parse_kv_line(line, "WASM")
             if kv is not None:
                 wasm_rows.append(kv)
+    if not args.skip_wasm and os.path.exists(args.e2e_wasm_path) and os.path.exists(args.e2e_wasm_runner):
+        we_out, _ = run_with_rss(["node", args.e2e_wasm_runner, args.e2e_wasm_path])
+        for line in we_out.splitlines():
+            kv = parse_kv_line(line, "WASM_E2E")
+            if kv is not None:
+                wasm_e2e_rows.append(kv)
+                if kv.get("name") == "ds_wasm_60f":
+                    ds_key = ("ds", "ds_e2e_headless_60f")
+                    if ds_key in rust_e2e_samples:
+                        native_chk = int(rust_e2e_samples[ds_key][0]["checksum"])
+                        wasm_chk = int(kv["checksum"])
+                        if wasm_chk != native_chk:
+                            mismatches.append(
+                                f"wasm/ds/ds_wasm_60f: WASM={hex(wasm_chk)} vs RustNative={hex(native_chk)}"
+                            )
+
+    if mismatches:
+        sys.stderr.write("FATAL: FNV-1a checksum mismatch detected!\n")
+        for m in mismatches:
+            sys.stderr.write(f"  - {m}\n")
+        return 2
 
     blood_peak_rss = statistics.median(blood_rss_runs) if blood_rss_runs else 0
     rust_peak_rss = statistics.median(rust_rss_runs) if rust_rss_runs else 0
@@ -246,8 +267,9 @@ def main() -> int:
     print(f"| Binary size (stripped) | {fmt_kb(args.blood_stripped)} | {fmt_kb(args.rust_stripped)} |")
     print(f"| Median peak RSS | {blood_peak_rss:,.0f} KiB | {rust_peak_rss:,.0f} KiB |")
     if not args.skip_wasm:
-        print(f"| WASM build time | {args.wasm_build_s} s | n/a |")
-        print(f"| WASM raw / gzip-9 | {fmt_kb(args.wasm_size)} / {fmt_kb(args.wasm_gzip_size)} | n/a |")
+        print(f"| WASM smoke build / raw / gzip-9 | {args.wasm_build_s} s / {fmt_kb(args.wasm_size)} / {fmt_kb(args.wasm_gzip_size)} | n/a |")
+        if args.e2e_wasm_size > 0:
+            print(f"| WASM full core build / raw / gzip-9 | {args.e2e_wasm_build_s} s / {fmt_kb(args.e2e_wasm_size)} / {fmt_kb(args.e2e_wasm_gzip_size)} | n/a |")
     print()
 
     if wasm_rows:
@@ -258,6 +280,16 @@ def main() -> int:
         for row in wasm_rows:
             chk = int(row["checksum"])
             print(f"| `{row['name']}` | {row['ms']} | {fmt_hex64(chk)} |")
+        print()
+
+    if wasm_e2e_rows:
+        print("## Blood Full Core WASM E2E (Node 22 / V8, 0 imports)")
+        print()
+        print("| Target | Frames | Time (ms) | FPS | Checksum |")
+        print("|---|---:|---:|---:|---|")
+        for row in wasm_e2e_rows:
+            chk = int(row["checksum"])
+            print(f"| `{row['name']}` | {row.get('frames', '60')} | {row['ms']} | {row.get('fps', 'n/a')} | {fmt_hex64(chk)} |")
         print()
 
     ratios_by_console: Dict[str, List[float]] = defaultdict(list)

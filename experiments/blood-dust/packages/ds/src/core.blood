@@ -1,0 +1,347 @@
+namespace dust_ds
+
+// Top-level headless zero-unsafe Nintendo DS core (`DsCore`) and synthetic
+// 60-frame E2E benchmark matching tools/fetch_test_rom.sh & dust-rust-bench.
+
+pub const DS_E2E_FRAMES: u64 = 60u64
+pub const DS_E2E_EXPECTED_CHECKSUM: u64 = 12949510798650302191u64
+
+pub struct DsCore {
+    pub rom_bytes: Vec<u8>
+    pub mem: DsMem
+    pub arm9: DsCpu
+    pub arm7: DsCpu
+    pub gpu3d: DsGpu3d
+    pub spu: DsSpu
+    pub input: dust_common.InputState
+    pub audio: dust_common.AudioBuffer
+    pub metadata: dust_common.RomMetadata
+    pub frame_count: u64
+    pub arm9_entry: u32
+    pub arm7_entry: u32
+}
+
+pub fn DsCore.from_bytes(rom_bytes: [u8]) -> Result<DsCore, str> {
+    let mem: DsMem = ds_mem_new()
+    let loaded: DsLoadedRom = match ds_load_nds_rom(rom_bytes, mut mem) {
+        .Ok(r) => r
+        .Err(e) => { return .Err(e) }
+    }
+    let rom_copy: Vec<u8> = Vec.with_capacity(rom_bytes.len())
+    for i in 0u64..rom_bytes.len() {
+        rom_copy.push(rom_bytes[i])
+    }
+    let arm9: DsCpu = ds_cpu_new(true, loaded.arm9_entry, 0x0300_2F7Cu32)
+    let arm7: DsCpu = ds_cpu_new(false, loaded.arm7_entry, 0x0380_FD80u32)
+    .Ok(DsCore {
+        rom_bytes: rom_copy,
+        mem,
+        arm9,
+        arm7,
+        gpu3d: ds_gpu3d_new(),
+        spu: ds_spu_new(),
+        input: dust_common.InputState.default(),
+        audio: dust_common.AudioBuffer.new(DS_SAMPLE_RATE),
+        metadata: loaded.metadata,
+        frame_count: 0u64,
+        arm9_entry: loaded.arm9_entry,
+        arm7_entry: loaded.arm7_entry,
+    })
+}
+
+pub fn DsCore.set_input(mut c: DsCore, input: dust_common.InputState) {
+    c.input = input
+    ds_apply_input(mut c.mem, input)
+}
+
+@overflow(wrap)
+pub fn DsCore.run_frame(mut c: DsCore, mut fb: dust_common.FrameBuffer) -> dust_common.FrameOutcome {
+    ds_apply_input(mut c.mem, c.input)
+    c.gpu3d.reset_frame()
+    for line in 0u64..DS_TOTAL_SCANLINES {
+        c.mem.vcount = line.to_u16()
+        c.mem.dispstat9 = c.mem.dispstat9 & ~0x0002u16
+        c.mem.dispstat7 = c.mem.dispstat7 & ~0x0002u16
+        if line == DS_VISIBLE_LINES {
+            c.mem.dispstat9 = c.mem.dispstat9 | 0x0001u16
+            c.mem.dispstat7 = c.mem.dispstat7 | 0x0001u16
+            c.mem.if9 = c.mem.if9 | 1u32
+            c.mem.if7 = c.mem.if7 | 1u32
+            ds_trigger_dma_timing(mut c.mem, true, 1u32)
+            ds_trigger_dma_timing(mut c.mem, false, 1u32)
+        } else if line == 0u64 {
+            c.mem.dispstat9 = c.mem.dispstat9 & ~0x0001u16
+            c.mem.dispstat7 = c.mem.dispstat7 & ~0x0001u16
+        }
+        // Step ARM9 and ARM7 for this scanline
+        ds_cpu_run_cycles(mut c.arm9, mut c.mem, DS_CYCLES_PER_SCANLINE_ARM9)
+        ds_cpu_run_cycles(mut c.arm7, mut c.mem, DS_CYCLES_PER_SCANLINE_ARM7)
+        if line < DS_VISIBLE_LINES {
+            ds_gpu2d_render_scanline(c.mem, line, mut fb)
+            // HBlank
+            c.mem.dispstat9 = c.mem.dispstat9 | 0x0002u16
+            c.mem.dispstat7 = c.mem.dispstat7 | 0x0002u16
+            ds_trigger_dma_timing(mut c.mem, true, 2u32)
+        }
+    }
+    c.spu.step_frame(mut c.audio)
+    c.frame_count = c.frame_count + 1u64
+    .Finished
+}
+
+pub fn DsCore.reset(mut c: DsCore) -> Result<(), str> {
+    let fresh: DsCore = match DsCore.from_bytes(c.rom_bytes.view_of()) {
+        .Ok(d) => d
+        .Err(e) => { return .Err(e) }
+    }
+    c.mem = fresh.mem
+    c.arm9 = fresh.arm9
+    c.arm7 = fresh.arm7
+    c.gpu3d = fresh.gpu3d
+    c.spu = fresh.spu
+    c.audio.clear()
+    c.frame_count = 0u64
+    .Ok(())
+}
+
+pub fn DsCore.save_state(c: DsCore) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(DS_MAIN_RAM_SIZE + 4096u64)
+    // Magic "DDSB" v1
+    out.push_byte(68u8)
+    out.push_byte(68u8)
+    out.push_byte(83u8)
+    out.push_byte(66u8)
+    out.push_u32_le(1u32)
+    out.push_u64_le(c.frame_count)
+    for i in 0u64..16u64 { out.push_u32_le(c.arm9.regs[i]) }
+    out.push_u32_le(c.arm9.cpsr)
+    for i in 0u64..16u64 { out.push_u32_le(c.arm7.regs[i]) }
+    out.push_u32_le(c.arm7.cpsr)
+    out.push_u16_le(c.mem.powcnt1)
+    out.push_u16_le(c.mem.keyinput)
+    out.push_u32_le(ds_mem_read32(c.mem, true, 0x0400_0000u32))
+    out.push_u32_le(c.mem.main_ram.len().to_u32())
+    for i in 0u64..c.mem.main_ram.len() { out.push_byte(c.mem.main_ram[i]) }
+    for i in 0u64..c.mem.palette.len() { out.push_byte(c.mem.palette[i]) }
+    out
+}
+
+pub fn DsCore.load_state(mut c: DsCore, data: [u8]) -> Result<(), str> {
+    if data.len() < 16u64 || data[0u64] != 68u8 || data[1u64] != 68u8
+        || data[2u64] != 83u8 || data[3u64] != 66u8 {
+        return .Err("invalid DS savestate magic")
+    }
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    let _ = r.skip(8u64)
+    let .Some(fc) = r.u64_le() else { return .Err("truncated DS savestate") }
+    c.frame_count = fc
+    for i in 0u64..16u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS arm9") }
+        c.arm9.regs[i] = v
+    }
+    let .Some(cpsr9) = r.u32_le() else { return .Err("truncated DS cpsr9") }
+    c.arm9.cpsr = cpsr9
+    for i in 0u64..16u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS arm7") }
+        c.arm7.regs[i] = v
+    }
+    let .Some(cpsr7) = r.u32_le() else { return .Err("truncated DS cpsr7") }
+    c.arm7.cpsr = cpsr7
+    let .Some(pcnt1) = r.u16_le() else { return .Err("truncated DS powcnt1") }
+    let .Some(ki) = r.u16_le() else { return .Err("truncated DS keyinput") }
+    let .Some(dcnt_a) = r.u32_le() else { return .Err("truncated DS dispcnt") }
+    let .Some(ram_len) = r.u32_le() else { return .Err("truncated DS ram_len") }
+    c.mem.powcnt1 = pcnt1
+    c.mem.keyinput = ki
+    ds_mem_write32(mut c.mem, true, 0x0400_0000u32, dcnt_a)
+    let n: u64 = ram_len.to_u64()
+    if n > c.mem.main_ram.len() || r.remaining() < n + c.mem.palette.len() {
+        return .Err("truncated DS ram/pal")
+    }
+    for i in 0u64..n {
+        let .Some(b) = r.u8() else { return .Err("truncated DS ram") }
+        c.mem.main_ram[i] = b
+    }
+    for i in 0u64..c.mem.palette.len() {
+        let .Some(b) = r.u8() else { return .Err("truncated DS pal") }
+        c.mem.palette[i] = b
+    }
+    .Ok(())
+}
+
+pub fn DsCore.read_memory(c: DsCore, addr: u64, mut dst: [u8]) -> bool {
+    let a: u32 = addr.to_u32()
+    for i in 0u64..dst.len() {
+        dst[i] = ds_mem_read8(c.mem, true, a + i.to_u32())
+    }
+    true
+}
+
+pub fn DsCore.write_memory(mut c: DsCore, addr: u64, src: [u8]) -> bool {
+    let a: u32 = addr.to_u32()
+    for i in 0u64..src.len() {
+        ds_mem_write8(mut c.mem, true, a + i.to_u32(), src[i])
+    }
+    true
+}
+
+pub fn DsCore.rom_metadata(c: DsCore) -> dust_common.RomMetadata {
+    c.metadata.clone()
+}
+
+pub fn DsCore.audio_samples(c: DsCore) -> [i16] {
+    c.audio.samples.view_of()
+}
+
+@overflow(wrap)
+pub fn build_synthetic_nds() -> Vec<u8> {
+    let rom_size: u64 = 0x20000u64
+    let arm9_offset: u64 = 0x200u64
+    let arm9_addr: u32 = 0x0200_0000u32
+    let arm7_offset: u64 = 0x280u64
+    let arm7_addr: u32 = 0x0238_0000u32
+    let code: [u32; 25] = [
+        0xE59F_0018u32, 0xE3A0_105Au32, 0xE580_1000u32,
+        0xE59F_2010u32, 0xE280_3004u32, 0xE59F_400Cu32,
+        0xE882_0019u32,
+        0xEA00_0002u32,
+        0x0200_1000u32, 0x0400_00D4u32, 0x8400_0001u32,
+        0xE3A0_5301u32, 0xE3A0_6801u32, 0xE585_6000u32,
+        0xE59F_6020u32, 0xE585_6304u32,
+        0xE595_6130u32, 0xE1E0_6006u32,
+        0xE1A0_6B06u32, 0xE1A0_6B26u32, 0xE066_6286u32,
+        0xE3A0_7405u32, 0xE1C7_60B0u32,
+        0xEAFF_FFEEu32,
+        0x0000_8003u32,
+    ]
+    let out: Vec<u8> = Vec.filled(rom_size, 0u8)
+    let title: str = "DUSTTEST"
+    for i in 0u64..title.len() { out[i] = title.byte(i) }
+    out[0x0Cu64] = 68u8; out[0x0Du64] = 85u8; out[0x0Eu64] = 83u8; out[0x0Fu64] = 84u8 // "DUST"
+    out[0x10u64] = 48u8; out[0x11u64] = 48u8 // "00"
+    out[0x1Eu64] = 3u8
+    let d: [u8] = out.slice_mut(0u64, rom_size)
+    ds_set_u32_le(mut d, 0x20u64, arm9_offset.to_u32())
+    ds_set_u32_le(mut d, 0x24u64, arm9_addr)
+    ds_set_u32_le(mut d, 0x28u64, arm9_addr)
+    ds_set_u32_le(mut d, 0x2Cu64, 100u32)
+    ds_set_u32_le(mut d, 0x30u64, arm7_offset.to_u32())
+    ds_set_u32_le(mut d, 0x34u64, arm7_addr)
+    ds_set_u32_le(mut d, 0x38u64, arm7_addr)
+    ds_set_u32_le(mut d, 0x3Cu64, 4u32)
+    ds_set_u32_le(mut d, 0x80u64, (arm7_offset + 4u64).to_u32())
+    ds_set_u32_le(mut d, 0x84u64, 0x4000u32)
+    for i in 0u64..25u64 {
+        ds_set_u32_le(mut d, arm9_offset + i * 4u64, code[i])
+    }
+    ds_set_u32_le(mut d, arm7_offset, 0xEAFF_FFFEu32)
+    let crc: u16 = ds_header_crc16(d)
+    ds_set_u16_le(mut d, 0x15Eu64, crc)
+    out
+}
+
+priv fn ds_schedule_input(frame_idx: u64) -> dust_common.InputState {
+    let inp: dust_common.InputState = dust_common.InputState.default()
+    inp.buttons = match frame_idx % 8u64 {
+        0u64 => dust_common.BTN_A
+        1u64 => dust_common.BTN_B
+        2u64 => dust_common.BTN_SELECT
+        3u64 => dust_common.BTN_START
+        4u64 => dust_common.BTN_RIGHT
+        5u64 => dust_common.BTN_LEFT
+        6u64 => dust_common.BTN_UP
+        _ => dust_common.BTN_DOWN
+    }
+    inp
+}
+
+@overflow(wrap)
+pub fn ds_e2e_checksum(fb: dust_common.FrameBuffer, mem: DsMem) -> u64 {
+    let h: u64 = dust_common.fnv1a_init()
+    for i in 0u64..fb.pixels.len() {
+        h = dust_common.fnv1a_u32(h, fb.pixels[i])
+    }
+    let dma_word: u32 = ds_mem_read32(mem, true, 0x0200_1004u32)
+    h = dust_common.fnv1a_u32(h, dma_word)
+    h
+}
+
+pub fn run_ds_e2e_60f() -> dust_common.BenchResult needs { std.sys.Clock } {
+    let rom: Vec<u8> = build_synthetic_nds()
+    let core: DsCore = match DsCore.from_bytes(rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => {
+            return dust_common.BenchResult {
+                console: "ds", name: "ds_e2e_headless_60f", unit: "fps",
+                ns: 0u64, ops: 0u64, p50_ns: 0u64, p99_ns: 0u64, checksum: 0u64
+            }
+        }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let samples: Vec<u64> = Vec.with_capacity(DS_E2E_FRAMES)
+    let t_total_0: u64 = std.sys.Clock.now()
+    for f in 0u64..DS_E2E_FRAMES {
+        core.set_input(ds_schedule_input(f))
+        let t0: u64 = std.sys.Clock.now()
+        let _ = core.run_frame(mut fb)
+        let t1: u64 = std.sys.Clock.now()
+        samples.push(t1 - t0)
+    }
+    let total_ns: u64 = std.sys.Clock.now() - t_total_0
+    let (p50, p99) = dust_common.percentiles_ns(mut samples)
+    let chk: u64 = ds_e2e_checksum(fb, core.mem)
+    dust_common.BenchResult {
+        console: "ds",
+        name: "ds_e2e_headless_60f",
+        unit: "fps",
+        ns: total_ns,
+        ops: DS_E2E_FRAMES,
+        p50_ns: p50,
+        p99_ns: p99,
+        checksum: chk,
+    }
+}
+
+pub fn run_ds_e2e_checksum(frames: u64) -> u64 {
+    let rom: Vec<u8> = build_synthetic_nds()
+    let core: DsCore = match DsCore.from_bytes(rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => { return 0u64 }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    for f in 0u64..frames {
+        core.set_input(ds_schedule_input(f))
+        let _ = core.run_frame(mut fb)
+    }
+    ds_e2e_checksum(fb, core.mem)
+}
+
+pub fn run_ds_rom(rom_bytes: [u8], frames: u64) -> Result<dust_common.BenchResult, str> needs { std.sys.Clock } {
+    let core: DsCore = match DsCore.from_bytes(rom_bytes) {
+        .Ok(c) => c
+        .Err(e) => { return .Err(e) }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let samples: Vec<u64> = Vec.with_capacity(frames)
+    let t_total_0: u64 = std.sys.Clock.now()
+    for f in 0u64..frames {
+        core.set_input(ds_schedule_input(f))
+        let t0: u64 = std.sys.Clock.now()
+        let _ = core.run_frame(mut fb)
+        let t1: u64 = std.sys.Clock.now()
+        samples.push(t1 - t0)
+    }
+    let total_ns: u64 = std.sys.Clock.now() - t_total_0
+    let (p50, p99) = dust_common.percentiles_ns(mut samples)
+    let chk: u64 = ds_e2e_checksum(fb, core.mem)
+    .Ok(dust_common.BenchResult {
+        console: "ds",
+        name: "ds_rom",
+        unit: "fps",
+        ns: total_ns,
+        ops: frames,
+        p50_ns: p50,
+        p99_ns: p99,
+        checksum: chk,
+    })
+}
