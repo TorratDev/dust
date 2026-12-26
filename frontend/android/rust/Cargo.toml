@@ -11,12 +11,14 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["jit"]
 jit = ["dust-core/jit"]
+blood-core = ["dep:emu-api", "emu-api/blood-core"]
 
 [dependencies]
 dust-core = { path = "../../../core", features = ["serde"] }
 dust-soft-2d = { path = "../../../render/soft-2d", features = ["threaded"] }
 dust-soft-3d = { path = "../../../render/soft-3d" }
 emu-utils = { path = "../../../utils/emu-utils", features = ["triple-buffer"] }
+emu-api = { path = "../../../common/emu-api", default-features = false, optional = true }
 
 log = "0.4"
 parking_lot = "0.12"

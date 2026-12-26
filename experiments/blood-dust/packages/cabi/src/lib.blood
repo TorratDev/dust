@@ -1,0 +1,326 @@
+namespace dust_cabi
+
+// Thread-safe C11 ABI bridge exposing DS, 3DS, and Switch headless Blood cores
+// via opaque generational u64 handles backed by std.hot (zero std.Unsafe).
+
+pub const DUST_CORE_ABI_VERSION: u32 = 1u32
+
+pub enum AnyCore {
+    Ds(dust_ds.DsCore)
+    Ctr(dust_ctr.CtrCore)
+    Nx(dust_nx.NxCore)
+}
+
+pub struct CoreInstance {
+    pub console_kind: u32
+    pub core: AnyCore
+    pub fb: dust_common.FrameBuffer
+    pub cached_save: Vec<u8>
+    pub cached_gpu: Vec<u8>
+}
+
+@export("dust_core_abi_version")
+pub fn dust_core_abi_version() -> u32 {
+    DUST_CORE_ABI_VERSION
+}
+
+@export("dust_core_create")
+pub fn dust_core_create(console_kind: u32, rom: [u8]) -> u64 {
+    let inst_res: Result<CoreInstance, str> = match console_kind {
+        0u32 => {
+            match dust_ds.DsCore.from_bytes(rom) {
+                .Ok(c) => .Ok(CoreInstance {
+                    console_kind: 0u32,
+                    core: .Ds(c),
+                    fb: dust_common.FrameBuffer.for_console(.Ds),
+                    cached_save: Vec.new(),
+                    cached_gpu: Vec.new(),
+                })
+                .Err(e) => .Err(e)
+            }
+        }
+        1u32 => {
+            match dust_ctr.CtrCore.from_bytes(rom, dust_ctr.CTR_E2E_CYCLES_PER_FRAME) {
+                .Ok(c) => .Ok(CoreInstance {
+                    console_kind: 1u32,
+                    core: .Ctr(c),
+                    fb: dust_common.FrameBuffer.for_console(.Ctr),
+                    cached_save: Vec.new(),
+                    cached_gpu: Vec.new(),
+                })
+                .Err(e) => .Err(e)
+            }
+        }
+        2u32 => {
+            match dust_nx.NxCore.from_bytes(rom, dust_nx.NX_E2E_CYCLES_PER_FRAME) {
+                .Ok(c) => .Ok(CoreInstance {
+                    console_kind: 2u32,
+                    core: .Nx(c),
+                    fb: dust_common.FrameBuffer.for_console(.Nx),
+                    cached_save: Vec.new(),
+                    cached_gpu: Vec.new(),
+                })
+                .Err(e) => .Err(e)
+            }
+        }
+        _ => .Err("unsupported console kind")
+    }
+    match inst_res {
+        .Ok(inst) => std.hot.box_new_shared(move inst)
+        .Err(_) => 0u64
+    }
+}
+
+@export("dust_core_destroy")
+pub fn dust_core_destroy(handle: u64) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    if std.hot.try_box_drop<CoreInstance>(handle) { 0i32 } else { -1i32 }
+}
+
+@export("dust_core_screen_layout")
+pub fn dust_core_screen_layout(handle: u64, mut out_layout: [u32]) -> i32 {
+    if handle == 0u64 || out_layout.len() < 5u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let l: dust_common.ScreenLayout = inst.fb.layout
+        out_layout[0u64] = l.top_w
+        out_layout[1u64] = l.top_h
+        out_layout[2u64] = l.bottom_w
+        out_layout[3u64] = l.bottom_h
+        out_layout[4u64] = l.screen_count
+        0i32
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+@export("dust_core_set_input")
+pub fn dust_core_set_input(
+    handle: u64,
+    buttons: u32,
+    lx: i32,
+    ly: i32,
+    rx: i32,
+    ry: i32,
+    touch_down: u32,
+    touch_x: u32,
+    touch_y: u32
+) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let inp: dust_common.InputState = dust_common.InputState {
+        buttons,
+        lx: lx.to_i16(),
+        ly: ly.to_i16(),
+        rx: rx.to_i16(),
+        ry: ry.to_i16(),
+        touch_down: if touch_down != 0u32 { 1u8 } else { 0u8 },
+        touch_x: touch_x.to_u16(),
+        touch_y: touch_y.to_u16(),
+    }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let updated: AnyCore = match move k {
+            .Ds(c) => { c.set_input(inp); .Ds(c) }
+            .Ctr(c) => { c.set_input(inp); .Ctr(c) }
+            .Nx(c) => { c.set_input(inp); .Nx(c) }
+        }
+        inst.core = updated
+        0i32
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+@export("dust_core_run_frame")
+pub fn dust_core_run_frame(handle: u64, mut fb_out: [u32], mut audio_out: [i16]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let outcome: dust_common.FrameOutcome = .Finished
+        let updated: AnyCore = match move k {
+            .Ds(c) => {
+                outcome = c.run_frame(mut inst.fb)
+                if audio_out.len() > 0u64 {
+                    let s: [i16] = c.audio_samples()
+                    let n: u64 = if audio_out.len() < s.len() { audio_out.len() } else { s.len() }
+                    for i in 0u64..n { audio_out[i] = s[i] }
+                }
+                inst.cached_gpu.clear()
+                .Ds(c)
+            }
+            .Ctr(c) => {
+                outcome = c.run_frame(mut inst.fb)
+                if audio_out.len() > 0u64 {
+                    let s: [i16] = c.audio_samples()
+                    let n: u64 = if audio_out.len() < s.len() { audio_out.len() } else { s.len() }
+                    for i in 0u64..n { audio_out[i] = s[i] }
+                }
+                let gf: view dust_common.GpuCmdFrame = c.gpu_frame()
+                inst.cached_gpu.clear()
+                gf.encode_bytes(mut inst.cached_gpu)
+                .Ctr(c)
+            }
+            .Nx(c) => {
+                outcome = c.run_frame(mut inst.fb)
+                if audio_out.len() > 0u64 {
+                    let s: [i16] = c.audio_samples()
+                    let n: u64 = if audio_out.len() < s.len() { audio_out.len() } else { s.len() }
+                    for i in 0u64..n { audio_out[i] = s[i] }
+                }
+                let gf: view dust_common.GpuCmdFrame = c.gpu_frame()
+                inst.cached_gpu.clear()
+                gf.encode_bytes(mut inst.cached_gpu)
+                .Nx(c)
+            }
+        }
+        inst.core = updated
+        let px_n: u64 = if fb_out.len() < inst.fb.pixels.len() { fb_out.len() } else { inst.fb.pixels.len() }
+        for i in 0u64..px_n {
+            fb_out[i] = inst.fb.pixels[i]
+        }
+        if outcome == .Shutdown { 1i32 } else { 0i32 }
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+@export("dust_core_gpu_cmd_count")
+pub fn dust_core_gpu_cmd_count(handle: u64) -> u64 {
+    if handle == 0u64 { return 0u64 }
+    let res: Option<u64> = std.hot.try_with_box_mut<CoreInstance, u64>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let count: u64 = 0u64
+        let updated: AnyCore = match move k {
+            .Ds(c) => { .Ds(c) }
+            .Ctr(c) => {
+                let gf: view dust_common.GpuCmdFrame = c.gpu_frame()
+                count = gf.cmds.len()
+                .Ctr(c)
+            }
+            .Nx(c) => {
+                let gf: view dust_common.GpuCmdFrame = c.gpu_frame()
+                count = gf.cmds.len()
+                .Nx(c)
+            }
+        }
+        inst.core = updated
+        count
+    }
+    match res { .Some(v) => v, .None => 0u64 }
+}
+
+@export("dust_core_read_gpu_cmds")
+pub fn dust_core_read_gpu_cmds(handle: u64, mut out_buf: [u8], mut out_needed: [u64]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let need: u64 = inst.cached_gpu.len()
+        if out_needed.len() > 0u64 {
+            out_needed[0u64] = need
+        }
+        if out_buf.len() < need {
+            return -2i32
+        }
+        for i in 0u64..need {
+            out_buf[i] = inst.cached_gpu[i]
+        }
+        0i32
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+@export("dust_core_reset")
+pub fn dust_core_reset(handle: u64) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let ok: bool = false
+        let updated: AnyCore = match move k {
+            .Ds(c) => { ok = c.reset().is_ok(); .Ds(c) }
+            .Ctr(c) => { ok = c.reset().is_ok(); .Ctr(c) }
+            .Nx(c) => { ok = c.reset().is_ok(); .Nx(c) }
+        }
+        inst.core = updated
+        inst.cached_save.clear()
+        inst.cached_gpu.clear()
+        if ok { 0i32 } else { -1i32 }
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+@export("dust_core_save_state")
+pub fn dust_core_save_state(handle: u64, mut out_buf: [u8], mut out_needed: [u64]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        if out_buf.len() == 0u64 || inst.cached_save.len() == 0u64 {
+            let k: AnyCore = move inst.core
+            let saved: Vec<u8> = Vec.new()
+            let updated: AnyCore = match move k {
+                .Ds(c) => { saved = c.save_state(); .Ds(c) }
+                .Ctr(c) => { saved = c.save_state(); .Ctr(c) }
+                .Nx(c) => { saved = c.save_state(); .Nx(c) }
+            }
+            inst.core = updated
+            inst.cached_save = saved
+        }
+        let need: u64 = inst.cached_save.len()
+        if out_needed.len() > 0u64 {
+            out_needed[0u64] = need
+        }
+        if out_buf.len() < need {
+            return -2i32
+        }
+        for i in 0u64..need {
+            out_buf[i] = inst.cached_save[i]
+        }
+        inst.cached_save.clear()
+        0i32
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+@export("dust_core_load_state")
+pub fn dust_core_load_state(handle: u64, data: [u8]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let ok: bool = false
+        let updated: AnyCore = match move k {
+            .Ds(c) => { ok = c.load_state(data).is_ok(); .Ds(c) }
+            .Ctr(c) => { ok = c.load_state(data).is_ok(); .Ctr(c) }
+            .Nx(c) => { ok = c.load_state(data).is_ok(); .Nx(c) }
+        }
+        inst.core = updated
+        inst.cached_save.clear()
+        if ok { 0i32 } else { -1i32 }
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+@export("dust_core_read_memory")
+pub fn dust_core_read_memory(handle: u64, addr: u64, mut dst: [u8]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let .Some(inst) = std.hot.try_box_take<CoreInstance>(handle) else { return -1i32 }
+    let k: AnyCore = move inst.core
+    let ok: bool = false
+    let updated: AnyCore = match move k {
+        .Ds(c) => { ok = c.read_memory(addr, mut dst); .Ds(c) }
+        .Ctr(c) => { ok = c.read_memory(addr, mut dst); .Ctr(c) }
+        .Nx(c) => { ok = c.read_memory(addr, mut dst); .Nx(c) }
+    }
+    inst.core = updated
+    let _ = std.hot.try_box_put<CoreInstance>(handle, move inst)
+    if ok { 0i32 } else { -1i32 }
+}
+
+@export("dust_core_write_memory")
+pub fn dust_core_write_memory(handle: u64, addr: u64, src: [u8]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let ok: bool = false
+        let updated: AnyCore = match move k {
+            .Ds(c) => { ok = c.write_memory(addr, src); .Ds(c) }
+            .Ctr(c) => { ok = c.write_memory(addr, src); .Ctr(c) }
+            .Nx(c) => { ok = c.write_memory(addr, src); .Nx(c) }
+        }
+        inst.core = updated
+        if ok { 0i32 } else { -1i32 }
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}

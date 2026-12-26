@@ -494,6 +494,8 @@ def_config! {
                 resolve resolve_option, set set_option,
             use_jit: bool = false, Some(false), None,
                 resolve resolve_option, set set_option,
+            use_blood_core: bool = false, Some(false), None,
+                resolve resolve_option, set set_option,
             input_map: input::Map, input::GlobalMap, input::Map, ()
                 = Default::default(), Default::default(), input::Map::empty(),
                 resolve input::Map::resolve, set set_unreachable,

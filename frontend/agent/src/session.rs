@@ -375,10 +375,33 @@ pub(crate) enum CoreBackend {
     },
 }
 
+#[cfg(feature = "blood-core")]
+fn use_blood_backend() -> bool {
+    std::env::var("DUST_BACKEND").as_deref() == Ok("blood")
+}
+
+#[cfg(not(feature = "blood-core"))]
+fn use_blood_backend() -> bool {
+    false
+}
+
 fn build_console_core(
     kind: ConsoleKind,
     rom_bytes: Vec<u8>,
 ) -> Result<(Box<dyn ConsoleCore>, FrameBuffer, String), Error> {
+    #[cfg(feature = "blood-core")]
+    if use_blood_backend() {
+        let core = emu_api::BloodConsoleCore::from_env(kind, &rom_bytes)
+            .map_err(|e| Error::InvalidRom(e.to_string()))?;
+        let title = core
+            .rom_metadata()
+            .map(|m| m.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| format!("{kind:?} (Blood)"));
+        let fb = FrameBuffer::new(core.screen_layout());
+        return Ok((Box::new(core), fb, title));
+    }
+
     match kind {
         ConsoleKind::Ctr => {
             let core = dust_3ds::CtrCore::from_bytes(rom_bytes, dust_3ds::CtrConfig::default())
@@ -454,7 +477,7 @@ impl Session {
             .console
             .or_else(|| ConsoleKind::detect_from_path(&rom_path))
             .unwrap_or(ConsoleKind::Ds);
-        if kind != ConsoleKind::Ds {
+        if kind != ConsoleKind::Ds || use_blood_backend() {
             let rom_bytes = fs::read(&rom_path).map_err(|err| Error::Io {
                 path: rom_path.clone(),
                 err,

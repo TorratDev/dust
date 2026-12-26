@@ -5,6 +5,10 @@ edition = "2021"
 publish = false
 description = "gRPC server for dust-agent sessions (proto/dust_agent.proto)"
 
+[features]
+default = []
+blood-core = ["dust-agent/blood-core"]
+
 [dependencies]
 dust-agent = { path = "../agent" }
 tonic = "0.14"

@@ -5,6 +5,10 @@ edition = "2021"
 publish = false
 description = "Programmatic control API over dust's emulator core (Session)"
 
+[features]
+default = []
+blood-core = ["emu-api/blood-core"]
+
 [dependencies]
 # The debugger hooks back breakpoints and watchpoints; `log` and `disasm` back observe.rs.
 dust-core = { path = "../../core", features = ["debugger-hooks", "log", "disasm"] }

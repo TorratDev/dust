@@ -7,6 +7,7 @@ publish = false
 [features]
 default = ["ds"]
 ds = ["dep:dust-core"]
+blood-core = []
 
 [dependencies]
 bitflags = "2.6"
