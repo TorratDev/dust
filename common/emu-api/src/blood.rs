@@ -1,26 +1,31 @@
-//! Optional dynamic C11 ABI bridge to Blood's `libdust_blood_core.so`.
+//! Optional dynamic C11 ABI bridge to Blood's `libdust_blood_core.so` / `dust_blood_core.dll`.
 //!
 //! Enabled solely via the non-default `blood-core` Cargo feature with zero
-//! new external crate dependencies (POSIX `dlopen`/`dlsym`/`dlclose` on Unix).
+//! new external crate dependencies (POSIX `dlopen`/`dlsym`/`dlclose` on Unix;
+//! Win32 `LoadLibraryW`/`GetProcAddress`/`FreeLibrary` on Windows).
 
 use crate::{
     parse_3dsx_metadata, parse_nro_metadata, Buttons, ConsoleCore, ConsoleKind, CoreError,
     CoreResult, FrameBuffer, FrameOutcome, InputState, RomMetadata, ScreenLayout,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::HashMap;
 #[cfg(unix)]
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
+#[cfg(any(unix, windows))]
+use std::ffi::CString;
 #[cfg(unix)]
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::{c_char, c_int};
+#[cfg(any(unix, windows))]
+use std::os::raw::c_void;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::{Mutex, OnceLock};
 
 pub const DUST_CORE_ABI_VERSION: u32 = 1;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
 type CreateFn = unsafe extern "C" fn(u32, *const u8, usize) -> u64;
 type DestroyFn = unsafe extern "C" fn(u64) -> i32;
@@ -46,8 +51,34 @@ extern "C" {
 #[cfg(unix)]
 const RTLD_NOW: c_int = 2;
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    fn GetProcAddress(
+        h_module: *mut c_void,
+        lp_proc_name: *const u8,
+    ) -> Option<unsafe extern "system" fn() -> isize>;
+    fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
+}
+
+/// Encode a filesystem path as a NUL-terminated UTF-16 buffer for Win32 wide APIs.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn encode_wide_nul(path: &Path) -> Vec<u16> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().encode_utf16().chain(Some(0)).collect()
+    }
+}
+
 struct BloodSymbols {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     _dl_handle: *mut c_void,
     create: CreateFn,
     destroy: DestroyFn,
@@ -67,20 +98,168 @@ struct BloodSymbols {
 unsafe impl Send for BloodSymbols {}
 unsafe impl Sync for BloodSymbols {}
 
-// NOTE: Intentionally do NOT call `dlclose` on `BloodSymbols`.
-// Blood's runtime registers pthread TLS destructors (`__nptl_deallocate_tsd`)
-// inside the loaded cdylib; unmapping the library before worker threads exit
-// causes SIGSEGV during thread teardown. Loaded libraries are deduplicated by
-// path in a process-lifetime cache inside `BloodLib::load`.
+// NOTE: Intentionally do NOT call `dlclose` (Unix) or `FreeLibrary` (Windows)
+// on `BloodSymbols` after a successful load. Blood's runtime registers TLS
+// destructors inside the loaded cdylib (e.g. pthread `__nptl_deallocate_tsd`
+// on Linux); unmapping the library before worker threads exit causes SIGSEGV
+// / access violations during thread teardown. Loaded libraries are deduplicated
+// by path in a process-lifetime cache shared by Unix and Windows.
+#[cfg(any(unix, windows))]
+fn library_cache() -> &'static Mutex<HashMap<String, Arc<BloodSymbols>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<BloodSymbols>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
-/// Dynamically loaded handle to `libdust_blood_core.so`.
+#[cfg(any(unix, windows))]
+fn cache_key(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(any(unix, windows))]
+fn cache_lookup(key: &str) -> Option<Arc<BloodSymbols>> {
+    library_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(key).map(Arc::clone))
+}
+
+#[cfg(any(unix, windows))]
+fn cache_insert(key: String, syms: Arc<BloodSymbols>) -> Arc<BloodSymbols> {
+    if let Ok(mut guard) = library_cache().lock() {
+        let entry = guard.entry(key).or_insert_with(|| Arc::clone(&syms));
+        return Arc::clone(entry);
+    }
+    syms
+}
+
+#[cfg(unix)]
+fn open_library(path: &Path) -> CoreResult<*mut c_void> {
+    let c_path = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| CoreError::InvalidState("library path contains NUL byte".into()))?;
+    let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
+    if handle.is_null() {
+        let err = unsafe {
+            let p = dlerror();
+            if p.is_null() {
+                "dlopen failed".to_string()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        return Err(CoreError::Unsupported(format!(
+            "failed to load Blood core library '{}': {err}",
+            path.display()
+        )));
+    }
+    Ok(handle)
+}
+
+#[cfg(windows)]
+fn open_library(path: &Path) -> CoreResult<*mut c_void> {
+    let wide_path = encode_wide_nul(path);
+    if wide_path
+        .split_last()
+        .is_some_and(|(_, body)| body.contains(&0))
+    {
+        return Err(CoreError::InvalidState(
+            "library path contains NUL byte".into(),
+        ));
+    }
+    let handle = unsafe { LoadLibraryW(wide_path.as_ptr()) };
+    if handle.is_null() {
+        let err_code = unsafe { GetLastError() };
+        return Err(CoreError::Unsupported(format!(
+            "failed to load Blood core library '{}': LoadLibraryW error {err_code}",
+            path.display()
+        )));
+    }
+    Ok(handle)
+}
+
+#[cfg(any(unix, windows))]
+unsafe fn close_library(handle: *mut c_void) {
+    #[cfg(unix)]
+    {
+        dlclose(handle);
+    }
+    #[cfg(windows)]
+    {
+        let _ = FreeLibrary(handle);
+    }
+}
+
+#[cfg(any(unix, windows))]
+unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &str) -> CoreResult<T> {
+    let c_name = CString::new(name)
+        .map_err(|_| CoreError::InvalidState("symbol contains NUL".into()))?;
+    #[cfg(unix)]
+    let sym = {
+        let ptr = dlsym(handle, c_name.as_ptr());
+        if ptr.is_null() {
+            None
+        } else {
+            Some(ptr)
+        }
+    };
+    #[cfg(windows)]
+    let sym = GetProcAddress(handle, c_name.as_bytes_with_nul().as_ptr());
+
+    let Some(ptr) = sym else {
+        return Err(CoreError::Unsupported(format!(
+            "missing symbol '{name}' in Blood core library"
+        )));
+    };
+    Ok(std::mem::transmute_copy(&ptr))
+}
+
+#[cfg(any(unix, windows))]
+unsafe fn resolve_symbols(handle: *mut c_void) -> CoreResult<Arc<BloodSymbols>> {
+    let res: CoreResult<BloodSymbols> = (|| {
+        let abi_version: AbiVersionFn = load_sym(handle, "dust_core_abi_version")?;
+        let ver = abi_version();
+        if ver != DUST_CORE_ABI_VERSION {
+            return Err(CoreError::InvalidState(format!(
+                "Blood core ABI mismatch: expected {DUST_CORE_ABI_VERSION}, got {ver}"
+            )));
+        }
+        Ok(BloodSymbols {
+            _dl_handle: handle,
+            create: load_sym(handle, "dust_core_create")?,
+            destroy: load_sym(handle, "dust_core_destroy")?,
+            screen_layout: load_sym(handle, "dust_core_screen_layout")?,
+            set_input: load_sym(handle, "dust_core_set_input")?,
+            run_frame: load_sym(handle, "dust_core_run_frame")?,
+            gpu_cmd_count: load_sym(handle, "dust_core_gpu_cmd_count")?,
+            read_gpu_cmds: load_sym(handle, "dust_core_read_gpu_cmds")?,
+            reset: load_sym(handle, "dust_core_reset")?,
+            save_state: load_sym(handle, "dust_core_save_state")?,
+            load_state: load_sym(handle, "dust_core_load_state")?,
+            read_memory: load_sym(handle, "dust_core_read_memory")?,
+            write_memory: load_sym(handle, "dust_core_write_memory")?,
+        })
+    })();
+    match res {
+        Ok(syms) => Ok(Arc::new(syms)),
+        Err(err) => {
+            // Safe to unload here: ABI mismatch or missing symbol occurred before
+            // any Blood runtime allocation.
+            close_library(handle);
+            Err(err)
+        }
+    }
+}
+
+/// Dynamically loaded handle to `libdust_blood_core.so` / `dust_blood_core.dll`.
 #[derive(Clone)]
 pub struct BloodLib {
     syms: Arc<BloodSymbols>,
 }
 
 impl BloodLib {
-    /// Load `libdust_blood_core.so` from the path specified by `DUST_BLOOD_CORE_LIB`.
+    /// Load the Blood core library from the path specified by `DUST_BLOOD_CORE_LIB`.
     pub fn from_env() -> CoreResult<Self> {
         let path = std::env::var("DUST_BLOOD_CORE_LIB").map_err(|_| {
             CoreError::Unsupported(
@@ -91,111 +270,27 @@ impl BloodLib {
         Self::load(Path::new(&path))
     }
 
-    /// Load `libdust_blood_core.so` from an explicit filesystem path.
+    /// Load the Blood core library from an explicit filesystem path.
     ///
-    /// Libraries are cached for the lifetime of the process so Blood's pthread
-    /// TLS destructors always remain mapped when worker threads exit.
-    #[cfg(unix)]
+    /// Libraries are cached for the lifetime of the process so Blood's TLS
+    /// destructors always remain mapped when worker threads exit.
+    #[cfg(any(unix, windows))]
     pub fn load(path: &Path) -> CoreResult<Self> {
-        static CACHE: OnceLock<Mutex<HashMap<String, Arc<BloodSymbols>>>> = OnceLock::new();
-        let key = std::fs::canonicalize(path)
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(guard) = cache.lock() {
-            if let Some(syms) = guard.get(&key) {
-                return Ok(Self {
-                    syms: Arc::clone(syms),
-                });
-            }
+        let key = cache_key(path);
+        if let Some(syms) = cache_lookup(&key) {
+            return Ok(Self { syms });
         }
 
-        let c_path = CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|_| CoreError::InvalidState("library path contains NUL byte".into()))?;
-        let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
-        if handle.is_null() {
-            let err = unsafe {
-                let p = dlerror();
-                if p.is_null() {
-                    "dlopen failed".to_string()
-                } else {
-                    CStr::from_ptr(p).to_string_lossy().into_owned()
-                }
-            };
-            return Err(CoreError::Unsupported(format!(
-                "failed to load Blood core library '{}': {err}",
-                path.display()
-            )));
-        }
-
-        unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &str) -> CoreResult<T> {
-            let c_name = CString::new(name)
-                .map_err(|_| CoreError::InvalidState("symbol contains NUL".into()))?;
-            let ptr = dlsym(handle, c_name.as_ptr());
-            if ptr.is_null() {
-                return Err(CoreError::Unsupported(format!(
-                    "missing symbol '{name}' in Blood core library"
-                )));
-            }
-            Ok(std::mem::transmute_copy::<*mut c_void, T>(&ptr))
-        }
-
-        let syms = unsafe {
-            let abi_version: AbiVersionFn = match load_sym(handle, "dust_core_abi_version") {
-                Ok(f) => f,
-                Err(e) => {
-                    dlclose(handle);
-                    return Err(e);
-                }
-            };
-            let ver = abi_version();
-            if ver != DUST_CORE_ABI_VERSION {
-                dlclose(handle);
-                return Err(CoreError::InvalidState(format!(
-                    "Blood core ABI mismatch: expected {DUST_CORE_ABI_VERSION}, got {ver}"
-                )));
-            }
-
-            let res: CoreResult<BloodSymbols> = (|| {
-                Ok(BloodSymbols {
-                    _dl_handle: handle,
-                    create: load_sym(handle, "dust_core_create")?,
-                    destroy: load_sym(handle, "dust_core_destroy")?,
-                    screen_layout: load_sym(handle, "dust_core_screen_layout")?,
-                    set_input: load_sym(handle, "dust_core_set_input")?,
-                    run_frame: load_sym(handle, "dust_core_run_frame")?,
-                    gpu_cmd_count: load_sym(handle, "dust_core_gpu_cmd_count")?,
-                    read_gpu_cmds: load_sym(handle, "dust_core_read_gpu_cmds")?,
-                    reset: load_sym(handle, "dust_core_reset")?,
-                    save_state: load_sym(handle, "dust_core_save_state")?,
-                    load_state: load_sym(handle, "dust_core_load_state")?,
-                    read_memory: load_sym(handle, "dust_core_read_memory")?,
-                    write_memory: load_sym(handle, "dust_core_write_memory")?,
-                })
-            })();
-            match res {
-                Ok(syms) => Arc::new(syms),
-                Err(e) => {
-                    dlclose(handle);
-                    return Err(e);
-                }
-            }
-        };
-
-        if let Ok(mut guard) = cache.lock() {
-            let entry = guard.entry(key).or_insert_with(|| Arc::clone(&syms));
-            return Ok(Self {
-                syms: Arc::clone(entry),
-            });
-        }
+        let handle = open_library(path)?;
+        let syms = unsafe { resolve_symbols(handle)? };
+        let syms = cache_insert(key, syms);
         Ok(Self { syms })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn load(_path: &Path) -> CoreResult<Self> {
         Err(CoreError::Unsupported(
-            "Blood dynamic cdylib loading is only implemented on Unix hosts".into(),
+            "Blood dynamic cdylib loading is only implemented on Unix and Windows hosts".into(),
         ))
     }
 }
@@ -470,6 +565,32 @@ impl ConsoleCore for BloodConsoleCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_wide_nul_handles_ascii_and_unicode() {
+        let empty = encode_wide_nul(Path::new(""));
+        assert_eq!(empty, vec![0u16]);
+
+        let ascii_str = r"C:\dust\dust_blood_core.dll";
+        let ascii = encode_wide_nul(Path::new(ascii_str));
+        assert_eq!(ascii.last(), Some(&0u16));
+        assert!(!ascii[..ascii.len() - 1].contains(&0u16));
+        assert_eq!(
+            String::from_utf16(&ascii[..ascii.len() - 1]).unwrap(),
+            ascii_str
+        );
+
+        let unicode_str = "juegos/pokémon/日本語/🎮/dust_blood_core.dll";
+        let unicode = encode_wide_nul(Path::new(unicode_str));
+        assert_eq!(unicode.last(), Some(&0u16));
+        assert!(!unicode[..unicode.len() - 1].contains(&0u16));
+        // 🎮 (U+1F3AE) encodes as a UTF-16 surrogate pair [0xD83C, 0xDFAE]
+        assert!(unicode.windows(2).any(|w| w == [0xD83C, 0xDFAE]));
+        assert_eq!(
+            String::from_utf16(&unicode[..unicode.len() - 1]).unwrap(),
+            unicode_str
+        );
+    }
 
     #[test]
     fn load_missing_library_returns_clean_error() {

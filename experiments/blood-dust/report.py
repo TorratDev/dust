@@ -129,10 +129,108 @@ def aggregate(samples: List[Dict[str, object]]) -> Dict[str, object]:
     }
 
 
+def run_homebrew_suite(args: argparse.Namespace) -> int:
+    """Generate deterministic homebrew ROMs and enforce 100% Blood vs Rust FNV-1a parity."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    gen_script = os.path.join(script_dir, "tools", "gen_homebrew_roms.py")
+    roms_dir = os.path.abspath(args.roms_dir)
+    if not os.path.exists(gen_script):
+        sys.stderr.write(f"error: missing ROM generator: {gen_script}\n")
+        return 1
+    gen_proc = subprocess.run(
+        [sys.executable, gen_script, roms_dir],
+        capture_output=True,
+        text=True,
+    )
+    if gen_proc.returncode != 0:
+        sys.stderr.write("error: gen_homebrew_roms.py failed\n")
+        if gen_proc.stderr:
+            sys.stderr.write(gen_proc.stderr)
+        return gen_proc.returncode or 1
+
+    targets = [
+        ("ds", "homebrew_ds.nds"),
+        ("3ds", "homebrew_3ds.3dsx"),
+        ("switch", "homebrew_nx.nro"),
+    ]
+    blood_runs: Dict[str, List[Dict[str, object]]] = defaultdict(list)
+    rust_runs: Dict[str, List[Dict[str, object]]] = defaultdict(list)
+
+    for run_idx in range(args.runs):
+        for console, filename in targets:
+            rom_path = os.path.join(roms_dir, filename)
+            order = [
+                ("blood", [args.blood_bin, "--rom", rom_path, "--frames", str(args.frames)]),
+                ("rust", [args.rust_bin, "--rom", rom_path, "--frames", str(args.frames)]),
+            ]
+            if run_idx % 2 == 1:
+                order.reverse()
+            for label, cmd in order:
+                out, rss_kb = run_with_rss(cmd)
+                rows = [r for r in parse_bench_output(out, rss_kb) if str(r["tier"]) == "rom"]
+                if not rows:
+                    sys.stderr.write(f"error: no tier=rom BENCH line for {label} on {filename}\n")
+                    return 1
+                row = rows[0]
+                if label == "blood":
+                    blood_runs[console].append(row)
+                else:
+                    rust_runs[console].append(row)
+
+    mismatches: List[str] = []
+    for console, filename in targets:
+        b_list = blood_runs.get(console, [])
+        r_list = rust_runs.get(console, [])
+        b_checks = {int(s["checksum"]) for s in b_list}
+        r_checks = {int(s["checksum"]) for s in r_list}
+        if len(b_list) != args.runs or len(r_list) != args.runs:
+            mismatches.append(f"homebrew/{console}/{filename}: incomplete results (blood={len(b_list)}, rust={len(r_list)})")
+        elif len(b_checks) != 1:
+            mismatches.append(f"homebrew/{console}/{filename}: inconsistent Blood checksums {sorted(hex(c) for c in b_checks)}")
+        elif len(r_checks) != 1:
+            mismatches.append(f"homebrew/{console}/{filename}: inconsistent Rust checksums {sorted(hex(c) for c in r_checks)}")
+        elif b_checks != r_checks:
+            mismatches.append(
+                f"homebrew/{console}/{filename}: Blood={sorted(hex(c) for c in b_checks)} vs Rust={sorted(hex(c) for c in r_checks)}"
+            )
+
+    if mismatches:
+        sys.stderr.write("FATAL: FNV-1a checksum mismatch detected!\n")
+        for m in mismatches:
+            sys.stderr.write(f"  - {m}\n")
+        return 2
+
+    print(f"## Homebrew ROM Parity (`suite=homebrew`, frames=`{args.frames}`, runs=`{args.runs}` interleaved)")
+    print()
+    print("`Blood/Rust` is speed ratio (`rust_ms / blood_ms`, `>1.00x` means Blood is faster). Checksums verified 100% identical.")
+    print()
+    print("| Console | ROM | Frames | Blood (ms) | Rust (ms) | Blood/Rust | Checksum | Parity |")
+    print("|---|---|---:|---:|---:|---:|---|---|")
+    for console, filename in targets:
+        b_list = blood_runs[console]
+        r_list = rust_runs[console]
+        b_ms = float(statistics.median(int(s["ns"]) for s in b_list)) / 1e6
+        r_ms = float(statistics.median(int(s["ns"]) for s in r_list)) / 1e6
+        ratio = (r_ms / b_ms) if b_ms > 0.0 else 0.0
+        chk = int(b_list[0]["checksum"])
+        print(
+            f"| `{console}` | `{filename}` | {args.frames} | {b_ms:,.2f} | {r_ms:,.2f} | "
+            f"**{ratio:.2f}x** | {fmt_hex64(chk)} | PASS |"
+        )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run and compare Blood vs Rust benchmarks.")
     parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--suite", choices=["all", "ds", "3ds", "switch", "e2e"], default="all")
+    parser.add_argument("--suite", choices=["all", "ds", "3ds", "switch", "e2e", "homebrew"], default="all")
+    parser.add_argument("--homebrew", action="store_true", help="Alias for --suite homebrew.")
+    parser.add_argument(
+        "--roms-dir",
+        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "target", "roms"),
+        help="Output directory for generated homebrew ROMs.",
+    )
+    parser.add_argument("--frames", type=int, default=30, help="Frames per ROM in homebrew suite.")
     parser.add_argument("--blood-bin", default="target/dust-blood-bench")
     parser.add_argument("--rust-bin", default="rust-bench/target/release/dust-rust-bench")
     parser.add_argument("--blood-check-s", default="n/a")
@@ -159,6 +257,14 @@ def main() -> int:
     if args.runs < 1:
         sys.stderr.write("error: --runs must be >= 1\n")
         return 1
+    if args.frames < 1:
+        sys.stderr.write("error: --frames must be >= 1\n")
+        return 1
+
+    if args.homebrew:
+        args.suite = "homebrew"
+    if args.suite == "homebrew":
+        return run_homebrew_suite(args)
 
     blood_cmd = [args.blood_bin, "--suite", args.suite]
     rust_cmd = [args.rust_bin, "--suite", args.suite]
