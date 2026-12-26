@@ -166,6 +166,7 @@ pub fn DsCore.load_state(mut c: DsCore, data: [u8]) -> Result<(), str> {
         let .Some(b) = r.u8() else { return .Err("truncated DS pal") }
         c.mem.palette[i] = b
     }
+    c.mem.code_epoch = c.mem.code_epoch + 1u32
     .Ok(())
 }
 
