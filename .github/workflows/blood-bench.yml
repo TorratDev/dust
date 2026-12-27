@@ -1,0 +1,183 @@
+name: Blood Benchmark & Parity
+
+on:
+  pull_request:
+    paths:
+      - 'experiments/blood-dust/**'
+      - 'common/emu-api/src/blood.rs'
+      - '.github/workflows/blood-bench.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  blood-bench:
+    name: Blood vs Rust Parity & Homebrew ROMs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Cache Blood toolchain
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-toolchain-${{ runner.os }}-${{ hashFiles('.github/workflows/blood-bench.yml') }}
+          restore-keys: |
+            blood-toolchain-${{ runner.os }}-
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev clang lld
+
+      - name: Validate benchmark scripts & generate homebrew test ROMs
+        run: |
+          bash -n experiments/blood-dust/bench.sh
+          python3 -m py_compile \
+            experiments/blood-dust/tools/gen_homebrew_roms.py \
+            experiments/blood-dust/report.py
+          python3 experiments/blood-dust/tools/gen_homebrew_roms.py experiments/blood-dust/target/roms
+
+      - name: Build Rust benchmark harness (release)
+        run: |
+          RUSTFLAGS="-C target-cpu=x86-64-v3" \
+            cargo build --release --manifest-path experiments/blood-dust/rust-bench/Cargo.toml
+
+      - name: Verify Rust harness on generated homebrew ROMs
+        run: |
+          RUST_BIN="experiments/blood-dust/rust-bench/target/release/dust-rust-bench"
+          for rom in homebrew_ds.nds homebrew_3ds.3dsx homebrew_nx.nro; do
+            echo "==> rust-bench: $rom (30 frames)"
+            "$RUST_BIN" --rom "experiments/blood-dust/target/roms/$rom" --frames 30
+          done
+
+      - name: Detect or install Blood toolchain
+        id: blood
+        env:
+          BLOOD_DOWNLOAD_URL: ${{ vars.BLOOD_DOWNLOAD_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -x "$HOME/.blood/bin/blood" ]]; then
+            echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.blood/bin:$PATH"
+          fi
+
+          if ! command -v blood >/dev/null 2>&1 && [[ -n "$BLOOD_DOWNLOAD_URL" ]]; then
+            echo "==> Downloading Blood toolchain from repository variable BLOOD_DOWNLOAD_URL..."
+            tmp_dir="$(mktemp -d)"
+            trap 'rm -rf "$tmp_dir"' EXIT
+            archive="$tmp_dir/blood-download"
+            curl --fail --location --silent --show-error --output "$archive" "$BLOOD_DOWNLOAD_URL"
+
+            tc_dir="$HOME/.blood/toolchains/ci"
+            rm -rf "$tc_dir"
+            mkdir -p "$tc_dir" "$HOME/.blood/bin"
+
+            url_path="${BLOOD_DOWNLOAD_URL%%\?*}"
+            case "$url_path" in
+              *.tar.gz|*.tgz)
+                tar -xzf "$archive" -C "$tc_dir"
+                ;;
+              *.tar.xz)
+                tar -xJf "$archive" -C "$tc_dir"
+                ;;
+              *.tar.zst)
+                tar --zstd -xf "$archive" -C "$tc_dir"
+                ;;
+              *.tar)
+                tar -xf "$archive" -C "$tc_dir"
+                ;;
+              *)
+                install -m 0755 "$archive" "$tc_dir/blood"
+                ;;
+            esac
+
+            blood_bin="$(find "$tc_dir" -maxdepth 3 -type f -name blood | head -n 1 || true)"
+            if [[ -z "$blood_bin" ]]; then
+              echo "::error::Downloaded BLOOD_DOWNLOAD_URL archive did not contain a 'blood' executable."
+              exit 1
+            fi
+            chmod +x "$blood_bin"
+            ln -sfn "$(dirname "$blood_bin")" "$HOME/.blood/default"
+            ln -sfn "$blood_bin" "$HOME/.blood/bin/blood"
+            echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.blood/bin:$PATH"
+          fi
+
+          if command -v blood >/dev/null 2>&1; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            blood --version
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Blood compiler not found (~/.blood/bin/blood missing and vars.BLOOD_DOWNLOAD_URL unset). To enable full Blood checks, C-ABI tests, and Blood vs Rust benchmark runs in CI, set the repository variable BLOOD_DOWNLOAD_URL (Settings -> Secrets and variables -> Actions -> Variables) to a verified Blood release archive or pre-populate ~/.blood in the cache."
+          fi
+
+      - name: Blood typecheck and unit tests
+        if: steps.blood.outputs.available == 'true'
+        working-directory: experiments/blood-dust
+        run: |
+          blood check --all-errors
+          blood test
+
+      - name: Build and test Blood C-ABI library
+        if: steps.blood.outputs.available == 'true'
+        working-directory: experiments/blood-dust
+        run: |
+          mkdir -p target
+          blood build dust_cabi --release --emit cdylib \
+            --emit-header target/dust_core.h \
+            -o target/libdust_blood_core.so
+          cc -O2 -Itarget packages/cabi/test_cabi.c \
+            -Ltarget -ldust_blood_core -Wl,-rpath,'$ORIGIN' \
+            -o target/test_cabi
+          ./target/test_cabi
+
+      - name: Run Blood vs Rust full benchmark suite (3 interleaved runs)
+        if: steps.blood.outputs.available == 'true'
+        run: |
+          ./experiments/blood-dust/bench.sh --suite all --runs 3 \
+            | tee experiments/blood-dust/target/blood-bench-report.md
+
+      - name: Run Blood vs Rust homebrew ROM parity suite
+        if: steps.blood.outputs.available == 'true'
+        run: |
+          ./experiments/blood-dust/bench.sh --homebrew \
+            | tee experiments/blood-dust/target/blood-homebrew-report.md
+
+      - name: Upload benchmark report artifacts
+        if: steps.blood.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-bench-reports
+          path: |
+            experiments/blood-dust/target/blood-bench-report.md
+            experiments/blood-dust/target/blood-homebrew-report.md
+          if-no-files-found: warn
+          retention-days: 14

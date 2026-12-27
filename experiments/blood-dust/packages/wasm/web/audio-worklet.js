@@ -6,9 +6,14 @@ class DustPcmProcessor extends AudioWorkletProcessor {
     this.w = 0;
     this.port.onmessage = (e) => {
       const pcm = e.data;
+      if (!pcm || typeof pcm.length !== "number" || pcm.length === 0) return;
       for (let i = 0; i < pcm.length; i++) {
+        const nextW = (this.w + 1) & 32767;
+        if (nextW === this.r) {
+          this.r = (this.r + 1) & 32767;
+        }
         this.ring[this.w] = pcm[i] / 32768.0;
-        this.w = (this.w + 1) & 32767;
+        this.w = nextW;
       }
     };
   }

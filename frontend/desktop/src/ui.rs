@@ -1038,6 +1038,10 @@ impl UiState {
             skip_firmware: launch_config.skip_firmware,
             #[cfg(feature = "jit")]
             use_jit: config!(config.config, use_jit),
+            #[cfg(feature = "blood-core")]
+            use_blood_core: config!(config.config, use_blood_core),
+            #[cfg(feature = "blood-core")]
+            ds_slot_rom_path: ds_slot_rom_path.map(Path::to_path_buf),
 
             save_path,
             save_interval_ms: config!(config.config, save_interval_ms),

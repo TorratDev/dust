@@ -173,6 +173,53 @@ Todos los números incluidos provienen de ejecuciones reales medidas en este ent
 - **PR #59** (mergeado en `main`): experimento inicial Switch Blood vs Rust y documentación base.
 - **PR #61** (mergeado en `main`): Fase 0 — paridad de crates Rust.
 - **PR #62** (mergeado en `main`): Fase 1 — harness `experiments/blood-dust` y benchmarks base.
-- **PR #64** (`feat/phase2-blood-nx-ctr-cores` → `main`, **CI verde**): Fase 2 — núcleos Blood `nx` y `ctr`, paridad 600f y CLI `--suite`/`--rom`.
-- **PR #65** (`feat/phase3-blood-ds-core` → `feat/phase2-blood-nx-ctr-cores`, **CI verde**): Fase 3 — núcleo `dust_ds` completo headless y bundle `dust_blood.wasm` zero-import.
-- **Fase 4** (`feat/phase4-blood-cabi-integration` → `feat/phase3-blood-ds-core`): librería C11 `packages/cabi`, puente `blood-core` en `emu-api`, hooks opcionales en `desktop`/`agent`/`agent-grpc`/`android`, `rss_compare.rs` y este informe.
+- **PR #64** (mergeado en `main`): Fase 2 — núcleos Blood `nx` y `ctr`, paridad 600f y CLI `--suite`/`--rom`.
+- **PR #65** (mergeado en `main`): Fase 3 — núcleo `dust_ds` completo headless y bundle `dust_blood.wasm` zero-import.
+- **PR #66** (mergeado en `main`): Fase 4 — librería C11 `packages/cabi`, puente `blood-core` en `emu-api`, hooks opcionales en `desktop`/`agent`/`agent-grpc`/`android`, `rss_compare.rs` y este informe.
+
+---
+
+## 9. Fase 5 — Optimizaciones e integración híbrida
+
+Se ejecutaron cinco frentes paralelos tras mergear las Fases 0–4 en `main`:
+
+1. **Fastmem y caché de bloques básicos en `dust_ds` (`experiments/blood-dust/packages/ds/src/`):** accesos rápidos `std.bytes.load_u{16,32}_le` / `store_u{16,32}_le_slice`, fast-path de fetch/datos para Main RAM/ITCM/WRAM, despacho IO directo, tracking SMC (`code_epoch` + `code_ram_pages` de 1024 páginas) y caché de 64 bloques básicos ARM9 sin asignaciones por frame (`@budget(max_heap_allocs: 0)`, `caps: []`, cero `unsafe`).
+2. **Fix del leak de Cranelift en Switch JIT (`cores/switch/src/cpu/jit/mod.rs`):** `run_cycles` salta directo a `step_instruction` cuando `!can_emit_aarch64(mem.fetch32(cpu.pc))` y `compile_block` devuelve error antes de incrementar `block_seq` o invocar `self.ctx.compile_function` si `insns.is_empty()`. Incluye test de regresión `non_emittable_loop_skips_cranelift_compilation` (`11/11` tests en `dust-switch`).
+3. **Cableado híbrido Desktop + Web (`frontend/desktop/src/{emu,ui,blood_gpu}.rs`, `experiments/blood-dust/packages/wasm/web/`):** `use_blood_core` y `run_blood_core` con fallback automático a Rust; alineación de opcodes `"DGPU"` v1 (`0 => Clear`, `1 => SetViewport`, `2 => SetShader`, `3 => DrawTris`, `4 => Present`) + `BloodGpuReplayPass` (`5/5` tests `blood_gpu`, `20/20` `dust-desktop`); shell web pulido con selector de consola, telemetría FPS, fix de over-read 3DS y README comparativo frente a `frontend/web`.
+4. **Suite homebrew determinista y CI de Blood (`experiments/blood-dust/tools/gen_homebrew_roms.py`, `bench.sh`, `report.py`, `.github/workflows/blood-bench.yml`):** 3 ROMs sintéticos multi-sección (`homebrew_ds.nds`, `homebrew_3ds.3dsx`, `homebrew_nx.nro`) con puerta estricta de paridad FNV-1a (exit `2` en mismatch) y workflow de GitHub Actions seguro sin URLs de descarga hardcodeadas.
+5. **Portabilidad C11 ABI (`common/emu-api/src/blood.rs`, `frontend/android/rust/{build_blood_android.sh,BLOOD_CORE.md}`):** carga dinámica en Windows vía `LoadLibraryW`/`GetProcAddress` (cero deps externas, misma caché de vida de proceso sin `FreeLibrary`) + `encode_wide_nul` (`7/7` tests en `emu-api --features blood-core`); verificación real de `blood 0.0.23`: Android solo soporta `--target android-arm64 --emit cdylib` (no `staticlib` ni `x86_64`), documentado en `BLOOD_CORE.md` y `build_blood_android.sh --check`.
+
+### 9.1 Comparativa Antes vs Después (Fase 4 → Fase 5, 100% paridad FNV-1a)
+
+| Métrica | Antes (Fase 4) | Después (Fase 5) | Cambio | Checksum / Nota |
+| --- | ---: | ---: | ---: | --- |
+| `ds_e2e_headless_60f` (Blood) | `29.13 FPS` (`0.06x`) | **`210.9 FPS`** (`0.37x` vs Rust interp `562.8 FPS`) | **`7.24x` más rápido** | `0xb3b5e77640a2deef` (supera Rust DS JIT `141.2 FPS` en `1.49x`) |
+| `ds_wasm_60f` (Node 22 / V8, 0 imports) | `15.9–16.4 FPS` (`3,661.667 ms`) | **`105.8 FPS`** (`567.143 ms`) | **`6.45x–6.65x` más rápido** | `0xb3b5e77640a2deef` (por encima de 60 FPS en WASM) |
+| `test.nds` 10f (Blood vs Rust) | `346.2 ms` vs `20.9 ms` | **`48.43 ms`** vs `19.10 ms` | **`7.15x` más rápido** | `10295824747449212655` |
+| `homebrew_ds.nds` 30f (Blood) | `4,578.29 ms` (`0.06x`) | **`365.39 ms`** (`0.17x` vs Rust `62.10 ms`) | **`12.53x` más rápido** | `0x0dd834026728bf45` |
+| `homebrew_3ds.3dsx` 30f (Blood vs Rust) | n/a | **`49.67 ms`** vs `46.25 ms` (**`0.93x`**) | nuevo | `0xeef759f2101e8213` |
+| `homebrew_nx.nro` 30f (Blood vs Rust) | n/a | **`20.90 ms`** vs `44.90 ms` (**`2.15x`**) | nuevo | `0x6e67eee7b0264369` |
+| `nx_e2e_nro_600f_jit` (Rust, suite 5 runs) | `817.5 FPS` (`1179.46 / 1696.96 µs`) | **`1,008.9 FPS`** (`968.07 / 1724.80 µs`; aislado `1,093.45 FPS`) | **`+23.4%` (`+33.8%` aislado)** | `0xc1244c38f196ef39` (sin leak de bloques vacíos) |
+| `nx_e2e_nro_600f` (Blood vs Rust interp) | `1,723.8` vs `636.9 FPS` (`2.71x`) | **`1,665.4`** vs `562.2 FPS` (**`2.96x`**) | `2.96x` | `0xc1244c38f196ef39` |
+| `rss_compare` Rust (8 sesiones, 30f) | `192.34 ms`, `158,140 KiB` | **`138.71 ms`**, `158,152 KiB` (`154.4 MiB`) | más rápido | incluye fix Switch JIT |
+| `rss_compare` Blood (8 sesiones, 30f) | `129.39 ms`, `70,136 KiB` | **`83.88 ms`**, `69,868 KiB` (`68.2 MiB`) | **`1.65x` más rápido, `-55.8%` RSS (`2.26x` menos RAM)** | `libdust_blood_core.so` |
+| Tamaño `dust_blood.wasm` (raw / gzip-9) | `168,687 B` / `66,656 B` | `193,104 B` / `75,984 B` (`188.6` / `74.2 KiB`) | `+9.1 KiB` gzip | 0 imports, sin COOP/COEP |
+| Tamaño `libdust_blood_core.so` / bench Blood | `358,536 B` / `564,024 B` | `401,216 B` (`391.8 KiB`) / `600,264 B` (`586.2 KiB`) | `+36.2 KiB` | caché de bloques ARM9 |
+| RSS mediano `bench.sh` (Blood vs Rust) | `14,588` vs `74,468 KiB` | **`13,204`** vs `74,468 KiB` | `-9.5%` | `blood test`: 36/36 PASS |
+
+### 9.2 Scorecard actualizado (`bench.sh --suite all --runs 5`, 100% paridad FNV-1a)
+
+| Consola | Micro pareados | Geomean Micro | E2E Ratio (B/R) | Min / Max Micro | Veredicto `bench.sh` |
+| --- | ---: | ---: | ---: | --- | --- |
+| `ds` | 3 | **`1.19x`** | **`0.37x`** (`210.9` vs `562.8 FPS`) | `0.72x` / `2.61x` | **GO** (E2E ya supera Rust DS JIT `141.2 FPS` y `ds_wasm_60f` llega a `105.8 FPS`) |
+| `3ds` | 3 | **`1.74x`** | **`0.94x`** (`681.8` vs `724.8 FPS`) | `1.61x` / `1.93x` | **GO** (Rust JIT ref `1,684.7 FPS`) |
+| `switch` | 7 | **`2.56x`** | **`2.96x`** (`1,665.4` vs `562.2 FPS`) | `0.60x` / `446.27x` | **GO** (Rust JIT ref `1,008.9 FPS` ya sin leak) |
+
+### 9.3 Veredicto revisado tras Fase 5
+
+- **Web / WASM:** **GO** — `ds_wasm_60f` sube a **`105.8 FPS`** (antes `16.4 FPS`), `ctr_wasm_60f` `244.7 FPS`, `nx_wasm_60f` `566.5 FPS`, todo en **`74.2 KiB` gzip-9**, **0 imports** y sin COOP/COEP.
+- **RL / `dust-agent` headless:** **GO** — **`1.65x` más rápido** y **`-55.8%` RSS** (`68.2 MiB` vs `154.4 MiB`) en 8 sesiones concurrentes.
+- **DS (`dust_ds`):** pasa de **NO-GO** a **HÍBRIDO / GO en WASM y RL** (`210.9 FPS` nativo, `1.49x` sobre Rust DS JIT, `105.8 FPS` WASM). Rust sigue `2.67x` delante frente al intérprete DS optimizado (`562.8 FPS`) y en `homebrew_ds.nds` (`0.17x`).
+- **Switch (`dust_nx`) y 3DS (`dust_ctr`):** **HÍBRIDO** — Blood domina micro (`2.56x` / `1.74x`), compilación (`446.27x`), y E2E Switch vs interp (`2.96x`), mientras Cranelift ya sin leak sube a `1,008.9 FPS` (Switch) y `1,684.7 FPS` (3DS) en ejecución JIT.
+- **Frontends / `wgpu` / `agent-grpc` / Android:** **NO-GO** para reescritura total, pero integración híbrida lista vía `--features blood-core` en Linux/Windows (`LoadLibraryW`) y script `build_blood_android.sh` (`android-arm64` `--emit cdylib`, `minSdk 28`).
+

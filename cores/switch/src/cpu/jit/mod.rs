@@ -111,6 +111,14 @@ impl Arm64Jit {
                 continue;
             }
 
+            if !can_emit_aarch64(mem.fetch32(cpu.pc)) {
+                let out = step_instruction(cpu, mem);
+                if out != StepOutcome::Continue {
+                    return (out, cpu.cycles.wrapping_sub(start));
+                }
+                continue;
+            }
+
             if let Ok((block, insn_count)) = self.compile_block(cpu.pc, mem) {
                 if insn_count > 0 {
                     let fn_ptr: JitBlockFn = unsafe { std::mem::transmute(block.code_ptr) };
@@ -144,6 +152,28 @@ impl Arm64Jit {
         start_pc: u64,
         mem: &mut M,
     ) -> Result<(CompiledBlock, u32), String> {
+        let first_insn = mem.fetch32(start_pc);
+        if !can_emit_aarch64(first_insn) {
+            return Err("cannot emit empty JIT block".to_string());
+        }
+
+        let mut insns = Vec::with_capacity(32);
+        insns.push((start_pc, first_insn));
+        let mut pc = start_pc.wrapping_add(4);
+        if !is_branch(first_insn) {
+            for _ in 1..32 {
+                let insn = mem.fetch32(pc);
+                if !can_emit_aarch64(insn) {
+                    break;
+                }
+                insns.push((pc, insn));
+                pc = pc.wrapping_add(4);
+                if is_branch(insn) {
+                    break;
+                }
+            }
+        }
+
         let ptr_type = self.ctx.pointer_type();
         let mut sig = self.ctx.make_signature();
         sig.params.push(AbiParam::new(ptr_type)); // cpu: *mut Arm64State
@@ -153,20 +183,6 @@ impl Arm64Jit {
         let seq = self.block_seq;
         self.block_seq += 1;
         let name = format!("arm64_blk_{start_pc:016x}_{seq}");
-
-        let mut insns = Vec::with_capacity(32);
-        let mut pc = start_pc;
-        for _ in 0..32 {
-            let insn = mem.fetch32(pc);
-            if !can_emit_aarch64(insn) {
-                break;
-            }
-            insns.push((pc, insn));
-            pc = pc.wrapping_add(4);
-            if is_branch(insn) {
-                break;
-            }
-        }
 
         let insn_count = insns.len() as u32;
         let end_addr = pc;
@@ -178,11 +194,6 @@ impl Arm64Jit {
             builder.seal_block(entry_bb);
 
             let cpu_ptr = builder.block_params(entry_bb)[0];
-            if insns.is_empty() {
-                let zero = builder.ins().iconst(types::I64, 0);
-                builder.ins().return_(&[zero]);
-                return Ok(());
-            }
 
             let mut ended_with_branch = false;
             for &(cur_pc, insn) in &insns {
@@ -450,3 +461,139 @@ fn emit_aarch64_insn(
         );
     }
 }
+
+#[cfg(all(test, feature = "jit"))]
+mod tests {
+    use super::*;
+    use crate::cpu::interp::run_cycles as interp_run_cycles;
+
+    struct TestBus {
+        mem: Vec<u8>,
+    }
+
+    impl TestBus {
+        fn new(size: usize, code: &[u32]) -> Self {
+            let mut mem = vec![0u8; size];
+            for (i, &w) in code.iter().enumerate() {
+                let off = i * 4;
+                mem[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            Self { mem }
+        }
+    }
+
+    impl MemoryBus64 for TestBus {
+        fn read8(&mut self, addr: u64) -> u8 {
+            self.mem.get(addr as usize).copied().unwrap_or(0)
+        }
+        fn read16(&mut self, addr: u64) -> u16 {
+            let a = addr as usize;
+            u16::from_le_bytes(self.mem[a..a + 2].try_into().unwrap_or([0; 2]))
+        }
+        fn read32(&mut self, addr: u64) -> u32 {
+            let a = addr as usize;
+            u32::from_le_bytes(self.mem[a..a + 4].try_into().unwrap_or([0; 4]))
+        }
+        fn read64(&mut self, addr: u64) -> u64 {
+            let a = addr as usize;
+            u64::from_le_bytes(self.mem[a..a + 8].try_into().unwrap_or([0; 8]))
+        }
+        fn write8(&mut self, addr: u64, val: u8) {
+            if let Some(b) = self.mem.get_mut(addr as usize) {
+                *b = val;
+            }
+        }
+        fn write16(&mut self, addr: u64, val: u16) {
+            let a = addr as usize;
+            if a + 2 <= self.mem.len() {
+                self.mem[a..a + 2].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        fn write32(&mut self, addr: u64, val: u32) {
+            let a = addr as usize;
+            if a + 4 <= self.mem.len() {
+                self.mem[a..a + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        fn write64(&mut self, addr: u64, val: u64) {
+            let a = addr as usize;
+            if a + 8 <= self.mem.len() {
+                self.mem[a..a + 8].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        fn fetch32(&mut self, addr: u64) -> u32 {
+            self.read32(addr)
+        }
+    }
+
+    #[test]
+    fn non_emittable_loop_skips_cranelift_compilation() {
+        let code = [
+            0xF940_0022, // 0: LDR X2, [X1, #0]
+            0x4E04_0C40, // 1: DUP V0.4S, W2
+            0xF900_0420, // 2: STR X0, [X1, #8]
+            0xD400_03C1, // 3: SVC #0x1E
+            0xF100_0400, // 4: SUBS X0, X0, #1
+            0xB5FF_FF60, // 5: CBNZ X0, -20 -> pc = 0
+            0xD420_0000, // 6: BRK #0
+        ];
+        for &insn in &code {
+            assert!(
+                !can_emit_aarch64(insn),
+                "expected instruction {insn:#010x} to be non-JIT-emittable"
+            );
+        }
+
+        let mut bus_interp = TestBus::new(0x2000, &code);
+        bus_interp.write64(0x1000, 0x1234_5678_9ABC_DEF0);
+        let mut cpu_interp = Arm64State::new();
+        cpu_interp.x[0] = 8;
+        cpu_interp.x[1] = 0x1000;
+
+        let mut bus_jit = TestBus::new(0x2000, &code);
+        bus_jit.write64(0x1000, 0x1234_5678_9ABC_DEF0);
+        let mut cpu_jit = cpu_interp.clone();
+
+        let mut jit = Arm64Jit::new().unwrap();
+        let mut pptc = PptcCache::new(1, 2, None);
+        for pc in [0u64, 4, 8, 12] {
+            pptc.record_block(pc, 1);
+            assert!(jit.compile_block(pc, &mut bus_jit).is_err());
+        }
+        jit.pptc = Some(pptc);
+        assert_eq!(jit.warmup_from_pptc(&mut bus_jit), 0);
+        for pc in [0u64, 4, 8, 12] {
+            assert!(jit.cache.get(BlockKey::new(pc, 0)).is_none());
+        }
+        assert_eq!(jit.compiled_blocks, 0);
+        assert_eq!(jit.block_seq, 0);
+
+        let mut interp_cycles = 0u64;
+        let mut jit_cycles = 0u64;
+        let mut svc_count = 0u32;
+        loop {
+            let (out_i, ci) = interp_run_cycles(&mut cpu_interp, &mut bus_interp, 64);
+            let (out_j, cj) = jit.run_cycles(&mut cpu_jit, &mut bus_jit, 64);
+            interp_cycles += ci;
+            jit_cycles += cj;
+            assert_eq!(out_j, out_i);
+            assert_eq!(cj, ci);
+            assert_eq!(cpu_jit.serialize(), cpu_interp.serialize());
+            assert_eq!(cpu_jit.exclusive_addr, cpu_interp.exclusive_addr);
+            assert_eq!(bus_jit.mem, bus_interp.mem);
+            match out_i {
+                StepOutcome::Svc(0x1E) => svc_count += 1,
+                StepOutcome::Halted => break,
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+
+        assert_eq!(svc_count, 8);
+        assert_eq!(jit_cycles, interp_cycles);
+        assert_eq!(cpu_jit.cycles, cpu_interp.cycles);
+        assert_eq!(jit.compiled_blocks, 0);
+        assert_eq!(jit.block_seq, 0);
+        assert_eq!(jit.cache_hits, 0);
+    }
+}
+

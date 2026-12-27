@@ -7,6 +7,8 @@ if ! command -v blood >/dev/null 2>&1 && [[ -x "$HOME/.blood/bin/blood" ]]; then
 fi
 
 RUNS=5
+RUNS_EXPLICIT=0
+HOMEBREW_FRAMES=30
 SUITE="all"
 SKIP_WASM=0
 
@@ -15,10 +17,12 @@ while [[ $# -gt 0 ]]; do
     --runs)
       [[ $# -ge 2 ]] || { echo "error: missing value for --runs" >&2; exit 1; }
       RUNS="$2"
+      RUNS_EXPLICIT=1
       shift 2
       ;;
     --runs=*)
       RUNS="${1#--runs=}"
+      RUNS_EXPLICIT=1
       shift
       ;;
     --suite)
@@ -30,12 +34,16 @@ while [[ $# -gt 0 ]]; do
       SUITE="${1#--suite=}"
       shift
       ;;
+    --homebrew)
+      SUITE="homebrew"
+      shift
+      ;;
     --skip-wasm)
       SKIP_WASM=1
       shift
       ;;
     -h|--help)
-      echo "usage: ./bench.sh [--runs N] [--suite all|ds|3ds|switch|e2e] [--skip-wasm]"
+      echo "usage: ./bench.sh [--runs N] [--suite all|ds|3ds|switch|e2e|homebrew] [--homebrew] [--skip-wasm]"
       exit 0
       ;;
     *)
@@ -51,12 +59,16 @@ if ! [[ "$RUNS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 case "$SUITE" in
-  all|ds|3ds|switch|e2e) ;;
+  all|ds|3ds|switch|e2e|homebrew) ;;
   *)
-    echo "error: --suite must be all|ds|3ds|switch|e2e (got '$SUITE')" >&2
+    echo "error: --suite must be all|ds|3ds|switch|e2e|homebrew (got '$SUITE')" >&2
     exit 1
     ;;
 esac
+
+if [[ "$SUITE" == "homebrew" && "$RUNS_EXPLICIT" -eq 0 ]]; then
+  RUNS=1
+fi
 
 now_s() {
   python3 -c 'import time; print(f"{time.perf_counter():.6f}")'
@@ -92,6 +104,31 @@ echo "- uname: $(uname -a)"
 echo
 
 mkdir -p "$ROOT/target"
+
+BLOOD_BIN="$ROOT/target/dust-blood-bench"
+RUST_BIN="$ROOT/rust-bench/target/release/dust-rust-bench"
+
+if [[ "$SUITE" == "homebrew" ]]; then
+  if [[ ! -x "$BLOOD_BIN" ]]; then
+    echo "==> Building Blood native (BLOOD_CPU=x86-64-v3 --release --opt 3 --lto full)..."
+    (cd "$ROOT" && BLOOD_CPU=x86-64-v3 blood build dust_bench_cli.main --release --opt 3 --lto full -o "$BLOOD_BIN")
+  fi
+  if [[ ! -x "$RUST_BIN" ]]; then
+    echo "==> Building Rust native (RUSTFLAGS=-C target-cpu=x86-64-v3 --release)..."
+    RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --manifest-path "$ROOT/rust-bench/Cargo.toml"
+  fi
+  ROMS_DIR="$ROOT/target/roms"
+  echo "==> Generating deterministic homebrew test ROMs in $ROMS_DIR..."
+  python3 "$ROOT/tools/gen_homebrew_roms.py" "$ROMS_DIR"
+  echo
+  exec python3 "$ROOT/report.py" \
+    --suite homebrew \
+    --runs "$RUNS" \
+    --roms-dir "$ROMS_DIR" \
+    --frames "$HOMEBREW_FRAMES" \
+    --blood-bin "$BLOOD_BIN" \
+    --rust-bin "$RUST_BIN"
+fi
 
 echo "==> Typechecking Blood workspace..."
 t0="$(now_s)"

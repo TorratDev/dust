@@ -607,6 +607,10 @@ pub struct LaunchData {
     pub skip_firmware: bool,
     #[cfg(feature = "jit")]
     pub use_jit: bool,
+    #[cfg(feature = "blood-core")]
+    pub use_blood_core: bool,
+    #[cfg(feature = "blood-core")]
+    pub ds_slot_rom_path: Option<PathBuf>,
 
     pub save_path: Option<PathBuf>,
     pub save_interval_ms: f32,
@@ -925,6 +929,10 @@ pub(super) fn run(
         skip_firmware,
         #[cfg(feature = "jit")]
         use_jit,
+        #[cfg(feature = "blood-core")]
+        use_blood_core,
+        #[cfg(feature = "blood-core")]
+        ds_slot_rom_path,
 
         save_path,
         save_interval_ms,
@@ -973,13 +981,36 @@ pub(super) fn run(
         return run_non_ds(
             kind,
             rom_path,
+            #[cfg(feature = "blood-core")]
+            use_blood_core,
             shared_state,
             from_ui,
             to_ui,
             frame_tx,
             framerate_ratio_limit,
             paused_framerate_limit,
+            #[cfg(all(feature = "blood-core", feature = "logging"))]
+            logger,
         );
+    }
+
+    #[cfg(feature = "blood-core")]
+    if blood_core_requested(use_blood_core) {
+        if let Some(rom_path) = ds_slot_rom_path.as_deref() {
+            if let Some(core) = try_load_blood_core(emu_api::ConsoleKind::Ds, rom_path) {
+                return run_blood_core(
+                    core,
+                    shared_state,
+                    from_ui,
+                    to_ui,
+                    frame_tx,
+                    framerate_ratio_limit,
+                    paused_framerate_limit,
+                    #[cfg(feature = "logging")]
+                    logger,
+                );
+            }
+        }
     }
 
     let firmware_flash = Flash::new(
@@ -1614,18 +1645,235 @@ fn run_ds_loop<H: DsHost>(
     frame_tx
 }
 
-#[cfg(any(feature = "3ds", feature = "switch"))]
-#[allow(clippy::too_many_arguments)]
-fn run_non_ds(
+#[cfg(any(feature = "3ds", feature = "switch", feature = "blood-core"))]
+fn apply_input_changes(
     kind: emu_api::ConsoleKind,
-    rom_path: PathBuf,
+    input_state: &mut emu_api::InputState,
+    changes: input::Changes,
+) {
+    use dust_core::emu::input::Keys;
+    use emu_api::{Buttons, TouchPoint};
+    let map_keys = |k: Keys, buttons: &mut Buttons, set: bool| {
+        let pairs = [
+            (Keys::A, Buttons::A),
+            (Keys::B, Buttons::B),
+            (Keys::X, Buttons::X),
+            (Keys::Y, Buttons::Y),
+            (Keys::L, Buttons::L),
+            (Keys::R, Buttons::R),
+            (Keys::UP, Buttons::UP),
+            (Keys::DOWN, Buttons::DOWN),
+            (Keys::LEFT, Buttons::LEFT),
+            (Keys::RIGHT, Buttons::RIGHT),
+            (Keys::START, Buttons::START),
+            (Keys::SELECT, Buttons::SELECT),
+        ];
+        for (dk, bk) in pairs {
+            if k.contains(dk) {
+                buttons.set(bk, set);
+            }
+        }
+    };
+    map_keys(changes.pressed, &mut input_state.buttons, true);
+    map_keys(changes.released, &mut input_state.buttons, false);
+    if let Some(tp) = changes.touch_pos {
+        let (touch_w, touch_h) = match kind {
+            emu_api::ConsoleKind::Ds => (256u32, 192u32),
+            _ => (320u32, 240u32),
+        };
+        input_state.touch = tp.map(|[x, y]| TouchPoint {
+            x: ((x as u32 * touch_w) / 4096).min(touch_w - 1) as u16,
+            y: ((y as u32 * touch_h) / 3072).min(touch_h - 1) as u16,
+        });
+    }
+}
+
+#[cfg(feature = "blood-core")]
+fn blood_core_requested(use_blood_core: bool) -> bool {
+    use_blood_core || std::env::var("DUST_BACKEND").as_deref() == Ok("blood")
+}
+
+#[cfg(feature = "blood-core")]
+fn try_load_blood_core(
+    kind: emu_api::ConsoleKind,
+    rom_path: &std::path::Path,
+) -> Option<emu_api::BloodConsoleCore> {
+    let rom_bytes = match fs::read(rom_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warning!(
+                "Blood core fallback",
+                "Couldn't read {} ROM `{}` for Blood core ({err}); falling back to Rust core.",
+                kind.display_name(),
+                rom_path.display()
+            );
+            return None;
+        }
+    };
+    match emu_api::BloodConsoleCore::from_env(kind, &rom_bytes) {
+        Ok(core) => Some(core),
+        Err(err) => {
+            warning!(
+                "Blood core fallback",
+                "Couldn't load Blood core for {} ({err}); falling back to Rust core.",
+                kind.display_name()
+            );
+            None
+        }
+    }
+}
+
+#[cfg(feature = "blood-core")]
+#[allow(clippy::too_many_arguments)]
+fn run_blood_core(
+    mut core: emu_api::BloodConsoleCore,
     shared_state: Arc<SharedState>,
     from_ui: crossbeam_channel::Receiver<Message>,
     to_ui: crossbeam_channel::Sender<Notification>,
     frame_tx: triple_buffer::Sender<FrameData>,
     framerate_ratio_limit: Option<f32>,
     paused_framerate_limit: f32,
+    #[cfg(feature = "logging")] logger: slog::Logger,
 ) -> triple_buffer::Sender<FrameData> {
+    use emu_api::ConsoleCore;
+
+    let kind = core.console_kind();
+    let mut input_state = emu_api::InputState::default();
+    let output = Rc::new(RefCell::new(Output::new(
+        frame_tx,
+        false,
+        framerate_ratio_limit.map(|value| FRAME_BASE_INTERVAL.div_f32(value)),
+    )));
+    let mut paused_frame_interval = Duration::from_secs(1).div_f32(paused_framerate_limit);
+    let mut last_gpu_replay: Option<crate::blood_gpu::BloodGpuReplayPass> = None;
+
+    'run_loop: loop {
+        for message in from_ui.try_iter() {
+            match message {
+                Message::Stop => break 'run_loop,
+                Message::UpdateInput(changes) => {
+                    apply_input_changes(kind, &mut input_state, changes);
+                    core.set_input(&input_state);
+                }
+                Message::Reset => {
+                    if let Err(err) = core.reset() {
+                        warning!(
+                            "Blood core reset error",
+                            "Failed to reset {} Blood core: {err}",
+                            kind.display_name()
+                        );
+                    }
+                    last_gpu_replay = None;
+                }
+                Message::UpdateFramerateLimit(value) => {
+                    output.borrow_mut().frame_interval =
+                        value.map(|value| FRAME_BASE_INTERVAL.div_f32(value));
+                }
+                Message::UpdatePausedFramerateLimit(value) => {
+                    paused_frame_interval = Duration::from_secs(1).div_f32(value);
+                }
+                _ => {}
+            }
+        }
+
+        let mut playing = shared_state.playing.load(Ordering::Relaxed);
+        let mut output_ref = output.borrow_mut();
+        if playing {
+            let layout = core.screen_layout();
+            let frame = output_ref.frame();
+            if frame.fb.layout != layout {
+                frame.fb.resize(layout);
+            }
+            let outcome = core.run_frame(&mut frame.fb);
+            if let Some(gpu_bytes) = core.read_gpu_cmd_frame() {
+                if let Some(summary) = crate::blood_gpu::replay_frame_summary(&gpu_bytes) {
+                    let is_new_interval_frame = summary.frame_index % 60 == 0
+                        && last_gpu_replay
+                            .as_ref()
+                            .map_or(true, |prev| prev.frame_index != summary.frame_index);
+                    if is_new_interval_frame {
+                        #[cfg(feature = "logging")]
+                        slog::debug!(
+                            logger,
+                            "Blood GPU replay frame";
+                            "console" => kind.display_name(),
+                            "frame" => summary.frame_index,
+                            "width" => summary.width,
+                            "height" => summary.height,
+                            "draws" => summary.draw_calls.len(),
+                            "vertices" => summary.total_vertices,
+                            "shader_switches" => summary.shader_switches,
+                            "presents" => summary.present_count,
+                        );
+                    }
+                    last_gpu_replay = Some(summary);
+                }
+            }
+            match outcome {
+                Ok(emu_api::FrameOutcome::Shutdown) => {
+                    let _ = to_ui.send(Notification::Stopped);
+                    playing = false;
+                }
+                Ok(emu_api::FrameOutcome::Finished) => {}
+                Err(err) => {
+                    error!(
+                        "Blood core runtime error",
+                        "{} Blood core failed during run_frame: {err}",
+                        kind.display_name()
+                    );
+                    let _ = to_ui.send(Notification::Stopped);
+                    playing = false;
+                }
+            }
+            output_ref.finish_frame();
+        } else {
+            output_ref.finish_frame();
+        }
+        drop(output_ref);
+
+        let interval = if playing {
+            output.borrow().frame_interval
+        } else {
+            Some(paused_frame_interval)
+        };
+        Output::pace(&output, interval, sleep);
+    }
+
+    let frame_tx = output.borrow_mut().take_frame_tx();
+    frame_tx
+}
+
+#[cfg(any(feature = "3ds", feature = "switch"))]
+#[allow(clippy::too_many_arguments)]
+fn run_non_ds(
+    kind: emu_api::ConsoleKind,
+    rom_path: PathBuf,
+    #[cfg(feature = "blood-core")] use_blood_core: bool,
+    shared_state: Arc<SharedState>,
+    from_ui: crossbeam_channel::Receiver<Message>,
+    to_ui: crossbeam_channel::Sender<Notification>,
+    frame_tx: triple_buffer::Sender<FrameData>,
+    framerate_ratio_limit: Option<f32>,
+    paused_framerate_limit: f32,
+    #[cfg(all(feature = "blood-core", feature = "logging"))] logger: slog::Logger,
+) -> triple_buffer::Sender<FrameData> {
+    #[cfg(feature = "blood-core")]
+    if blood_core_requested(use_blood_core) {
+        if let Some(core) = try_load_blood_core(kind, &rom_path) {
+            return run_blood_core(
+                core,
+                shared_state,
+                from_ui,
+                to_ui,
+                frame_tx,
+                framerate_ratio_limit,
+                paused_framerate_limit,
+                #[cfg(feature = "logging")]
+                logger,
+            );
+        }
+    }
+
     let metadata = emu_api::parse_rom_metadata(&rom_path);
     let mut backend = match kind {
         #[cfg(feature = "3ds")]
@@ -1665,37 +1913,7 @@ fn run_non_ds(
             match message {
                 Message::Stop => break 'run_loop,
                 Message::UpdateInput(changes) => {
-                    use dust_core::emu::input::Keys;
-                    use emu_api::{Buttons, TouchPoint};
-                    let map_keys = |k: Keys, buttons: &mut Buttons, set: bool| {
-                        let pairs = [
-                            (Keys::A, Buttons::A),
-                            (Keys::B, Buttons::B),
-                            (Keys::X, Buttons::X),
-                            (Keys::Y, Buttons::Y),
-                            (Keys::L, Buttons::L),
-                            (Keys::R, Buttons::R),
-                            (Keys::UP, Buttons::UP),
-                            (Keys::DOWN, Buttons::DOWN),
-                            (Keys::LEFT, Buttons::LEFT),
-                            (Keys::RIGHT, Buttons::RIGHT),
-                            (Keys::START, Buttons::START),
-                            (Keys::SELECT, Buttons::SELECT),
-                        ];
-                        for (dk, bk) in pairs {
-                            if k.contains(dk) {
-                                buttons.set(bk, set);
-                            }
-                        }
-                    };
-                    map_keys(changes.pressed, &mut input_state.buttons, true);
-                    map_keys(changes.released, &mut input_state.buttons, false);
-                    if let Some(tp) = changes.touch_pos {
-                        input_state.touch = tp.map(|[x, y]| TouchPoint {
-                            x: ((x as u32 * 320) / 4096).min(319) as u16,
-                            y: ((y as u32 * 240) / 3072).min(239) as u16,
-                        });
-                    }
+                    apply_input_changes(kind, &mut input_state, changes);
                     match &mut backend {
                         #[cfg(feature = "3ds")]
                         ConsoleBackend::Ctr(core) => core.set_input(&input_state),

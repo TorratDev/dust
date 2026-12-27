@@ -5,26 +5,122 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Dust Blood WASM Player (Zero COOP/COEP)</title>
   <style>
-    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
-    body { margin: 0; padding: 24px; background: #0e1015; color: #e8ecf2; display: flex; flex-direction: column; align-items: center; gap: 16px; }
-    header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-    button, label.picker { background: #232938; color: #eef2ff; border: 1px solid #394158; border-radius: 8px; padding: 8px 14px; cursor: pointer; font-size: 14px; }
-    button:hover, label.picker:hover { background: #2e364a; }
-    input[type=file] { display: none; }
-    canvas { border: 1px solid #2b3245; border-radius: 10px; image-rendering: pixelated; background: #000; max-width: 95vw; max-height: 75vh; }
-    #status { font-family: ui-monospace, monospace; font-size: 13px; color: #9aa7bd; }
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px;
+      background: #0e1015;
+      color: #e8ecf2;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      min-height: 100vh;
+    }
+    h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: 0.01em; }
+    .subtitle { margin: -8px 0 4px; font-size: 13px; color: #8c9bb3; }
+    header.controls {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      align-items: center;
+      gap: 10px;
+      max-width: 960px;
+    }
+    button, select, label.picker {
+      background: #232938;
+      color: #eef2ff;
+      border: 1px solid #394158;
+      border-radius: 8px;
+      padding: 8px 13px;
+      cursor: pointer;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    button:hover:not(:disabled), select:hover:not(:disabled), label.picker:hover {
+      background: #2e364a;
+    }
+    button:disabled, select:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    input[type="file"] { display: none; }
+    .telemetry {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: #9aa7bd;
+      background: #151922;
+      border: 1px solid #262d3f;
+      border-radius: 8px;
+      padding: 6px 14px;
+    }
+    .telemetry span strong { color: #dce4f5; font-weight: 600; }
+    canvas {
+      border: 1px solid #2b3245;
+      border-radius: 10px;
+      image-rendering: pixelated;
+      background: #000;
+      max-width: 95vw;
+      max-height: 70vh;
+    }
+    #status {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: #9aa7bd;
+      text-align: center;
+      max-width: 92vw;
+    }
+    .keys {
+      font-size: 12px;
+      color: #7c89a1;
+      text-align: center;
+      max-width: 720px;
+    }
   </style>
 </head>
 <body>
   <h1>Dust Blood WASM</h1>
-  <header>
-    <label class="picker">Load ROM (.nds / .3dsx / .nro)<input id="romInput" type="file" accept=".nds,.3dsx,.nro,.nso" /></label>
+  <p class="subtitle">DS / 3DS / Switch &middot; zero imports &middot; no COOP/COEP headers required</p>
+
+  <header class="controls">
+    <select id="consoleSelect" aria-label="Target console">
+      <option value="auto" selected>Console: Auto</option>
+      <option value="0">DS (.nds)</option>
+      <option value="1">3DS (.3dsx)</option>
+      <option value="2">Switch (.nro)</option>
+    </select>
+    <label class="picker">
+      Load ROM
+      <input id="romInput" type="file" accept=".nds,.3dsx,.elf,.ncch,.nro,.nso" />
+    </label>
     <button id="pauseBtn" disabled>Pause</button>
     <button id="resetBtn" disabled>Reset</button>
-    <button id="smokeBtn">Run 60f Self-Test</button>
+    <button id="saveStateBtn" disabled>Save State</button>
+    <button id="loadStateBtn" disabled>Load State</button>
+    <button id="smokeBtn" disabled>Run 60f Self-Test</button>
   </header>
+
+  <div class="telemetry" aria-live="polite">
+    <span>Console: <strong id="consoleLabel">—</strong></span>
+    <span>Frames: <strong id="frameCount">0</strong></span>
+    <span>FPS: <strong id="fpsCounter">0.0</strong></span>
+    <span>Renderer: <strong id="rendererLabel">—</strong></span>
+  </div>
+
   <canvas id="screen" width="256" height="384"></canvas>
   <div id="status">Loading dust_blood.wasm...</div>
+  <div class="keys">
+    Keys: Arrows = D-Pad &middot; Z = A &middot; X = B &middot; A = X &middot; S = Y &middot; Q = L &middot; W = R &middot; Enter = Start &middot; Right Shift = Select
+  </div>
+
   <script type="module" src="./app.js"></script>
 </body>
 </html>
