@@ -646,7 +646,7 @@ mod tests {
                 FrameData::default(),
                 FrameData::default(),
             ]);
-            let output = Rc::new(RefCell::new(Output::new(frame_tx, false, frame_interval)));
+            let output = Rc::new(RefCell::new(Output::new(frame_tx, false, frame_interval, false)));
             let deferred = Rc::new(RefCell::new(VecDeque::new()));
             let (to_ui, to_ui_rx) = crossbeam_channel::unbounded();
             #[cfg(feature = "gdb-server")]

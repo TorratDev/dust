@@ -60,11 +60,12 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev clang lld
+          sudo apt-get install -y --no-install-recommends libasound2-dev libsdl2-dev clang lld
 
       - name: Validate benchmark scripts & generate homebrew test ROMs
         run: |
           bash -n experiments/blood-dust/bench.sh
+          bash -n experiments/blood-dust/bench_desktop.sh
           python3 -m py_compile \
             experiments/blood-dust/tools/gen_homebrew_roms.py \
             experiments/blood-dust/report.py
@@ -163,6 +164,18 @@ jobs:
             -Ltarget -ldust_blood_core -Wl,-rpath,'$ORIGIN' \
             -o target/test_cabi
           ./target/test_cabi
+
+      - name: Build Blood desktop frontend and smoke benchmark
+        if: steps.blood.outputs.available == 'true'
+        working-directory: experiments/blood-dust
+        run: |
+          mkdir -p target
+          blood build dust_desktop.main --release --opt 3 --lto full \
+            -o target/dust-blood-desktop
+          SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
+            ./target/dust-blood-desktop --rom target/roms/homebrew_ds_3d.nds \
+            --bench-frames 30 --no-audio --no-vsync | tee /tmp/desktop_bench.txt
+          grep -q 'fb_hash=0xbc52c854787b4034' /tmp/desktop_bench.txt
 
       - name: Build Blood WASM core (`dust_wasm`)
         if: steps.blood.outputs.available == 'true'

@@ -39,3 +39,4 @@ workspace fija `0.0.23`).
 - `compare_roms.py`: compara hashes `ROM_RESULT` entre los harness Blood y Rust (5 ROMs homebrew DS, 2D + 3D, y ROMs reales como `ref660.nds`).
 - `../bench.sh --rom-homebrew --rom-frames 30 --runs 3`: benchmark intercalado Blood vs Rust de los 5 ROMs DS homebrew con tabla combinada y puerta de paridad.
 - `../bench.sh --rom-only --rom /ruta/rom.nds --rom-frames 30 --runs 3`: benchmark intercalado con verificación de paridad sobre un ROM real (p.ej. `ref660.nds` a 30/120 frames).
+- `../bench_desktop.sh --rom-homebrew --frames 30 --runs 3`: comparativa de frontends desktop (Blood SDL2 vs desktop Rust vs Blood core por C ABI vs headless) con `emu`/`present`/`wall` ms/frame y `fb_hash`; en ROMs cifrados usar `--rom <rom.nds>`.

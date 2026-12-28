@@ -6,6 +6,8 @@ use emu_api::{FrameBuffer, ScreenLayout};
 pub struct FrameData {
     pub fb: FrameBuffer,
     pub fps: f32,
+    /// Number of frames sent to the UI so far (used by desktop benchmarks).
+    pub presented: u64,
     #[cfg(feature = "debug-views")]
     pub debug: debug_views::FrameData,
 }
@@ -26,6 +28,7 @@ impl Default for FrameData {
         FrameData {
             fb: FrameBuffer::new(ScreenLayout::DS),
             fps: 0.0,
+            presented: 0,
             #[cfg(feature = "debug-views")]
             debug: debug_views::FrameData::new(),
         }

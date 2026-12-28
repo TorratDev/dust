@@ -28,7 +28,7 @@ Standalone browser player for `dust_blood.wasm` — a zero-import WebAssembly bu
 | `timings.blood` | Real ARM9/ARM7 bus, fetch, data, DMA, TCM and CP15 cycle timings |
 | `savestate.blood` | Versioned (`DSSV` v8, adds `div_due`/`sqrt_due` for DIV/SQRT busy deadlines; v7 no longer loads) state serialization for all core subsystems |
 
-There are **208** Blood unit tests in the workspace (`packages/ds`, including the audio-boundary, DMA 16-bit readback/write, transient audio-restart, timed-DMA, DIV/SQRT busy/deadline and GX FIFO IRQ/SWAP_BUFFERS tests; 208/208 passed in the last full `blood test` run, `blood check` OK).
+There are **208** Blood unit tests in the workspace (`packages/ds`, including the audio-boundary, DMA 16-bit readback/write, transient audio-restart, timed-DMA, DIV/SQRT busy/deadline and GX FIFO IRQ/SWAP_BUFFERS tests; 210/210 passed in the last full `blood test` run, `blood check` OK).
 
 ### Current DS limitations
 

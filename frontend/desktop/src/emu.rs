@@ -65,6 +65,8 @@ pub struct Output {
     fps: f32,
     /// Frames sent to the UI so far.
     pub presented: u64,
+    /// Benchmark mode: present every emulated frame regardless of the 60 Hz limiter.
+    pub bench_uncapped: bool,
 }
 
 impl Output {
@@ -72,6 +74,7 @@ impl Output {
         frame_tx: triple_buffer::Sender<FrameData>,
         renderer_2d_is_accel: bool,
         frame_interval: Option<Duration>,
+        bench_uncapped: bool,
     ) -> Self {
         let now = Instant::now();
         Output {
@@ -84,6 +87,7 @@ impl Output {
             last_fps_calc_time: now,
             fps: 0.0,
             presented: 0,
+            bench_uncapped,
         }
     }
 
@@ -103,8 +107,9 @@ impl Output {
     }
 
     pub fn should_present(&self) -> bool {
-        self.frame_interval
-            .is_some_and(|interval| interval >= FRAME_BASE_INTERVAL)
+        self.bench_uncapped
+            || self.frame_interval
+                .is_some_and(|interval| interval >= FRAME_BASE_INTERVAL)
             || self.last_present_time.elapsed() >= FRAME_BASE_INTERVAL
     }
 
@@ -133,6 +138,7 @@ impl Output {
         let fps = self.fps;
         let frame_tx = self.frame_tx.as_mut().unwrap();
         frame_tx.current().fps = fps;
+        frame_tx.current().presented = self.presented;
         frame_tx.finish();
     }
 
@@ -625,6 +631,7 @@ pub struct LaunchData {
 
     pub framerate_ratio_limit: Option<f32>,
     pub paused_framerate_limit: f32,
+    pub bench_uncapped: bool,
 
     pub sync_to_audio: bool,
     pub audio_muted: bool,
@@ -649,6 +656,25 @@ pub struct LaunchData {
 
     #[cfg(feature = "logging")]
     pub logger: slog::Logger,
+}
+
+fn bench_input_changes(frame: u64) -> input::Changes {
+    use dust_core::emu::input::Keys;
+    let key = |f: u64| match f % 8 {
+        0 => Keys::A,
+        1 => Keys::B,
+        2 => Keys::SELECT,
+        3 => Keys::START,
+        4 => Keys::RIGHT,
+        5 => Keys::LEFT,
+        6 => Keys::UP,
+        _ => Keys::DOWN,
+    };
+    input::Changes {
+        pressed: key(frame),
+        released: if frame == 0 { Keys::empty() } else { key(frame - 1) },
+        touch_pos: None,
+    }
 }
 
 fn make_audio_backend(
@@ -947,6 +973,7 @@ pub(super) fn run(
 
         framerate_ratio_limit,
         paused_framerate_limit,
+        bench_uncapped,
 
         sync_to_audio,
         audio_muted,
@@ -989,6 +1016,7 @@ pub(super) fn run(
             frame_tx,
             framerate_ratio_limit,
             paused_framerate_limit,
+            bench_uncapped,
             #[cfg(all(feature = "blood-core", feature = "logging"))]
             logger,
         );
@@ -1006,6 +1034,7 @@ pub(super) fn run(
                     frame_tx,
                     framerate_ratio_limit,
                     paused_framerate_limit,
+                    bench_uncapped,
                     #[cfg(feature = "logging")]
                     logger,
                 );
@@ -1071,6 +1100,7 @@ pub(super) fn run(
         frame_tx,
         renderer_2d_is_accel,
         framerate_ratio_limit.map(|value| FRAME_BASE_INTERVAL.div_f32(value)),
+        bench_uncapped,
     )));
     // Messages an agent step took from the channel to look for input and stops; handled first.
     let deferred_messages = Rc::new(RefCell::new(VecDeque::new()));
@@ -1199,6 +1229,7 @@ fn run_ds_loop<H: DsHost>(
     }
 
     let mut paused_frame_interval = Duration::from_secs(1).div_f32(paused_framerate_limit);
+    let mut bench_frame: u64 = 0u64;
 
     let mut save_interval = Duration::from_secs_f32(save_interval_ms);
     let mut last_save_flush_time = Instant::now();
@@ -1540,6 +1571,10 @@ fn run_ds_loop<H: DsHost>(
         playing &= shared_state.playing.load(Ordering::Relaxed);
 
         if playing {
+            if output.borrow().bench_uncapped {
+                emu.update_input(bench_input_changes(bench_frame));
+                bench_frame += 1;
+            }
             #[cfg(not(feature = "gdb-server"))]
             let run_output = emu.run_frame();
             #[cfg(feature = "gdb-server")]
@@ -1733,6 +1768,7 @@ fn run_blood_core(
     frame_tx: triple_buffer::Sender<FrameData>,
     framerate_ratio_limit: Option<f32>,
     paused_framerate_limit: f32,
+    bench_uncapped: bool,
     #[cfg(feature = "logging")] logger: slog::Logger,
 ) -> triple_buffer::Sender<FrameData> {
     use emu_api::ConsoleCore;
@@ -1743,8 +1779,10 @@ fn run_blood_core(
         frame_tx,
         false,
         framerate_ratio_limit.map(|value| FRAME_BASE_INTERVAL.div_f32(value)),
+        bench_uncapped,
     )));
     let mut paused_frame_interval = Duration::from_secs(1).div_f32(paused_framerate_limit);
+    let mut bench_frame: u64 = 0u64;
     let mut last_gpu_replay: Option<crate::blood_gpu::BloodGpuReplayPass> = None;
 
     'run_loop: loop {
@@ -1779,6 +1817,12 @@ fn run_blood_core(
         let mut playing = shared_state.playing.load(Ordering::Relaxed);
         let mut output_ref = output.borrow_mut();
         if playing {
+            if output_ref.bench_uncapped {
+                let changes = bench_input_changes(bench_frame);
+                apply_input_changes(kind, &mut input_state, changes);
+                core.set_input(&input_state);
+                bench_frame += 1;
+            }
             let layout = core.screen_layout();
             let frame = output_ref.frame();
             if frame.fb.layout != layout {
@@ -1855,6 +1899,7 @@ fn run_non_ds(
     frame_tx: triple_buffer::Sender<FrameData>,
     framerate_ratio_limit: Option<f32>,
     paused_framerate_limit: f32,
+    bench_uncapped: bool,
     #[cfg(all(feature = "blood-core", feature = "logging"))] logger: slog::Logger,
 ) -> triple_buffer::Sender<FrameData> {
     #[cfg(feature = "blood-core")]
@@ -1905,6 +1950,7 @@ fn run_non_ds(
         frame_tx,
         false,
         framerate_ratio_limit.map(|value| FRAME_BASE_INTERVAL.div_f32(value)),
+        bench_uncapped,
     )));
     let mut paused_frame_interval = Duration::from_secs(1).div_f32(paused_framerate_limit);
 

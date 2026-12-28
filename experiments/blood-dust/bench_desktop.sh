@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# Comparativa de rendimiento del frontend desktop Blood (SDL2) frente al
+# frontend desktop Rust y los benchmarks headless de ambos cores.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
+cd "$ROOT"
+
+BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-local}"
+export BLOOD_TOOLCHAIN
+
+FRAMES=30
+RUNS=3
+ROM_HOMEBREW=0
+ROM_PATH=""
+SKIP_RUST_DESKTOP=0
+DUMMY_SDL=0
+
+BLOOD_DESKTOP_BIN="${DUST_BLOOD_DESKTOP_BIN:-$ROOT/target/dust-blood-desktop}"
+BLOOD_HEADLESS_BIN="${DUST_BLOOD_BENCH_BIN:-$ROOT/target/dust-blood-bench}"
+RUST_HEADLESS_BIN="${DUST_RUST_BENCH_BIN:-$ROOT/rust-bench/target/release/dust-rust-bench}"
+RUST_DESKTOP_BIN="${DUST_RUST_DESKTOP_BIN:-$REPO_ROOT/target/release/dust-desktop}"
+BLOOD_CORE_LIB="${DUST_BLOOD_CORE_LIB:-$ROOT/target/libdust_blood_core.so}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --rom)
+            ROM_PATH="$2"
+            shift 2
+            ;;
+        --rom-homebrew)
+            ROM_HOMEBREW=1
+            shift
+            ;;
+        --frames)
+            FRAMES="$2"
+            shift 2
+            ;;
+        --runs)
+            RUNS="$2"
+            shift 2
+            ;;
+        --skip-rust-desktop)
+            SKIP_RUST_DESKTOP=1
+            shift
+            ;;
+        --dummy-sdl)
+            DUMMY_SDL=1
+            shift
+            ;;
+        -h|--help)
+            echo "usage: bench_desktop.sh [--rom <path> | --rom-homebrew] [--frames N] [--runs R] [--skip-rust-desktop] [--dummy-sdl]"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ -z "$ROM_PATH" && "$ROM_HOMEBREW" -eq 0 ]]; then
+    echo "error: pass --rom <path> or --rom-homebrew" >&2
+    exit 1
+fi
+if [[ "$RUNS" -lt 1 || "$FRAMES" -lt 1 ]]; then
+    echo "error: --frames and --runs must be >= 1" >&2
+    exit 1
+fi
+
+BLOOD_BIN="$HOME/.blood/bin/blood"
+if [[ ! -x "$BLOOD_BIN" ]]; then
+    BLOOD_BIN="blood"
+fi
+
+echo "==> Building Blood desktop frontend (release --opt 3 --lto full)..."
+BLOOD_CPU=x86-64-v3 "$BLOOD_BIN" build dust_desktop.main --release --opt 3 --lto full -o "$BLOOD_DESKTOP_BIN"
+if [[ ! -x "$BLOOD_HEADLESS_BIN" ]]; then
+    BLOOD_CPU=x86-64-v3 "$BLOOD_BIN" build dust_bench_cli.main --release --opt 3 --lto full -o "$BLOOD_HEADLESS_BIN"
+fi
+if [[ "$SKIP_RUST_DESKTOP" -eq 0 && -x "$RUST_DESKTOP_BIN" && ! -f "$BLOOD_CORE_LIB" ]]; then
+    "$BLOOD_BIN" build dust_cabi --release --opt 3 --lto full --emit cdylib -o "$BLOOD_CORE_LIB"
+fi
+
+ROMS=()
+if [[ "$ROM_HOMEBREW" -eq 1 ]]; then
+    for r in homebrew_ds.nds homebrew_ds_bg4.nds homebrew_ds_obj.nds homebrew_ds_affine.nds homebrew_ds_3d.nds; do
+        if [[ -f "target/roms/$r" ]]; then
+            ROMS+=("target/roms/$r")
+        fi
+    done
+    if [[ ${#ROMS[@]} -eq 0 ]]; then
+        echo "error: no homebrew ROMs in target/roms (run tools/gen_homebrew_roms.py)" >&2
+        exit 1
+    fi
+else
+    ROMS+=("$ROM_PATH")
+fi
+
+SDL_PREFIX=()
+if [[ "$DUMMY_SDL" -eq 1 ]]; then
+    SDL_PREFIX=(env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy)
+elif [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+    SDL_PREFIX=(env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy)
+fi
+
+TMPDIR_BENCH="$(mktemp -d "${TMPDIR:-/tmp}/dust-desktop-bench.XXXXXX")"
+trap 'rm -rf "$TMPDIR_BENCH"' EXIT
+RESULTS="$TMPDIR_BENCH/results.tsv"
+: > "$RESULTS"
+
+run_backend() {
+    local backend="$1"
+    local rom="$2"
+    local run="$3"
+    local out="$TMPDIR_BENCH/out.txt"
+    : > "$out"
+    set +e
+    case "$backend" in
+        blood_desktop)
+            ${SDL_PREFIX[@]+"${SDL_PREFIX[@]}"} "$BLOOD_DESKTOP_BIN" --rom "$rom" --bench-frames "$FRAMES" --no-audio --no-vsync >"$out" 2>&1
+            ;;
+        blood_headless)
+            "$BLOOD_HEADLESS_BIN" --rom "$rom" --frames "$FRAMES" >"$out" 2>&1
+            ;;
+        rust_desktop)
+            "$RUST_DESKTOP_BIN" --bench-frames "$FRAMES" "$rom" >"$out" 2>&1
+            ;;
+        rust_desktop_blood)
+            DUST_BLOOD_CORE_LIB="$BLOOD_CORE_LIB" DUST_BACKEND=blood "$RUST_DESKTOP_BIN" --bench-frames "$FRAMES" "$rom" >"$out" 2>&1
+            ;;
+        rust_headless)
+            "$RUST_HEADLESS_BIN" --rom "$rom" --frames "$FRAMES" >"$out" 2>&1
+            ;;
+    esac
+    local rc=$?
+    set -e
+    local line=""
+    if [[ "$backend" == *_headless ]]; then
+        local bench_line rom_line
+        bench_line="$(grep -m1 '^BENCH ' "$out" || true)"
+        rom_line="$(grep -m1 '^ROM_RESULT ' "$out" || true)"
+        line="${bench_line} ${rom_line}"
+    else
+        line="$(grep -m1 '^DESKTOP_BENCH ' "$out" || true)"
+    fi
+    if [[ $rc -ne 0 || -z "$line" ]]; then
+        line="FAILED rc=$rc $(tail -n 1 "$out" | tr '\t' ' ')"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$backend" "$rom" "$run" "$rc" "$line" >> "$RESULTS"
+}
+
+for run in $(seq 1 "$RUNS"); do
+    for rom in "${ROMS[@]}"; do
+        run_backend blood_desktop "$rom" "$run"
+        if [[ -x "$BLOOD_HEADLESS_BIN" ]]; then
+            run_backend blood_headless "$rom" "$run"
+        fi
+        if [[ "$SKIP_RUST_DESKTOP" -eq 0 && -x "$RUST_DESKTOP_BIN" ]]; then
+            run_backend rust_desktop "$rom" "$run"
+            if [[ -f "$BLOOD_CORE_LIB" ]]; then
+                run_backend rust_desktop_blood "$rom" "$run"
+            fi
+        fi
+        if [[ -x "$RUST_HEADLESS_BIN" ]]; then
+            run_backend rust_headless "$rom" "$run"
+        fi
+    done
+done
+
+python3 - "$RESULTS" "$FRAMES" <<'PYEOF'
+import statistics, sys, re
+path, frames = sys.argv[1], sys.argv[2]
+
+def kv(line):
+    out = {}
+    for tok in line.split():
+        if '=' in tok:
+            k, v = tok.split('=', 1)
+            out[k] = v
+    return out
+
+rows = {}
+order = []
+with open(path) as f:
+    for line in f:
+        parts = line.rstrip('\n').split('\t')
+        if len(parts) != 5:
+            continue
+        backend, rom, run, rc, text = parts
+        key = (backend, rom)
+        if key not in rows:
+            rows[key] = []
+            order.append(key)
+        rows[key].append((int(rc), text))
+
+print()
+print("| ROM | Backend | frames | emu ms/f | present ms/f | wall ms/f | p50 ms | p99 ms | FPS | fb_hash | status |")
+print("|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|")
+for backend, rom in order:
+    entries = rows[(backend, rom)]
+    emu_ms, present_ms, wall_ms, p50_ms, p99_ms, hashes, fps_vals = [], [], [], [], [], set(), []
+    ok = True
+    for rc, text in entries:
+        if rc != 0 or text.startswith('FAILED'):
+            ok = False
+            continue
+        d = kv(text)
+        if 'emu_ms_per_frame' in d:
+            emu_ms.append(float(d['emu_ms_per_frame']))
+        if 'present_ms_per_frame' in d:
+            present_ms.append(float(d['present_ms_per_frame']))
+        if 'wall_ms_per_frame' in d:
+            wall_ms.append(float(d['wall_ms_per_frame']))
+        elif 'ms_per_frame' in d:
+            wall_ms.append(float(d['ms_per_frame']))
+        if 'emu_p50_ns' in d:
+            p50_ms.append(float(d['emu_p50_ns']) / 1e6)
+        elif 'p50_ns' in d:
+            p50_ms.append(float(d['p50_ns']) / 1e6)
+        if 'emu_p99_ns' in d:
+            p99_ms.append(float(d['emu_p99_ns']) / 1e6)
+        elif 'p99_ns' in d:
+            p99_ms.append(float(d['p99_ns']) / 1e6)
+        if 'fb_hash' in d:
+            hashes.add(d['fb_hash'])
+        if text.startswith('BENCH '):
+            if 'fps' in d:
+                fps_vals.append(float(d['fps']))
+        elif wall_ms:
+            fps_vals.append(1000.0 / wall_ms[-1])
+    if not ok or not wall_ms:
+        print(f"| `{rom}` | {backend} | {frames} | - | - | - | - | - | - | - | FAIL |")
+        continue
+    med = lambda xs: statistics.median(xs) if xs else None
+    m_emu = med(emu_ms)
+    m_present = med(present_ms)
+    m_wall = med(wall_ms)
+    m_p50 = med(p50_ms)
+    m_p99 = med(p99_ms)
+    fps = 1000.0 / m_wall if m_wall else 0.0
+    fb = ','.join(sorted(hashes)) if hashes else '-'
+    fmt = lambda v: f"{v:.3f}" if v is not None else "-"
+    print(f"| `{rom}` | {backend} | {frames} | {fmt(m_emu)} | {fmt(m_present)} | {fmt(m_wall)} | {fmt(m_p50)} | {fmt(m_p99)} | {fps:.2f} | `{fb}` | OK |")
+PYEOF
