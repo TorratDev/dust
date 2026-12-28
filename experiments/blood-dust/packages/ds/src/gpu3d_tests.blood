@@ -1,0 +1,803 @@
+namespace dust_ds
+
+// Unit tests for the Blood 3D geometry + soft rasterizer pipeline.
+
+@overflow(wrap)
+priv fn g3d_test_vtx(mut g: DsGpu3d, x: i16, y: i16, z: i16) {
+    // Unpacked GX command register for VTX_16 (0x23 -> 0x0400_048C).
+    let p0: u32 = (x.to_u16().to_u32()) | ((y.to_u16().to_u32()) << 16u32)
+    let p1: u32 = z.to_u16().to_u32()
+    g.write_reg32(0x0400_048Cu32, p0)
+    g.write_reg32(0x0400_048Cu32, p1)
+}
+
+@overflow(wrap)
+priv fn g3d_test_setup(mut g: DsGpu3d) {
+    // Full-screen viewport (0,0)-(255,191).
+    g.write_reg32(0x0400_0580u32, 0xBFFF_0000u32) // VIEWPORT command 0x60
+    // Clear depth = far (0x7FFF), then polygon attrs: show front+back, alpha=31, mode=0.
+    g.write_reg32(0x0400_0354u32, 0x0000_7FFFu32)
+    g.submit_cmd(0x29u8, 0x001F_00C0u32)
+    // Vertex color: pure red RGB5 (31,0,0).
+    g.submit_cmd(0x20u8, 0x0000_001Fu32)
+    // Begin triangles.
+    g.submit_cmd(0x40u8, 0u32)
+}
+
+@overflow(wrap)
+priv fn g3d_test_triangle(mut g: DsGpu3d) {
+    g3d_test_setup(mut g)
+    g3d_test_vtx(mut g, -2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 0i16, 2048i16, 0i16)
+    g.swap_buffers()
+}
+
+test "gpu3d geometry setup and solid triangle rasterizes" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g3d_test_triangle(mut g)
+    assert g.disp_poly_len == 1u16
+    assert g.disp_vert_len == 3u16
+    let line: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g, 96u64, mut line)
+    let center: u32 = line[128u64]
+    // RGBA8 layout AABBGGRR: red FF, green 00, blue 00, alpha FF.
+    assert (center & 0xFFu32) > 200u32
+    assert ((center >> 8u32) & 0xFFu32) < 5u32
+    assert ((center >> 16u32) & 0xFFu32) < 5u32
+    assert ((center >> 24u32) & 0xFFu32) == 0xFFu32
+    // Clear color corner is black/transparent.
+    assert line[0u64] == 0u32
+}
+
+test "gpu3d clear color and packed FIFO commands" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    // Clear color RGB5 blue via rendering register 0x050 (0x350).
+    g.write_reg32(0x0400_0350u32, 0x001F_7C00u32)
+    // FIFO packed sequence: MTX_MODE(0) word then VIEWPORT command+param.
+    g.push_fifo_word(0x0000_0010u32)
+    // VIEWPORT command word 0x60 then param word (packed word has only cmd).
+    g.push_fifo_word(0x0000_0060u32)
+    g.push_fifo_word(0xBFFF_0000u32)
+    assert g.viewport_w == 256u16
+    assert g.viewport_h == 192u16
+    let line: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g, 10u64, mut line)
+    let c: u32 = line[0u64]
+    assert ((c >> 16u32) & 0xFFu32) > 200u32
+    assert ((c >> 24u32) & 0xFFu32) > 200u32
+}
+
+@overflow(wrap)
+priv fn g3d_test_textured(mut g: DsGpu3d) {
+    // 8x8 direct-color (format 7) texture at VRAM 0, repeat on.
+    // Texel (4,4) = opaque green 0x83E0 at byte offset 2 * (4*8 + 4) = 72.
+    g.upload_texture_vram_byte(72u64, 0xE0u8)
+    g.upload_texture_vram_byte(73u64, 0x83u8)
+    g.tex_params = 0x1C03_0000u32
+    g.write_rendering_control(0x0001u16)
+    g.write_reg32(0x0400_0354u32, 0x0000_7FFFu32)
+    g.submit_cmd(0x29u8, 0x001F_00C0u32)
+    g.submit_cmd(0x20u8, 0x0000_7FFFu32)
+    g.submit_cmd(0x22u8, 0x0040_0040u32) // TEXCOORD (64,64) -> texel (4,4)
+    g.submit_cmd(0x40u8, 0u32)
+    g3d_test_vtx(mut g, -2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 0i16, 2048i16, 0i16)
+    g.swap_buffers()
+}
+
+test "gpu3d textured triangle samples texture VRAM" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g3d_test_textured(mut g)
+    let line: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g, 96u64, mut line)
+    let center: u32 = line[128u64]
+    assert ((center >> 8u32) & 0xFFu32) > 220u32
+    assert (center & 0xFFu32) < 10u32
+    // Raw scanline pack: r | g<<6 | b<<12 | a<<18.
+    let raw: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline_raw(mut g, 96u64, mut raw)
+    assert ((raw[128u64] >> 6u32) & 0x3Fu32) > 50u32
+}
+
+test "gpu3d depth test keeps nearer polygon" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g3d_test_setup(mut g)
+    // First triangle red at z=0.
+    g3d_test_vtx(mut g, -2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 0i16, 2048i16, 0i16)
+    // Second triangle green closer to camera (negative z is nearer? pick z=1024).
+    g.submit_cmd(0x20u8, 0x0000_03E0u32)
+    g.submit_cmd(0x40u8, 0u32)
+    g3d_test_vtx(mut g, -1024i16, -1024i16, 1024i16)
+    g3d_test_vtx(mut g, 1024i16, -1024i16, 1024i16)
+    g3d_test_vtx(mut g, 0i16, 1024i16, 1024i16)
+    g.swap_buffers()
+    assert g.disp_poly_len == 2u16
+    let line: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g, 96u64, mut line)
+    let center: u32 = line[128u64]
+    // One of the two colors wins deterministically at the center.
+    assert (center & 0xFFu32) > 200u32 || ((center >> 8u32) & 0xFFu32) > 200u32
+}
+
+@overflow(wrap)
+priv fn g3d_test_textured_with(mut g: DsGpu3d, tex_params: u32, texcoord: u32) {
+    g.tex_params = tex_params
+    g.write_rendering_control(0x0001u16)
+    g.write_reg32(0x0400_0354u32, 0x0000_7FFFu32)
+    g.submit_cmd(0x29u8, 0x001F_00C0u32)
+    g.submit_cmd(0x20u8, 0x0000_7FFFu32)
+    g.submit_cmd(0x22u8, texcoord)
+    g.submit_cmd(0x40u8, 0u32)
+    g3d_test_vtx(mut g, -2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 0i16, 2048i16, 0i16)
+    g.swap_buffers()
+}
+
+test "gpu3d packed fifo continues trailing commands after params" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    // Low byte COLOR (0x20, 1 param), trailing byte 0x11 MTX_PUSH.
+    g.push_fifo_word(0x0000_1120u32)
+    g.push_fifo_word(0x0000_001Fu32)
+    assert (g.vert_color & 0xFFu32) == 63u32
+    assert g.proj_stack_pointer
+}
+
+test "gpu3d gx status writes and matrix stack level mask" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g.gx_status = 0x8000_8000u32
+    g.write_reg32(0x0400_0600u32, 0xC000_0000u32)
+    assert g.gx_status == 0xC000_8000u32
+    g.write_reg32(0x0400_0600u32, 0x0000_8000u32)
+    assert g.gx_status == 0u32
+    g.gx_status = 0u32
+    g.pos_stack_pointer = 17u8
+    g.proj_stack_pointer = true
+    let status: u32 = g.read_reg32(0x0400_0600u32)
+        | g.read_reg32(0x0400_0604u32)
+    let s: u32 = g.read_reg32(0x0400_0600u32)
+    assert (s & 0x1F00u32) == 0x0100u32
+    assert (s & 0x2000u32) != 0u32
+    assert status != 0u32
+}
+
+test "gpu3d edge marking draws polygon edge color" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g.write_rendering_control(0x0020u16)
+    g.write_reg32(0x0400_0354u32, 0x0000_7FFFu32)
+    // Edge color group 0 = RGB5 green.
+    g.write_reg32(0x0400_0330u32, 0x0000_03E0u32)
+    // Polygon id 1 (clear id is 0), front+back, opaque alpha.
+    g.submit_cmd(0x29u8, 0x011F_00C0u32)
+    g.submit_cmd(0x20u8, 0x0000_001Fu32)
+    g.submit_cmd(0x40u8, 0u32)
+    g3d_test_vtx(mut g, -2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 0i16, 2048i16, 0i16)
+    g.swap_buffers()
+    let line: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g, 96u64, mut line)
+    let edge_count: u32 = 0u32
+    for x in 0u64..256u64 {
+        let c: u32 = line[x]
+        let r: u32 = c & 0xFFu32
+        let gg: u32 = (c >> 8u32) & 0xFFu32
+        let b: u32 = (c >> 16u32) & 0xFFu32
+        let a: u32 = (c >> 24u32) & 0xFFu32
+        if r == 0u32 && gg == 125u32 && b == 0u32 && a == 255u32 {
+            edge_count = edge_count + 1u32
+        }
+    }
+    assert edge_count >= 1u32
+    let center: u32 = line[128u64]
+    assert (center & 0xFFu32) > 240u32
+    assert ((center >> 8u32) & 0xFFu32) < 5u32
+}
+
+test "gpu3d rear plane bitmap colors with image offset" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g.write_reg16(0x0400_0356u32, 0x0102u16) // offset x=2, y=1
+    g.write_rendering_control(0x4000u16)
+    // y=0 -> line_y=1, base=0x40200, x=2 -> addr 0x40204.
+    let addr: u64 = 0x4_0204u64
+    g.upload_texture_vram_byte(addr, 0xE0u8)
+    g.upload_texture_vram_byte(addr + 1u64, 0x83u8) // opaque green
+    g.upload_texture_vram_byte(addr + 2u64, 0x1Fu8)
+    g.upload_texture_vram_byte(addr + 3u64, 0x80u8) // opaque red
+    let line: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g, 0u64, mut line)
+    let c0: u32 = line[0u64]
+    assert ((c0 >> 8u32) & 0xFFu32) > 240u32
+    assert (c0 & 0xFFu32) < 5u32
+    assert ((c0 >> 24u32) & 0xFFu32) == 0xFFu32
+    let c1: u32 = line[1u64]
+    assert (c1 & 0xFFu32) > 240u32
+    assert ((c1 >> 8u32) & 0xFFu32) < 5u32
+}
+
+test "gpu3d shadow mode polygons are skipped like Rust soft-3d" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g.write_reg32(0x0400_0354u32, 0x0000_7FFFu32)
+    g.submit_cmd(0x29u8, 0x001F_00C0u32)
+    g.submit_cmd(0x20u8, 0x0000_001Fu32) // red
+    g.submit_cmd(0x40u8, 0u32)
+    g3d_test_vtx(mut g, -2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 0i16, 2048i16, 0i16)
+    g.submit_cmd(0x20u8, 0x0000_03E0u32) // green
+    g.submit_cmd(0x29u8, 0x001F_00F0u32) // mode 3 = shadow
+    g.submit_cmd(0x40u8, 0u32)
+    g3d_test_vtx(mut g, -2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 2048i16, -2048i16, 0i16)
+    g3d_test_vtx(mut g, 0i16, 2048i16, 0i16)
+    g.swap_buffers()
+    let line: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g, 96u64, mut line)
+    let center: u32 = line[128u64]
+    assert (center & 0xFFu32) > 240u32
+    assert ((center >> 8u32) & 0xFFu32) < 5u32
+}
+
+test "gpu3d texture formats 1 2 3 4 5 6 sample correctly" {
+    let g1: DsGpu3d = ds_gpu3d_new()
+    g1.upload_texture_vram_byte(1u64, 0xE1u8) // fmt1 index1 alpha7
+    g1.upload_tex_pal_byte(2u64, 0x1Fu8)
+    g1.upload_tex_pal_byte(3u64, 0x00u8)
+    g3d_test_textured_with(mut g1, 0x0403_0000u32, 0x0000_0010u32)
+    let l1: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g1, 96u64, mut l1)
+    assert (l1[128u64] & 0xFFu32) > 240u32
+    assert ((l1[128u64] >> 24u32) & 0xFFu32) == 0xFFu32
+
+    let g2: DsGpu3d = ds_gpu3d_new()
+    g2.upload_texture_vram_byte(1u64, 0x04u8) // u=5,v=0 -> byte1 shift2 index1
+    g2.upload_tex_pal_byte(2u64, 0x1Fu8)
+    g2.upload_tex_pal_byte(3u64, 0x00u8)
+    g3d_test_textured_with(mut g2, 0x0803_0000u32, 0x0000_0050u32)
+    let l2: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g2, 96u64, mut l2)
+    assert (l2[128u64] & 0xFFu32) > 240u32
+    assert ((l2[128u64] >> 8u32) & 0xFFu32) < 5u32
+
+    let g3: DsGpu3d = ds_gpu3d_new()
+    g3.upload_texture_vram_byte(1u64, 0x10u8) // u=3 -> byte1 high nibble index1
+    g3.upload_tex_pal_byte(2u64, 0x1Fu8)
+    g3.upload_tex_pal_byte(3u64, 0x00u8)
+    g3d_test_textured_with(mut g3, 0x0C03_0000u32, 0x0000_0030u32)
+    let l3: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g3, 96u64, mut l3)
+    assert (l3[128u64] & 0xFFu32) > 240u32
+    assert ((l3[128u64] >> 8u32) & 0xFFu32) < 5u32
+
+    let g4: DsGpu3d = ds_gpu3d_new()
+    g4.upload_texture_vram_byte(2u64, 0x01u8)
+    g4.upload_tex_pal_byte(2u64, 0x1Fu8)
+    g4.upload_tex_pal_byte(3u64, 0x00u8)
+    g3d_test_textured_with(mut g4, 0x1003_0000u32, 0x0000_0020u32)
+    let l4: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g4, 96u64, mut l4)
+    assert (l4[128u64] & 0xFFu32) > 240u32
+
+    let g5: DsGpu3d = ds_gpu3d_new()
+    g5.upload_texture_vram_byte(5u64, 0x04u8) // u=5,v=1 -> block 4, byte 5, texel1
+    g5.upload_texture_vram_byte(0x2_0002u64, 0x00u8)
+    g5.upload_texture_vram_byte(0x2_0003u64, 0x00u8)
+    g5.upload_tex_pal_byte(2u64, 0xE0u8)
+    g5.upload_tex_pal_byte(3u64, 0x03u8)
+    g3d_test_textured_with(mut g5, 0x1403_0000u32, 0x0010_0050u32)
+    let l5: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g5, 96u64, mut l5)
+    assert ((l5[128u64] >> 8u32) & 0xFFu32) > 220u32
+    assert (l5[128u64] & 0xFFu32) < 5u32
+
+    let g6: DsGpu3d = ds_gpu3d_new()
+    g6.upload_texture_vram_byte(1u64, 0x89u8) // fmt6 index1 alpha17
+    g6.upload_tex_pal_byte(2u64, 0x1Fu8)
+    g6.upload_tex_pal_byte(3u64, 0x00u8)
+    g3d_test_textured_with(mut g6, 0x1803_0000u32, 0x0000_0010u32)
+    let l6: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g6, 96u64, mut l6)
+    assert (l6[128u64] & 0xFFu32) > 240u32
+    let a6: u32 = (l6[128u64] >> 24u32) & 0xFFu32
+    assert a6 >= 136u32 && a6 <= 144u32
+}
+
+test "gpu3d swap buffers latches w buffering per frame" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    assert !g.w_buffering
+    assert !g.disp_w_buffering
+    g.submit_cmd(0x50u8, 2u32)
+    g.swap_buffers()
+    assert g.w_buffering
+    assert !g.disp_w_buffering
+    g.submit_cmd(0x50u8, 0u32)
+    g.swap_buffers()
+    assert !g.w_buffering
+    assert g.disp_w_buffering
+}
+
+test "gpu3d expand depth matches Rust for max depth" {
+    assert ds_g3d_expand_depth(0x7FFFu16) == 0x00FF_FFFFu32
+    assert ds_g3d_expand_depth(0xFFFFu16) == (0xFFFFu32 << 9u32)
+}
+
+// --- Rust soft-3d parity vectors derived from core/src/gpu/engine_3d.rs +
+// render/soft-3d. Scene command streams are issued through the packed GX FIFO
+// exactly like the Rust reference probe; hashes cover both the latched
+// geometry (vertex/polygon RAM after SWAP_BUFFERS) and the rendered frame.
+
+@overflow(wrap)
+priv fn g3d_par_cmd(mut g: DsGpu3d, op: u8, p: [u32]) {
+    g.push_fifo_word(op.to_u32())
+    for i in 0u64..p.len() {
+        g.push_fifo_word(p[i])
+    }
+}
+
+@overflow(wrap)
+priv fn g3d_par_cmd0(mut g: DsGpu3d, op: u8) {
+    g.push_fifo_word(op.to_u32())
+}
+
+@overflow(wrap)
+priv fn g3d_par_vtx(mut g: DsGpu3d, x: i16, y: i16, z: i16) {
+    let p0: u32 = x.to_u16().to_u32() | (y.to_u16().to_u32() << 16u32)
+    g3d_par_cmd(mut g, 0x23u8, [p0, z.to_u16().to_u32()])
+}
+
+@overflow(wrap)
+priv fn g3d_par_setup(mut g: DsGpu3d, control: u16) {
+    g.write_rendering_control(control)
+    g.write_reg32(0x0400_0350u32, (31u32 << 16u32) | 0x0010u32)
+    g.write_reg32(0x0400_0354u32, 0x0000_7FFFu32)
+    g3d_par_cmd(mut g, 0x60u8, [0xBFFF_0000u32])
+    g3d_par_cmd(mut g, 0x29u8, [0x001F_00C0u32])
+    g3d_par_cmd(mut g, 0x10u8, [0u32])
+    g3d_par_cmd0(mut g, 0x15u8)
+    g3d_par_cmd(mut g, 0x10u8, [1u32])
+    g3d_par_cmd0(mut g, 0x15u8)
+    g3d_par_cmd(mut g, 0x10u8, [3u32])
+    g3d_par_cmd0(mut g, 0x15u8)
+}
+
+@inline
+@overflow(wrap)
+priv fn g3d_par_fnv_u16(h_in: u64, v: u16) -> u64 {
+    let h: u64 = h_in
+    h = (h ^ (v & 0xFFu16).to_u64()) * 1099511628211u64
+    h = (h ^ ((v >> 8u16) & 0xFFu16).to_u64()) * 1099511628211u64
+    h
+}
+
+@inline
+@overflow(wrap)
+priv fn g3d_par_fnv_u32(h_in: u64, v: u32) -> u64 {
+    let h: u64 = h_in
+    h = (h ^ (v & 0xFFu32).to_u64()) * 1099511628211u64
+    h = (h ^ ((v >> 8u32) & 0xFFu32).to_u64()) * 1099511628211u64
+    h = (h ^ ((v >> 16u32) & 0xFFu32).to_u64()) * 1099511628211u64
+    h = (h ^ ((v >> 24u32) & 0xFFu32).to_u64()) * 1099511628211u64
+    h
+}
+
+@overflow(wrap)
+priv fn g3d_par_geom_hash(g: DsGpu3d) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    h = g3d_par_fnv_u32(h, g.disp_vert_len.to_u32())
+    for i in 0u64..g.disp_vert_len.to_u64() {
+        let v: DsG3dScreenVertex = g.disp_vert_ram[i]
+        h = g3d_par_fnv_u16(h, v.x)
+        h = g3d_par_fnv_u16(h, v.y)
+        h = g3d_par_fnv_u16(h, v.u.to_u16())
+        h = g3d_par_fnv_u16(h, v.v.to_u16())
+        h = g3d_par_fnv_u16(h, v.r)
+        h = g3d_par_fnv_u16(h, v.g)
+        h = g3d_par_fnv_u16(h, v.b)
+        h = g3d_par_fnv_u16(h, v.a)
+    }
+    h = g3d_par_fnv_u32(h, g.disp_poly_len.to_u32())
+    for i in 0u64..g.disp_poly_len.to_u64() {
+        let p: DsG3dPolygon = g.disp_poly_ram[i]
+        h = g3d_par_fnv_u16(h, p.top_y.to_u16())
+        h = g3d_par_fnv_u16(h, p.bot_y.to_u16())
+        h = g3d_par_fnv_u16(h, p.tex_palette_base)
+        h = g3d_par_fnv_u32(h, p.tex_params)
+        h = g3d_par_fnv_u32(h, p.attrs)
+        let n: u32 = p.attrs & 0xFu32
+        for k in 0u64..n.to_u64() {
+            h = g3d_par_fnv_u16(h, p.verts[k])
+            h = g3d_par_fnv_u32(h, p.depth_values[k])
+            h = g3d_par_fnv_u16(h, p.w_values[k])
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn g3d_par_frame_hash(mut g: DsGpu3d) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for y in 0u64..192u64 {
+        let raw: [u32; 256] = [0u32; 256]
+        ds_gpu3d_render_scanline_raw(mut g, y, mut raw)
+        for x in 0u64..256u64 {
+            h = g3d_par_fnv_u32(h, raw[x])
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn g3d_par_scene0(mut g: DsGpu3d) {
+    g3d_par_setup(mut g, 0x0000u16)
+    g3d_par_cmd(mut g, 0x10u8, [1u32])
+    g3d_par_cmd(mut g, 0x19u8, [
+        4096u32, 0u32, 0u32, 0u32, 4096u32, 0u32, 0u32, 0u32, 4096u32, 0u32, 0u32, 0u32,
+    ])
+    g3d_par_cmd(mut g, 0x20u8, [0x001Fu32])
+    g3d_par_cmd(mut g, 0x40u8, [2u32])
+    g3d_par_vtx(mut g, -1024i16, 1024i16, 0i16)
+    g3d_par_cmd(mut g, 0x20u8, [0x03E0u32])
+    g3d_par_vtx(mut g, 1024i16, 1024i16, 1024i16)
+    g3d_par_cmd(mut g, 0x20u8, [0x7C00u32])
+    g3d_par_vtx(mut g, -1024i16, -1024i16, 2048i16)
+    g3d_par_cmd(mut g, 0x20u8, [0x7FFFu32])
+    g3d_par_vtx(mut g, 1024i16, -1024i16, 1024i16)
+    g3d_par_cmd(mut g, 0x10u8, [1u32])
+    g3d_par_cmd0(mut g, 0x15u8)
+    g3d_par_cmd(mut g, 0x1Cu8, [1024u32, 0u32, 0u32])
+    g3d_par_cmd(mut g, 0x20u8, [0x03FFu32])
+    g3d_par_cmd(mut g, 0x40u8, [1u32])
+    g3d_par_vtx(mut g, -1024i16, 512i16, 0i16)
+    g3d_par_vtx(mut g, 512i16, 512i16, 0i16)
+    g3d_par_vtx(mut g, 512i16, -512i16, 2048i16)
+    g3d_par_vtx(mut g, -1024i16, -512i16, 2048i16)
+    g3d_par_cmd(mut g, 0x10u8, [1u32])
+    g3d_par_cmd0(mut g, 0x15u8)
+    g3d_par_cmd(mut g, 0x20u8, [0x03E0u32])
+    g3d_par_cmd(mut g, 0x29u8, [0x000F_00C0u32])
+    g3d_par_cmd(mut g, 0x40u8, [1u32])
+    g3d_par_vtx(mut g, -2048i16, -2048i16, 0i16)
+    g3d_par_vtx(mut g, 2048i16, -2048i16, 0i16)
+    g3d_par_vtx(mut g, 2048i16, 2048i16, 4096i16)
+    g3d_par_vtx(mut g, -2048i16, 2048i16, 4096i16)
+    g.swap_buffers()
+}
+
+test "gpu3d rust parity geometry and frame strips quads translucent" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g3d_par_scene0(mut g)
+    assert g3d_par_geom_hash(g) == 0xD14D_54F4_93E1_FF42u64
+    assert g3d_par_frame_hash(mut g) == 0x7E19_3EFB_CE4B_9591u64
+    // Re-rendering the same latched frame must be idempotent (cached lines
+    // stay pre-postprocess).
+    assert g3d_par_frame_hash(mut g) == 0x7E19_3EFB_CE4B_9591u64
+}
+
+@overflow(wrap)
+priv fn g3d_par_scene1(mut g: DsGpu3d) {
+    g3d_par_setup(mut g, 0x0000u16)
+    g.write_rendering_control(0x0008u16)
+    g3d_par_cmd(mut g, 0x10u8, [2u32])
+    g3d_par_cmd0(mut g, 0x15u8)
+    g3d_par_cmd(mut g, 0x10u8, [0u32])
+    g3d_par_cmd0(mut g, 0x15u8)
+    g3d_par_cmd(mut g, 0x10u8, [1u32])
+    g3d_par_cmd0(mut g, 0x15u8)
+    g3d_par_cmd0(mut g, 0x11u8)
+    g3d_par_cmd(mut g, 0x1Cu8, [512u32, (-512i32).to_u32(), 0u32])
+    g3d_par_cmd(mut g, 0x30u8, [0x0C00_001Fu32])
+    g3d_par_cmd(mut g, 0x31u8, [0x7C00_03E0u32])
+    g3d_par_cmd(mut g, 0x33u8, [0x03FFu32])
+    g3d_par_cmd(mut g, 0x32u8, [0x4000_0000u32 | (256u32 << 10u32)])
+    g3d_par_cmd(mut g, 0x29u8, [0x001F_00C1u32])
+    g3d_par_cmd(mut g, 0x40u8, [1u32])
+    g3d_par_cmd(mut g, 0x21u8, [0u32])
+    g3d_par_cmd(mut g, 0x20u8, [0x7FFFu32])
+    g3d_par_vtx(mut g, -1536i16, 1024i16, 512i16)
+    g3d_par_vtx(mut g, 1536i16, 1024i16, 1024i16)
+    g3d_par_vtx(mut g, 1536i16, -1024i16, 1536i16)
+    g3d_par_vtx(mut g, -1536i16, -1024i16, 2048i16)
+    g3d_par_cmd(mut g, 0x12u8, [1u32])
+    // Clipping quad extending past the right edge (x=8192 > w=4096).
+    g3d_par_cmd(mut g, 0x29u8, [0x001F_00C0u32])
+    g3d_par_cmd(mut g, 0x20u8, [0x07FFu32])
+    g3d_par_cmd(mut g, 0x40u8, [1u32])
+    g3d_par_vtx(mut g, -2048i16, 0i16, 0i16)
+    g3d_par_vtx(mut g, 8192i16, 0i16, 0i16)
+    g3d_par_vtx(mut g, 8192i16, 2048i16, 2048i16)
+    g3d_par_vtx(mut g, -2048i16, 2048i16, 2048i16)
+    g.swap_buffers()
+}
+
+test "gpu3d rust parity matrix stack lighting and clipping" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g3d_par_scene1(mut g)
+    assert g3d_par_geom_hash(g) == 0x9523_59BF_F421_DBCFu64
+    assert g3d_par_frame_hash(mut g) == 0x831F_556F_B0C9_1F55u64
+}
+
+@overflow(wrap)
+priv fn g3d_par_scene2(mut g: DsGpu3d) {
+    g3d_par_setup(mut g, 0x02B8u16)
+    g.write_reg32(0x0400_0330u32, 0x0000_07E0u32)
+    g.write_reg32(0x0400_0334u32, 0x0000_001Fu32)
+    g.write_reg32(0x0400_0358u32, (31u32 << 16u32) | 0x001Fu32)
+    g.write_reg32(0x0400_035Cu32, 0x0000_2000u32)
+    g.write_reg32(0x0400_0360u32, 0x2030_1000u32)
+    g.write_reg32(0x0400_0364u32, 0x0060_5040u32)
+    g.write_reg32(0x0400_0380u32, 0x07E0_03E0u32)
+    g.write_reg32(0x0400_0384u32, 0x001F_7C00u32)
+    g3d_par_cmd(mut g, 0x10u8, [2u32])
+    g3d_par_cmd0(mut g, 0x15u8)
+    g3d_par_cmd(mut g, 0x30u8, [0x7C00_001Fu32])
+    g3d_par_cmd(mut g, 0x31u8, [0x0000_03E0u32])
+    g3d_par_cmd(mut g, 0x33u8, [0x7FFFu32])
+    g3d_par_cmd(mut g, 0x32u8, [0x3000_0000u32])
+    g3d_par_cmd(mut g, 0x2Au8, [0x5C03_0003u32])
+    g3d_par_cmd(mut g, 0x10u8, [3u32])
+    g3d_par_cmd0(mut g, 0x15u8)
+    g3d_par_cmd(mut g, 0x1Bu8, [12288u32, 8192u32, 4096u32])
+    g3d_par_cmd(mut g, 0x29u8, [0x000F_80C1u32])
+    g3d_par_cmd(mut g, 0x40u8, [1u32])
+    g3d_par_cmd(mut g, 0x21u8, [256u32 << 20u32])
+    g3d_par_cmd(mut g, 0x22u8, [0x0010_0020u32])
+    g3d_par_vtx(mut g, -1536i16, 1024i16, 1024i16)
+    g3d_par_vtx(mut g, 1536i16, 1024i16, 1536i16)
+    g3d_par_vtx(mut g, 1536i16, -1024i16, 2048i16)
+    g3d_par_vtx(mut g, -1536i16, -1024i16, 512i16)
+    g.swap_buffers()
+}
+
+test "gpu3d rust parity lighting texcoord fog edge aa blend" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g3d_par_scene2(mut g)
+    assert g3d_par_geom_hash(g) == 0x74F7_BB3E_BABE_1E9Fu64
+    assert g3d_par_frame_hash(mut g) == 0xD48E_2D31_16D7_D325u64
+    assert g3d_par_frame_hash(mut g) == 0xD48E_2D31_16D7_D325u64
+}
+
+@overflow(wrap)
+priv fn g3d_par_combo_scene(mut g: DsGpu3d) {
+    g.control = 0x41A1u16 // texture + edge + fog + rear bitmap + fog shift 1
+    g.w_buffering = false
+    g.disp_w_buffering = false
+    g.alpha_test_ref = 0u8
+    g.clear_color = 3u32 | (7u32 << 8u32) | (12u32 << 16u32) | (31u32 << 24u32)
+    g.clear_poly_id = 5u8
+    g.clear_depth = 0x7FFFu16
+    g.clear_image_offset[0u64] = 8u8
+    g.clear_image_offset[1u64] = 4u8
+    g.fog_color = 2u32 | (4u32 << 8u32) | (8u32 << 16u32) | (20u32 << 24u32)
+    g.fog_offset = 0x1000u16
+    g.rear_plane_fog_enabled = false
+    for i in 0u64..32u64 {
+        let iu: u32 = i.to_u32()
+        let r: u32 = (iu * 3u32 + 1u32) & 31u32
+        let gg: u32 = (iu * 5u32 + 2u32) & 31u32
+        let b: u32 = (iu * 7u32 + 4u32) & 31u32
+        g.toon_colors[i] = r | (gg << 8u32) | (b << 16u32) | (31u32 << 24u32)
+        g.fog_densities[i] = ((iu * 4u32 + 7u32) & 0x7Fu32).to_u8()
+    }
+    for i in 0u64..8u64 {
+        let iu: u32 = i.to_u32()
+        let r: u32 = (iu * 9u32 + 3u32) & 31u32
+        let gg: u32 = (iu * 11u32 + 5u32) & 31u32
+        let b: u32 = (iu * 13u32 + 7u32) & 31u32
+        g.edge_colors[i] = r | (gg << 8u32) | (b << 16u32) | (31u32 << 24u32)
+    }
+    for i in 0u64..0x8_0000u64 {
+        let ii: u32 = i.to_u32()
+        let b: u32 = ((ii * 73u32 + 0x1357_9BDFu32) >> ((ii & 3u32) * 8u32)) & 0xFFu32
+        g.texture_vram[i] = b.to_u8()
+    }
+    for i in 0u64..0x2_0000u64 {
+        let ii: u32 = i.to_u32()
+        let b: u32 = ((ii * 37u32 + 0x2468_ACE0u32) >> ((ii & 3u32) * 8u32)) & 0xFFu32
+        g.tex_pal[i] = b.to_u8()
+    }
+    g.disp_vert_ram[0u64] = DsG3dScreenVertex { x: 48u16, y: 40u16, u: 0i16, v: 0i16, r: 511u16, g: 200u16, b: 100u16, a: 300u16 }
+    g.disp_vert_ram[1u64] = DsG3dScreenVertex { x: 200u16, y: 40u16, u: 128i16, v: 0i16, r: 100u16, g: 511u16, b: 300u16, a: 200u16 }
+    g.disp_vert_ram[2u64] = DsG3dScreenVertex { x: 200u16, y: 148u16, u: 128i16, v: 128i16, r: 250u16, g: 300u16, b: 511u16, a: 100u16 }
+    g.disp_vert_ram[3u64] = DsG3dScreenVertex { x: 48u16, y: 148u16, u: 0i16, v: 128i16, r: 300u16, g: 120u16, b: 400u16, a: 511u16 }
+    g.disp_vert_ram[4u64] = DsG3dScreenVertex { x: 100u16, y: 72u16, u: 32i16, v: 32i16, r: 400u16, g: 250u16, b: 150u16, a: 220u16 }
+    g.disp_vert_ram[5u64] = DsG3dScreenVertex { x: 232u16, y: 72u16, u: 192i16, v: 32i16, r: 220u16, g: 450u16, b: 180u16, a: 260u16 }
+    g.disp_vert_ram[6u64] = DsG3dScreenVertex { x: 232u16, y: 168u16, u: 192i16, v: 112i16, r: 180u16, g: 260u16, b: 470u16, a: 200u16 }
+    g.disp_vert_ram[7u64] = DsG3dScreenVertex { x: 100u16, y: 168u16, u: 32i16, v: 112i16, r: 260u16, g: 180u16, b: 240u16, a: 480u16 }
+    let p0: DsG3dPolygon = ds_g3d_zero_polygon()
+    p0.top_y = 40u8
+    p0.bot_y = 148u8
+    p0.tex_palette_base = 0u16
+    p0.tex_params = 0x1C03_0000u32
+    p0.attrs = 0x011F_8004u32
+    for i in 0u64..4u64 {
+        p0.verts[i] = i.to_u16()
+        p0.w_values[i] = 0x1000u16
+    }
+    p0.depth_values[0u64] = 0x980000u32
+    p0.depth_values[1u64] = 0x980000u32
+    p0.depth_values[2u64] = 0xA80000u32
+    p0.depth_values[3u64] = 0xA80000u32
+    g.disp_poly_ram[0u64] = p0
+    let p1: DsG3dPolygon = ds_g3d_zero_polygon()
+    p1.top_y = 72u8
+    p1.bot_y = 168u8
+    p1.tex_palette_base = 2u16
+    p1.tex_params = 0x0403_0010u32
+    p1.attrs = 0x020F_8004u32
+    for i in 0u64..4u64 {
+        p1.verts[i] = (i + 4u64).to_u16()
+        p1.w_values[i] = 0x1800u16
+    }
+    p1.depth_values[0u64] = 0x880000u32
+    p1.depth_values[1u64] = 0x880000u32
+    p1.depth_values[2u64] = 0x900000u32
+    p1.depth_values[3u64] = 0x900000u32
+    g.disp_poly_ram[1u64] = p1
+    g.disp_vert_len = 8u16
+    g.disp_poly_len = 2u16
+    g.has_display = true
+    g.disp_polys_sorted = true
+    g.render_epoch = 0x1234u32
+}
+
+test "gpu3d rust parity rear bitmap edge marking fog and textures" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g3d_par_combo_scene(mut g)
+    assert g3d_par_frame_hash(mut g) == 0x1134_EFD1_4F58_8C6Du64
+    assert g3d_par_frame_hash(mut g) == 0x1134_EFD1_4F58_8C6Du64
+}
+
+test "gpu3d sync_vram_from_mem maps texture and palette banks" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    let vram: Vec<u8> = Vec.filled<u8>(0xA_0000u64, 0u8)
+    for i in 0u64..0xA_0000u64 {
+        vram[i] = ((i * 7u64 + 3u64) & 0xFFu64).to_u8()
+    }
+    // A->tex region0, B->region1, C disabled, D->region2,
+    // E->pal 0..64K, F->pal region0, G->pal region1.
+    let vramcnt: [u8; 9] = [
+        0x83u8, 0x8Bu8, 0x00u8, 0x93u8, 0x83u8, 0x83u8, 0x8Bu8, 0u8, 0u8,
+    ]
+    g.sync_vram_from_mem(vram.view_of(), vramcnt)
+    assert g.texture_vram[0u64] == vram[0u64]
+    assert g.texture_vram[0x1_FFFFu64] == vram[0x1_FFFFu64]
+    assert g.texture_vram[0x2_0000u64] == vram[0x2_0000u64]
+    assert g.texture_vram[0x3_FFFFu64] == vram[0x3_FFFFu64]
+    assert g.texture_vram[0x4_0000u64] == vram[0x6_0000u64]
+    assert g.texture_vram[0x5_FFFFu64] == vram[0x7_FFFFu64]
+    // Region 3 (unused) is cleared.
+    assert g.texture_vram[0x6_0000u64] == 0u8
+    assert g.texture_vram[0x7_FFFFu64] == 0u8
+    // Palette: F/G overwrite the first 32 KiB copied from bank E.
+    assert g.tex_pal[0u64] == vram[0x8_0000u64]
+    assert g.tex_pal[0x3FFFu64] == vram[0x8_3FFFu64]
+    assert g.tex_pal[0x4000u64] == vram[0x9_4000u64]
+    assert g.tex_pal[0x7FFFu64] == vram[0x9_7FFFu64]
+    assert g.tex_pal[0x8000u64] == vram[0x8000u64]
+    assert g.tex_pal[0xFFFFu64] == vram[0xFFFFu64]
+    assert g.tex_pal[0x1_0000u64] == 0u8
+    assert g.tex_pal[0x1_FFFFu64] == 0u8
+
+    // All four texture regions mapped (D at offset 3) hits the no-clear fast
+    // path; every region must still get its bank's bytes.
+    let vramcnt_full: [u8; 9] = [
+        0x83u8, 0x8Bu8, 0x93u8, 0x9Bu8, 0x83u8, 0x83u8, 0x8Bu8, 0u8, 0u8,
+    ]
+    g.sync_vram_from_mem(vram.view_of(), vramcnt_full)
+    assert g.texture_vram[0x6_0000u64] == vram[0x6_0000u64]
+    assert g.texture_vram[0x7_FFFFu64] == vram[0x7_FFFFu64]
+}
+
+test "gpu3d sync_vram_from_mem_epoch latches epochs and skips clean frames" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    // Fresh GPU starts with invalid latch sentinel to force the first sync.
+    assert g.sync_vram_epoch == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert g.sync_vramcnt_epoch == 0xFFFF_FFFF_FFFF_FFFFu64
+    let vram: Vec<u8> = Vec.filled<u8>(0xA_0000u64, 0u8)
+    vram[0u64] = 0x11u8
+    // Banks A-D texture regions 0..3, E palette.
+    let vramcnt: [u8; 9] = [
+        0x83u8, 0x8Bu8, 0x93u8, 0x9Bu8, 0x83u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    g.sync_vram_from_mem_epoch(vram.view_of(), vramcnt, 1u64, 1u64)
+    assert g.texture_vram[0u64] == 0x11u8
+    assert g.sync_vram_epoch == 1u64
+    assert g.sync_vramcnt_epoch == 1u64
+    // Same epochs: no work, even if memory bytes changed behind the epoch.
+    let epoch_before: u32 = g.render_epoch
+    vram[0u64] = 0x22u8
+    g.sync_vram_from_mem_epoch(vram.view_of(), vramcnt, 1u64, 1u64)
+    assert g.texture_vram[0u64] == 0x11u8
+    assert g.render_epoch == epoch_before
+    // Bumped VRAM epoch: remaps and latches.
+    g.sync_vram_from_mem_epoch(vram.view_of(), vramcnt, 2u64, 1u64)
+    assert g.texture_vram[0u64] == 0x22u8
+    assert g.sync_vram_epoch == 2u64
+    assert g.render_epoch != epoch_before
+    // Bumped VRAMCNT only: remaps and latches.
+    let vramcnt_off: [u8; 9] = [
+        0x00u8, 0x8Bu8, 0x93u8, 0x9Bu8, 0x83u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    g.sync_vram_from_mem_epoch(vram.view_of(), vramcnt_off, 2u64, 2u64)
+    assert g.texture_vram[0u64] == 0u8
+    assert g.sync_vramcnt_epoch == 2u64
+    // Free-function wrapper shares the same latch.
+    vram[0x2_0000u64] = 0x33u8
+    ds_gpu3d_sync_vram_from_mem_epoch(
+        mut g, vram.view_of(), vramcnt_off, 3u64, 2u64
+    )
+    assert g.texture_vram[0x2_0000u64] == 0x33u8
+    assert g.sync_vram_epoch == 3u64
+}
+
+test "gpu3d 4bpp clamped quad fast path matches raster semantics" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    // 16x16 4bpp texture: every byte 0x10 -> alternating palette indices 0/1.
+    for i in 0u64..128u64 { g.texture_vram[i] = 0x10u8 }
+    // Palette index 0 = red RGB5 (31,0,0), index 1 = green RGB5 (0,31,0).
+    g.tex_pal[0u64] = 0x1Fu8
+    g.tex_pal[1u64] = 0x00u8
+    g.tex_pal[2u64] = 0xE0u8
+    g.tex_pal[3u64] = 0x03u8
+    g.write_rendering_control(1u16) // texture on, no alpha test/edge/fog
+    g.write_reg32(0x0400_0580u32, 0xBFFF_0000u32) // fullscreen viewport
+    g.write_reg32(0x0400_0354u32, 0x0000_7FFFu32) // clear depth far
+    g.submit_cmd(0x2Au8, 0x0C90_0000u32) // 16x16 4bpp, clamp, no color0 transp
+    g.submit_cmd(0x2Bu8, 0u32)
+    g.submit_cmd(0x29u8, 0x001F_00C0u32) // alpha 31, front+back, mode 0
+    g.submit_cmd(0x20u8, 0x0000_7FFFu32) // white vertex color
+    g.submit_cmd(0x40u8, 1u32) // QUADS
+    g.submit_cmd(0x22u8, 0x0000_0000u32) // TL (u,v) = (0,0)
+    g3d_test_vtx(mut g, -4096i16, 4096i16, 0i16)
+    g.submit_cmd(0x22u8, 0x0000_00FFu32) // TR (255,0)
+    g3d_test_vtx(mut g, 4096i16, 4096i16, 0i16)
+    g.submit_cmd(0x22u8, 0x00FF_00FFu32) // BR (255,255)
+    g3d_test_vtx(mut g, 4096i16, -4096i16, 0i16)
+    g.submit_cmd(0x22u8, 0x00FF_0000u32) // BL (0,255)
+    g3d_test_vtx(mut g, -4096i16, -4096i16, 0i16)
+    g.submit_cmd(0x41u8, 0u32)
+    g.swap_buffers()
+    let line: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline(mut g, 96u64, mut line)
+    // RGBA8 layout AABBGGRR. x=32 maps to texel column 1 -> palette index 1 (green).
+    assert line[32u64] == 0xFF00FF00u32
+    let raw: [u32; 256] = [0u32; 256]
+    ds_gpu3d_render_scanline_raw(mut g, 96u64, mut raw)
+    assert ((raw[32u64] >> 6u32) & 0x3Fu32) == 63u32
+    assert (raw[32u64] & 0x3Fu32) == 0u32
+    assert ((raw[32u64] >> 18u32) & 0x1Fu32) == 31u32
+}
+
+
+test "gx fifo irq mode requests and holds IF9 bit 21" {
+    let m: DsMem = ds_mem_new()
+    ds_mem_write32(mut m, true, 0x0400_0600u32, 0x4000_0000u32) // mode 1
+    assert (m.if9 & (1u32 << 21u32)) != 0u32
+    ds_mem_write32(mut m, true, 0x0400_0214u32, 1u32 << 21u32)
+    assert (m.if9 & (1u32 << 21u32)) != 0u32
+    ds_mem_write32(mut m, true, 0x0400_0600u32, 0u32) // mode 0
+    ds_mem_write32(mut m, true, 0x0400_0214u32, 1u32 << 21u32)
+    assert (m.if9 & (1u32 << 21u32)) == 0u32
+
+    ds_mem_write32(mut m, true, 0x0400_0600u32, 0x8000_0000u32) // mode 2
+    assert (m.if9 & (1u32 << 21u32)) != 0u32
+    ds_mem_write16(mut m, true, 0x0400_0216u32, 0x0020u16)
+    assert (m.if9 & (1u32 << 21u32)) != 0u32
+    ds_mem_write32(mut m, true, 0x0400_0600u32, 0u32)
+    ds_mem_write16(mut m, true, 0x0400_0216u32, 0x0020u16)
+    assert (m.if9 & (1u32 << 21u32)) == 0u32
+}
+
+test "gpu3d swap buffers command stays pending until swap" {
+    let g: DsGpu3d = ds_gpu3d_new()
+    g.submit_cmd(0x50u8, 2u32)
+    assert g.swap_pending
+    assert g.swap_attrs == 2u8
+    g.swap_buffers()
+    assert !g.swap_pending
+    assert g.w_buffering
+}

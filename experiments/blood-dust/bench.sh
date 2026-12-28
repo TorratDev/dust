@@ -5,15 +5,51 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if ! command -v blood >/dev/null 2>&1 && [[ -x "$HOME/.blood/bin/blood" ]]; then
   export PATH="$HOME/.blood/bin:$PATH"
 fi
+if command -v blood >/dev/null 2>&1 && [[ -z "${BLOOD_TOOLCHAIN:-}" ]]; then
+  BLOOD_VERSION="$(blood --version 2>&1 | head -n 1)"
+  if [[ "$BLOOD_VERSION" != *"0.0.23"* ]]; then
+    export BLOOD_TOOLCHAIN=local
+  fi
+fi
 
 RUNS=5
 RUNS_EXPLICIT=0
 HOMEBREW_FRAMES=30
 SUITE="all"
 SKIP_WASM=0
+ROM=""
+ROM_FRAMES=30
+ROM_ONLY=0
+ROM_HOMEBREW=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --rom)
+      [[ $# -ge 2 ]] || { echo "error: missing value for --rom" >&2; exit 1; }
+      ROM="$2"
+      shift 2
+      ;;
+    --rom=*)
+      ROM="${1#--rom=}"
+      shift
+      ;;
+    --rom-frames)
+      [[ $# -ge 2 ]] || { echo "error: missing value for --rom-frames" >&2; exit 1; }
+      ROM_FRAMES="$2"
+      shift 2
+      ;;
+    --rom-frames=*)
+      ROM_FRAMES="${1#--rom-frames=}"
+      shift
+      ;;
+    --rom-only)
+      ROM_ONLY=1
+      shift
+      ;;
+    --rom-homebrew|--rom-all)
+      ROM_HOMEBREW=1
+      shift
+      ;;
     --runs)
       [[ $# -ge 2 ]] || { echo "error: missing value for --runs" >&2; exit 1; }
       RUNS="$2"
@@ -44,6 +80,13 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       echo "usage: ./bench.sh [--runs N] [--suite all|ds|3ds|switch|e2e|homebrew] [--homebrew] [--skip-wasm]"
+      echo "       ./bench.sh --rom <rom.nds> [--rom-frames N] [--runs N] [--rom-only] [--skip-wasm]"
+      echo "       ./bench.sh --rom-homebrew [--rom-frames N] [--runs N]"
+      echo
+      echo "  --rom <path>       Run interleaved Blood vs Rust on a DS ROM and verify ROM_RESULT hashes."
+      echo "  --rom-frames <N>   Frames per ROM run (default: 30)."
+      echo "  --rom-only         Run only the ROM comparison (skip the micro/e2e suite)."
+      echo "  --rom-homebrew     Compare Blood vs Rust on the 5 DS homebrew ROMs (4 2D + 3D) and emit one combined report."
       exit 0
       ;;
     *)
@@ -65,6 +108,26 @@ case "$SUITE" in
     exit 1
     ;;
 esac
+
+if ! [[ "$ROM_FRAMES" =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: --rom-frames must be a positive integer (got '$ROM_FRAMES')" >&2
+  exit 1
+fi
+
+if [[ "$ROM_ONLY" -eq 1 && -z "$ROM" && "$ROM_HOMEBREW" -eq 0 ]]; then
+  echo "error: --rom-only requires --rom <path.nds>" >&2
+  exit 1
+fi
+
+if [[ "$ROM_HOMEBREW" -eq 1 && -n "$ROM" ]]; then
+  echo "error: --rom-homebrew cannot be combined with --rom" >&2
+  exit 1
+fi
+
+if [[ -n "$ROM" && ! -f "$ROM" ]]; then
+  echo "error: ROM not found: $ROM" >&2
+  exit 1
+fi
 
 if [[ "$SUITE" == "homebrew" && "$RUNS_EXPLICIT" -eq 0 ]]; then
   RUNS=1
@@ -108,7 +171,7 @@ mkdir -p "$ROOT/target"
 BLOOD_BIN="$ROOT/target/dust-blood-bench"
 RUST_BIN="$ROOT/rust-bench/target/release/dust-rust-bench"
 
-if [[ "$SUITE" == "homebrew" ]]; then
+ensure_native_bins() {
   if [[ ! -x "$BLOOD_BIN" ]]; then
     echo "==> Building Blood native (BLOOD_CPU=x86-64-v3 --release --opt 3 --lto full)..."
     (cd "$ROOT" && BLOOD_CPU=x86-64-v3 blood build dust_bench_cli.main --release --opt 3 --lto full -o "$BLOOD_BIN")
@@ -117,17 +180,145 @@ if [[ "$SUITE" == "homebrew" ]]; then
     echo "==> Building Rust native (RUSTFLAGS=-C target-cpu=x86-64-v3 --release)..."
     RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --manifest-path "$ROOT/rust-bench/Cargo.toml"
   fi
+}
+
+run_rom_section() {
+  local tmp_dir blood_out rust_out parity report_status i label
+  tmp_dir="$(mktemp -d)"
+  blood_out="$tmp_dir/blood.out"
+  rust_out="$tmp_dir/rust.out"
+  : > "$blood_out"
+  : > "$rust_out"
+  echo "==> Benchmarking DS ROM: $ROM (frames=$ROM_FRAMES, runs=$RUNS interleaved)"
+  for ((i = 0; i < RUNS; i++)); do
+    local order=("blood" "rust")
+    if ((i % 2 == 1)); then
+      order=("rust" "blood")
+    fi
+    for label in "${order[@]}"; do
+      if [[ "$label" == "blood" ]]; then
+        "$BLOOD_BIN" --rom "$ROM" --frames "$ROM_FRAMES" >> "$blood_out"
+      else
+        "$RUST_BIN" --rom "$ROM" --frames "$ROM_FRAMES" >> "$rust_out"
+      fi
+    done
+  done
+
+  parity="PASS"
+  if ! python3 "$ROOT/tools/compare_roms.py" \
+    --rom "$ROM" --frames "$ROM_FRAMES" \
+    --blood-bin "$BLOOD_BIN" --rust-bin "$RUST_BIN" --require-all; then
+    parity="FAIL"
+  fi
+  echo
+
+  report_status=0
+  python3 "$ROOT/report.py" \
+    --rom-blood-out "$blood_out" \
+    --rom-rust-out "$rust_out" \
+    --rom-label "$ROM" \
+    --rom-frames "$ROM_FRAMES" \
+    --rom-parity "$parity" || report_status=$?
+  rm -rf "$tmp_dir"
+  if [[ "$parity" != "PASS" ]]; then
+    echo "error: ROM parity check failed" >&2
+    return 2
+  fi
+  return "$report_status"
+}
+
+run_rom_homebrew_section() {
+  local roms_dir="$ROOT/target/roms"
+  local rom_names=(homebrew_ds.nds homebrew_ds_bg4.nds homebrew_ds_obj.nds homebrew_ds_affine.nds homebrew_ds_3d.nds)
+  local tmp_dir manifest name rom blood_out rust_out parity i label
+  local order=()
+  local status=0
+  tmp_dir="$(mktemp -d)"
+  manifest="$tmp_dir/manifest.tsv"
+  : > "$manifest"
+
+  echo "==> Generating deterministic homebrew test ROMs in $roms_dir..."
+  python3 "$ROOT/tools/gen_homebrew_roms.py" "$roms_dir"
+  echo
+
+  for name in "${rom_names[@]}"; do
+    rom="$roms_dir/$name"
+    if [[ ! -f "$rom" ]]; then
+      echo "error: ROM not found: $rom" >&2
+      rm -rf "$tmp_dir"
+      return 2
+    fi
+    blood_out="$tmp_dir/$name.blood.out"
+    rust_out="$tmp_dir/$name.rust.out"
+    : > "$blood_out"
+    : > "$rust_out"
+    echo "==> Benchmarking DS ROM: $rom (frames=$ROM_FRAMES, runs=$RUNS interleaved)"
+    for ((i = 0; i < RUNS; i++)); do
+      order=("blood" "rust")
+      if ((i % 2 == 1)); then
+        order=("rust" "blood")
+      fi
+      for label in "${order[@]}"; do
+        if [[ "$label" == "blood" ]]; then
+          "$BLOOD_BIN" --rom "$rom" --frames "$ROM_FRAMES" >> "$blood_out"
+        else
+          "$RUST_BIN" --rom "$rom" --frames "$ROM_FRAMES" >> "$rust_out"
+        fi
+      done
+    done
+    parity="PASS"
+    if ! python3 "$ROOT/tools/compare_roms.py" \
+      --rom "$rom" --frames "$ROM_FRAMES" \
+      --blood-bin "$BLOOD_BIN" --rust-bin "$RUST_BIN" --require-all; then
+      parity="FAIL"
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$rom" "$blood_out" "$rust_out" "$parity" >> "$manifest"
+  done
+  echo
+
+  python3 "$ROOT/report.py" \
+    --rom-manifest "$manifest" \
+    --rom-frames "$ROM_FRAMES" || status=$?
+  rm -rf "$tmp_dir"
+  if [[ "$status" -ne 0 ]]; then
+    echo "error: homebrew ROM parity check failed" >&2
+    return 2
+  fi
+  return 0
+}
+
+if [[ "$ROM_HOMEBREW" -eq 1 ]]; then
+  ensure_native_bins
+  echo
+  run_rom_homebrew_section
+  exit $?
+fi
+
+if [[ "$ROM_ONLY" -eq 1 ]]; then
+  ensure_native_bins
+  echo
+  run_rom_section
+  exit $?
+fi
+
+if [[ "$SUITE" == "homebrew" ]]; then
+  ensure_native_bins
   ROMS_DIR="$ROOT/target/roms"
   echo "==> Generating deterministic homebrew test ROMs in $ROMS_DIR..."
   python3 "$ROOT/tools/gen_homebrew_roms.py" "$ROMS_DIR"
   echo
-  exec python3 "$ROOT/report.py" \
+  python3 "$ROOT/report.py" \
     --suite homebrew \
     --runs "$RUNS" \
     --roms-dir "$ROMS_DIR" \
     --frames "$HOMEBREW_FRAMES" \
     --blood-bin "$BLOOD_BIN" \
     --rust-bin "$RUST_BIN"
+  if [[ -n "$ROM" ]]; then
+    echo
+    run_rom_section
+  fi
+  exit 0
 fi
 
 echo "==> Typechecking Blood workspace..."
@@ -166,9 +357,9 @@ if [[ "$SKIP_WASM" -eq 0 ]]; then
   WASM_SIZE="$(wc -c < "$WASM_PATH" | tr -d ' ')"
   WASM_GZIP_SIZE="$(gzip -9 -c "$WASM_PATH" | wc -c | tr -d ' ')"
 
-  echo "==> Building Blood WASM full cores (dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt z)..."
+  echo "==> Building Blood WASM full cores (dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full)..."
   t0="$(now_s)"
-  (cd "$ROOT" && blood build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt z -o "$E2E_WASM_PATH")
+  (cd "$ROOT" && blood build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full -o "$E2E_WASM_PATH")
   t1="$(now_s)"
   E2E_WASM_BUILD_S="$(elapsed_s "$t0" "$t1")"
   E2E_WASM_SIZE="$(wc -c < "$E2E_WASM_PATH" | tr -d ' ')"
@@ -224,3 +415,8 @@ else
 fi
 
 python3 "$ROOT/report.py" "${REPORT_ARGS[@]}"
+
+if [[ -n "$ROM" ]]; then
+  echo
+  run_rom_section
+fi

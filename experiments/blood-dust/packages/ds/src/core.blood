@@ -11,7 +11,6 @@ pub struct DsCore {
     pub mem: DsMem
     pub arm9: DsCpu
     pub arm7: DsCpu
-    pub gpu3d: DsGpu3d
     pub spu: DsSpu
     pub input: dust_common.InputState
     pub audio: dust_common.AudioBuffer
@@ -19,26 +18,1097 @@ pub struct DsCore {
     pub frame_count: u64
     pub arm9_entry: u32
     pub arm7_entry: u32
+    pub balance9: i64
+    pub balance7: i64
+    pub sched_global7: u64
+    pub sched_audio_next: u64
+    pub sched_spi_time: u64
+    pub sched_spi_event: u64
+    pub sched_cart_time7: u64
+    pub sched_cart_time9: u64
+    pub dma9_cached_cnt: [u32; 4]
+    pub dma7_cached_cnt: [u32; 4]
+    pub timers9_on: bool
+    pub timers7_on: bool
+    pub spi7_active: bool
+    pub sched_timers9: u64
+    pub sched_timers7: u64
+    pub cart_snap_rom_pending: u64
+    pub cart_snap_spi_pending: u64
+    pub cart_snap_romctrl: u32
+    pub cart_snap_pos: u32
+    pub cart_snap_aux: u16
+    pub cart_snap_owner9: bool
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_any_timer_running(m: DsMem, is_arm9: bool) -> bool {
+    if is_arm9 {
+        let mask: u16 = m.tm9_cnt[0u64] | m.tm9_cnt[1u64]
+            | m.tm9_cnt[2u64] | m.tm9_cnt[3u64]
+        return (mask & 0x0080u16) != 0u16
+    }
+    let mask: u16 = m.tm7_cnt[0u64] | m.tm7_cnt[1u64]
+        | m.tm7_cnt[2u64] | m.tm7_cnt[3u64]
+    (mask & 0x0080u16) != 0u16
+}
+
+// Event-driven CPU scheduling mirroring Rust dust-core's per-CPU schedules.
+// Each CPU executes one instruction at a time so peripheral events can be
+// dispatched at their exact cycle boundary between instructions.
+
+@inline
+@overflow(wrap)
+priv fn ds_fetch_cost7(cpu: DsCpu) -> u64 {
+    let thumb: bool = (cpu.cpsr & DS_CPSR_T) != 0u32
+    let pc: u32 = cpu.regs[15u64]
+    let c: u8 = ds_timings_arm7_fetch_no_pipeline(cpu.timings, pc, thumb, cpu.prefetch_nseq)
+    if c < 1u8 { return 1u64 }
+    c.to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_fetch7_vals(t: DsTimings, pc: u32, thumb: bool, nseq: bool) -> u64 {
+    let c: u8 = ds_timings_arm7_fetch_no_pipeline(t, pc, thumb, nseq)
+    if c < 1u8 { return 1u64 }
+    c.to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_fetch_cost9(cpu: DsCpu) -> u64 {
+    let thumb: bool = (cpu.cpsr & DS_CPSR_T) != 0u32
+    let pc: u32 = cpu.regs[15u64]
+    let dc: u8 = cpu.data_cycles
+    if thumb && (pc & 2u32) != 0u32 {
+        if dc < 1u8 { return 1u64 }
+        return dc.to_u64()
+    }
+    let c: u8 = ds_timings_arm9_fetch_step(cpu.timings, pc, dc)
+    if c < 1u8 { return 1u64 }
+    c.to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_fetch9_vals(t: DsTimings, pc: u32, thumb: bool, dc: u8) -> u64 {
+    if thumb && (pc & 2u32) != 0u32 {
+        if dc < 1u8 { return 1u64 }
+        return dc.to_u64()
+    }
+    let c: u8 = ds_timings_arm9_fetch_step(t, pc, dc)
+    if c < 1u8 { return 1u64 }
+    c.to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_dma_raw9(addr: u32, is32: bool, first: bool) -> u64 {
+    let top: u32 = addr >> 24u32
+    let n32: u64 = if top == 0x02u32 { 20u64 } else if top == 0x05u32 || top == 0x06u32 { 10u64 } else { 8u64 }
+    let s32: u64 = if top == 0x02u32 { 4u64 } else if top == 0x05u32 || top == 0x06u32 { 4u64 } else { 2u64 }
+    let n16: u64 = if top == 0x02u32 { 18u64 } else if top == 0x05u32 || top == 0x06u32 { 8u64 } else { 8u64 }
+    let s16: u64 = 2u64
+    if is32 { if first { n32 } else { s32 } } else { if first { n16 } else { s16 } }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_dma_raw7(addr: u32, is32: bool, first: bool) -> u64 {
+    let top: u32 = addr >> 24u32
+    let n32: u64 = if top == 0x02u32 { 9u64 } else if top == 0x06u32 { 2u64 } else { 1u64 }
+    let s32: u64 = if top == 0x02u32 { 2u64 } else if top == 0x06u32 { 2u64 } else { 1u64 }
+    let n16: u64 = if top == 0x02u32 { 8u64 } else if top == 0x06u32 { 1u64 } else { 1u64 }
+    let s16: u64 = 1u64
+    if is32 { if first { n32 } else { s32 } } else { if first { n16 } else { s16 } }
+}
+
+@overflow(wrap)
+priv fn ds_dma_transfer_cost(is9: bool, ch: u64, cnt_in: u32, sad: u32, dad: u32) -> u64 {
+    let cnt: u32 = cnt_in
+    let raw_count: u32 = cnt & (if is9 { 0x1F_FFFFu32 } else if ch == 3u64 { 0xFFFFu32 } else { 0x3FFFu32 })
+    let count: u32 = if raw_count == 0u32 {
+        if is9 { 0x20_0000u32 } else if ch == 3u64 { 0x1_0000u32 } else { 0x4000u32 }
+    } else { raw_count }
+    let max_count: u32 = if is9 { 0x20_0000u32 } else if ch == 3u64 { 0x1_0000u32 } else { 0x4000u32 }
+    let clamped: u32 = if count > max_count { max_count } else { count }
+    let is32: bool = (cnt & (1u32 << 26u32)) != 0u32
+    let step: u32 = if is32 { 4u32 } else { 2u32 }
+    let dst_ctl: u32 = (cnt >> 21u32) & 3u32
+    let src_ctl: u32 = (cnt >> 23u32) & 3u32
+    let s_addr: u32 = sad
+    let d_addr: u32 = dad
+    let total: u64 = 0u64
+    let j: u32 = 0u32
+    while j < clamped {
+        let first: bool = j == 0u32
+        if is9 {
+            total = total + ds_dma_raw9(s_addr, is32, first) + ds_dma_raw9(d_addr, is32, first)
+        } else {
+            total = total + ds_dma_raw7(s_addr, is32, first) + ds_dma_raw7(d_addr, is32, first)
+        }
+        if src_ctl == 0u32 { s_addr = s_addr + step } else if src_ctl == 1u32 { s_addr = s_addr - step }
+        if dst_ctl == 0u32 || dst_ctl == 3u32 { d_addr = d_addr + step } else if dst_ctl == 1u32 { d_addr = d_addr - step }
+        j = j + 1u32
+    }
+    total
+}
+
+@overflow(wrap)
+priv fn ds_core_timer_service(mut c: DsCore, is9: bool, time: u64) {
+    if is9 {
+        c.mem.tm9_now = time
+        if ds_any_timer_running(c.mem, true) {
+            ds_timers_sync_core(mut c.mem, true)
+        }
+    } else {
+        c.mem.tm7_now = time
+        if ds_any_timer_running(c.mem, false) {
+            ds_timers_sync_core(mut c.mem, false)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ds_timers_next_overflow(m: DsMem, is9: bool) -> u64 {
+    let synced: u64 = if is9 { m.tm9_synced >> 1u64 } else { m.tm7_synced }
+    let best: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for ch in 0u64..4u64 {
+        let cnt: u16 = if is9 { m.tm9_cnt[ch] } else { m.tm7_cnt[ch] }
+        if (cnt & 0x0080u16) == 0u16 { continue }
+        let count_up: bool = ch > 0u64 && (cnt & 0x0004u16) != 0u16
+        if count_up { continue }
+        let val: u16 = if is9 { m.tm9_val[ch] } else { m.tm7_val[ch] }
+        let sub: u32 = if is9 { m.tm9_sub[ch] } else { m.tm7_sub[ch] }
+        let sh: u64 = match cnt & 3u16 {
+            0u16 => 0u64,
+            1u16 => 6u64,
+            2u16 => 8u64,
+            _ => 10u64,
+        }
+        let space: u64 = 0x1_0000u64 - val.to_u64()
+        let full: u64 = space << sh
+        let needed: u64 = if full > sub.to_u64() { full - sub.to_u64() } else { 0u64 }
+        let t: u64 = if is9 { (synced + needed) << 1u64 } else { synced + needed }
+        if t < best { best = t }
+    }
+    best
+}
+
+// True when the audio IO window is all zero and the cached audio state can
+// only be the pristine silent state, so ds_audio_sync is a no-op.
+@cold
+@overflow(wrap)
+priv fn ds_audio_silent_pristine(c: DsCore) -> bool {
+    if (c.spu.audio.control & 0x8000u16) != 0u16 { return false }
+    if c.spu.audio.seen_control != 0u16 || c.spu.audio.seen_bias != 0u16 { return false }
+    if c.mem.audio_restart_mask != 0u32 { return false }
+    let i7: [u8] = c.mem.io7.view_of()
+    let i9: [u8] = c.mem.io9.view_of()
+    for i in 0u64..36u64 {
+        let off: u64 = 0x400u64 + i * 8u64
+        if std.bytes.load_u64_le(i7, off) != 0u64 || std.bytes.load_u64_le(i9, off) != 0u64 {
+            return false
+        }
+    }
+    for ch in 0u64..16u64 {
+        if c.spu.audio.channels[ch].seen_control != 0u32
+            || c.spu.audio.channels[ch].src_addr != 0u32
+            || c.spu.audio.channels[ch].timer_reload != 0u32
+            || c.spu.audio.channels[ch].loop_start != 0u32
+            || c.spu.audio.channels[ch].loop_len != 0u32 {
+            return false
+        }
+    }
+    for ci in 0u64..2u64 {
+        if c.spu.audio.capture[ci].seen_control != 0u8
+            || c.spu.audio.capture[ci].seen_buffer_words != 0u16
+            || c.spu.audio.capture[ci].dst_start_addr != 0u32 {
+            return false
+        }
+    }
+    true
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_core_audio_service(mut c: DsCore, time: u64) {
+    while c.sched_audio_next <= time {
+        let t: u64 = c.sched_audio_next
+        if c.spu.enabled {
+            if ds_audio_silent_pristine(c) {
+                c.spu.audio.use_io9 = false
+                c.spu.audio.clock = c.spu.audio.clock + DS_CYCLES_PER_SAMPLE
+                c.audio.push_stereo(0i16, 0i16)
+            } else {
+                c.spu.audio.step_samples(mut c.mem, 1u64, mut c.audio)
+            }
+            c.spu.samples_generated = c.spu.samples_generated + 1u64
+        }
+        let block: u64 = time - (time % 1024u64)
+        let base: u64 = if t > block { t } else { block }
+        c.sched_audio_next = base + 1024u64
+    }
+}
+
+@overflow(wrap)
+priv fn ds_core_spi_service(mut c: DsCore, time: u64, new_xfer: bool, write_time: u64) {
+    if !new_xfer && c.mem.spi.transfer_cycles == 0u32 && c.mem.spi.firmware.busy_cycles == 0u32
+        && !c.mem.spi.irq_pending && c.sched_spi_event == 0u64 {
+        c.sched_spi_time = time
+        return
+    }
+    let old: u64 = c.sched_spi_time
+    if new_xfer {
+        let pre: u64 = if write_time > old { write_time - old } else { 0u64 }
+        let saved: u32 = c.mem.spi.transfer_cycles
+        c.mem.spi.transfer_cycles = 0u32
+        if pre > 0u64 { ds_spi_step_cycles(mut c.mem.spi, pre.to_u32()) }
+        c.mem.spi.transfer_cycles = saved
+        let post: u64 = if time > write_time { time - write_time } else { 0u64 }
+        if post > 0u64 { ds_spi_step_cycles(mut c.mem.spi, post.to_u32()) }
+        if saved != 0u32 {
+            c.sched_spi_event = write_time + saved.to_u64()
+        } else {
+            c.sched_spi_event = 0u64
+        }
+    } else {
+        let dt: u64 = if time > old { time - old } else { 0u64 }
+        if dt > 0u64 { ds_spi_step_cycles(mut c.mem.spi, dt.to_u32()) }
+        if c.sched_spi_event != 0u64 && time >= c.sched_spi_event {
+            c.sched_spi_event = 0u64
+        }
+    }
+    c.sched_spi_time = time
+    if ds_spi_take_irq(mut c.mem.spi) {
+        c.mem.if7 = c.mem.if7 | (1u32 << 23u32)
+    }
+}
+
+@overflow(wrap)
+priv fn ds_core_route_cart_irq(mut c: DsCore, from9: bool) {
+    // Trigger any enabled DS-slot-timed DMA channels when the cart has data ready.
+    let owner9: bool = !c.mem.cart.arm7_access
+    if from9 == owner9 && (c.mem.cart.romctrl & 0x0080_0000u32) != 0u32 {
+        let is9: bool = !c.mem.cart.arm7_access
+        let timing: u32 = if is9 { 5u32 } else { 2u32 }
+        let armed: bool = ds_any_dma_timing(c.mem, is9, timing)
+        if armed {
+            let total: u64 = 0u64
+            for ch in 0u64..4u64 {
+                let cnt: u32 = if is9 { c.mem.dma9_cnt[ch] } else { c.mem.dma7_cnt[ch] }
+                let en: bool = (cnt & 0x8000_0000u32) != 0u32
+                let mode: u32 = if is9 { (cnt >> 27u32) & 7u32 } else { (cnt >> 28u32) & 3u32 }
+                if en && mode == timing {
+                    let sad: u32 = if is9 { c.mem.dma9_sad[ch] } else { c.mem.dma7_sad[ch] }
+                    let dad: u32 = if is9 { c.mem.dma9_dad[ch] } else { c.mem.dma7_dad[ch] }
+                    total = total + ds_dma_transfer_cost(is9, ch, cnt, sad, dad)
+                    ds_run_dma(mut c.mem, is9, ch)
+                }
+            }
+            ds_mem_flush_pending(mut c.mem)
+            if total > 0u64 {
+                if is9 {
+                    c.arm9.cycles = c.arm9.cycles + total
+                    ds_core_timer_service(mut c, true, c.arm9.cycles)
+                    ds_core_cart_advance_time(mut c, true, c.arm9.cycles)
+                } else {
+                    c.arm7.cycles = c.arm7.cycles + total
+                    ds_core_audio_service(mut c, c.arm7.cycles)
+                    ds_core_timer_service(mut c, false, c.arm7.cycles)
+                    ds_core_spi_service(mut c, c.arm7.cycles, false, 0u64)
+                    ds_core_cart_advance_time(mut c, false, c.arm7.cycles)
+                }
+                ds_core_cart_snapshot_sync(mut c)
+            }
+        }
+    }
+    if !c.mem.cart.irq_pending { return }
+    if ds_cart_take_irq(mut c.mem.cart) {
+        if c.mem.cart.arm7_access {
+            c.mem.if7 = c.mem.if7 | (1u32 << 19u32)
+        } else {
+            c.mem.if9 = c.mem.if9 | (1u32 << 19u32)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ds_core_maybe_route_cart_irq(mut c: DsCore, from9: bool) {
+    if c.mem.cart.irq_pending || (c.mem.cart.romctrl & 0x0080_0000u32) != 0u32 {
+        ds_core_route_cart_irq(mut c, from9)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_core_cart_snapshot_sync(mut c: DsCore) {
+    c.cart_snap_rom_pending = c.mem.cart.rom_pending_cycles
+    c.cart_snap_spi_pending = c.mem.cart.spi_pending_cycles
+    c.cart_snap_romctrl = c.mem.cart.romctrl
+    c.cart_snap_pos = c.mem.cart.rom_output_pos
+    c.cart_snap_aux = c.mem.cart.auxspicnt
+    c.cart_snap_owner9 = !c.mem.cart.arm7_access
+}
+
+@overflow(wrap)
+priv fn ds_core_cart_service(mut c: DsCore, is9: bool, time: u64, new_rom: bool, new_spi: bool, fetch: u64) {
+    let _ = new_rom
+    let _ = new_spi
+    let _ = fetch
+    if !c.mem.cart.cycle_timing { return }
+    let owner9: bool = !c.mem.cart.arm7_access
+    if is9 != owner9 { return }
+    let last: u64 = if is9 { c.sched_cart_time9 } else { c.sched_cart_time7 }
+    let dt: u64 = if time > last { time - last } else { 0u64 }
+    if dt > 0u64 && (c.mem.cart.rom_pending_cycles > 0u64 || c.mem.cart.spi_pending_cycles > 0u64) {
+        ds_cart_step_cycles(mut c.mem.cart, dt)
+    }
+    if is9 { c.sched_cart_time9 = time } else { c.sched_cart_time7 = time }
+}
+
+@overflow(wrap)
+priv fn ds_core_cart_advance_time(mut c: DsCore, is9: bool, time: u64) {
+    if !c.mem.cart.cycle_timing { return }
+    let owner9: bool = !c.mem.cart.arm7_access
+    if is9 != owner9 { return }
+    let last: u64 = if is9 { c.sched_cart_time9 } else { c.sched_cart_time7 }
+    let dt: u64 = if time > last { time - last } else { 0u64 }
+    if dt > 0u64 && (c.mem.cart.rom_pending_cycles > 0u64 || c.mem.cart.spi_pending_cycles > 0u64) {
+        ds_cart_step_cycles(mut c.mem.cart, dt)
+    }
+    if is9 { c.sched_cart_time9 = time } else { c.sched_cart_time7 = time }
+}
+
+@overflow(wrap)
+priv fn ds_core_cart_next_time(c: DsCore, is9: bool) -> u64 {
+    if !c.mem.cart.cycle_timing { return 0u64 }
+    let owner9: bool = !c.mem.cart.arm7_access
+    if is9 != owner9 { return 0u64 }
+    let rem: u64 = 0u64
+    if c.mem.cart.rom_pending_cycles > 0u64 { rem = c.mem.cart.rom_pending_cycles }
+    if c.mem.cart.spi_pending_cycles > 0u64 {
+        if rem == 0u64 || c.mem.cart.spi_pending_cycles < rem {
+            rem = c.mem.cart.spi_pending_cycles
+        }
+    }
+    if rem == 0u64 { return 0u64 }
+    let last: u64 = if is9 { c.sched_cart_time9 } else { c.sched_cart_time7 }
+    last + rem
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ds_core_run_cpu9(mut cpu: DsCpu, mut mem: DsMem, budget: u64, startup: u64) {
+    ds_cpu_run_arm9(mut cpu, mut mem, budget, startup)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ds_core_run_cpu7(mut cpu: DsCpu, mut mem: DsMem, budget: u64, startup: u64) {
+    ds_cpu_run_arm7(mut cpu, mut mem, budget, startup)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_core_cpu9_dma_cost(mut c: DsCore, e_in: u64) -> u64 {
+    let e: u64 = e_in
+    if c.mem.io7[0xF0Du64] == 0xA5u8 {
+        let lcnt: u32 = std.bytes.load_u32_le(c.mem.io7.view_of(), 0xF00u64)
+        let lsad: u32 = std.bytes.load_u32_le(c.mem.io7.view_of(), 0xF04u64)
+        let ldad: u32 = std.bytes.load_u32_le(c.mem.io7.view_of(), 0xF08u64)
+        let flags: u8 = c.mem.io7[0xF0Cu64]
+        return e + ds_dma_transfer_cost((flags & 0x10u8) != 0u8, (flags & 0x0Fu8).to_u64(), lcnt, lsad, ldad)
+    }
+    let pick: u64 = 0u64
+    let found: bool = false
+    for j in 0u64..4u64 {
+        if !found && c.dma9_cached_cnt[j] != 0u32
+            && (c.dma9_cached_cnt[j] & 0x7FFF_FFFFu32) == c.mem.dma9_cnt[j] {
+            pick = j
+            found = true
+        }
+    }
+    e + ds_dma_transfer_cost(true, pick, c.dma9_cached_cnt[pick], c.mem.dma9_sad[pick], c.mem.dma9_dad[pick])
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_core_cpu7_dma_cost(mut c: DsCore, e_in: u64) -> u64 {
+    let e: u64 = e_in
+    if c.mem.io7[0xF0Du64] == 0xA5u8 {
+        let lcnt: u32 = std.bytes.load_u32_le(c.mem.io7.view_of(), 0xF00u64)
+        let lsad: u32 = std.bytes.load_u32_le(c.mem.io7.view_of(), 0xF04u64)
+        let ldad: u32 = std.bytes.load_u32_le(c.mem.io7.view_of(), 0xF08u64)
+        let flags: u8 = c.mem.io7[0xF0Cu64]
+        return e + ds_dma_transfer_cost((flags & 0x10u8) != 0u8, (flags & 0x0Fu8).to_u64(), lcnt, lsad, ldad)
+    }
+    let pick: u64 = 0u64
+    let found: bool = false
+    for j in 0u64..4u64 {
+        if !found && c.dma7_cached_cnt[j] != 0u32
+            && (c.dma7_cached_cnt[j] & 0x7FFF_FFFFu32) == c.mem.dma7_cnt[j] {
+            pick = j
+            found = true
+        }
+    }
+    e + ds_dma_transfer_cost(false, pick, c.dma7_cached_cnt[pick], c.mem.dma7_sad[pick], c.mem.dma7_dad[pick])
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_core_cpu9_cart_event(mut c: DsCore, pending_flags: u32) {
+    let cart_mine: bool = c.cart_snap_owner9
+    c.mem.cart.spi_data_out = 0u8
+    if cart_mine {
+        let c_rom_before: u64 = c.cart_snap_rom_pending
+        let c_spi_before: u64 = c.cart_snap_spi_pending
+        let c_ctrl_before: u32 = c.cart_snap_romctrl
+        let c_pos_before: u32 = c.cart_snap_pos
+        let cart_aux_before: u16 = c.cart_snap_aux
+        let cart_dirty: bool = (pending_flags & 2u32) != 0u32
+        let old_data: u32 = if cart_dirty { c.mem.cart.rom_data_out } else { 0u32 }
+        ds_mem_flush_pending(mut c.mem)
+        let port_consumed: bool = c.mem.cart.rom_output_pos == c_pos_before + 4u32
+            && c.mem.cart.rom_output_pos > c_pos_before
+        if port_consumed {
+            let rc: u32 = c.mem.cart.romctrl
+            let pulses: u64 = 4u64
+            if (rc & (1u32 << 30u32)) == 0u32 && (c.mem.cart.rom_output_pos & 0x1FFu32) == 0u32 {
+                pulses = pulses + ((rc >> 16u32) & 0x3Fu32).to_u64()
+            }
+            let clk: u64 = if (rc & (1u32 << 27u32)) != 0u32 { 8u64 } else { 5u64 }
+            c.mem.cart.rom_pending_cycles = pulses * clk
+            c.mem.cart.romctrl = c.mem.cart.romctrl & ~0x0080_0000u32
+            c.mem.cart.rom_data_out = old_data
+        }
+        let c_rom_after: u64 = c.mem.cart.rom_pending_cycles
+        let c_spi_after: u64 = c.mem.cart.spi_pending_cycles
+        let rom_changed: bool = port_consumed || c_rom_after != c_rom_before
+            || c.mem.cart.romctrl != c_ctrl_before
+            || c.mem.cart.rom_output_pos != c_pos_before
+        let spi_changed: bool = c_spi_after != c_spi_before
+            || c.mem.cart.auxspicnt != cart_aux_before
+        if (rom_changed && c_rom_after > 0u64) || (spi_changed && c_spi_after > 0u64) {
+            let ev_flags: u32 = c.mem.cpu_evt_flags
+            let fetch_use: u64 = ds_fetch9_vals(
+                c.arm9.timings, c.mem.cpu_evt_pc, (ev_flags & 1u32) != 0u32, c.mem.cpu_evt_dc
+            )
+            if rom_changed && c_rom_after > 0u64 {
+                c.mem.cart.rom_pending_cycles = c_rom_after * 2u64 + fetch_use
+            }
+            if spi_changed && c_spi_after > 0u64 {
+                c.mem.cart.spi_pending_cycles = c_spi_after * 2u64 + fetch_use
+            }
+        }
+    } else {
+        ds_mem_flush_pending(mut c.mem)
+    }
+    ds_core_cart_snapshot_sync(mut c)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_core_cpu7_cart_event(mut c: DsCore, pending_flags: u32) {
+    let cart_mine: bool = !c.cart_snap_owner9
+    c.mem.cart.spi_data_out = 0u8
+    if cart_mine {
+        let c_rom_before: u64 = c.cart_snap_rom_pending
+        let c_spi_before: u64 = c.cart_snap_spi_pending
+        let c_ctrl_before: u32 = c.cart_snap_romctrl
+        let c_pos_before: u32 = c.cart_snap_pos
+        let cart_aux_before: u16 = c.cart_snap_aux
+        let cart_dirty: bool = (pending_flags & 2u32) != 0u32
+        let old_data: u32 = if cart_dirty { c.mem.cart.rom_data_out } else { 0u32 }
+        ds_mem_flush_pending(mut c.mem)
+        let port_consumed: bool = c.mem.cart.rom_output_pos == c_pos_before + 4u32
+            && c.mem.cart.rom_output_pos > c_pos_before
+        if port_consumed {
+            let rc: u32 = c.mem.cart.romctrl
+            let pulses: u64 = 4u64
+            if (rc & (1u32 << 30u32)) == 0u32 && (c.mem.cart.rom_output_pos & 0x1FFu32) == 0u32 {
+                pulses = pulses + ((rc >> 16u32) & 0x3Fu32).to_u64()
+            }
+            let clk: u64 = if (rc & (1u32 << 27u32)) != 0u32 { 8u64 } else { 5u64 }
+            c.mem.cart.rom_pending_cycles = pulses * clk
+            c.mem.cart.romctrl = c.mem.cart.romctrl & ~0x0080_0000u32
+            c.mem.cart.rom_data_out = old_data
+        }
+        let c_rom_after: u64 = c.mem.cart.rom_pending_cycles
+        let c_spi_after: u64 = c.mem.cart.spi_pending_cycles
+        let rom_changed: bool = port_consumed || c_rom_after != c_rom_before
+            || c.mem.cart.romctrl != c_ctrl_before
+            || c.mem.cart.rom_output_pos != c_pos_before
+        let spi_changed: bool = c_spi_after != c_spi_before
+            || c.mem.cart.auxspicnt != cart_aux_before
+        if (rom_changed && c_rom_after > 0u64) || (spi_changed && c_spi_after > 0u64) {
+            let ev_flags: u32 = c.mem.cpu_evt_flags
+            let fetch_use: u64 = ds_fetch7_vals(
+                c.arm7.timings, c.mem.cpu_evt_pc,
+                (ev_flags & 1u32) != 0u32, (ev_flags & 2u32) != 0u32
+            )
+            if rom_changed && c_rom_after > 0u64 {
+                c.mem.cart.rom_pending_cycles = c_rom_after + fetch_use
+            }
+            if spi_changed && c_spi_after > 0u64 {
+                c.mem.cart.spi_pending_cycles = c_spi_after + fetch_use
+            }
+        }
+    } else {
+        ds_mem_flush_pending(mut c.mem)
+    }
+    ds_core_cart_snapshot_sync(mut c)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_core_cpu9_timer_marker(mut c: DsCore, pending_flags: u32, e: u64) {
+    let ntc0: u16 = c.mem.tm9_cnt[0u64]
+    let ntc1: u16 = c.mem.tm9_cnt[1u64]
+    let ntc2: u16 = c.mem.tm9_cnt[2u64]
+    let ntc3: u16 = c.mem.tm9_cnt[3u64]
+    let old_pack: u32 = (pending_flags >> 8u32) & 0x000F_FFFFu32
+    let r0: u32 = (ntc0 & 7u16).to_u32() | (((ntc0 >> 3u16) & 0x18u16).to_u32())
+    let r1: u32 = (ntc1 & 7u16).to_u32() | (((ntc1 >> 3u16) & 0x18u16).to_u32())
+    let r2: u32 = (ntc2 & 7u16).to_u32() | (((ntc2 >> 3u16) & 0x18u16).to_u32())
+    let r3: u32 = (ntc3 & 7u16).to_u32() | (((ntc3 >> 3u16) & 0x18u16).to_u32())
+    let ch0: bool = (old_pack & 0x1Fu32) != r0 && (ntc0 & 0x80u16) != 0u16
+    let ch1: bool = ((old_pack >> 5u32) & 0x1Fu32) != r1 && (ntc1 & 0x80u16) != 0u16
+    let ch2: bool = ((old_pack >> 10u32) & 0x1Fu32) != r2 && (ntc2 & 0x80u16) != 0u16
+    let ch3: bool = ((old_pack >> 15u32) & 0x1Fu32) != r3 && (ntc3 & 0x80u16) != 0u16
+    if ch0 || ch1 || ch2 || ch3 {
+        let ev_flags: u32 = c.mem.cpu_evt_flags
+        let fetch_use: u64 = ds_fetch9_vals(
+            c.arm9.timings, c.mem.cpu_evt_pc, (ev_flags & 1u32) != 0u32, c.mem.cpu_evt_dc
+        )
+        let wtime: u64 = c.mem.cpu_evt_t + fetch_use
+        if ch0 {
+            let sh: u64 = match ntc0 & 3u16 { 0u16 => 0u64, 1u16 => 6u64, 2u16 => 8u64, _ => 10u64 }
+            c.mem.tm9_sub[0u64] = ((wtime >> 1u64) & ((1u64 << sh) - 1u64)).to_u32()
+            c.mem.tm9_synced = wtime
+        }
+        if ch1 {
+            let sh: u64 = match ntc1 & 3u16 { 0u16 => 0u64, 1u16 => 6u64, 2u16 => 8u64, _ => 10u64 }
+            c.mem.tm9_sub[1u64] = ((wtime >> 1u64) & ((1u64 << sh) - 1u64)).to_u32()
+            c.mem.tm9_synced = wtime
+        }
+        if ch2 {
+            let sh: u64 = match ntc2 & 3u16 { 0u16 => 0u64, 1u16 => 6u64, 2u16 => 8u64, _ => 10u64 }
+            c.mem.tm9_sub[2u64] = ((wtime >> 1u64) & ((1u64 << sh) - 1u64)).to_u32()
+            c.mem.tm9_synced = wtime
+        }
+        if ch3 {
+            let sh: u64 = match ntc3 & 3u16 { 0u16 => 0u64, 1u16 => 6u64, 2u16 => 8u64, _ => 10u64 }
+            c.mem.tm9_sub[3u64] = ((wtime >> 1u64) & ((1u64 << sh) - 1u64)).to_u32()
+            c.mem.tm9_synced = wtime
+        }
+    }
+    c.mem.tm9_now = e
+    let any_run: bool = ((c.mem.tm9_cnt[0u64] | c.mem.tm9_cnt[1u64]
+        | c.mem.tm9_cnt[2u64] | c.mem.tm9_cnt[3u64]) & 0x0080u16) != 0u16
+    c.timers9_on = any_run
+    if any_run {
+        ds_timers_sync_core(mut c.mem, true)
+        c.sched_timers9 = ds_timers_next_event(c.mem, true)
+    } else {
+        c.sched_timers9 = 0u64
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_core_cpu7_timer_marker(mut c: DsCore, pending_flags: u32, e: u64) {
+    let ntc0: u16 = c.mem.tm7_cnt[0u64]
+    let ntc1: u16 = c.mem.tm7_cnt[1u64]
+    let ntc2: u16 = c.mem.tm7_cnt[2u64]
+    let ntc3: u16 = c.mem.tm7_cnt[3u64]
+    let old_pack: u32 = (pending_flags >> 8u32) & 0x000F_FFFFu32
+    let r0: u32 = (ntc0 & 7u16).to_u32() | (((ntc0 >> 3u16) & 0x18u16).to_u32())
+    let r1: u32 = (ntc1 & 7u16).to_u32() | (((ntc1 >> 3u16) & 0x18u16).to_u32())
+    let r2: u32 = (ntc2 & 7u16).to_u32() | (((ntc2 >> 3u16) & 0x18u16).to_u32())
+    let r3: u32 = (ntc3 & 7u16).to_u32() | (((ntc3 >> 3u16) & 0x18u16).to_u32())
+    let ch0: bool = (old_pack & 0x1Fu32) != r0 && (ntc0 & 0x80u16) != 0u16
+    let ch1: bool = ((old_pack >> 5u32) & 0x1Fu32) != r1 && (ntc1 & 0x80u16) != 0u16
+    let ch2: bool = ((old_pack >> 10u32) & 0x1Fu32) != r2 && (ntc2 & 0x80u16) != 0u16
+    let ch3: bool = ((old_pack >> 15u32) & 0x1Fu32) != r3 && (ntc3 & 0x80u16) != 0u16
+    if ch0 || ch1 || ch2 || ch3 {
+        let ev_flags: u32 = c.mem.cpu_evt_flags
+        let fetch_use: u64 = ds_fetch7_vals(
+            c.arm7.timings, c.mem.cpu_evt_pc,
+            (ev_flags & 1u32) != 0u32, (ev_flags & 2u32) != 0u32
+        )
+        let wtime: u64 = c.mem.cpu_evt_t + fetch_use
+        if ch0 {
+            let sh: u64 = match ntc0 & 3u16 { 0u16 => 0u64, 1u16 => 6u64, 2u16 => 8u64, _ => 10u64 }
+            c.mem.tm7_sub[0u64] = (wtime & ((1u64 << sh) - 1u64)).to_u32()
+            c.mem.tm7_synced = wtime
+        }
+        if ch1 {
+            let sh: u64 = match ntc1 & 3u16 { 0u16 => 0u64, 1u16 => 6u64, 2u16 => 8u64, _ => 10u64 }
+            c.mem.tm7_sub[1u64] = (wtime & ((1u64 << sh) - 1u64)).to_u32()
+            c.mem.tm7_synced = wtime
+        }
+        if ch2 {
+            let sh: u64 = match ntc2 & 3u16 { 0u16 => 0u64, 1u16 => 6u64, 2u16 => 8u64, _ => 10u64 }
+            c.mem.tm7_sub[2u64] = (wtime & ((1u64 << sh) - 1u64)).to_u32()
+            c.mem.tm7_synced = wtime
+        }
+        if ch3 {
+            let sh: u64 = match ntc3 & 3u16 { 0u16 => 0u64, 1u16 => 6u64, 2u16 => 8u64, _ => 10u64 }
+            c.mem.tm7_sub[3u64] = (wtime & ((1u64 << sh) - 1u64)).to_u32()
+            c.mem.tm7_synced = wtime
+        }
+    }
+    c.mem.tm7_now = e
+    let any_run: bool = ((c.mem.tm7_cnt[0u64] | c.mem.tm7_cnt[1u64]
+        | c.mem.tm7_cnt[2u64] | c.mem.tm7_cnt[3u64]) & 0x0080u16) != 0u16
+    c.timers7_on = any_run
+    if any_run {
+        ds_timers_sync_core(mut c.mem, false)
+        c.sched_timers7 = ds_timers_next_event(c.mem, false)
+    } else {
+        c.sched_timers7 = 0u64
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_core_cpu9_timer_sync(mut c: DsCore) {
+    ds_timers_sync_core(mut c.mem, true)
+    c.sched_timers9 = ds_timers_next_event(c.mem, true)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_core_cpu7_timer_sync(mut c: DsCore) {
+    ds_timers_sync_core(mut c.mem, false)
+    c.sched_timers7 = ds_timers_next_event(c.mem, false)
+}
+
+@overflow(wrap)
+priv fn ds_core_cpu_one(mut c: DsCore, is9: bool) {
+    let target7: u64 = c.sched_global7
+    if is9 {
+        let target: u64 = target7 * 2u64
+        while c.arm9.cycles < target {
+            ds_mem_div_tick(mut c.mem, c.arm9.cycles)
+            if c.arm9.halted {
+                if c.arm9.intr_wait_mask == DS_WAIT_BY_LOOP_MARK {
+                    c.arm9.halted = false
+                    c.arm9.intr_wait_mask = 0u32
+                    continue
+                }
+                let cur: u64 = c.arm9.cycles
+                ds_mem_flush_pending(mut c.mem)
+                ds_core_maybe_route_cart_irq(mut c, true)
+                if ds_wake_check(mut c.arm9, mut c.mem) { continue }
+                let maybe_cart: u64 = ds_core_cart_next_time(c, true)
+                let nxt: u64 = target
+                let tnext: u64 = if c.timers9_on { c.sched_timers9 } else { 0u64 }
+                if tnext > cur && tnext < nxt { nxt = tnext }
+                if maybe_cart > cur && maybe_cart < nxt { nxt = maybe_cart }
+                if c.mem.div_due > cur && c.mem.div_due < nxt { nxt = c.mem.div_due }
+                if c.mem.sqrt_due > cur && c.mem.sqrt_due < nxt { nxt = c.mem.sqrt_due }
+                c.arm9.cycles = nxt
+                c.mem.tm9_now = nxt
+                if c.timers9_on && tnext <= nxt {
+                    ds_core_cpu9_timer_sync(mut c)
+                }
+                if c.mem.cart.cycle_timing && c.cart_snap_owner9 {
+                    if c.mem.cart.rom_pending_cycles > 0u64 || c.mem.cart.spi_pending_cycles > 0u64 {
+                        ds_core_cart_advance_time(mut c, true, nxt)
+                    } else {
+                        c.sched_cart_time9 = nxt
+                    }
+                }
+                ds_mem_flush_pending(mut c.mem)
+                ds_core_maybe_route_cart_irq(mut c, true)
+                if ds_wake_check(mut c.arm9, mut c.mem) { continue }
+                continue
+            }
+            let t: u64 = c.arm9.cycles
+            let pc0: u32 = c.arm9.regs[15u64]
+            let thumb0: bool = (c.arm9.cpsr & DS_CPSR_T) != 0u32
+            let dc0: u8 = c.arm9.data_cycles
+            let mut_startup: u64 = 0u64
+            if t == 0u64 && c.arm9.startup_cycles != 0u64 {
+                mut_startup = c.arm9.startup_cycles
+                c.arm9.startup_cycles = 0u64
+            }
+            let startup_amt: u64 = mut_startup
+            let dma_before: u64 = c.mem.dma_transfers
+            let owner_before: bool = c.cart_snap_owner9
+            let cart_mine: bool = owner_before
+            let rem: u64 = target - t
+            if c.timers9_on && c.sched_timers9 > t {
+                let d: u64 = c.sched_timers9 - t
+                if d < rem { rem = d }
+            }
+            if (c.mem.div_cnt & 0x8000u16) != 0u16 && c.mem.div_due > t {
+                let d: u64 = c.mem.div_due - t
+                if d < rem { rem = d }
+            }
+            if (c.mem.sqrt_cnt & 0x8000u16) != 0u16 && c.mem.sqrt_due > t {
+                let d: u64 = c.mem.sqrt_due - t
+                if d < rem { rem = d }
+            }
+            if c.mem.cart.cycle_timing && c.cart_snap_owner9
+                && (c.mem.cart.rom_pending_cycles > 0u64 || c.mem.cart.spi_pending_cycles > 0u64) {
+                let ct: u64 = ds_core_cart_next_time(c, true)
+                if ct > t {
+                    let d: u64 = ct - t
+                    if d < rem { rem = d }
+                }
+            }
+            if rem < 1u64 { rem = 1u64 }
+            ds_core_run_cpu9(mut c.arm9, mut c.mem, startup_amt + rem, startup_amt)
+            let e: u64 = c.arm9.cycles
+            if c.arm9.regs[15u64] == pc0 && e == t + startup_amt + 1u64 {
+                let fetch_use: u64 = ds_fetch9_vals(c.arm9.timings, pc0, thumb0, dc0)
+                let extra: u64 = fetch_use - 1u64
+                if extra > 0u64 {
+                    e = e + extra
+                    c.arm9.cycles = e
+                }
+            }
+            let pending_flags: u32 = c.mem.mem_pending.get()
+            let timer_marker: bool = (pending_flags & 0x4000_0000u32) != 0u32
+            // DMA timing charge
+            if c.mem.dma_transfers != dma_before {
+                e = ds_core_cpu9_dma_cost(mut c, e)
+                c.arm9.cycles = e
+            }
+            let owner_after: bool = !c.mem.cart.arm7_access
+            if owner_after != owner_before {
+                c.sched_cart_time9 = c.arm9.cycles
+                c.sched_cart_time7 = c.arm7.cycles
+            }
+            let cart_touched: bool = (pending_flags & 6u32) != 0u32
+            if cart_touched {
+                ds_core_cpu9_cart_event(mut c, pending_flags)
+            } else if pending_flags != 0u32 {
+                ds_mem_flush_pending(mut c.mem)
+            }
+            c.mem.tm9_now = e
+            if timer_marker {
+                ds_core_cpu9_timer_marker(mut c, pending_flags, e)
+            } else if c.timers9_on && e >= c.sched_timers9 {
+                ds_core_cpu9_timer_sync(mut c)
+            }
+            if cart_touched && owner_after == owner_before {
+                c.sched_cart_time9 = c.mem.cpu_evt_t
+            }
+            if owner_after && c.mem.cart.cycle_timing {
+                let last: u64 = c.sched_cart_time9
+                let dt: u64 = if e > last { e - last } else { 0u64 }
+                c.sched_cart_time9 = e
+                if dt > 0u64 && (c.mem.cart.rom_pending_cycles > 0u64
+                    || c.mem.cart.spi_pending_cycles > 0u64) {
+                    ds_cart_step_cycles(mut c.mem.cart, dt)
+                    c.cart_snap_rom_pending = c.mem.cart.rom_pending_cycles
+                    c.cart_snap_spi_pending = c.mem.cart.spi_pending_cycles
+                    c.cart_snap_romctrl = c.mem.cart.romctrl
+                    c.cart_snap_aux = c.mem.cart.auxspicnt
+                }
+            }
+            if cart_mine && (c.mem.cart.irq_pending || (c.mem.cart.romctrl & 0x0080_0000u32) != 0u32) {
+                ds_core_route_cart_irq(mut c, true)
+            }
+        }
+        return
+    }
+    let target: u64 = target7
+    while c.arm7.cycles < target {
+        if c.sched_audio_next <= c.arm7.cycles { ds_core_audio_service(mut c, c.arm7.cycles) }
+        if c.arm7.halted {
+            if c.arm7.intr_wait_mask == DS_WAIT_BY_LOOP_MARK {
+                c.arm7.halted = false
+                c.arm7.intr_wait_mask = 0u32
+                continue
+            }
+            let cur: u64 = c.arm7.cycles
+            ds_mem_flush_pending(mut c.mem)
+            ds_core_maybe_route_cart_irq(mut c, false)
+            if ds_wake_check(mut c.arm7, mut c.mem) { continue }
+            let maybe_cart: u64 = ds_core_cart_next_time(c, false)
+            let nxt: u64 = target
+            let tnext: u64 = if c.timers7_on { c.sched_timers7 } else { 0u64 }
+            if c.sched_audio_next > cur && c.sched_audio_next < nxt { nxt = c.sched_audio_next }
+            if c.sched_spi_event > cur && c.sched_spi_event < nxt { nxt = c.sched_spi_event }
+            if tnext > cur && tnext < nxt { nxt = tnext }
+            if maybe_cart > cur && maybe_cart < nxt { nxt = maybe_cart }
+            c.arm7.cycles = nxt
+            c.mem.tm7_now = nxt
+            if c.timers7_on && tnext <= nxt {
+                ds_core_cpu7_timer_sync(mut c)
+            }
+            let spi_busy: bool = c.spi7_active && (c.mem.spi.transfer_cycles != 0u32
+                || c.mem.spi.firmware.busy_cycles != 0u32 || c.mem.spi.irq_pending
+                || c.sched_spi_event != 0u64)
+            if spi_busy {
+                ds_core_spi_service(mut c, nxt, false, 0u64)
+                c.spi7_active = c.mem.spi.transfer_cycles != 0u32
+                    || c.mem.spi.firmware.busy_cycles != 0u32 || c.mem.spi.irq_pending
+                    || c.sched_spi_event != 0u64
+            } else {
+                c.spi7_active = false
+                c.sched_spi_time = nxt
+            }
+            if c.mem.cart.cycle_timing && !c.cart_snap_owner9 {
+                if c.mem.cart.rom_pending_cycles > 0u64 || c.mem.cart.spi_pending_cycles > 0u64 {
+                    ds_core_cart_advance_time(mut c, false, nxt)
+                } else {
+                    c.sched_cart_time7 = nxt
+                }
+            }
+            ds_mem_flush_pending(mut c.mem)
+            ds_core_maybe_route_cart_irq(mut c, false)
+            if ds_wake_check(mut c.arm7, mut c.mem) { continue }
+            continue
+        }
+        let t: u64 = c.arm7.cycles
+        let pc0: u32 = c.arm7.regs[15u64]
+        let thumb0: bool = (c.arm7.cpsr & DS_CPSR_T) != 0u32
+        let nseq0: bool = c.arm7.prefetch_nseq
+        let mut_startup: u64 = 0u64
+        if t == 0u64 && c.arm7.startup_cycles != 0u64 {
+            mut_startup = c.arm7.startup_cycles
+            c.arm7.startup_cycles = 0u64
+        }
+        let startup_amt: u64 = mut_startup
+        let dma_before: u64 = c.mem.dma_transfers
+        let owner_before: bool = c.cart_snap_owner9
+        let cart_mine: bool = !owner_before
+        let rem: u64 = target - t
+        if c.timers7_on && c.sched_timers7 > t {
+            let d: u64 = c.sched_timers7 - t
+            if d < rem { rem = d }
+        }
+        if c.sched_audio_next > t {
+            let d: u64 = c.sched_audio_next - t
+            if d < rem { rem = d }
+        }
+        if c.mem.cart.cycle_timing && !c.cart_snap_owner9
+            && (c.mem.cart.rom_pending_cycles > 0u64 || c.mem.cart.spi_pending_cycles > 0u64) {
+            let ct: u64 = ds_core_cart_next_time(c, false)
+            if ct > t {
+                let d: u64 = ct - t
+                if d < rem { rem = d }
+            }
+        }
+        if c.spi7_active { rem = 1u64 }
+        if rem < 1u64 { rem = 1u64 }
+        ds_core_run_cpu7(mut c.arm7, mut c.mem, startup_amt + rem, startup_amt)
+        let e: u64 = c.arm7.cycles
+        if c.arm7.regs[15u64] == pc0 && e == t + startup_amt + 1u64 {
+            let fetch_use: u64 = ds_fetch7_vals(c.arm7.timings, pc0, thumb0, nseq0)
+            let extra: u64 = fetch_use - 1u64
+            if extra > 0u64 {
+                e = e + extra
+                c.arm7.cycles = e
+            }
+        }
+        let pending_flags: u32 = c.mem.mem_pending.get()
+        let timer_marker: bool = (pending_flags & 0x4000_0000u32) != 0u32
+        if c.mem.dma_transfers != dma_before {
+            e = ds_core_cpu7_dma_cost(mut c, e)
+            c.arm7.cycles = e
+        }
+        let owner_after: bool = !c.mem.cart.arm7_access
+        if owner_after != owner_before {
+            c.sched_cart_time9 = c.arm9.cycles
+            c.sched_cart_time7 = c.arm7.cycles
+        }
+        let cart_touched: bool = (pending_flags & 6u32) != 0u32
+        if cart_touched {
+            ds_core_cpu7_cart_event(mut c, pending_flags)
+        } else if pending_flags != 0u32 {
+            ds_mem_flush_pending(mut c.mem)
+        }
+        let spi_touched: bool = (pending_flags & 8u32) != 0u32
+        let new_spi_xfer: bool = spi_touched && c.mem.spi.transfer_cycles > 0u32
+        c.mem.tm7_now = e
+        if timer_marker {
+            ds_core_cpu7_timer_marker(mut c, pending_flags, e)
+        } else if c.timers7_on && e >= c.sched_timers7 {
+            ds_core_cpu7_timer_sync(mut c)
+        }
+        if new_spi_xfer || c.spi7_active {
+            let ev_t: u64 = c.mem.cpu_evt_t
+            if !c.spi7_active { c.sched_spi_time = ev_t }
+            let write_time: u64 = if new_spi_xfer {
+                let ev_flags: u32 = c.mem.cpu_evt_flags
+                let fetch_use: u64 = ds_fetch7_vals(
+                    c.arm7.timings, c.mem.cpu_evt_pc,
+                    (ev_flags & 1u32) != 0u32, (ev_flags & 2u32) != 0u32
+                )
+                ev_t + fetch_use
+            } else { ev_t }
+            ds_core_spi_service(mut c, e, new_spi_xfer, write_time)
+            c.spi7_active = c.mem.spi.transfer_cycles != 0u32 || c.mem.spi.firmware.busy_cycles != 0u32
+                || c.mem.spi.irq_pending || c.sched_spi_event != 0u64
+        }
+        if cart_touched && owner_after == owner_before {
+            c.sched_cart_time7 = c.mem.cpu_evt_t
+        }
+        if !owner_after && c.mem.cart.cycle_timing {
+            let last: u64 = c.sched_cart_time7
+            let dt: u64 = if e > last { e - last } else { 0u64 }
+            c.sched_cart_time7 = e
+            if dt > 0u64 && (c.mem.cart.rom_pending_cycles > 0u64
+                || c.mem.cart.spi_pending_cycles > 0u64) {
+                ds_cart_step_cycles(mut c.mem.cart, dt)
+                c.cart_snap_rom_pending = c.mem.cart.rom_pending_cycles
+                c.cart_snap_spi_pending = c.mem.cart.spi_pending_cycles
+                c.cart_snap_romctrl = c.mem.cart.romctrl
+                c.cart_snap_aux = c.mem.cart.auxspicnt
+            }
+        }
+        if cart_mine && (c.mem.cart.irq_pending || (c.mem.cart.romctrl & 0x0080_0000u32) != 0u32) {
+            ds_core_route_cart_irq(mut c, false)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ds_core_advance(mut c: DsCore, cycles7: u64) {
+    let remaining: u64 = cycles7
+    let done: u64 = 0u64
+    while done < remaining {
+        let left: u64 = remaining - done
+        let dt7: u64 = if left > DS_EVENT_QUANTUM_ARM7 { DS_EVENT_QUANTUM_ARM7 } else { left }
+        let g_next: u64 = c.sched_global7 + dt7
+        c.sched_global7 = g_next
+        // Rust runs ARM9 first, then ARM7, to the same global batch end time.
+        ds_core_cpu_one(mut c, true)
+        ds_core_cpu_one(mut c, false)
+        done = done + dt7
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ds_any_dma_timing(m: DsMem, is_arm9: bool, timing: u32) -> bool {
+    for ch in 0u64..4u64 {
+        let cnt: u32 = if is_arm9 { m.dma9_cnt[ch] } else { m.dma7_cnt[ch] }
+        let en: bool = (cnt & 0x8000_0000u32) != 0u32
+        let mode: u32 = if is_arm9 { (cnt >> 27u32) & 7u32 } else { (cnt >> 28u32) & 3u32 }
+        if en && mode == timing { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn ds_core_run_timed_dma(mut c: DsCore, is_arm9: bool, timing: u32) {
+    let total: u64 = 0u64
+    for ch in 0u64..4u64 {
+        let cnt: u32 = if is_arm9 { c.mem.dma9_cnt[ch] } else { c.mem.dma7_cnt[ch] }
+        let en: bool = (cnt & 0x8000_0000u32) != 0u32
+        let mode: u32 = if is_arm9 { (cnt >> 27u32) & 7u32 } else { (cnt >> 28u32) & 3u32 }
+        if en && mode == timing {
+            let sad: u32 = if is_arm9 { c.mem.dma9_sad[ch] } else { c.mem.dma7_sad[ch] }
+            let dad: u32 = if is_arm9 { c.mem.dma9_dad[ch] } else { c.mem.dma7_dad[ch] }
+            total = total + ds_dma_transfer_cost(is_arm9, ch, cnt, sad, dad)
+            ds_run_dma(mut c.mem, is_arm9, ch)
+        }
+    }
+    if total == 0u64 { return }
+    if is_arm9 {
+        c.arm9.cycles = c.arm9.cycles + total
+        ds_core_timer_service(mut c, true, c.arm9.cycles)
+        ds_core_cart_advance_time(mut c, true, c.arm9.cycles)
+        ds_core_maybe_route_cart_irq(mut c, true)
+    } else {
+        c.arm7.cycles = c.arm7.cycles + total
+        ds_core_audio_service(mut c, c.arm7.cycles)
+        ds_core_timer_service(mut c, false, c.arm7.cycles)
+        ds_core_spi_service(mut c, c.arm7.cycles, false, 0u64)
+        ds_core_cart_advance_time(mut c, false, c.arm7.cycles)
+        ds_core_maybe_route_cart_irq(mut c, false)
+    }
+}
+
+@overflow(wrap)
+priv fn ds_core_begin_scanline(mut c: DsCore, line: u64) {
+    if line == DS_VISIBLE_LINES && c.mem.gpu3d.swap_pending {
+        c.mem.gpu3d.swap_buffers()
+        c.mem.gpu3d.reset_frame()
+    }
+    let display_on: bool = (c.mem.powcnt1 & 1u16) != 0u16
+    c.mem.vcount = line.to_u16()
+    c.mem.dispstat9 = c.mem.dispstat9 & ~0x0006u16
+    c.mem.dispstat7 = c.mem.dispstat7 & ~0x0006u16
+    if line == 0u64 || line == (DS_TOTAL_SCANLINES - 1u64) {
+        c.mem.dispstat9 = c.mem.dispstat9 & ~0x0001u16
+        c.mem.dispstat7 = c.mem.dispstat7 & ~0x0001u16
+    }
+    if display_on {
+        if line == DS_VISIBLE_LINES {
+            c.mem.dispstat9 = c.mem.dispstat9 | 0x0001u16
+            c.mem.dispstat7 = c.mem.dispstat7 | 0x0001u16
+            if (c.mem.dispstat9 & 0x0008u16) != 0u16 { c.mem.if9 = c.mem.if9 | 1u32 }
+            if (c.mem.dispstat7 & 0x0008u16) != 0u16 { c.mem.if7 = c.mem.if7 | 1u32 }
+            if ds_any_dma_enabled(c.mem, true) {
+                ds_core_run_timed_dma(mut c, true, 1u32)
+            }
+            if ds_any_dma_enabled(c.mem, false) {
+                ds_core_run_timed_dma(mut c, false, 1u32)
+            }
+        }
+        let lyc9: u32 = ((c.mem.dispstat9 >> 8u16) & 0xFFu16).to_u32()
+        let lyc7: u32 = ((c.mem.dispstat7 >> 8u16) & 0xFFu16).to_u32()
+        if lyc9 == line.to_u32() {
+            c.mem.dispstat9 = c.mem.dispstat9 | 0x0004u16
+            if (c.mem.dispstat9 & 0x0020u16) != 0u16 { c.mem.if9 = c.mem.if9 | 4u32 }
+        }
+        if lyc7 == line.to_u32() {
+            c.mem.dispstat7 = c.mem.dispstat7 | 0x0004u16
+            if (c.mem.dispstat7 & 0x0020u16) != 0u16 { c.mem.if7 = c.mem.if7 | 4u32 }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_any_dma_enabled(m: DsMem, is_arm9: bool) -> bool {
+    if is_arm9 {
+        let mask: u32 = m.dma9_cnt[0u64] | m.dma9_cnt[1u64]
+            | m.dma9_cnt[2u64] | m.dma9_cnt[3u64]
+        return (mask & 0x8000_0000u32) != 0u32
+    }
+    let mask: u32 = m.dma7_cnt[0u64] | m.dma7_cnt[1u64]
+        | m.dma7_cnt[2u64] | m.dma7_cnt[3u64]
+    (mask & 0x8000_0000u32) != 0u32
 }
 
 pub fn DsCore.from_bytes(rom_bytes: [u8]) -> Result<DsCore, str> {
     let mem: DsMem = ds_mem_new()
-    let loaded: DsLoadedRom = match ds_load_nds_rom(rom_bytes, mut mem) {
+    ds_spi_set_cycle_timing(mut mem.spi, true)
+    mem.cart = ds_cart_new_auto(rom_bytes)
+    if !ds_cart_setup_direct_boot(mut mem.cart) {
+        return .Err("NDS ROM requires KEY1 decryption")
+    }
+    ds_cart_set_cycle_timing(mut mem.cart, true)
+    let loaded: DsLoadedRom = match ds_load_nds_rom(mem.cart.rom.view_of(), mut mem) {
         .Ok(r) => r
         .Err(e) => { return .Err(e) }
     }
+    mem.wramcnt = 3u8
     let rom_copy: Vec<u8> = Vec.with_capacity(rom_bytes.len())
     for i in 0u64..rom_bytes.len() {
         rom_copy.push(rom_bytes[i])
     }
     let arm9: DsCpu = ds_cpu_new(true, loaded.arm9_entry, 0x0300_2F7Cu32)
     let arm7: DsCpu = ds_cpu_new(false, loaded.arm7_entry, 0x0380_FD80u32)
+    ds_cpu_init_tcm(mut arm9, mut mem)
     .Ok(DsCore {
         rom_bytes: rom_copy,
         mem,
         arm9,
         arm7,
-        gpu3d: ds_gpu3d_new(),
         spu: ds_spu_new(),
         input: dust_common.InputState.default(),
         audio: dust_common.AudioBuffer.new(DS_SAMPLE_RATE),
@@ -46,6 +1116,27 @@ pub fn DsCore.from_bytes(rom_bytes: [u8]) -> Result<DsCore, str> {
         frame_count: 0u64,
         arm9_entry: loaded.arm9_entry,
         arm7_entry: loaded.arm7_entry,
+        balance9: 0i64,
+        balance7: 0i64,
+        sched_global7: 0u64,
+        sched_audio_next: 1024u64,
+        sched_spi_time: 0u64,
+        sched_spi_event: 0u64,
+        sched_cart_time7: 0u64,
+        sched_cart_time9: 0u64,
+        dma9_cached_cnt: [0u32; 4],
+        dma7_cached_cnt: [0u32; 4],
+        timers9_on: false,
+        timers7_on: false,
+        spi7_active: false,
+        sched_timers9: 0u64,
+        sched_timers7: 0u64,
+        cart_snap_rom_pending: 0u64,
+        cart_snap_spi_pending: 0u64,
+        cart_snap_romctrl: 0u32,
+        cart_snap_pos: 0u32,
+        cart_snap_aux: 0u16,
+        cart_snap_owner9: false,
     })
 }
 
@@ -56,36 +1147,87 @@ pub fn DsCore.set_input(mut c: DsCore, input: dust_common.InputState) {
 
 @overflow(wrap)
 pub fn DsCore.run_frame(mut c: DsCore, mut fb: dust_common.FrameBuffer) -> dust_common.FrameOutcome {
+    ds_cpu_sync_timings(mut c.arm9)
+    ds_cpu_sync_timings(mut c.arm7)
+    c.timers9_on = ds_any_timer_running(c.mem, true)
+    c.timers7_on = ds_any_timer_running(c.mem, false)
+    if c.timers9_on { ds_timers_sync_core(mut c.mem, true) }
+    if c.timers7_on { ds_timers_sync_core(mut c.mem, false) }
+    c.sched_timers9 = if c.timers9_on { ds_timers_next_event(c.mem, true) } else { 0u64 }
+    c.sched_timers7 = if c.timers7_on { ds_timers_next_event(c.mem, false) } else { 0u64 }
+    ds_core_cart_snapshot_sync(mut c)
+    c.spi7_active = c.mem.spi.transfer_cycles != 0u32 || c.mem.spi.firmware.busy_cycles != 0u32
+        || c.mem.spi.irq_pending || c.sched_spi_event != 0u64
+    // Drop timer-write markers from any external writes since the last frame;
+    // they are only consumed for guest writes observed between instructions.
+    c.mem.mem_pending.set(c.mem.mem_pending.get() & 0x8000_00FFu32)
     ds_apply_input(mut c.mem, c.input)
-    c.gpu3d.reset_frame()
+    let line3d: [u32; 256] = [0u32; 256]
+    let synced3d: bool = false
+    c.audio.clear()
+    c.sched_global7 = c.frame_count * (DS_CYCLES_PER_SCANLINE_ARM7 * DS_TOTAL_SCANLINES)
+    c.sched_spi_time = c.arm7.cycles
+    c.sched_spi_event = if c.mem.spi.transfer_cycles != 0u32 {
+        c.arm7.cycles + c.mem.spi.transfer_cycles.to_u64()
+    } else { 0u64 }
+    c.sched_cart_time7 = c.arm7.cycles
+    c.sched_cart_time9 = c.arm9.cycles
+    c.dma9_cached_cnt = [0u32; 4]
+    c.dma7_cached_cnt = [0u32; 4]
+    ds_core_begin_scanline(mut c, 0u64)
     for line in 0u64..DS_TOTAL_SCANLINES {
-        c.mem.vcount = line.to_u16()
-        c.mem.dispstat9 = c.mem.dispstat9 & ~0x0002u16
-        c.mem.dispstat7 = c.mem.dispstat7 & ~0x0002u16
-        if line == DS_VISIBLE_LINES {
-            c.mem.dispstat9 = c.mem.dispstat9 | 0x0001u16
-            c.mem.dispstat7 = c.mem.dispstat7 | 0x0001u16
-            c.mem.if9 = c.mem.if9 | 1u32
-            c.mem.if7 = c.mem.if7 | 1u32
-            ds_trigger_dma_timing(mut c.mem, true, 1u32)
-            ds_trigger_dma_timing(mut c.mem, false, 1u32)
-        } else if line == 0u64 {
-            c.mem.dispstat9 = c.mem.dispstat9 & ~0x0001u16
-            c.mem.dispstat7 = c.mem.dispstat7 & ~0x0001u16
-        }
-        // Step ARM9 and ARM7 for this scanline
-        ds_cpu_run_cycles(mut c.arm9, mut c.mem, DS_CYCLES_PER_SCANLINE_ARM9)
-        ds_cpu_run_cycles(mut c.arm7, mut c.mem, DS_CYCLES_PER_SCANLINE_ARM7)
-        if line < DS_VISIBLE_LINES {
-            ds_gpu2d_render_scanline(c.mem, line, mut fb)
-            // HBlank
+        // HDraw phase (1584 ARM7 cycles): CPU, timers, SPI/cart, audio.
+        ds_core_advance(mut c, DS_HDRAW_CYCLES_ARM7)
+        // EndHDraw event: HBlank flag/IRQ + HBlank DMA, then finish scanline.
+        let display_on: bool = (c.mem.powcnt1 & 1u16) != 0u16
+        if display_on {
             c.mem.dispstat9 = c.mem.dispstat9 | 0x0002u16
             c.mem.dispstat7 = c.mem.dispstat7 | 0x0002u16
-            ds_trigger_dma_timing(mut c.mem, true, 2u32)
+            if (c.mem.dispstat9 & 0x0010u16) != 0u16 { c.mem.if9 = c.mem.if9 | 2u32 }
+            if (c.mem.dispstat7 & 0x0010u16) != 0u16 { c.mem.if7 = c.mem.if7 | 2u32 }
+            if line < DS_VISIBLE_LINES {
+                if ds_any_dma_enabled(c.mem, true) {
+                    ds_core_run_timed_dma(mut c, true, 2u32)
+                }
+            }
+        }
+        ds_mem_sync_gpu3d_powcnt1(mut c.mem)
+        if line < DS_VISIBLE_LINES {
+            let has_3d: bool = (c.mem.powcnt1 & 0x0004u16) != 0u16
+            if has_3d {
+                if !synced3d {
+                    ds_mem_sync_gpu3d(mut c.mem)
+                    synced3d = true
+                }
+                ds_gpu3d_render_scanline_raw(mut c.mem.gpu3d, line, mut line3d)
+            }
+            ds_gpu2d_render_scanline_capture_with_3d(
+                mut c.mem, line, has_3d, line3d, mut fb
+            )
+        }
+        // HBlank phase (546 ARM7 cycles) until EndHBlank / VCount transition.
+        ds_core_advance(mut c, DS_HBLANK_CYCLES_ARM7)
+        if line == (DS_TOTAL_SCANLINES - 1u64) {
+            // FinishFrame calls end_hblank, wrapping VCount to 0 and updating match.
+            ds_core_begin_scanline(mut c, 0u64)
+        } else {
+            ds_core_begin_scanline(mut c, line + 1u64)
         }
     }
-    c.spu.step_frame(mut c.audio)
+    if c.timers9_on { ds_timers_sync_core(mut c.mem, true) }
+    if c.timers7_on { ds_timers_sync_core(mut c.mem, false) }
     c.frame_count = c.frame_count + 1u64
+    let f_end: u64 = c.frame_count * (DS_CYCLES_PER_SCANLINE_ARM7 * DS_TOTAL_SCANLINES)
+    c.balance9 = if c.arm9.cycles >= f_end * 2u64 {
+        (c.arm9.cycles - f_end * 2u64).to_i64()
+    } else {
+        (0u64 - (f_end * 2u64 - c.arm9.cycles)).to_i64()
+    }
+    c.balance7 = if c.arm7.cycles >= f_end {
+        (c.arm7.cycles - f_end).to_i64()
+    } else {
+        (0u64 - (f_end - c.arm7.cycles)).to_i64()
+    }
     .Finished
 }
 
@@ -97,77 +1239,52 @@ pub fn DsCore.reset(mut c: DsCore) -> Result<(), str> {
     c.mem = fresh.mem
     c.arm9 = fresh.arm9
     c.arm7 = fresh.arm7
-    c.gpu3d = fresh.gpu3d
     c.spu = fresh.spu
     c.audio.clear()
     c.frame_count = 0u64
+    c.balance9 = 0i64
+    c.balance7 = 0i64
+    c.sched_global7 = 0u64
+    c.sched_audio_next = 1024u64
+    c.sched_spi_time = 0u64
+    c.sched_spi_event = 0u64
+    c.sched_cart_time7 = 0u64
+    c.sched_cart_time9 = 0u64
+    c.dma9_cached_cnt = [0u32; 4]
+    c.dma7_cached_cnt = [0u32; 4]
+    c.timers9_on = false
+    c.timers7_on = false
+    c.spi7_active = false
     .Ok(())
 }
 
 pub fn DsCore.save_state(c: DsCore) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(DS_MAIN_RAM_SIZE + 4096u64)
-    // Magic "DDSB" v1
-    out.push_byte(68u8)
-    out.push_byte(68u8)
-    out.push_byte(83u8)
-    out.push_byte(66u8)
-    out.push_u32_le(1u32)
-    out.push_u64_le(c.frame_count)
-    for i in 0u64..16u64 { out.push_u32_le(c.arm9.regs[i]) }
-    out.push_u32_le(c.arm9.cpsr)
-    for i in 0u64..16u64 { out.push_u32_le(c.arm7.regs[i]) }
-    out.push_u32_le(c.arm7.cpsr)
-    out.push_u16_le(c.mem.powcnt1)
-    out.push_u16_le(c.mem.keyinput)
-    out.push_u32_le(ds_mem_read32(c.mem, true, 0x0400_0000u32))
-    out.push_u32_le(c.mem.main_ram.len().to_u32())
-    for i in 0u64..c.mem.main_ram.len() { out.push_byte(c.mem.main_ram[i]) }
-    for i in 0u64..c.mem.palette.len() { out.push_byte(c.mem.palette[i]) }
-    out
+    ds_savestate_save_core(c)
 }
 
 pub fn DsCore.load_state(mut c: DsCore, data: [u8]) -> Result<(), str> {
-    if data.len() < 16u64 || data[0u64] != 68u8 || data[1u64] != 68u8
-        || data[2u64] != 83u8 || data[3u64] != 66u8 {
-        return .Err("invalid DS savestate magic")
+    let r: Result<(), str> = ds_savestate_load_core(mut c, data)
+    if r.is_ok() {
+        // Serialized state (cycle_timing flags, GPU3D VRAM latches, scheduler
+        // balances and next audio timestamp) is restored by the codec; only
+        // rebuild derived schedules.
+        c.sched_global7 = c.frame_count * (DS_CYCLES_PER_SCANLINE_ARM7 * DS_TOTAL_SCANLINES)
+        c.sched_spi_time = c.arm7.cycles
+        c.sched_spi_event = if c.mem.spi.transfer_cycles != 0u32 {
+            c.arm7.cycles + c.mem.spi.transfer_cycles.to_u64()
+        } else { 0u64 }
+        c.sched_cart_time7 = c.arm7.cycles
+        c.sched_cart_time9 = c.arm9.cycles
+        c.dma9_cached_cnt = [0u32; 4]
+        c.dma7_cached_cnt = [0u32; 4]
+        ds_cpu_sync_timings(mut c.arm9)
+        ds_cpu_sync_timings(mut c.arm7)
+        c.timers9_on = ds_any_timer_running(c.mem, true)
+        c.timers7_on = ds_any_timer_running(c.mem, false)
+        c.spi7_active = c.mem.spi.transfer_cycles != 0u32 || c.mem.spi.firmware.busy_cycles != 0u32
+            || c.mem.spi.irq_pending || c.sched_spi_event != 0u64
     }
-    let r: std.bytes.Reader = std.bytes.Reader.new(data)
-    let _ = r.skip(8u64)
-    let .Some(fc) = r.u64_le() else { return .Err("truncated DS savestate") }
-    c.frame_count = fc
-    for i in 0u64..16u64 {
-        let .Some(v) = r.u32_le() else { return .Err("truncated DS arm9") }
-        c.arm9.regs[i] = v
-    }
-    let .Some(cpsr9) = r.u32_le() else { return .Err("truncated DS cpsr9") }
-    c.arm9.cpsr = cpsr9
-    for i in 0u64..16u64 {
-        let .Some(v) = r.u32_le() else { return .Err("truncated DS arm7") }
-        c.arm7.regs[i] = v
-    }
-    let .Some(cpsr7) = r.u32_le() else { return .Err("truncated DS cpsr7") }
-    c.arm7.cpsr = cpsr7
-    let .Some(pcnt1) = r.u16_le() else { return .Err("truncated DS powcnt1") }
-    let .Some(ki) = r.u16_le() else { return .Err("truncated DS keyinput") }
-    let .Some(dcnt_a) = r.u32_le() else { return .Err("truncated DS dispcnt") }
-    let .Some(ram_len) = r.u32_le() else { return .Err("truncated DS ram_len") }
-    c.mem.powcnt1 = pcnt1
-    c.mem.keyinput = ki
-    ds_mem_write32(mut c.mem, true, 0x0400_0000u32, dcnt_a)
-    let n: u64 = ram_len.to_u64()
-    if n > c.mem.main_ram.len() || r.remaining() < n + c.mem.palette.len() {
-        return .Err("truncated DS ram/pal")
-    }
-    for i in 0u64..n {
-        let .Some(b) = r.u8() else { return .Err("truncated DS ram") }
-        c.mem.main_ram[i] = b
-    }
-    for i in 0u64..c.mem.palette.len() {
-        let .Some(b) = r.u8() else { return .Err("truncated DS pal") }
-        c.mem.palette[i] = b
-    }
-    c.mem.code_epoch = c.mem.code_epoch + 1u32
-    .Ok(())
+    r
 }
 
 pub fn DsCore.read_memory(c: DsCore, addr: u64, mut dst: [u8]) -> bool {
@@ -345,4 +1462,126 @@ pub fn run_ds_rom(rom_bytes: [u8], frames: u64) -> Result<dust_common.BenchResul
         p99_ns: p99,
         checksum: chk,
     })
+}
+
+test "ds core spi irq reaches if7 and reset clears spi rtc state" {
+    let rom: Vec<u8> = build_synthetic_nds()
+    let core: DsCore = match DsCore.from_bytes(rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert core.mem.spi.cycle_timing
+    // Enable SPI, PMIC device, IRQ enabled.
+    ds_mem_write16(mut core.mem, false, 0x0400_01C0u32, 0xC000u16)
+    ds_mem_write8(mut core.mem, false, 0x0400_01C2u32, 0x00u8)
+    // DsCore uses real SPI transfer timing: busy until 64 cycles elapse.
+    assert (core.mem.spi.control & 0x0080u16) != 0u16
+    assert core.mem.spi.transfer_cycles == 64u32
+    assert !core.mem.spi.irq_pending
+    ds_spi_step_cycles(mut core.mem.spi, 63u32)
+    assert !core.mem.spi.irq_pending
+    ds_spi_step_cycles(mut core.mem.spi, 1u32)
+    assert (core.mem.spi.control & 0x0080u16) == 0u16
+    assert core.mem.spi.irq_pending
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let _ = core.run_frame(mut fb)
+    assert (core.mem.if7 & (1u32 << 23u32)) != 0u32
+
+    ds_mem_write16(mut core.mem, false, 0x0400_0138u32, 0x0076u16)
+    let r: Result<(), str> = core.reset()
+    assert r.is_ok()
+    assert core.mem.spi.cycle_timing
+    assert core.mem.spi.control == 0u16
+    assert core.mem.spi.irq_pending == false
+    assert core.mem.spi.audio_wifi_power == 0u8
+    assert core.mem.rtc.control == 0u16
+    assert core.mem.if7 == 0u32
+}
+
+test "ds core cart rom mapping and irq routing" {
+    let rom: Vec<u8> = build_synthetic_nds()
+    let core: DsCore = match DsCore.from_bytes(rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    // 0x08/0x09/0x0A are GBA-slot open bus, not Slot-1 cartridge ROM.
+    assert ds_mem_read8(core.mem, true, 0x0800_0000u32) == 0x08u8
+    assert ds_mem_read8(core.mem, true, 0x0A00_0000u32) == 0xFFu8
+    assert core.mem.cart.rom.len() == 0x20000u64
+    // DsCore enables cart cycle timing by default.
+    assert ds_cart_cycle_timing(core.mem.cart)
+    // Enable AUXSPICNT + transfer IRQ, send KEY2 chip ID command, consume last word.
+    ds_mem_write16(mut core.mem, true, 0x0400_01A0u32, 0xC000u16)
+    ds_mem_write32(mut core.mem, true, 0x0400_01A8u32, 0x0000_00B8u32)
+    ds_mem_write32(mut core.mem, true, 0x0400_01ACu32, 0u32)
+    ds_mem_write32(mut core.mem, true, 0x0400_01A4u32, 0x8700_0000u32)
+    assert (core.mem.cart.romctrl & 0x8000_0000u32) != 0u32
+    assert !core.mem.cart.irq_pending
+    // Cycle timing is enabled for DsCore: chip ID first word completes at 60 cycles.
+    ds_cart_step_cycles(mut core.mem.cart, 59u64)
+    assert (core.mem.cart.romctrl & 0x0080_0000u32) == 0u32
+    ds_cart_step_cycles(mut core.mem.cart, 1u64)
+    assert ds_mem_read_cart_data32(mut core.mem, true) == 0x0000_00C2u32
+    assert core.mem.cart.irq_pending
+    // Leave another pending completion IRQ to verify DsCore advances cart cycles
+    // and routes the latched IRQ into IF9 within a frame.
+    ds_mem_write32(mut core.mem, true, 0x0400_01A4u32, 0x8700_0000u32)
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let _ = core.run_frame(mut fb)
+    assert (core.mem.if9 & (1u32 << 19u32)) != 0u32
+}
+
+test "ds core timer control markers preserve packed running control bits and clear" {
+    let m: DsMem = ds_mem_new()
+    ds_mem_write16(mut m, false, 0x0400_0100u32, 0u16)
+    ds_mem_write16(mut m, false, 0x0400_0102u32, 0x0080u16)
+    assert (m.mem_pending.get() & 0x4000_0000u32) != 0u32
+    ds_mem_flush_pending(mut m)
+    assert m.mem_pending.get() == 0u32
+    // Old control bits packed before rewriting a running timer: running bit 7
+    // maps to packed bit 4, and the marker is set again for guest writes.
+    ds_mem_write16(mut m, false, 0x0400_0102u32, 0x0081u16)
+    assert (m.mem_pending.get() & 0x4000_0000u32) != 0u32
+    assert ((m.mem_pending.get() >> 8u32) & 0x1Fu32) == 0x10u32
+    ds_mem_flush_pending(mut m)
+    m.tm7_now = 64u64
+    ds_timers_sync_core(mut m, false)
+    assert (m.mem_pending.get() & 0x4000_0000u32) == 0u32
+}
+
+test "ds core silent audio fast path keeps sample count clock and output exact" {
+    let rom: Vec<u8> = build_synthetic_nds()
+    let core: DsCore = match DsCore.from_bytes(rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let _ = core.run_frame(mut fb)
+    assert core.spu.samples_generated > 0u64
+    let samples: [i16] = core.audio_samples()
+    assert samples.len() == core.spu.samples_generated * 2u64
+    for i in 0u64..samples.len() {
+        assert samples[i] == 0i16
+    }
+    assert core.spu.audio.clock == core.spu.samples_generated * 1024u64
+    assert core.mem.mem_pending.get() == 0u32
+}
+
+test "ds core cached timer running flag follows guest start and stop" {
+    let rom: Vec<u8> = build_synthetic_nds()
+    let core: DsCore = match DsCore.from_bytes(rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    // Start ARM9 timer0 before a frame; the frame boundary refresh must arm it.
+    ds_mem_write16(mut core.mem, true, 0x0400_0100u32, 0u16)
+    ds_mem_write16(mut core.mem, true, 0x0400_0102u32, 0x0080u16)
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let _ = core.run_frame(mut fb)
+    assert core.timers9_on
+    assert (core.mem.mem_pending.get() & 0x4000_0000u32) == 0u32
+    // Stop before the next frame; refresh clears the cache.
+    ds_mem_write16(mut core.mem, true, 0x0400_0102u32, 0u16)
+    let _ = core.run_frame(mut fb)
+    assert !core.timers9_on
 }

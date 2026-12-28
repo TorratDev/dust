@@ -22,7 +22,56 @@ pub const DS_VRAM_OFF_G: u64 = 0x9_4000u64
 pub const DS_VRAM_OFF_H: u64 = 0x9_8000u64
 pub const DS_VRAM_OFF_I: u64 = 0xA_0000u64
 
+const DS_VRAM_BANK_BASE: [u64; 9] = [
+    DS_VRAM_OFF_A, DS_VRAM_OFF_B, DS_VRAM_OFF_C, DS_VRAM_OFF_D, DS_VRAM_OFF_E,
+    DS_VRAM_OFF_F, DS_VRAM_OFF_G, DS_VRAM_OFF_H, DS_VRAM_OFF_I,
+]
+const DS_VRAM_BANK_SIZE: [u32; 9] = [
+    0x2_0000u32, 0x2_0000u32, 0x2_0000u32, 0x2_0000u32, 0x1_0000u32,
+    0x4000u32, 0x4000u32, 0x8000u32, 0x4000u32,
+]
+
 pub const DS_IO_SIZE: u64 = 0x1000u64
+
+// Internal VRAM usage areas (matching dust-core's Vram usage maps).
+pub const DS_VRAM_USE_LCDC: u32 = 0u32
+pub const DS_VRAM_USE_A_BG: u32 = 1u32
+pub const DS_VRAM_USE_A_OBJ: u32 = 2u32
+pub const DS_VRAM_USE_B_BG: u32 = 3u32
+pub const DS_VRAM_USE_B_OBJ: u32 = 4u32
+pub const DS_VRAM_USE_A_BG_EXT_PAL: u32 = 5u32
+pub const DS_VRAM_USE_A_OBJ_EXT_PAL: u32 = 6u32
+pub const DS_VRAM_USE_B_BG_EXT_PAL: u32 = 7u32
+pub const DS_VRAM_USE_B_OBJ_EXT_PAL: u32 = 8u32
+pub const DS_VRAM_USE_ARM7: u32 = 9u32
+
+pub const DS_ARM9_HIGH_VECTOR_BASE: u32 = 0xFFFF_0000u32
+pub const DS_ARM9_HIGH_VECTOR_SIZE: u32 = 0x1000u32
+
+// CPU reads of the IPC receive port and ROM data port mutate FIFO/ROM state,
+// but the CPU bus borrows DsMem immutably for reads. Keep that state in Cells
+// and fold pending read-side effects back into plain DsMem/DsCart fields on
+// the next mutable access (or an explicit ds_mem_flush_pending call).
+@derive(Copy)
+pub struct DsIpcFifo {
+    pub buf: [u32; 16]
+    pub head: u32
+    pub tail: u32
+    pub count: u32
+    pub last: u32
+}
+
+@derive(Copy)
+pub struct DsCartPort {
+    pub ready: bool
+    pub busy: bool
+    pub pos: u32
+    pub len: u32
+    pub data_out: u32
+    pub irq_pending: bool
+    pub dirty: bool
+    pub initialized: bool
+}
 
 pub struct DsMem {
     pub main_ram: Vec<u8>
@@ -35,12 +84,29 @@ pub struct DsMem {
     pub vram: Vec<u8>
     pub io9: Vec<u8>
     pub io7: Vec<u8>
+    pub gpu3d: DsGpu3d
+    pub spi: DsSpi
+    pub rtc: DsRtc
+    pub cart: DsCart
     pub vramcnt: [u8; 9]
+    pub vram_epoch: u64
+    pub vramcnt_epoch: u64
     pub wramcnt: u8
     pub powcnt1: u16
     pub powcnt2: u16
     pub keyinput: u16
     pub extkeyin: u16
+    // Last touch sample applied by ds_apply_input (0..255/0..191 mapped to TSC 12-bit).
+    pub touch_down: u8
+    pub touch_x: u16
+    pub touch_y: u16
+    pub keycnt9: u16
+    pub keycnt7: u16
+    pub key_irq_triggered9: bool
+    pub key_irq_triggered7: bool
+    pub exmemcnt_global: u16
+    pub exmemcnt_local9: u8
+    pub exmemcnt_local7: u8
     pub vcount: u16
     pub dispstat9: u16
     pub dispstat7: u16
@@ -55,6 +121,14 @@ pub struct DsMem {
     pub itcm_end: u32
     pub ipcsync9: u16
     pub ipcsync7: u16
+    pub ipc_fifo9: std.cell.Cell<DsIpcFifo>
+    pub ipc_fifo7: std.cell.Cell<DsIpcFifo>
+    pub ipc_cnt9: std.cell.Cell<u16>
+    pub ipc_cnt7: std.cell.Cell<u16>
+    pub ipc_pending_if9: std.cell.Cell<u32>
+    pub ipc_pending_if7: std.cell.Cell<u32>
+    pub cart_port: std.cell.Cell<DsCartPort>
+    pub mem_pending: std.cell.Cell<u32>
     pub dma9_sad: [u32; 4]
     pub dma9_dad: [u32; 4]
     pub dma9_cnt: [u32; 4]
@@ -69,25 +143,38 @@ pub struct DsMem {
     pub tm7_cnt: [u16; 4]
     pub tm7_val: [u16; 4]
     pub tm7_sub: [u32; 4]
+    pub tm9_now: u64
+    pub tm9_synced: u64
+    pub tm7_now: u64
+    pub tm7_synced: u64
     pub div_cnt: u16
     pub div_numer: u64
     pub div_denom: u64
     pub div_res: u64
     pub div_rem: u64
+    pub div_due: u64
     pub sqrt_cnt: u16
     pub sqrt_param: u64
     pub sqrt_res: u32
+    pub sqrt_due: u64
     pub postflg9: u8
     pub postflg7: u8
     pub dma_transfers: u64
+    pub audio_restart_mask: u32
     pub code_epoch: u32
     pub code_other_cached: u8
     pub code_ram_pages: Vec<u8>
+    pub last_bios_word: u32
+    pub cpu_evt_pc: u32
+    pub cpu_evt_t: u64
+    pub cpu_evt_dc: u8
+    pub cpu_evt_flags: u32
 }
 
 pub fn ds_mem_new() -> DsMem {
     let io9: Vec<u8> = Vec.filled(DS_IO_SIZE, 0u8)
     let io7: Vec<u8> = Vec.filled(DS_IO_SIZE, 0u8)
+    let empty_rom: Vec<u8> = Vec.with_capacity<u8>(0u64)
     // Default KEYINPUT = 0x03FF (all released, active low), EXTKEYIN = 0x007F
     DsMem {
         main_ram: Vec.filled(DS_MAIN_RAM_SIZE, 0u8),
@@ -100,12 +187,30 @@ pub fn ds_mem_new() -> DsMem {
         vram: Vec.filled(DS_VRAM_SIZE, 0u8),
         io9,
         io7,
+        gpu3d: ds_gpu3d_new(),
+        spi: ds_spi_new(),
+        rtc: ds_rtc_new(),
+        cart: ds_cart_new(empty_rom.view_of()),
         vramcnt: [0u8; 9],
-        wramcnt: 3u8,
+        vram_epoch: 0u64,
+        vramcnt_epoch: 0u64,
+        // 0xFF marks the unconfigured legacy mapping (register reads as 3)
+        // until software writes WRAMCNT; direct boot sets layout 3 explicitly.
+        wramcnt: 0xFFu8,
         powcnt1: 0x0001u16,
         powcnt2: 0x0001u16,
         keyinput: 0x03FFu16,
         extkeyin: 0x007Fu16,
+        touch_down: 0u8,
+        touch_x: 0u16,
+        touch_y: 0u16,
+        keycnt9: 0u16,
+        keycnt7: 0u16,
+        key_irq_triggered9: false,
+        key_irq_triggered7: false,
+        exmemcnt_global: 0x6000u16,
+        exmemcnt_local9: 0u8,
+        exmemcnt_local7: 0u8,
         vcount: 0u16,
         dispstat9: 0u16,
         dispstat7: 0u16,
@@ -120,6 +225,14 @@ pub fn ds_mem_new() -> DsMem {
         itcm_end: 0x0000_8000u32,
         ipcsync9: 0u16,
         ipcsync7: 0u16,
+        ipc_fifo9: std.cell.Cell.new(ds_ipc_fifo_empty()),
+        ipc_fifo7: std.cell.Cell.new(ds_ipc_fifo_empty()),
+        ipc_cnt9: std.cell.Cell.new(0x0101u16),
+        ipc_cnt7: std.cell.Cell.new(0x0101u16),
+        ipc_pending_if9: std.cell.Cell.new(0u32),
+        ipc_pending_if7: std.cell.Cell.new(0u32),
+        cart_port: std.cell.Cell.new(ds_cart_port_empty()),
+        mem_pending: std.cell.Cell.new(0u32),
         dma9_sad: [0u32; 4],
         dma9_dad: [0u32; 4],
         dma9_cnt: [0u32; 4],
@@ -134,21 +247,493 @@ pub fn ds_mem_new() -> DsMem {
         tm7_cnt: [0u16; 4],
         tm7_val: [0u16; 4],
         tm7_sub: [0u32; 4],
+        tm9_now: 0u64,
+        tm9_synced: 0u64,
+        tm7_now: 0u64,
+        tm7_synced: 0u64,
         div_cnt: 0u16,
         div_numer: 0u64,
         div_denom: 0u64,
         div_res: 0u64,
         div_rem: 0u64,
+        div_due: 0u64,
         sqrt_cnt: 0u16,
         sqrt_param: 0u64,
         sqrt_res: 0u32,
+        sqrt_due: 0u64,
         postflg9: 0u8,
         postflg7: 0u8,
         dma_transfers: 0u64,
+        audio_restart_mask: 0u32,
         code_epoch: 1u32,
         code_other_cached: 0u8,
         code_ram_pages: Vec.filled(1024u64, 0u8),
+        last_bios_word: 0u32,
+        cpu_evt_pc: 0u32,
+        cpu_evt_t: 0u64,
+        cpu_evt_dc: 0u8,
+        cpu_evt_flags: 0u32,
     }
+}
+
+@overflow(wrap)
+priv fn ds_ipc_fifo_empty() -> DsIpcFifo {
+    DsIpcFifo {
+        buf: [0u32; 16]
+        head: 0u32
+        tail: 0u32
+        count: 0u32
+        last: 0u32
+    }
+}
+
+@inline
+priv fn ds_keycnt_of(m: DsMem, is_arm9: bool) -> u16 {
+    if is_arm9 { m.keycnt9 } else { m.keycnt7 }
+}
+
+@overflow(wrap)
+pub fn ds_key_irq_update(mut m: DsMem, is_arm9: bool) {
+    let cnt: u16 = ds_keycnt_of(m, is_arm9)
+    let old: bool = if is_arm9 { m.key_irq_triggered9 } else { m.key_irq_triggered7 }
+    let triggered: bool = false
+    if (cnt & 0x4000u16) != 0u16 {
+        let mask: u16 = cnt & 0x03FFu16
+        let pressed: u16 = (m.keyinput ^ 0xFFFFu16) & mask
+        if (cnt & 0x8000u16) != 0u16 {
+            triggered = pressed == mask
+        } else {
+            triggered = pressed != 0u16
+        }
+        if triggered && !old {
+            if is_arm9 {
+                m.if9 = m.if9 | (1u32 << 12u32)
+            } else {
+                m.if7 = m.if7 | (1u32 << 12u32)
+            }
+        }
+    }
+    if is_arm9 { m.key_irq_triggered9 = triggered } else { m.key_irq_triggered7 = triggered }
+}
+
+@overflow(wrap)
+priv fn ds_write_keycnt(mut m: DsMem, is_arm9: bool, val: u16) {
+    if is_arm9 { m.keycnt9 = val } else { m.keycnt7 = val }
+    ds_key_irq_update(mut m, is_arm9)
+}
+
+@inline
+priv fn ds_exmemcnt_local_of(m: DsMem, is_arm9: bool) -> u8 {
+    if is_arm9 { m.exmemcnt_local9 } else { m.exmemcnt_local7 }
+}
+
+@inline
+priv fn ds_exmemcnt_read16(m: DsMem, is_arm9: bool) -> u16 {
+    ds_exmemcnt_local_of(m, is_arm9).to_u16() | m.exmemcnt_global
+}
+
+@inline
+priv fn ds_exmemcnt_read32(m: DsMem, is_arm9: bool) -> u32 {
+    ds_exmemcnt_local_of(m, is_arm9).to_u32() | m.exmemcnt_global.to_u32()
+}
+
+@overflow(wrap)
+priv fn ds_write_global_exmemcnt(mut m: DsMem, val: u16) {
+    m.exmemcnt_global = (val & 0x8880u16) | 0x6000u16
+    ds_cart_set_arm7_access(mut m.cart, (m.exmemcnt_global & 0x0800u16) != 0u16)
+    m.mem_pending.set(m.mem_pending.get() | 4u32)
+}
+
+@inline
+priv fn ds_ipc_fifo_is_full(f: DsIpcFifo) -> bool {
+    f.count >= 16u32
+}
+
+@overflow(wrap)
+priv fn ds_ipc_fifo_push(f: DsIpcFifo, v: u32) -> (bool, DsIpcFifo) {
+    let n: DsIpcFifo = f
+    if n.count >= 16u32 { return (false, n) }
+    n.buf[n.tail.to_u64()] = v
+    n.tail = (n.tail + 1u32) & 15u32
+    n.count = n.count + 1u32
+    (true, n)
+}
+
+@overflow(wrap)
+priv fn ds_ipc_fifo_pop(f: DsIpcFifo) -> (bool, u32, DsIpcFifo) {
+    let n: DsIpcFifo = f
+    if n.count == 0u32 { return (false, 0u32, n) }
+    let v: u32 = n.buf[n.head.to_u64()]
+    n.head = (n.head + 1u32) & 15u32
+    n.count = n.count - 1u32
+    (true, v, n)
+}
+
+@inline
+priv fn ds_ipc_fifo_peek(f: DsIpcFifo) -> u32 {
+    if f.count == 0u32 { return f.last }
+    f.buf[f.head.to_u64()]
+}
+
+@inline
+priv fn ds_ipc_cnt_of(m: DsMem, is_arm9: bool) -> u16 {
+    if is_arm9 { m.ipc_cnt9.get() } else { m.ipc_cnt7.get() }
+}
+
+@inline
+priv fn ds_ipc_sync_of(m: DsMem, is_arm9: bool) -> u16 {
+    if is_arm9 { m.ipcsync9 } else { m.ipcsync7 }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_ipc_write_sync(mut m: DsMem, is_arm9: bool, val: u16) {
+    if is_arm9 {
+        m.ipcsync9 = (m.ipcsync9 & 0x000Fu16) | (val & 0x4F00u16)
+        m.ipcsync7 = (m.ipcsync7 & 0x4F00u16) | ((val >> 8u16) & 0x000Fu16)
+        if (val & 0x2000u16) != 0u16 && (m.ipcsync7 & 0x4000u16) != 0u16 {
+            m.if7 = m.if7 | (1u32 << 16u32)
+        }
+    } else {
+        m.ipcsync7 = (m.ipcsync7 & 0x000Fu16) | (val & 0x4F00u16)
+        m.ipcsync9 = (m.ipcsync9 & 0x4F00u16) | ((val >> 8u16) & 0x000Fu16)
+        if (val & 0x2000u16) != 0u16 && (m.ipcsync9 & 0x4000u16) != 0u16 {
+            m.if9 = m.if9 | (1u32 << 16u32)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ds_ipc_write_control(mut m: DsMem, is_arm9: bool, value: u16) {
+    if is_arm9 {
+        let mut_c9: u16 = m.ipc_cnt9.get()
+        let mut_c7: u16 = m.ipc_cnt7.get()
+        let mut_f9: DsIpcFifo = m.ipc_fifo9.get()
+        if (value & 0x0008u16) != 0u16 {
+            mut_f9 = ds_ipc_fifo_empty()
+            mut_c9 = (mut_c9 | 0x0001u16) & ~0x0002u16
+            mut_c7 = (mut_c7 | 0x0100u16) & ~0x0200u16
+        }
+        let prev: u16 = mut_c9
+        let keep: u16 = if (value & 0x4000u16) != 0u16 { 0x0303u16 } else { 0x4303u16 }
+        mut_c9 = (mut_c9 & keep) | (value & 0x8404u16)
+        if (value & 0x0004u16) != 0u16 && (mut_c9 & 0x0001u16) != 0u16
+            && ((prev & 0x0004u16) == 0u16 || (prev & 0x0001u16) == 0u16) {
+            m.if9 = m.if9 | (1u32 << 17u32)
+        }
+        if (value & 0x0400u16) != 0u16 && (prev & 0x0100u16) == 0u16
+            && (prev & 0x0400u16) == 0u16 {
+            m.if9 = m.if9 | (1u32 << 18u32)
+        }
+        m.ipc_cnt9.set(mut_c9)
+        m.ipc_cnt7.set(mut_c7)
+        m.ipc_fifo9.set(mut_f9)
+        return
+    }
+    let mut_c7: u16 = m.ipc_cnt7.get()
+    let mut_c9: u16 = m.ipc_cnt9.get()
+    let mut_f7: DsIpcFifo = m.ipc_fifo7.get()
+    let prev: u16 = mut_c7
+    if (value & 0x0008u16) != 0u16 {
+        mut_f7 = ds_ipc_fifo_empty()
+        mut_c7 = (mut_c7 | 0x0001u16) & ~0x0002u16
+        mut_c9 = (mut_c9 | 0x0100u16) & ~0x0200u16
+    }
+    let keep: u16 = if (value & 0x4000u16) != 0u16 { 0x0303u16 } else { 0x4303u16 }
+    mut_c7 = (mut_c7 & keep) | (value & 0x8404u16)
+    if (value & 0x0004u16) != 0u16 && (mut_c7 & 0x0001u16) != 0u16
+        && ((prev & 0x0004u16) == 0u16 || (prev & 0x0001u16) == 0u16) {
+        m.if7 = m.if7 | (1u32 << 17u32)
+    }
+    if (value & 0x0400u16) != 0u16 && (prev & 0x0100u16) == 0u16
+        && (prev & 0x0400u16) == 0u16 {
+        m.if7 = m.if7 | (1u32 << 18u32)
+    }
+    m.ipc_cnt7.set(mut_c7)
+    m.ipc_cnt9.set(mut_c9)
+    m.ipc_fifo7.set(mut_f7)
+}
+
+@overflow(wrap)
+priv fn ds_ipc_send(mut m: DsMem, is_arm9: bool, value: u32) {
+    if is_arm9 {
+        let c9: u16 = m.ipc_cnt9.get()
+        if (c9 & 0x8000u16) == 0u16 { return }
+        let c7: u16 = m.ipc_cnt7.get()
+        let f9: DsIpcFifo = m.ipc_fifo9.get()
+        let was_empty: bool = f9.count == 0u32
+        let (ok, nf) = ds_ipc_fifo_push(f9, value)
+        if !ok {
+            m.ipc_cnt9.set(c9 | 0x4000u16)
+            return
+        }
+        let n9: u16 = c9 & ~0x0001u16
+        let mut_c9: u16 = if ds_ipc_fifo_is_full(nf) { n9 | 0x0002u16 } else { n9 & ~0x0002u16 }
+        let n7: u16 = c7 & ~0x0100u16
+        let mut_c7: u16 = if ds_ipc_fifo_is_full(nf) { n7 | 0x0200u16 } else { n7 & ~0x0200u16 }
+        m.ipc_fifo9.set(nf)
+        m.ipc_cnt9.set(mut_c9)
+        m.ipc_cnt7.set(mut_c7)
+        if (mut_c7 & 0x0400u16) != 0u16 && was_empty {
+            m.if7 = m.if7 | (1u32 << 18u32)
+        }
+        return
+    }
+    let c7: u16 = m.ipc_cnt7.get()
+    if (c7 & 0x8000u16) == 0u16 { return }
+    let c9: u16 = m.ipc_cnt9.get()
+    let f7: DsIpcFifo = m.ipc_fifo7.get()
+    let was_empty: bool = f7.count == 0u32
+    let (ok, nf) = ds_ipc_fifo_push(f7, value)
+    if !ok {
+        m.ipc_cnt7.set(c7 | 0x4000u16)
+        return
+    }
+    let n7: u16 = c7 & ~0x0001u16
+    let mut_c7: u16 = if ds_ipc_fifo_is_full(nf) { n7 | 0x0002u16 } else { n7 & ~0x0002u16 }
+    let n9: u16 = c9 & ~0x0100u16
+    let mut_c9: u16 = if ds_ipc_fifo_is_full(nf) { n9 | 0x0200u16 } else { n9 & ~0x0200u16 }
+    m.ipc_fifo7.set(nf)
+    m.ipc_cnt7.set(mut_c7)
+    m.ipc_cnt9.set(mut_c9)
+    if (mut_c9 & 0x0400u16) != 0u16 && was_empty {
+        m.if9 = m.if9 | (1u32 << 18u32)
+    }
+}
+
+@overflow(wrap)
+priv fn ds_ipc_mark_if(m: DsMem, is_arm9: bool, mask: u32) {
+    if is_arm9 {
+        m.ipc_pending_if9.set(m.ipc_pending_if9.get() | mask)
+    } else {
+        m.ipc_pending_if7.set(m.ipc_pending_if7.get() | mask)
+    }
+    m.mem_pending.set(m.mem_pending.get() | 1u32)
+}
+
+@overflow(wrap)
+priv fn ds_ipc_recv(m: DsMem, is_arm9: bool) -> u32 {
+    if is_arm9 {
+        let c9: u16 = m.ipc_cnt9.get()
+        let c7: u16 = m.ipc_cnt7.get()
+        let f7: DsIpcFifo = m.ipc_fifo7.get()
+        if (c9 & 0x8000u16) != 0u16 {
+            let (ok, val, nf) = ds_ipc_fifo_pop(f7)
+            if !ok {
+                m.ipc_cnt9.set(c9 | 0x4000u16)
+                return f7.last
+            }
+            let mut_nf: DsIpcFifo = nf
+            mut_nf.last = val
+            let n9: u16 = c9 & ~0x0200u16
+            let mut_c9: u16 = if mut_nf.count == 0u32 { n9 | 0x0100u16 } else { n9 & ~0x0100u16 }
+            let n7: u16 = c7 & ~0x0002u16
+            let mut_c7: u16 = if mut_nf.count == 0u32 { n7 | 0x0001u16 } else { n7 & ~0x0001u16 }
+            m.ipc_fifo7.set(mut_nf)
+            m.ipc_cnt9.set(mut_c9)
+            m.ipc_cnt7.set(mut_c7)
+            if (mut_c7 & 0x0004u16) != 0u16 && mut_nf.count == 0u32 {
+                ds_ipc_mark_if(m, false, 1u32 << 17u32)
+            }
+            return val
+        }
+        return ds_ipc_fifo_peek(f7)
+    }
+    let c7: u16 = m.ipc_cnt7.get()
+    let c9: u16 = m.ipc_cnt9.get()
+    let f9: DsIpcFifo = m.ipc_fifo9.get()
+    if (c7 & 0x8000u16) != 0u16 {
+        let (ok, val, nf) = ds_ipc_fifo_pop(f9)
+        if !ok {
+            m.ipc_cnt7.set(c7 | 0x4000u16)
+            return f9.last
+        }
+        let mut_nf: DsIpcFifo = nf
+        mut_nf.last = val
+        let n7: u16 = c7 & ~0x0200u16
+        let mut_c7: u16 = if mut_nf.count == 0u32 { n7 | 0x0100u16 } else { n7 & ~0x0100u16 }
+        let n9: u16 = c9 & ~0x0002u16
+        let mut_c9: u16 = if mut_nf.count == 0u32 { n9 | 0x0001u16 } else { n9 & ~0x0001u16 }
+        m.ipc_fifo9.set(mut_nf)
+        m.ipc_cnt7.set(mut_c7)
+        m.ipc_cnt9.set(mut_c9)
+        if (mut_c9 & 0x0004u16) != 0u16 && mut_nf.count == 0u32 {
+            ds_ipc_mark_if(m, true, 1u32 << 17u32)
+        }
+        return val
+    }
+    ds_ipc_fifo_peek(f9)
+}
+
+// ---- ROM data-port shadow (read-side consumption on immutable DsMem) ----
+
+@overflow(wrap)
+priv fn ds_cart_port_empty() -> DsCartPort {
+    DsCartPort {
+        ready: false
+        busy: false
+        pos: 0u32
+        len: 0u32
+        data_out: 0u32
+        irq_pending: false
+        dirty: false
+        initialized: false
+    }
+}
+
+@overflow(wrap)
+priv fn ds_cart_port_from_cart(c: DsCart) -> DsCartPort {
+    DsCartPort {
+        ready: (c.romctrl & 0x0080_0000u32) != 0u32
+        busy: (c.romctrl & 0x8000_0000u32) != 0u32
+        pos: c.rom_output_pos
+        len: c.rom_output_len
+        data_out: c.rom_data_out
+        irq_pending: false
+        dirty: false
+        initialized: true
+    }
+}
+
+@overflow(wrap)
+priv fn ds_cart_port_reload(mut m: DsMem) {
+    m.cart_port.set(ds_cart_port_from_cart(m.cart))
+    m.mem_pending.set(m.mem_pending.get() | 4u32)
+}
+
+@overflow(wrap)
+priv fn ds_cart_effective_romctrl(m: DsMem) -> u32 {
+    let p: DsCartPort = m.cart_port.get()
+    if !p.initialized || !p.dirty {
+        return m.cart.romctrl
+    }
+    let ctl: u32 = m.cart.romctrl
+    let r1: u32 = if p.ready { ctl | 0x0080_0000u32 } else { ctl & ~0x0080_0000u32 }
+    if p.busy { r1 | 0x8000_0000u32 } else { r1 & ~0x8000_0000u32 }
+}
+
+@overflow(wrap)
+priv fn ds_cart_effective_data_out(m: DsMem) -> u32 {
+    let p: DsCartPort = m.cart_port.get()
+    if p.initialized && p.dirty { p.data_out } else { m.cart.rom_data_out }
+}
+
+@overflow(wrap)
+priv fn ds_mem_rom_output_word(out: [u8], pos: u32) -> u32 {
+    let p: u64 = pos.to_u64()
+    if p + 4u64 > out.len() { return 0u32 }
+    out[p].to_u32()
+        | (out[p + 1u64].to_u32() << 8u32)
+        | (out[p + 2u64].to_u32() << 16u32)
+        | (out[p + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn ds_cart_port_read(m: DsMem, is_arm9: bool) -> u32 {
+    let allowed: bool = if is_arm9 { m.cart.arm9_access } else { m.cart.arm7_access }
+    if !allowed { return 0u32 }
+    let cur: DsCartPort = m.cart_port.get()
+    let p: DsCartPort = if !cur.initialized || !cur.dirty {
+        ds_cart_port_from_cart(m.cart)
+    } else {
+        cur
+    }
+    let out: u32 = p.data_out
+    if p.ready {
+        p.ready = false
+        let new_pos: u32 = p.pos + 4u32
+        if new_pos < p.len {
+            p.pos = new_pos
+            p.data_out = ds_mem_rom_output_word(m.cart.rom_output.view_of(), new_pos)
+            p.ready = true
+        } else {
+            p.busy = false
+            if (m.cart.auxspicnt & 0x4000u16) != 0u16 {
+                p.irq_pending = true
+            }
+        }
+        p.dirty = true
+        m.cart_port.set(p)
+        m.mem_pending.set(m.mem_pending.get() | 2u32)
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ds_mem_flush_pending(mut m: DsMem) {
+    if m.mem_pending.get() == 0u32 { return }
+    ds_mem_flush_pending_slow(mut m)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_mem_flush_pending_slow(mut m: DsMem) {
+    let flags: u32 = m.mem_pending.get()
+    m.mem_pending.set(0u32)
+    if (flags & 1u32) != 0u32 {
+        let p9: u32 = m.ipc_pending_if9.get()
+        if p9 != 0u32 {
+            m.if9 = m.if9 | p9
+            m.ipc_pending_if9.set(0u32)
+        }
+        let p7: u32 = m.ipc_pending_if7.get()
+        if p7 != 0u32 {
+            m.if7 = m.if7 | p7
+            m.ipc_pending_if7.set(0u32)
+        }
+    }
+    if (flags & 2u32) != 0u32 {
+        let p: DsCartPort = m.cart_port.get()
+        if p.initialized && p.dirty {
+            let ctl: u32 = m.cart.romctrl
+            let r1: u32 = if p.ready { ctl | 0x0080_0000u32 } else { ctl & ~0x0080_0000u32 }
+            m.cart.romctrl = if p.busy { r1 | 0x8000_0000u32 } else { r1 & ~0x8000_0000u32 }
+            m.cart.rom_output_pos = p.pos
+            m.cart.rom_data_out = p.data_out
+            if p.irq_pending { m.cart.irq_pending = true }
+            let n: DsCartPort = p
+            n.irq_pending = false
+            n.dirty = false
+            m.cart_port.set(n)
+        }
+    }
+}
+
+// ---- High-vector HLE BIOS stub (ARM9 0xFFFF0000..0xFFFF0FFF) ----
+
+@overflow(wrap)
+priv fn ds_bios9_hle_word(off: u32) -> u32 {
+    if off == 0x004u32 { return DS_BIOS_CALL_INSTR9 | 3u32 }
+    if off == 0x008u32 { return DS_BIOS_CALL_INSTR9 | 4u32 }
+    if off == 0x018u32 { return DS_BIOS_CALL_INSTR9 | 1u32 }
+    if off == 0x200u32 { return DS_BIOS_CALL_INSTR9 }
+    if off == 0x204u32 { return DS_BIOS_CALL_INSTR9 | 2u32 }
+    if off == 0x298u32 { return DS_BIOS_CALL_INSTR9 | 4u32 }
+    0xE7FF_DEFFu32
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_bios9_hle_read8(off: u32) -> u8 {
+    let o: u32 = off & 0xFFFu32
+    let w: u32 = ds_bios9_hle_word(o & ~3u32)
+    ((w >> ((o & 3u32) * 8u32)) & 0xFFu32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_bios9_hle_read16(off: u32) -> u16 {
+    let o: u32 = off & 0xFFEu32
+    let w: u32 = ds_bios9_hle_word(o & ~3u32)
+    ((w >> ((o & 3u32) * 8u32)) & 0xFFFFu32).to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_bios9_hle_read32(off: u32) -> u32 {
+    let o: u32 = off & 0xFFCu32
+    ds_bios9_hle_word(o)
 }
 
 @inline
@@ -175,6 +760,208 @@ pub fn ds_set_u32_le(mut buf: [u8], off: u64, v: u32) {
     std.bytes.store_u32_le_slice(mut buf, off, v)
 }
 
+@inline
+@overflow(wrap)
+priv fn ds_mem_g3d_current_status(g: DsGpu3d) -> u32 {
+    let s: u32 = g.gx_status
+    if g.proj_stack_pointer {
+        s = s | 0x2000u32
+    } else {
+        s = s & 0xFFFF_DFFFu32
+    }
+    s = (s & 0xFFFF_F0FFu32) | ((g.pos_stack_pointer.to_u32() & 0xFu32) << 8u32)
+    s = s & 0xE000_FFFFu32
+    s = s | (1u32 << 25u32) | (1u32 << 26u32)
+    s
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_mem_g3d_gx_irq_requested(m: DsMem) -> bool {
+    let mode: u32 = (m.gpu3d.gx_status >> 30u32) & 3u32
+    mode == 1u32 || mode == 2u32
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_mem_g3d_update_gx_irq(mut m: DsMem) {
+    if ds_mem_g3d_gx_irq_requested(m) {
+        m.if9 = m.if9 | (1u32 << 21u32)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_mem_g3d_poly_vert_level(g: DsGpu3d) -> u32 {
+    (g.poly_ram_level.to_u32() & 0xFFFu32)
+        | ((g.vert_ram_level.to_u32() & 0x1FFFu32) << 16u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_mem_g3d_line_buffer_level(g: DsGpu3d) -> u32 {
+    if g.rendering_enabled { 46u32 } else { 0u32 }
+}
+
+@overflow(wrap)
+priv fn ds_mem_g3d_clip_mtx(g: DsGpu3d) -> [i32; 16] {
+    if g.clip_mtx_dirty {
+        ds_g3d_mtx_mul(g.pos_mtx, g.proj_mtx)
+    } else {
+        g.clip_mtx
+    }
+}
+
+@overflow(wrap)
+priv fn ds_mem_g3d_read8(g: DsGpu3d, addr_in: u32) -> u8 {
+    let addr: u32 = addr_in & 0xFFFu32
+    if addr == 0x320u32 {
+        return ds_mem_g3d_line_buffer_level(g).to_u8()
+    }
+    if addr >= 0x600u32 && addr <= 0x603u32 {
+        let s: u32 = ds_mem_g3d_current_status(g)
+        return ((s >> ((addr & 3u32) * 8u32)) & 0xFFu32).to_u8()
+    }
+    if addr >= 0x604u32 && addr <= 0x607u32 {
+        let s: u32 = ds_mem_g3d_poly_vert_level(g)
+        return ((s >> ((addr & 3u32) * 8u32)) & 0xFFu32).to_u8()
+    }
+    if addr >= 0x620u32 && addr <= 0x62Fu32 {
+        let idx: u64 = ((addr >> 2u32) & 3u32).to_u64()
+        let s: u32 = g.pos_test_result[idx]
+        return ((s >> ((addr & 3u32) * 8u32)) & 0xFFu32).to_u8()
+    }
+    if addr >= 0x630u32 && addr <= 0x635u32 {
+        let idx: u64 = ((addr >> 1u32) & 3u32).to_u64()
+        if idx < 3u64 {
+            let s: u16 = g.vec_test_result[idx]
+            return ((s.to_u32() >> ((addr & 1u32) * 8u32)) & 0xFFu32).to_u8()
+        }
+        return 0u8
+    }
+    if addr >= 0x640u32 && addr <= 0x67Fu32 {
+        let clip: [i32; 16] = ds_mem_g3d_clip_mtx(g)
+        let idx: u64 = ((addr >> 2u32) & 0xFu32).to_u64()
+        return ((clip[idx] >> ((addr & 3u32).to_i32() * 8i32)) & 0xFFi32).to_u8()
+    }
+    if addr >= 0x680u32 && addr <= 0x6A3u32 {
+        let idx: u64 = if addr < 0x68Cu32 {
+            ((addr >> 2u32) & 0xFu32).to_u64()
+        } else if addr < 0x698u32 {
+            (1u64 + ((addr >> 2u32) & 0xFu32).to_u64()) & 0xFu64
+        } else {
+            (2u64 + ((addr >> 2u32) & 0xFu32).to_u64()) & 0xFu64
+        }
+        return ((g.dir_mtx[idx] >> ((addr & 3u32).to_i32() * 8i32)) & 0xFFi32).to_u8()
+    }
+    0u8
+}
+
+@overflow(wrap)
+priv fn ds_mem_g3d_read16(g: DsGpu3d, addr_in: u32) -> u16 {
+    let addr: u32 = addr_in & 0xFFEu32
+    if addr == 0x320u32 {
+        return ds_mem_g3d_line_buffer_level(g).to_u16()
+    }
+    if addr == 0x600u32 || addr == 0x602u32 {
+        let s: u32 = ds_mem_g3d_current_status(g)
+        return ((s >> ((addr & 2u32) * 8u32)) & 0xFFFFu32).to_u16()
+    }
+    if addr == 0x604u32 || addr == 0x606u32 {
+        let s: u32 = ds_mem_g3d_poly_vert_level(g)
+        return ((s >> ((addr & 2u32) * 8u32)) & 0xFFFFu32).to_u16()
+    }
+    if addr >= 0x620u32 && addr <= 0x62Eu32 {
+        let idx: u64 = ((addr >> 2u32) & 3u32).to_u64()
+        let s: u32 = g.pos_test_result[idx]
+        return ((s >> ((addr & 2u32) * 8u32)) & 0xFFFFu32).to_u16()
+    }
+    if addr >= 0x630u32 && addr <= 0x634u32 {
+        let idx: u64 = ((addr >> 1u32) & 3u32).to_u64()
+        if idx < 3u64 { return g.vec_test_result[idx] }
+        return 0u16
+    }
+    if addr >= 0x640u32 && addr <= 0x67Eu32 {
+        let clip: [i32; 16] = ds_mem_g3d_clip_mtx(g)
+        let idx: u64 = ((addr >> 2u32) & 0xFu32).to_u64()
+        return ((clip[idx] >> ((addr & 2u32).to_i32() * 8i32)) & 0xFFFFi32).to_u16()
+    }
+    if addr >= 0x680u32 && addr <= 0x6A2u32 {
+        let idx: u64 = if addr < 0x68Cu32 {
+            ((addr >> 2u32) & 0xFu32).to_u64()
+        } else if addr < 0x698u32 {
+            (1u64 + ((addr >> 2u32) & 0xFu32).to_u64()) & 0xFu64
+        } else {
+            (2u64 + ((addr >> 2u32) & 0xFu32).to_u64()) & 0xFu64
+        }
+        return ((g.dir_mtx[idx] >> ((addr & 2u32).to_i32() * 8i32)) & 0xFFFFi32).to_u16()
+    }
+    0u16
+}
+
+@overflow(wrap)
+priv fn ds_mem_g3d_read32(g: DsGpu3d, addr_in: u32) -> u32 {
+    let addr: u32 = addr_in & 0xFFCu32
+    if addr == 0x320u32 {
+        return ds_mem_g3d_line_buffer_level(g)
+    }
+    if addr == 0x600u32 {
+        return ds_mem_g3d_current_status(g)
+    }
+    if addr == 0x604u32 {
+        return ds_mem_g3d_poly_vert_level(g)
+    }
+    if addr >= 0x620u32 && addr <= 0x62Cu32 {
+        let idx: u64 = ((addr >> 2u32) & 3u32).to_u64()
+        return g.pos_test_result[idx]
+    }
+    if addr == 0x630u32 {
+        return g.vec_test_result[0u64].to_u32()
+            | (g.vec_test_result[1u64].to_u32() << 16u32)
+    }
+    if addr == 0x634u32 {
+        return g.vec_test_result[2u64].to_u32()
+    }
+    if addr >= 0x640u32 && addr <= 0x67Cu32 {
+        let clip: [i32; 16] = ds_mem_g3d_clip_mtx(g)
+        let idx: u64 = ((addr >> 2u32) & 0xFu32).to_u64()
+        return clip[idx].to_u32()
+    }
+    if addr >= 0x680u32 && addr <= 0x6A0u32 {
+        let idx: u64 = if addr < 0x68Cu32 {
+            ((addr >> 2u32) & 0xFu32).to_u64()
+        } else if addr < 0x698u32 {
+            (1u64 + ((addr >> 2u32) & 0xFu32).to_u64()) & 0xFu64
+        } else {
+            (2u64 + ((addr >> 2u32) & 0xFu32).to_u64()) & 0xFu64
+        }
+        return g.dir_mtx[idx].to_u32()
+    }
+    0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_mem_is_spi_reg(reg: u32) -> bool {
+    (reg >= 0x1A0u32 && reg <= 0x1A3u32) || (reg >= 0x1C0u32 && reg <= 0x1C3u32)
+}
+
+@overflow(wrap)
+pub fn ds_mem_sync_gpu3d(mut m: DsMem) {
+    m.gpu3d.sync_vram_from_mem_epoch(
+        m.vram.view_of(), m.vramcnt, m.vram_epoch, m.vramcnt_epoch
+    )
+}
+
+@overflow(wrap)
+pub fn ds_mem_sync_gpu3d_powcnt1(mut m: DsMem) {
+    let want_render: bool = (m.powcnt1 & 0x0004u16) != 0u16
+    let want_gx: bool = (m.powcnt1 & 0x0008u16) != 0u16
+    if m.gpu3d.rendering_enabled != want_render || m.gpu3d.gx_enabled != want_gx {
+        m.gpu3d.write_powcnt1(m.powcnt1)
+    }
+}
+
 @overflow(wrap)
 priv fn ds_isqrt64(n: u64) -> u32 {
     let rem: u64 = n
@@ -197,17 +984,18 @@ priv fn ds_isqrt64(n: u64) -> u32 {
 
 @overflow(wrap)
 pub fn ds_mem_update_div(mut m: DsMem) {
+    m.div_due = 0u64
     let mode: u16 = m.div_cnt & 3u16
     if mode == 0u16 {
         let num: i32 = (m.div_numer & 0xFFFF_FFFFu64).to_u32().to_i32()
         let den: i32 = (m.div_denom & 0xFFFF_FFFFu64).to_u32().to_i32()
         if den == 0i32 {
-            m.div_cnt = m.div_cnt | 0x4000u16
+            m.div_cnt = (m.div_cnt & ~0x8000u16) | 0x4000u16
             let q: i64 = if num < 0i32 { 1i64 } else { -1i64 }
             m.div_res = q.to_u64()
             m.div_rem = num.to_i64().to_u64()
         } else {
-            m.div_cnt = m.div_cnt & ~0x4000u16
+            m.div_cnt = m.div_cnt & ~(0x8000u16 | 0x4000u16)
             let q: i64 = num.to_i64() / den.to_i64()
             let r: i64 = num.to_i64() % den.to_i64()
             m.div_res = q.to_u64()
@@ -217,11 +1005,11 @@ pub fn ds_mem_update_div(mut m: DsMem) {
         let num: i64 = m.div_numer.to_i64()
         let den: i32 = (m.div_denom & 0xFFFF_FFFFu64).to_u32().to_i32()
         if den == 0i32 {
-            m.div_cnt = m.div_cnt | 0x4000u16
+            m.div_cnt = (m.div_cnt & ~0x8000u16) | 0x4000u16
             m.div_res = if num < 0i64 { 1u64 } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
             m.div_rem = num.to_u64()
         } else {
-            m.div_cnt = m.div_cnt & ~0x4000u16
+            m.div_cnt = m.div_cnt & ~(0x8000u16 | 0x4000u16)
             m.div_res = (num / den.to_i64()).to_u64()
             m.div_rem = (num % den.to_i64()).to_u64()
         }
@@ -229,11 +1017,11 @@ pub fn ds_mem_update_div(mut m: DsMem) {
         let num: i64 = m.div_numer.to_i64()
         let den: i64 = m.div_denom.to_i64()
         if den == 0i64 {
-            m.div_cnt = m.div_cnt | 0x4000u16
+            m.div_cnt = (m.div_cnt & ~0x8000u16) | 0x4000u16
             m.div_res = if num < 0i64 { 1u64 } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
             m.div_rem = num.to_u64()
         } else {
-            m.div_cnt = m.div_cnt & ~0x4000u16
+            m.div_cnt = m.div_cnt & ~(0x8000u16 | 0x4000u16)
             m.div_res = (num / den).to_u64()
             m.div_rem = (num % den).to_u64()
         }
@@ -242,6 +1030,8 @@ pub fn ds_mem_update_div(mut m: DsMem) {
 
 @overflow(wrap)
 pub fn ds_mem_update_sqrt(mut m: DsMem) {
+    m.sqrt_due = 0u64
+    m.sqrt_cnt = m.sqrt_cnt & ~0x8000u16
     if (m.sqrt_cnt & 1u16) != 0u16 {
         m.sqrt_res = ds_isqrt64(m.sqrt_param)
     } else {
@@ -250,31 +1040,794 @@ pub fn ds_mem_update_sqrt(mut m: DsMem) {
 }
 
 @overflow(wrap)
-priv fn ds_vram_bank_offset(m: DsMem, addr: u32) -> u64 {
-    let vreg: u32 = (addr >> 20u32) & 0xFu32
-    let off: u64 = (addr & 0xF_FFFFu32).to_u64()
-    if vreg == 8u32 {
-        // LCDC mapping (0x0680_0000..0x068A_3FFF)
-        if off < DS_VRAM_SIZE { return off }
-        return 0u64
+pub fn ds_mem_start_div(mut m: DsMem) {
+    let mode: u16 = m.div_cnt & 3u16
+    let delay: u64 = if mode == 0u16 { 36u64 } else { 68u64 }
+    m.div_cnt = m.div_cnt | 0x8000u16
+    m.div_due = m.tm9_now + delay
+    m.mem_pending.set(m.mem_pending.get() | 32u32)
+}
+
+@overflow(wrap)
+pub fn ds_mem_start_sqrt(mut m: DsMem) {
+    m.sqrt_cnt = m.sqrt_cnt | 0x8000u16
+    m.sqrt_due = m.tm9_now + 26u64
+    m.mem_pending.set(m.mem_pending.get() | 32u32)
+}
+
+@overflow(wrap)
+pub fn ds_mem_div_tick(mut m: DsMem, now: u64) {
+    if (m.div_cnt & 0x8000u16) != 0u16 && m.div_due != 0u64 && now >= m.div_due {
+        ds_mem_update_div(mut m)
     }
-    if vreg == 0u32 || vreg == 1u32 {
-        // BG A (0x0600_0000): bank A..D based on offset
-        return off & 0x7_FFFFu64
+    if (m.sqrt_cnt & 0x8000u16) != 0u16 && m.sqrt_due != 0u64 && now >= m.sqrt_due {
+        ds_mem_update_sqrt(mut m)
     }
-    if vreg == 2u32 || vreg == 3u32 {
-        // BG B (0x0620_0000)
-        return DS_VRAM_OFF_H + (off & 0x7FFFu64)
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_vram_bank_base(bank: u64) -> u64 {
+    if bank < 9u64 { DS_VRAM_BANK_BASE[bank] } else { DS_VRAM_OFF_I }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_vramcnt_mask(bank: u64) -> u8 {
+    if bank <= 1u64 { 0x9Bu8 }
+    else if bank == 2u64 || bank == 3u64 || bank == 5u64 || bank == 6u64 { 0x9Fu8 }
+    else if bank == 4u64 { 0x87u8 }
+    else { 0x83u8 }
+}
+
+// Returns the byte offset inside `bank` that backs `(usage, off)`, or -1 if
+// this bank does not contribute to that address.
+@overflow(wrap)
+priv fn ds_vram_map_off(m: DsMem, bank: u64, usage: u32, off: u32) -> i32 {
+    let ctl: u8 = m.vramcnt[bank] & ds_vramcnt_mask(bank)
+    if (ctl & 0x80u8) == 0u8 {
+        return -1i32
     }
-    if vreg == 4u32 || vreg == 5u32 {
-        // OBJ A (0x0640_0000)
-        return DS_VRAM_OFF_B + (off & 0x1_FFFFu64)
+    let mst: u32 = (ctl & 7u8).to_u32()
+    let ofs: u32 = ((ctl >> 3u8) & 3u8).to_u32()
+
+    if usage == DS_VRAM_USE_LCDC {
+        if mst != 0u32 { return -1i32 }
+        let lo: u32 = ds_vram_bank_base(bank).to_u32()
+        let size: u32 = if bank < 9u64 { DS_VRAM_BANK_SIZE[bank] } else { 0x4000u32 }
+        if off < lo || off >= lo + size { return -1i32 }
+        return (off - lo).to_i32()
     }
-    if vreg == 6u32 || vreg == 7u32 {
-        // OBJ B (0x0660_0000)
-        return DS_VRAM_OFF_I + (off & 0x3FFFu64)
+
+    if usage == DS_VRAM_USE_A_BG {
+        if bank <= 3u64 {
+            if mst == 1u32 {
+                let base: u32 = ofs * 0x2_0000u32
+                if off >= base && off < base + 0x2_0000u32 {
+                    return (off - base).to_i32()
+                }
+            }
+            return -1i32
+        }
+        if bank == 4u64 {
+            if mst == 1u32 && off < 0x1_0000u32 { return off.to_i32() }
+            return -1i32
+        }
+        if bank == 5u64 || bank == 6u64 {
+            if mst == 1u32 {
+                let base: u32 = (ofs & 1u32) | ((ofs & 2u32) << 1u32)
+                let r: u32 = off >> 14u32
+                if r == base || r == (base | 2u32) {
+                    return (off & 0x3FFFu32).to_i32()
+                }
+            }
+            return -1i32
+        }
+        return -1i32
     }
-    off % DS_VRAM_SIZE
+
+    if usage == DS_VRAM_USE_A_OBJ {
+        if bank == 0u64 || bank == 1u64 {
+            if mst == 2u32 {
+                let base: u32 = (ofs & 1u32) * 0x2_0000u32
+                if off >= base && off < base + 0x2_0000u32 {
+                    return (off - base).to_i32()
+                }
+            }
+            return -1i32
+        }
+        if bank == 4u64 {
+            if mst == 2u32 && off < 0x1_0000u32 { return off.to_i32() }
+            return -1i32
+        }
+        if bank == 5u64 || bank == 6u64 {
+            if mst == 2u32 {
+                let base: u32 = (ofs & 1u32) | ((ofs & 2u32) << 1u32)
+                let r: u32 = off >> 14u32
+                if r == base || r == (base | 2u32) {
+                    return (off & 0x3FFFu32).to_i32()
+                }
+            }
+            return -1i32
+        }
+        return -1i32
+    }
+
+    if usage == DS_VRAM_USE_B_BG {
+        if bank == 2u64 {
+            if mst == 4u32 && off < 0x2_0000u32 { return off.to_i32() }
+            return -1i32
+        }
+        if bank == 7u64 {
+            if mst == 1u32 {
+                let r: u32 = off >> 15u32
+                if r == 0u32 || r == 2u32 { return (off & 0x7FFFu32).to_i32() }
+            }
+            return -1i32
+        }
+        if bank == 8u64 {
+            if mst == 1u32 {
+                let r: u32 = off >> 15u32
+                if r == 1u32 || r == 3u32 { return (off & 0x3FFFu32).to_i32() }
+            }
+            return -1i32
+        }
+        return -1i32
+    }
+
+    if usage == DS_VRAM_USE_B_OBJ {
+        if bank == 3u64 {
+            if mst == 4u32 && off < 0x2_0000u32 { return off.to_i32() }
+            return -1i32
+        }
+        if bank == 8u64 {
+            if mst == 2u32 && off < 0x2_0000u32 {
+                return (off & 0x3FFFu32).to_i32()
+            }
+            return -1i32
+        }
+        return -1i32
+    }
+
+    if usage == DS_VRAM_USE_A_BG_EXT_PAL {
+        if bank == 4u64 {
+            if mst == 4u32 && off < 0x8000u32 { return off.to_i32() }
+            return -1i32
+        }
+        if bank == 5u64 || bank == 6u64 {
+            if mst == 4u32 {
+                let r: u32 = off >> 14u32
+                if r == (ofs & 1u32) { return (off & 0x3FFFu32).to_i32() }
+            }
+            return -1i32
+        }
+        return -1i32
+    }
+
+    if usage == DS_VRAM_USE_A_OBJ_EXT_PAL {
+        if bank == 5u64 || bank == 6u64 {
+            if mst == 5u32 && off < 0x2000u32 { return off.to_i32() }
+            return -1i32
+        }
+        return -1i32
+    }
+
+    if usage == DS_VRAM_USE_B_BG_EXT_PAL {
+        if bank == 7u64 && mst == 2u32 && off < 0x8000u32 {
+            return off.to_i32()
+        }
+        return -1i32
+    }
+
+    if usage == DS_VRAM_USE_B_OBJ_EXT_PAL {
+        if bank == 8u64 && mst == 3u32 && off < 0x2000u32 {
+            return off.to_i32()
+        }
+        return -1i32
+    }
+
+    if usage == DS_VRAM_USE_ARM7 {
+        if bank == 2u64 || bank == 3u64 {
+            if mst == 2u32 {
+                let r: u32 = (off >> 17u32) & 1u32
+                if r == (ofs & 1u32) { return (off & 0x1_FFFFu32).to_i32() }
+            }
+            return -1i32
+        }
+        return -1i32
+    }
+
+    -1i32
+}
+
+@overflow(wrap)
+pub fn ds_vram_read_region(m: DsMem, usage: u32, off: u32) -> u8 {
+    let v: u8 = 0u8
+    for bank in 0u64..9u64 {
+        let bo: i32 = ds_vram_map_off(m, bank, usage, off)
+        if bo >= 0i32 {
+            v = v | m.vram[ds_vram_bank_base(bank) + bo.to_u64()]
+        }
+    }
+    v
+}
+
+@overflow(wrap)
+pub fn ds_vram_read_region_u16(m: DsMem, usage: u32, off: u32) -> u16 {
+    let v: u16 = 0u16
+    for bank in 0u64..9u64 {
+        let bo: i32 = ds_vram_map_off(m, bank, usage, off)
+        if bo >= 0i32 {
+            let idx: u64 = ds_vram_bank_base(bank) + bo.to_u64()
+            let w: u16 = m.vram[idx].to_u16() | (m.vram[idx + 1u64].to_u16() << 8u16)
+            v = v | w
+        }
+    }
+    v
+}
+
+@overflow(wrap)
+pub fn ds_vram_read_region_u32(m: DsMem, usage: u32, off: u32) -> u32 {
+    let v: u32 = 0u32
+    for bank in 0u64..9u64 {
+        let bo: i32 = ds_vram_map_off(m, bank, usage, off)
+        if bo >= 0i32 {
+            let idx: u64 = ds_vram_bank_base(bank) + bo.to_u64()
+            let w: u32 = m.vram[idx].to_u32()
+                | (m.vram[idx + 1u64].to_u32() << 8u32)
+                | (m.vram[idx + 2u64].to_u32() << 16u32)
+                | (m.vram[idx + 3u64].to_u32() << 24u32)
+            v = v | w
+        }
+    }
+    v
+}
+
+@overflow(wrap)
+pub fn ds_vram_read_region_u64(m: DsMem, usage: u32, off: u32) -> u64 {
+    let v: u64 = 0u64
+    for bank in 0u64..9u64 {
+        let bo: i32 = ds_vram_map_off(m, bank, usage, off)
+        if bo >= 0i32 {
+            let idx: u64 = ds_vram_bank_base(bank) + bo.to_u64()
+            let lo: u32 = m.vram[idx].to_u32()
+                | (m.vram[idx + 1u64].to_u32() << 8u32)
+                | (m.vram[idx + 2u64].to_u32() << 16u32)
+                | (m.vram[idx + 3u64].to_u32() << 24u32)
+            let hi: u32 = m.vram[idx + 4u64].to_u32()
+                | (m.vram[idx + 5u64].to_u32() << 8u32)
+                | (m.vram[idx + 6u64].to_u32() << 16u32)
+                | (m.vram[idx + 7u64].to_u32() << 24u32)
+            v = v | lo.to_u64() | (hi.to_u64() << 32u64)
+        }
+    }
+    v
+}
+
+@overflow(wrap)
+pub fn ds_vram_write_region(mut m: DsMem, usage: u32, off: u32, val: u8) {
+    m.vram_epoch = m.vram_epoch + 1u64
+    for bank in 0u64..9u64 {
+        let bo: i32 = ds_vram_map_off(m, bank, usage, off)
+        if bo >= 0i32 {
+            let idx: u64 = ds_vram_bank_base(bank) + bo.to_u64()
+            m.vram[idx] = val
+        }
+    }
+}
+
+@inline @overflow(wrap)
+pub fn ds_vram_read_a_bg(m: DsMem, off: u32) -> u8 {
+    ds_vram_read_region(m, DS_VRAM_USE_A_BG, off)
+}
+@inline @overflow(wrap)
+pub fn ds_vram_read_a_obj(m: DsMem, off: u32) -> u8 {
+    ds_vram_read_region(m, DS_VRAM_USE_A_OBJ, off)
+}
+@inline @overflow(wrap)
+pub fn ds_vram_read_b_bg(m: DsMem, off: u32) -> u8 {
+    ds_vram_read_region(m, DS_VRAM_USE_B_BG, off)
+}
+@inline @overflow(wrap)
+pub fn ds_vram_read_b_obj(m: DsMem, off: u32) -> u8 {
+    ds_vram_read_region(m, DS_VRAM_USE_B_OBJ, off)
+}
+@inline @overflow(wrap)
+pub fn ds_vram_read_lcdc(m: DsMem, off: u32) -> u8 {
+    ds_vram_read_region(m, DS_VRAM_USE_LCDC, off)
+}
+@inline @overflow(wrap)
+pub fn ds_vram_read_a_bg_ext_pal(m: DsMem, off: u32) -> u8 {
+    ds_vram_read_region(m, DS_VRAM_USE_A_BG_EXT_PAL, off)
+}
+@inline @overflow(wrap)
+pub fn ds_vram_read_a_obj_ext_pal(m: DsMem, off: u32) -> u8 {
+    ds_vram_read_region(m, DS_VRAM_USE_A_OBJ_EXT_PAL, off)
+}
+@inline @overflow(wrap)
+pub fn ds_vram_read_b_bg_ext_pal(m: DsMem, off: u32) -> u8 {
+    ds_vram_read_region(m, DS_VRAM_USE_B_BG_EXT_PAL, off)
+}
+@inline @overflow(wrap)
+pub fn ds_vram_read_b_obj_ext_pal(m: DsMem, off: u32) -> u8 {
+    ds_vram_read_region(m, DS_VRAM_USE_B_OBJ_EXT_PAL, off)
+}
+@inline @overflow(wrap)
+pub fn ds_vram_read_arm7(m: DsMem, off: u32) -> u8 {
+    ds_vram_read_region(m, DS_VRAM_USE_ARM7, off)
+}
+
+@overflow(wrap)
+priv fn ds_vram_read_cpu(m: DsMem, is_arm9: bool, addr: u32) -> u8 {
+    if !is_arm9 {
+        return ds_vram_read_arm7(m, addr & 0x3_FFFFu32)
+    }
+    let sub: u32 = (addr >> 21u32) & 7u32
+    if sub == 0u32 { ds_vram_read_a_bg(m, addr & 0x7_FFFFu32) }
+    else if sub == 1u32 { ds_vram_read_b_bg(m, addr & 0x1_FFFFu32) }
+    else if sub == 2u32 { ds_vram_read_a_obj(m, addr & 0x3_FFFFu32) }
+    else if sub == 3u32 { ds_vram_read_b_obj(m, addr & 0x1_FFFFu32) }
+    else { ds_vram_read_lcdc(m, addr & 0xF_FFFFu32) }
+}
+
+@overflow(wrap)
+priv fn ds_vram_write_cpu(mut m: DsMem, is_arm9: bool, addr: u32, val: u8) {
+    if !is_arm9 {
+        ds_vram_write_region(mut m, DS_VRAM_USE_ARM7, addr & 0x3_FFFFu32, val)
+        return
+    }
+    let sub: u32 = (addr >> 21u32) & 7u32
+    if sub == 0u32 { ds_vram_write_region(mut m, DS_VRAM_USE_A_BG, addr & 0x7_FFFFu32, val) }
+    else if sub == 1u32 { ds_vram_write_region(mut m, DS_VRAM_USE_B_BG, addr & 0x1_FFFFu32, val) }
+    else if sub == 2u32 { ds_vram_write_region(mut m, DS_VRAM_USE_A_OBJ, addr & 0x3_FFFFu32, val) }
+    else if sub == 3u32 { ds_vram_write_region(mut m, DS_VRAM_USE_B_OBJ, addr & 0x1_FFFFu32, val) }
+    else { ds_vram_write_region(mut m, DS_VRAM_USE_LCDC, addr & 0xF_FFFFu32, val) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ds_wram_read8(m: DsMem, is_arm9: bool, addr: u32) -> u8 {
+    if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
+        return m.arm7_wram[(addr & 0xFFFFu32).to_u64()]
+    }
+    let w: u8 = m.wramcnt
+    if w != 0xFFu8 {
+        let layout: u8 = w & 3u8
+        if layout == 0u8 {
+            if is_arm9 { return m.swram[(addr & 0x7FFFu32).to_u64()] }
+            return m.arm7_wram[(addr & 0xFFFFu32).to_u64()]
+        }
+        if !is_arm9 {
+            if layout == 1u8 { return m.swram[(addr & 0x3FFFu32).to_u64()] }
+            if layout == 2u8 { return m.swram[0x4000u64 + (addr & 0x3FFFu32).to_u64()] }
+            return m.swram[(addr & 0x7FFFu32).to_u64()]
+        }
+    }
+    ds_wram_read8_cold(m, is_arm9, addr)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_wram_read8_cold(m: DsMem, is_arm9: bool, addr: u32) -> u8 {
+    if m.wramcnt == 0xFFu8 {
+        if is_arm9 { return m.swram[(addr & 0x7FFFu32).to_u64()] }
+        if (addr & 0x0080_0000u32) != 0u32 {
+            return m.arm7_wram[(addr & 0xFFFFu32).to_u64()]
+        }
+        return m.swram[(addr & 0x7FFFu32).to_u64()]
+    }
+    if is_arm9 {
+        let .Some(off) = ds_wram9_offset(m.wramcnt, addr) else { return 0u8 }
+        return m.swram[off]
+    }
+    let (slot, off) = ds_wram7_slot(m.wramcnt, addr)
+    if slot == DS_WRAM_SLOT_SHARED { return m.swram[off] }
+    if slot == DS_WRAM_SLOT_ARM7_WRAM { return m.arm7_wram[off] }
+    0u8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ds_wram_read16(m: DsMem, is_arm9: bool, addr: u32) -> u16 {
+    if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
+        return std.bytes.load_u16_le(m.arm7_wram.view_of(), (addr & 0xFFFEu32).to_u64())
+    }
+    let w: u8 = m.wramcnt
+    if w != 0xFFu8 {
+        let layout: u8 = w & 3u8
+        if layout == 0u8 {
+            if is_arm9 {
+                return std.bytes.load_u16_le(m.swram.view_of(), (addr & 0x7FFEu32).to_u64())
+            }
+            return std.bytes.load_u16_le(m.arm7_wram.view_of(), (addr & 0xFFFEu32).to_u64())
+        }
+        if !is_arm9 {
+            if layout == 1u8 {
+                return std.bytes.load_u16_le(m.swram.view_of(), (addr & 0x3FFEu32).to_u64())
+            }
+            if layout == 2u8 {
+                return std.bytes.load_u16_le(m.swram.view_of(), (0x4000u64 + (addr & 0x3FFEu32).to_u64()))
+            }
+            return std.bytes.load_u16_le(m.swram.view_of(), (addr & 0x7FFEu32).to_u64())
+        }
+    }
+    ds_wram_read16_cold(m, is_arm9, addr)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_wram_read16_cold(m: DsMem, is_arm9: bool, addr: u32) -> u16 {
+    if m.wramcnt == 0xFFu8 {
+        if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
+            return std.bytes.load_u16_le(m.arm7_wram.view_of(), (addr & 0xFFFEu32).to_u64())
+        }
+        return std.bytes.load_u16_le(m.swram.view_of(), (addr & 0x7FFEu32).to_u64())
+    }
+    if is_arm9 {
+        let .Some(off) = ds_wram9_offset(m.wramcnt, addr) else { return 0u16 }
+        return std.bytes.load_u16_le(m.swram.view_of(), off)
+    }
+    let (slot, off) = ds_wram7_slot(m.wramcnt, addr)
+    if slot == DS_WRAM_SLOT_SHARED {
+        return std.bytes.load_u16_le(m.swram.view_of(), off)
+    }
+    if slot == DS_WRAM_SLOT_ARM7_WRAM {
+        return std.bytes.load_u16_le(m.arm7_wram.view_of(), off)
+    }
+    0u16
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ds_wram_read32(m: DsMem, is_arm9: bool, addr: u32) -> u32 {
+    if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
+        return std.bytes.load_u32_le(m.arm7_wram.view_of(), (addr & 0xFFFCu32).to_u64())
+    }
+    let w: u8 = m.wramcnt
+    if w != 0xFFu8 {
+        let layout: u8 = w & 3u8
+        if layout == 0u8 {
+            if is_arm9 {
+                return std.bytes.load_u32_le(m.swram.view_of(), (addr & 0x7FFCu32).to_u64())
+            }
+            return std.bytes.load_u32_le(m.arm7_wram.view_of(), (addr & 0xFFFCu32).to_u64())
+        }
+        if !is_arm9 {
+            if layout == 1u8 {
+                return std.bytes.load_u32_le(m.swram.view_of(), (addr & 0x3FFCu32).to_u64())
+            }
+            if layout == 2u8 {
+                return std.bytes.load_u32_le(m.swram.view_of(), (0x4000u64 + (addr & 0x3FFCu32).to_u64()))
+            }
+            return std.bytes.load_u32_le(m.swram.view_of(), (addr & 0x7FFCu32).to_u64())
+        }
+    }
+    ds_wram_read32_cold(m, is_arm9, addr)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_wram_read32_cold(m: DsMem, is_arm9: bool, addr: u32) -> u32 {
+    if m.wramcnt == 0xFFu8 {
+        if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
+            return std.bytes.load_u32_le(m.arm7_wram.view_of(), (addr & 0xFFFCu32).to_u64())
+        }
+        return std.bytes.load_u32_le(m.swram.view_of(), (addr & 0x7FFCu32).to_u64())
+    }
+    if is_arm9 {
+        let .Some(off) = ds_wram9_offset(m.wramcnt, addr) else { return 0u32 }
+        return std.bytes.load_u32_le(m.swram.view_of(), off)
+    }
+    let (slot, off) = ds_wram7_slot(m.wramcnt, addr)
+    if slot == DS_WRAM_SLOT_SHARED {
+        return std.bytes.load_u32_le(m.swram.view_of(), off)
+    }
+    if slot == DS_WRAM_SLOT_ARM7_WRAM {
+        return std.bytes.load_u32_le(m.arm7_wram.view_of(), off)
+    }
+    0u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ds_wram_write8(mut m: DsMem, is_arm9: bool, addr: u32, val: u8) {
+    if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
+        m.arm7_wram[(addr & 0xFFFFu32).to_u64()] = val
+        return
+    }
+    let w: u8 = m.wramcnt
+    if w != 0xFFu8 {
+        let layout: u8 = w & 3u8
+        if layout == 0u8 {
+            if is_arm9 {
+                m.swram[(addr & 0x7FFFu32).to_u64()] = val
+                return
+            }
+            m.arm7_wram[(addr & 0xFFFFu32).to_u64()] = val
+            return
+        }
+        if !is_arm9 {
+            if layout == 1u8 {
+                m.swram[(addr & 0x3FFFu32).to_u64()] = val
+                return
+            }
+            if layout == 2u8 {
+                m.swram[0x4000u64 + (addr & 0x3FFFu32).to_u64()] = val
+                return
+            }
+            m.swram[(addr & 0x7FFFu32).to_u64()] = val
+            return
+        }
+    }
+    ds_wram_write8_cold(mut m, is_arm9, addr, val)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_wram_write8_cold(mut m: DsMem, is_arm9: bool, addr: u32, val: u8) {
+    if m.wramcnt == 0xFFu8 {
+        if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
+            m.arm7_wram[(addr & 0xFFFFu32).to_u64()] = val
+        } else {
+            m.swram[(addr & 0x7FFFu32).to_u64()] = val
+        }
+        return
+    }
+    if is_arm9 {
+        let .Some(off) = ds_wram9_offset(m.wramcnt, addr) else { return }
+        m.swram[off] = val
+        return
+    }
+    let (slot, off) = ds_wram7_slot(m.wramcnt, addr)
+    if slot == DS_WRAM_SLOT_SHARED {
+        m.swram[off] = val
+    } else if slot == DS_WRAM_SLOT_ARM7_WRAM {
+        m.arm7_wram[off] = val
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ds_wram_write16(mut m: DsMem, is_arm9: bool, addr: u32, val: u16) {
+    if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
+        let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
+        std.bytes.store_u16_le_slice(mut dst, (addr & 0xFFFEu32).to_u64(), val)
+        return
+    }
+    let w: u8 = m.wramcnt
+    if w != 0xFFu8 {
+        let layout: u8 = w & 3u8
+        if layout == 0u8 {
+            if is_arm9 {
+                let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+                std.bytes.store_u16_le_slice(mut dst, (addr & 0x7FFEu32).to_u64(), val)
+                return
+            }
+            let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
+            std.bytes.store_u16_le_slice(mut dst, (addr & 0xFFFEu32).to_u64(), val)
+            return
+        }
+        if !is_arm9 {
+            if layout == 1u8 {
+                let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+                std.bytes.store_u16_le_slice(mut dst, (addr & 0x3FFEu32).to_u64(), val)
+                return
+            }
+            if layout == 2u8 {
+                let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+                std.bytes.store_u16_le_slice(mut dst, (0x4000u64 + (addr & 0x3FFEu32).to_u64()), val)
+                return
+            }
+            let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+            std.bytes.store_u16_le_slice(mut dst, (addr & 0x7FFEu32).to_u64(), val)
+            return
+        }
+    }
+    ds_wram_write16_cold(mut m, is_arm9, addr, val)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_wram_write16_cold(mut m: DsMem, is_arm9: bool, addr: u32, val: u16) {
+    if m.wramcnt == 0xFFu8 {
+        if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
+            let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
+            std.bytes.store_u16_le_slice(mut dst, (addr & 0xFFFEu32).to_u64(), val)
+        } else {
+            let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+            std.bytes.store_u16_le_slice(mut dst, (addr & 0x7FFEu32).to_u64(), val)
+        }
+        return
+    }
+    if is_arm9 {
+        let .Some(off) = ds_wram9_offset(m.wramcnt, addr) else { return }
+        let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+        std.bytes.store_u16_le_slice(mut dst, off, val)
+        return
+    }
+    let (slot, off) = ds_wram7_slot(m.wramcnt, addr)
+    if slot == DS_WRAM_SLOT_SHARED {
+        let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+        std.bytes.store_u16_le_slice(mut dst, off, val)
+    } else if slot == DS_WRAM_SLOT_ARM7_WRAM {
+        let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
+        std.bytes.store_u16_le_slice(mut dst, off, val)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ds_wram_write32(mut m: DsMem, is_arm9: bool, addr: u32, val: u32) {
+    if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
+        let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
+        std.bytes.store_u32_le_slice(mut dst, (addr & 0xFFFCu32).to_u64(), val)
+        return
+    }
+    let w: u8 = m.wramcnt
+    if w != 0xFFu8 {
+        let layout: u8 = w & 3u8
+        if layout == 0u8 {
+            if is_arm9 {
+                let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+                std.bytes.store_u32_le_slice(mut dst, (addr & 0x7FFCu32).to_u64(), val)
+                return
+            }
+            let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
+            std.bytes.store_u32_le_slice(mut dst, (addr & 0xFFFCu32).to_u64(), val)
+            return
+        }
+        if !is_arm9 {
+            if layout == 1u8 {
+                let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+                std.bytes.store_u32_le_slice(mut dst, (addr & 0x3FFCu32).to_u64(), val)
+                return
+            }
+            if layout == 2u8 {
+                let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+                std.bytes.store_u32_le_slice(mut dst, (0x4000u64 + (addr & 0x3FFCu32).to_u64()), val)
+                return
+            }
+            let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+            std.bytes.store_u32_le_slice(mut dst, (addr & 0x7FFCu32).to_u64(), val)
+            return
+        }
+    }
+    ds_wram_write32_cold(mut m, is_arm9, addr & ~3u32, val)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_wram_write32_cold(mut m: DsMem, is_arm9: bool, addr: u32, val: u32) {
+    if m.wramcnt == 0xFFu8 {
+        if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
+            let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
+            std.bytes.store_u32_le_slice(mut dst, (addr & 0xFFFCu32).to_u64(), val)
+        } else {
+            let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+            std.bytes.store_u32_le_slice(mut dst, (addr & 0x7FFCu32).to_u64(), val)
+        }
+        return
+    }
+    if is_arm9 {
+        let .Some(off) = ds_wram9_offset(m.wramcnt, addr) else { return }
+        let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+        std.bytes.store_u32_le_slice(mut dst, off, val)
+        return
+    }
+    let (slot, off) = ds_wram7_slot(m.wramcnt, addr)
+    if slot == DS_WRAM_SLOT_SHARED {
+        let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
+        std.bytes.store_u32_le_slice(mut dst, off, val)
+    } else if slot == DS_WRAM_SLOT_ARM7_WRAM {
+        let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
+        std.bytes.store_u32_le_slice(mut dst, off, val)
+    }
+}
+
+// Inline mirror of ds_cart_handles_io for callers already inside seg 0x04;
+// resync if cartridge.blood adds cart IO registers.
+@inline(always)
+@overflow(wrap)
+priv fn ds_mem_cart_io_active(m: DsMem, addr: u32) -> bool {
+    let reg: u32 = addr & 0x00FF_FFFFu32
+    if reg >= 0x1A0u32 && reg <= 0x1AFu32 {
+        if reg <= 0x1A3u32 { return ds_cart_has_rom(m.cart) }
+        return true
+    }
+    (reg & ~3u32) == 0x10_0010u32
+}
+
+@overflow(wrap)
+priv fn ds_gba_rom_halfword(m: DsMem, is_arm9: bool, addr: u32) -> u16 {
+    if is_arm9 {
+        if (m.exmemcnt_global & 0x0080u16) != 0u16 { return 0u16 }
+        let local: u8 = m.exmemcnt_local9
+        let value: u16 = (addr >> 1u32).to_u16()
+        match (local >> 2u8) & 3u8 {
+            0u8 => return value | 0xFE08u16
+            1u8 => return value
+            2u8 => return value
+            _ => return 0xFFFFu16
+        }
+    }
+    if (m.exmemcnt_global & 0x0080u16) == 0u16 { return 0u16 }
+    let local: u8 = m.exmemcnt_local7
+    let value: u16 = (addr >> 1u32).to_u16()
+    match (local >> 2u8) & 3u8 {
+        0u8 => return value | 0xFE08u16
+        1u8 => return value
+        2u8 => return value
+        _ => return 0xFFFFu16
+    }
+}
+
+@overflow(wrap)
+priv fn ds_gba_rom_word(m: DsMem, is_arm9: bool, addr: u32) -> u32 {
+    if is_arm9 {
+        if (m.exmemcnt_global & 0x0080u16) != 0u16 { return 0u32 }
+        let local: u8 = m.exmemcnt_local9
+        let lo: u32 = (addr >> 1u32) & 0xFFFFu32
+        let value: u32 = lo | ((lo | 1u32) << 16u32)
+        match (local >> 2u8) & 3u8 {
+            0u8 => return value | 0xFE08_FE08u32
+            1u8 => return value
+            2u8 => return value
+            _ => return 0xFFFF_FFFFu32
+        }
+    }
+    if (m.exmemcnt_global & 0x0080u16) == 0u16 { return 0u32 }
+    let local: u8 = m.exmemcnt_local7
+    let lo: u32 = (addr >> 1u32) & 0xFFFFu32
+    let value: u32 = lo | ((lo | 1u32) << 16u32)
+    match (local >> 2u8) & 3u8 {
+        0u8 => return value | 0xFE08_FE08u32
+        1u8 => return value
+        2u8 => return value
+        _ => return 0xFFFF_FFFFu32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_gba_read8(m: DsMem, is_arm9: bool, addr: u32) -> u8 {
+    if (addr >> 24u32) == 0x0Au32 {
+        if is_arm9 {
+            if (m.exmemcnt_global & 0x0080u16) != 0u16 { return 0u8 }
+            return 0xFFu8
+        }
+        if (m.exmemcnt_global & 0x0080u16) != 0u16 { return 0xFFu8 }
+        return 0u8
+    }
+    let hw: u16 = ds_gba_rom_halfword(m, is_arm9, addr & ~1u32)
+    ((hw >> ((addr & 1u32) * 8u32).to_u16()) & 0xFFu16).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_gba_read16(m: DsMem, is_arm9: bool, addr: u32) -> u16 {
+    if (addr >> 24u32) == 0x0Au32 {
+        if is_arm9 {
+            if (m.exmemcnt_global & 0x0080u16) != 0u16 { return 0u16 }
+            return 0xFFFFu16
+        }
+        if (m.exmemcnt_global & 0x0080u16) != 0u16 { return 0xFFFFu16 }
+        return 0u16
+    }
+    ds_gba_rom_halfword(m, is_arm9, addr)
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_gba_read32(m: DsMem, is_arm9: bool, addr: u32) -> u32 {
+    if (addr >> 24u32) == 0x0Au32 {
+        if is_arm9 {
+            if (m.exmemcnt_global & 0x0080u16) != 0u16 { return 0u32 }
+            return 0xFFFF_FFFFu32
+        }
+        if (m.exmemcnt_global & 0x0080u16) != 0u16 { return 0xFFFF_FFFFu32 }
+        return 0u32
+    }
+    ds_gba_rom_word(m, is_arm9, addr)
 }
 
 @overflow(wrap)
@@ -287,19 +1840,54 @@ pub fn ds_mem_read8(m: DsMem, is_arm9: bool, addr: u32) -> u8 {
     }
     let seg: u32 = addr >> 24u32
     match seg {
-        0x02u32 => m.main_ram[(addr & 0x3F_FFFFu32).to_u64()]
-        0x03u32 => {
-            if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
-                m.arm7_wram[(addr & 0xFFFFu32).to_u64()]
-            } else {
-                m.swram[(addr & 0x7FFFu32).to_u64()]
+        0x00u32 => {
+            if !is_arm9 {
+                let sh: u32 = (addr & 3u32) * 8u32
+                return ((m.last_bios_word >> sh) & 0xFFu32).to_u8()
             }
+            0u8
         }
+        0x02u32 => m.main_ram[(addr & 0x3F_FFFFu32).to_u64()]
+        0x03u32 => ds_wram_read8(m, is_arm9, addr)
         0x04u32 => {
             let reg: u32 = addr & 0x00FF_FFFFu32
+            if reg >= 0x0B0u32 && reg < 0x0E0u32 { return 0u8 }
+            if reg == 0x138u32 || reg == 0x139u32 { return ds_rtc_read8(m.rtc, reg) }
+            if ds_wramcnt_reg(is_arm9, reg) { return ds_wramcnt_mask(m.wramcnt) }
+            if reg == 0x180u32 { return (ds_ipc_sync_of(m, is_arm9) & 0xFFu16).to_u8() }
+            if reg == 0x181u32 { return ((ds_ipc_sync_of(m, is_arm9) >> 8u16) & 0xFFu16).to_u8() }
+            if reg == 0x182u32 || reg == 0x183u32 { return 0u8 }
+            if reg == 0x184u32 { return (ds_ipc_cnt_of(m, is_arm9) & 0xFFu16).to_u8() }
+            if reg == 0x185u32 { return ((ds_ipc_cnt_of(m, is_arm9) >> 8u16) & 0xFFu16).to_u8() }
+            if reg == 0x186u32 || reg == 0x187u32 { return 0u8 }
+            if ds_mem_cart_io_active(m, addr) {
+                if reg >= 0x1A4u32 && reg <= 0x1A7u32 {
+                    let sh: u32 = (reg & 3u32) * 8u32
+                    return ((ds_cart_effective_romctrl(m) >> sh) & 0xFFu32).to_u8()
+                }
+                if (reg & ~3u32) == 0x10_0010u32 {
+                    let sh: u32 = (reg & 3u32) * 8u32
+                    return ((ds_cart_effective_data_out(m) >> sh) & 0xFFu32).to_u8()
+                }
+                return ds_cart_read_io8(m.cart, is_arm9, addr)
+            }
+            if ds_mem_is_spi_reg(reg) { return ds_spi_read8(m.spi, reg) }
+            if !is_arm9 && reg == 0x304u32 { return ds_spi_read8(m.spi, reg) }
             if reg == 0x130u32 { return (m.keyinput & 0xFFu16).to_u8() }
             if reg == 0x131u32 { return ((m.keyinput >> 8u16) & 0xFFu16).to_u8() }
+            if reg == 0x132u32 {
+                return (ds_keycnt_of(m, is_arm9) & 0xFFu16).to_u8()
+            }
+            if reg == 0x133u32 {
+                return ((ds_keycnt_of(m, is_arm9) >> 8u16) & 0xFFu16).to_u8()
+            }
             if !is_arm9 && reg == 0x136u32 { return (m.extkeyin & 0xFFu16).to_u8() }
+            if reg == 0x204u32 {
+                return ds_exmemcnt_local_of(m, is_arm9)
+                    | (m.exmemcnt_global & 0xFFu16).to_u8()
+            }
+            if reg == 0x205u32 { return (m.exmemcnt_global >> 8u16).to_u8() }
+            if reg == 0x206u32 || reg == 0x207u32 { return 0u8 }
             if reg == 0x006u32 { return (m.vcount & 0xFFu16).to_u8() }
             if reg == 0x007u32 { return ((m.vcount >> 8u16) & 0xFFu16).to_u8() }
             if reg == 0x004u32 {
@@ -310,9 +1898,37 @@ pub fn ds_mem_read8(m: DsMem, is_arm9: bool, addr: u32) -> u8 {
                 let ds: u16 = if is_arm9 { m.dispstat9 } else { m.dispstat7 }
                 return ((ds >> 8u16) & 0xFFu16).to_u8()
             }
+            if reg >= 0x100u32 && reg <= 0x10Fu32 {
+                let idx: u32 = reg - 0x100u32
+                let ch: u64 = (idx >> 2u32).to_u64()
+                let off: u32 = idx & 3u32
+                let word: u16 = if off < 2u32 {
+                    ds_timers_read_val(m, is_arm9, ch)
+                } else if is_arm9 {
+                    m.tm9_cnt[ch]
+                } else {
+                    m.tm7_cnt[ch]
+                }
+                if (off & 1u32) != 0u32 {
+                    return ((word >> 8u16) & 0xFFu16).to_u8()
+                }
+                return (word & 0xFFu16).to_u8()
+            }
             if reg == 0x300u32 { return if is_arm9 { m.postflg9 } else { m.postflg7 } }
             if reg == 0x304u32 && is_arm9 { return (m.powcnt1 & 0xFFu16).to_u8() }
             if reg == 0x305u32 && is_arm9 { return ((m.powcnt1 >> 8u16) & 0xFFu16).to_u8() }
+            if is_arm9 && reg >= 0x240u32 && reg <= 0x249u32 {
+                if reg == 0x247u32 { return (m.wramcnt & 3u8) }
+                let bank: u64 = if reg <= 0x246u32 { (reg - 0x240u32).to_u64() }
+                    else if reg == 0x248u32 { 7u64 }
+                    else { 8u64 }
+                return m.vramcnt[bank]
+            }
+            if is_arm9 && reg == 0x060u32 { return (m.gpu3d.control & 0xFFu16).to_u8() }
+            if is_arm9 && reg == 0x061u32 { return ((m.gpu3d.control >> 8u16) & 0xFFu16).to_u8() }
+            if is_arm9 && reg >= 0x320u32 && reg <= 0x6A3u32 {
+                return ds_mem_g3d_read8(m.gpu3d, reg)
+            }
             if reg < DS_IO_SIZE.to_u32() {
                 if is_arm9 { m.io9[reg.to_u64()] } else { m.io7[reg.to_u64()] }
             } else if is_arm9 && reg >= 0x1000u32 && reg < 0x1100u32 {
@@ -322,16 +1938,17 @@ pub fn ds_mem_read8(m: DsMem, is_arm9: bool, addr: u32) -> u8 {
             }
         }
         0x05u32 => m.palette[(addr & 0x7FFu32).to_u64()]
-        0x06u32 => m.vram[ds_vram_bank_offset(m, addr)]
+        0x06u32 => ds_vram_read_cpu(m, is_arm9, addr)
         0x07u32 => m.oam[(addr & 0x7FFu32).to_u64()]
+        0x08u32 | 0x09u32 | 0x0Au32 => ds_gba_read8(m, is_arm9, addr)
+        0xFFu32 => {
+            if is_arm9 && (addr & 0xFFFF_F000u32) == DS_ARM9_HIGH_VECTOR_BASE {
+                return ds_bios9_hle_read8(addr & 0xFFFu32)
+            }
+            0u8
+        }
         _ => 0u8
     }
-}
-
-@inline
-@overflow(wrap)
-priv fn ds_dtcm_len(m: DsMem) -> u32 {
-    if m.dtcm_end > m.dtcm_base { m.dtcm_end - m.dtcm_base } else { 0u32 }
 }
 
 @overflow(wrap)
@@ -342,42 +1959,71 @@ pub fn ds_mem_read16(m: DsMem, is_arm9: bool, addr: u32) -> u16 {
         if a < m.itcm_end {
             return std.bytes.load_u16_le(m.itcm.view_of(), (a & 0x7FFEu32).to_u64())
         }
-        if (a - m.dtcm_base) < ds_dtcm_len(m) {
+        if a >= m.dtcm_base && a < m.dtcm_end {
             return std.bytes.load_u16_le(m.dtcm.view_of(), ((a - m.dtcm_base) & 0x3FFEu32).to_u64())
         }
     }
     match seg {
-        0x02u32 => std.bytes.load_u16_le(m.main_ram.view_of(), (a & 0x3F_FFFEu32).to_u64())
-        0x03u32 => {
-            if !is_arm9 && (a & 0x0080_0000u32) != 0u32 {
-                std.bytes.load_u16_le(m.arm7_wram.view_of(), (a & 0xFFFEu32).to_u64())
-            } else {
-                std.bytes.load_u16_le(m.swram.view_of(), (a & 0x7FFEu32).to_u64())
+        0x00u32 => {
+            if !is_arm9 {
+                let sh: u32 = (a & 2u32) * 8u32
+                return ((m.last_bios_word >> sh) & 0xFFFFu32).to_u16()
             }
+            0u16
         }
+        0x02u32 => std.bytes.load_u16_le(m.main_ram.view_of(), (a & 0x3F_FFFEu32).to_u64())
+        0x03u32 => ds_wram_read16(m, is_arm9, a)
         0x04u32 => {
             let reg: u32 = a & 0x00FF_FFFFu32
+            if ds_mem_cart_io_active(m, a) {
+                if reg == 0x1A4u32 || reg == 0x1A6u32 {
+                    let sh: u32 = (reg & 2u32) * 8u32
+                    return ((ds_cart_effective_romctrl(m) >> sh) & 0xFFFFu32).to_u16()
+                }
+                if (reg & ~3u32) == 0x10_0010u32 {
+                    let sh: u32 = (reg & 2u32) * 8u32
+                    return ((ds_cart_effective_data_out(m) >> sh) & 0xFFFFu32).to_u16()
+                }
+                return ds_cart_read_io16(m.cart, is_arm9, a)
+            }
+            if is_arm9 && reg == 0x060u32 { return m.gpu3d.control }
+            if is_arm9 && reg >= 0x320u32 && reg <= 0x6A2u32 {
+                return ds_mem_g3d_read16(m.gpu3d, reg)
+            }
+            if reg >= 0x0B0u32 && reg < 0x0E0u32 {
+                return ds_dma_read_reg16(m, is_arm9, reg)
+            }
             match reg {
                 0x000u32 => if is_arm9 { std.bytes.load_u16_le(m.io9.view_of(), 0u64) } else { std.bytes.load_u16_le(m.io7.view_of(), 0u64) }
                 0x004u32 => if is_arm9 { m.dispstat9 } else { m.dispstat7 }
                 0x006u32 => m.vcount
                 0x06Cu32 => if is_arm9 { std.bytes.load_u16_le(m.io9.view_of(), 0x6Cu64) } else { std.bytes.load_u16_le(m.io7.view_of(), 0x6Cu64) }
                 0x130u32 => m.keyinput
+                0x132u32 => ds_keycnt_of(m, is_arm9)
                 0x136u32 => if !is_arm9 { m.extkeyin } else { 0u16 }
+                0x204u32 => ds_exmemcnt_read16(m, is_arm9)
+                0x206u32 => 0u16
                 0x180u32 => if is_arm9 { m.ipcsync9 } else { m.ipcsync7 }
+                0x182u32 => 0u16
+                0x184u32 => ds_ipc_cnt_of(m, is_arm9)
+                0x186u32 => 0u16
                 0x208u32 => (if is_arm9 { m.ime9 } else { m.ime7 }).to_u16()
+                0x210u32 => (if is_arm9 { m.ie9 & 0x003F_3F7F } else { m.ie7 & 0x01DF_3FFF }).to_u16()
+                0x212u32 => ((if is_arm9 { m.ie9 & 0x003F_3F7F } else { m.ie7 & 0x01DF_3FFF }) >> 16u32).to_u16()
+                0x214u32 => (if is_arm9 { m.if9 & 0x003F_3F7F } else { m.if7 & 0x01DF_3FFF }).to_u16()
+                0x216u32 => ((if is_arm9 { m.if9 & 0x003F_3F7F } else { m.if7 & 0x01DF_3FFF }) >> 16u32).to_u16()
                 0x280u32 => if is_arm9 { m.div_cnt } else { 0u16 }
                 0x2B0u32 => if is_arm9 { m.sqrt_cnt } else { 0u16 }
-                0x304u32 => if is_arm9 { m.powcnt1 } else { m.powcnt2 }
+                0x304u32 => if is_arm9 { m.powcnt1 } else { ds_spi_read16(m.spi, 0x304u32) }
                 0x1000u32 => if is_arm9 { std.bytes.load_u16_le(m.io9.view_of(), 0x800u64) } else { 0u16 }
                 0x106Cu32 => if is_arm9 { std.bytes.load_u16_le(m.io9.view_of(), 0x86Cu64) } else { 0u16 }
-                0x100u32 => if is_arm9 { m.tm9_val[0u64] } else { m.tm7_val[0u64] }
+                0x100u32 => ds_timers_read_val(m, is_arm9, 0u64)
                 0x102u32 => if is_arm9 { m.tm9_cnt[0u64] } else { m.tm7_cnt[0u64] }
-                0x104u32 => if is_arm9 { m.tm9_val[1u64] } else { m.tm7_val[1u64] }
+                0x104u32 => ds_timers_read_val(m, is_arm9, 1u64)
                 0x106u32 => if is_arm9 { m.tm9_cnt[1u64] } else { m.tm7_cnt[1u64] }
-                0x108u32 => if is_arm9 { m.tm9_val[2u64] } else { m.tm7_val[2u64] }
+                0x108u32 => ds_timers_read_val(m, is_arm9, 2u64)
                 0x10Au32 => if is_arm9 { m.tm9_cnt[2u64] } else { m.tm7_cnt[2u64] }
-                0x10Cu32 => if is_arm9 { m.tm9_val[3u64] } else { m.tm7_val[3u64] }
+                0x10Cu32 => ds_timers_read_val(m, is_arm9, 3u64)
                 0x10Eu32 => if is_arm9 { m.tm9_cnt[3u64] } else { m.tm7_cnt[3u64] }
                 _ => {
                     ds_mem_read8(m, is_arm9, a).to_u16()
@@ -386,8 +2032,16 @@ pub fn ds_mem_read16(m: DsMem, is_arm9: bool, addr: u32) -> u16 {
             }
         }
         0x05u32 => std.bytes.load_u16_le(m.palette.view_of(), (a & 0x7FEu32).to_u64())
-        0x06u32 => std.bytes.load_u16_le(m.vram.view_of(), ds_vram_bank_offset(m, a))
+        0x06u32 => ds_vram_read_cpu(m, is_arm9, a).to_u16()
+            | (ds_vram_read_cpu(m, is_arm9, a + 1u32).to_u16() << 8u16)
         0x07u32 => std.bytes.load_u16_le(m.oam.view_of(), (a & 0x7FEu32).to_u64())
+        0x08u32 | 0x09u32 | 0x0Au32 => ds_gba_read16(m, is_arm9, a)
+        0xFFu32 => {
+            if is_arm9 && (a & 0xFFFF_F000u32) == DS_ARM9_HIGH_VECTOR_BASE {
+                return ds_bios9_hle_read16(a & 0xFFFu32)
+            }
+            0u16
+        }
         _ => 0u16
     }
 }
@@ -400,28 +2054,53 @@ pub fn ds_mem_read32(m: DsMem, is_arm9: bool, addr: u32) -> u32 {
         if a < m.itcm_end {
             return std.bytes.load_u32_le(m.itcm.view_of(), (a & 0x7FFCu32).to_u64())
         }
-        if (a - m.dtcm_base) < ds_dtcm_len(m) {
+        if a >= m.dtcm_base && a < m.dtcm_end {
             return std.bytes.load_u32_le(m.dtcm.view_of(), ((a - m.dtcm_base) & 0x3FFCu32).to_u64())
         }
     }
     match seg {
-        0x02u32 => std.bytes.load_u32_le(m.main_ram.view_of(), (a & 0x3F_FFFCu32).to_u64())
-        0x03u32 => {
-            if !is_arm9 && (a & 0x0080_0000u32) != 0u32 {
-                std.bytes.load_u32_le(m.arm7_wram.view_of(), (a & 0xFFFCu32).to_u64())
-            } else {
-                std.bytes.load_u32_le(m.swram.view_of(), (a & 0x7FFCu32).to_u64())
-            }
+        0x00u32 => {
+            if !is_arm9 { return m.last_bios_word }
+            0u32
         }
+        0x02u32 => std.bytes.load_u32_le(m.main_ram.view_of(), (a & 0x3F_FFFCu32).to_u64())
+        0x03u32 => ds_wram_read32(m, is_arm9, a)
         0x04u32 => {
             let reg: u32 = a & 0x00FF_FFFFu32
+            if reg == 0x10_0000u32 {
+                return ds_ipc_recv(m, is_arm9)
+            }
+            if ds_mem_cart_io_active(m, a) {
+                if (reg & ~3u32) == 0x10_0010u32 {
+                    return ds_cart_port_read(m, is_arm9)
+                }
+                if reg == 0x1A4u32 {
+                    return ds_cart_effective_romctrl(m)
+                }
+                if reg == 0x1A0u32 || reg == 0x1A8u32 || reg == 0x1ACu32 {
+                    let lo: u32 = ds_cart_read_io16(m.cart, is_arm9, a).to_u32()
+                    let hi: u32 = ds_cart_read_io16(m.cart, is_arm9, a + 2u32).to_u32()
+                    return lo | (hi << 16u32)
+                }
+                return 0u32
+            }
+            if is_arm9 && reg == 0x060u32 { return m.gpu3d.control.to_u32() }
+            if is_arm9 && reg >= 0x320u32 && reg <= 0x6A0u32 {
+                return ds_mem_g3d_read32(m.gpu3d, reg)
+            }
+            if reg >= 0x0B0u32 && reg < 0x0E0u32 {
+                return ds_dma_read_reg32(m, is_arm9, reg)
+            }
             match reg {
                 0x000u32 => if is_arm9 { std.bytes.load_u32_le(m.io9.view_of(), 0u64) } else { std.bytes.load_u32_le(m.io7.view_of(), 0u64) }
                 0x004u32 => (if is_arm9 { m.dispstat9 } else { m.dispstat7 }).to_u32() | (m.vcount.to_u32() << 16u32)
-                0x130u32 => m.keyinput.to_u32()
+                0x130u32 => m.keyinput.to_u32() | (ds_keycnt_of(m, is_arm9).to_u32() << 16u32)
+                0x180u32 => ds_ipc_sync_of(m, is_arm9).to_u32()
+                0x184u32 => ds_ipc_cnt_of(m, is_arm9).to_u32()
                 0x208u32 => if is_arm9 { m.ime9 } else { m.ime7 }
-                0x210u32 => if is_arm9 { m.ie9 } else { m.ie7 }
-                0x214u32 => if is_arm9 { m.if9 } else { m.if7 }
+                0x210u32 => if is_arm9 { m.ie9 & 0x003F_3F7F } else { m.ie7 & 0x01DF_3FFF }
+                0x204u32 => ds_exmemcnt_read32(m, is_arm9)
+                0x214u32 => if is_arm9 { m.if9 & 0x003F_3F7F } else { m.if7 & 0x01DF_3FFF }
                 0x290u32 => (m.div_numer & 0xFFFF_FFFFu64).to_u32()
                 0x294u32 => (m.div_numer >> 32u64).to_u32()
                 0x298u32 => (m.div_denom & 0xFFFF_FFFFu64).to_u32()
@@ -431,7 +2110,7 @@ pub fn ds_mem_read32(m: DsMem, is_arm9: bool, addr: u32) -> u32 {
                 0x2A8u32 => (m.div_rem & 0xFFFF_FFFFu64).to_u32()
                 0x2ACu32 => (m.div_rem >> 32u64).to_u32()
                 0x2B4u32 => m.sqrt_res
-                0x304u32 => if is_arm9 { m.powcnt1.to_u32() } else { m.powcnt2.to_u32() }
+                0x304u32 => if is_arm9 { m.powcnt1.to_u32() } else { ds_spi_read16(m.spi, 0x304u32).to_u32() }
                 0x1000u32 => if is_arm9 { std.bytes.load_u32_le(m.io9.view_of(), 0x800u64) } else { 0u32 }
                 _ => {
                     ds_mem_read16(m, is_arm9, a).to_u32()
@@ -440,17 +2119,140 @@ pub fn ds_mem_read32(m: DsMem, is_arm9: bool, addr: u32) -> u32 {
             }
         }
         0x05u32 => std.bytes.load_u32_le(m.palette.view_of(), (a & 0x7FCu32).to_u64())
-        0x06u32 => std.bytes.load_u32_le(m.vram.view_of(), ds_vram_bank_offset(m, a))
+        0x06u32 => ds_vram_read_cpu(m, is_arm9, a).to_u32()
+            | (ds_vram_read_cpu(m, is_arm9, a + 1u32).to_u32() << 8u32)
+            | (ds_vram_read_cpu(m, is_arm9, a + 2u32).to_u32() << 16u32)
+            | (ds_vram_read_cpu(m, is_arm9, a + 3u32).to_u32() << 24u32)
         0x07u32 => std.bytes.load_u32_le(m.oam.view_of(), (a & 0x7FCu32).to_u64())
+        0x08u32 | 0x09u32 | 0x0Au32 => ds_gba_read32(m, is_arm9, a)
+        0xFFu32 => {
+            if is_arm9 && (a & 0xFFFF_F000u32) == DS_ARM9_HIGH_VECTOR_BASE {
+                return ds_bios9_hle_read32(a & 0xFFFu32)
+            }
+            0u32
+        }
         _ => 0u32
+    }
+}
+
+// Mutating ROM data-port read for callers that can borrow DsMem mutably.
+// Uses the same Cell-backed shadow as ds_mem_read32(0x0410_0010) and commits
+// the consumption into m.cart immediately.
+@overflow(wrap)
+pub fn ds_mem_read_cart_data32(mut m: DsMem, is_arm9: bool) -> u32 {
+    let v: u32 = ds_cart_port_read(m, is_arm9)
+    ds_mem_flush_pending(mut m)
+    v
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_dma_read_reg16(m: DsMem, is_arm9: bool, reg: u32) -> u16 {
+    let off: u32 = reg - 0x0B0u32
+    let ch: u64 = (off / 12u32).to_u64()
+    let field: u32 = off % 12u32
+    let word: u32 = if field < 4u32 {
+        if is_arm9 { m.dma9_sad[ch] } else { m.dma7_sad[ch] }
+    } else if field < 8u32 {
+        if is_arm9 { m.dma9_dad[ch] } else { m.dma7_dad[ch] }
+    } else {
+        if is_arm9 { m.dma9_cnt[ch] } else { m.dma7_cnt[ch] }
+    }
+    let sh: u32 = (field & 2u32) * 8u32
+    ((word >> sh) & 0xFFFFu32).to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_dma_read_reg32(m: DsMem, is_arm9: bool, reg: u32) -> u32 {
+    let off: u32 = reg - 0x0B0u32
+    let ch: u64 = (off / 12u32).to_u64()
+    let field: u32 = off % 12u32
+    if field == 0u32 {
+        if is_arm9 { m.dma9_sad[ch] } else { m.dma7_sad[ch] }
+    } else if field == 4u32 {
+        if is_arm9 { m.dma9_dad[ch] } else { m.dma7_dad[ch] }
+    } else {
+        if is_arm9 { m.dma9_cnt[ch] } else { m.dma7_cnt[ch] }
+    }
+}
+
+@inline
+priv fn ds_dma_sad_mask(is_arm9: bool, ch: u64) -> u32 {
+    if is_arm9 { return 0x0FFF_FFFFu32 }
+    if ch == 0u64 { 0x07FF_FFFFu32 } else { 0x0FFF_FFFFu32 }
+}
+
+@inline
+priv fn ds_dma_dad_mask(is_arm9: bool, ch: u64) -> u32 {
+    if is_arm9 { return 0x0FFF_FFFFu32 }
+    if ch == 3u64 { 0x0FFF_FFFFu32 } else { 0x07FF_FFFFu32 }
+}
+
+@inline
+priv fn ds_dma_cnt_low_mask(is_arm9: bool, ch: u64) -> u32 {
+    if is_arm9 { 0xFFFFu32 } else if ch == 3u64 { 0xFFFFu32 } else { 0x3FFFu32 }
+}
+
+@overflow(wrap)
+priv fn ds_dma_write_cnt(mut m: DsMem, is_arm9: bool, ch: u64, val: u32) {
+    let old: u32 = if is_arm9 { m.dma9_cnt[ch] } else { m.dma7_cnt[ch] }
+    if is_arm9 { m.dma9_cnt[ch] = val } else { m.dma7_cnt[ch] = val }
+    let old_en: bool = (old & 0x8000_0000u32) != 0u32
+    let en: bool = (val & 0x8000_0000u32) != 0u32
+    let mode: u32 = if is_arm9 { (val >> 27u32) & 7u32 } else { (val >> 28u32) & 3u32 }
+    if en && !old_en && mode == 0u32 {
+        ds_run_dma(mut m, is_arm9, ch)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ds_dma_write16(mut m: DsMem, is_arm9: bool, reg: u32, val: u16) {
+    let off: u32 = reg - 0x0B0u32
+    let ch: u64 = (off / 12u32).to_u64()
+    let field: u32 = off % 12u32
+    if field == 0u32 {
+        let old: u32 = if is_arm9 { m.dma9_sad[ch] } else { m.dma7_sad[ch] }
+        let nv: u32 = ((old & 0xFFFF_0000u32) | val.to_u32()) & ds_dma_sad_mask(is_arm9, ch)
+        if is_arm9 { m.dma9_sad[ch] = nv } else { m.dma7_sad[ch] = nv }
+    } else if field == 2u32 {
+        let old: u32 = if is_arm9 { m.dma9_sad[ch] } else { m.dma7_sad[ch] }
+        let nv: u32 = ((old & 0xFFFFu32) | (val.to_u32() << 16u32)) & ds_dma_sad_mask(is_arm9, ch)
+        if is_arm9 { m.dma9_sad[ch] = nv } else { m.dma7_sad[ch] = nv }
+    } else if field == 4u32 {
+        let old: u32 = if is_arm9 { m.dma9_dad[ch] } else { m.dma7_dad[ch] }
+        let nv: u32 = ((old & 0xFFFF_0000u32) | val.to_u32()) & ds_dma_dad_mask(is_arm9, ch)
+        if is_arm9 { m.dma9_dad[ch] = nv } else { m.dma7_dad[ch] = nv }
+    } else if field == 6u32 {
+        let old: u32 = if is_arm9 { m.dma9_dad[ch] } else { m.dma7_dad[ch] }
+        let nv: u32 = ((old & 0xFFFFu32) | (val.to_u32() << 16u32)) & ds_dma_dad_mask(is_arm9, ch)
+        if is_arm9 { m.dma9_dad[ch] = nv } else { m.dma7_dad[ch] = nv }
+    } else if field == 8u32 {
+        let old: u32 = if is_arm9 { m.dma9_cnt[ch] } else { m.dma7_cnt[ch] }
+        let nv: u32 = (old & 0xFFFF_0000u32) | (val.to_u32() & ds_dma_cnt_low_mask(is_arm9, ch))
+        if is_arm9 { m.dma9_cnt[ch] = nv } else { m.dma7_cnt[ch] = nv }
+    } else if field == 10u32 {
+        let old: u32 = if is_arm9 { m.dma9_cnt[ch] } else { m.dma7_cnt[ch] }
+        let nv: u32 = (old & 0xFFFFu32) | (val.to_u32() << 16u32)
+        ds_dma_write_cnt(mut m, is_arm9, ch, nv)
     }
 }
 
 @overflow(wrap)
 pub fn ds_run_dma(mut m: DsMem, is_arm9: bool, ch: u64) {
+    ds_mem_flush_pending(mut m)
     let sad: u32 = if is_arm9 { m.dma9_sad[ch] } else { m.dma7_sad[ch] }
     let dad: u32 = if is_arm9 { m.dma9_dad[ch] } else { m.dma7_dad[ch] }
     let cnt: u32 = if is_arm9 { m.dma9_cnt[ch] } else { m.dma7_cnt[ch] }
+    {
+        let dst: [u8] = m.io7.slice_mut(0u64, DS_IO_SIZE)
+        std.bytes.store_u32_le_slice(mut dst, 0xF00u64, cnt)
+        std.bytes.store_u32_le_slice(mut dst, 0xF04u64, sad)
+        std.bytes.store_u32_le_slice(mut dst, 0xF08u64, dad)
+        dst[0xF0Cu64] = ch.to_u8() | (if is_arm9 { 0x10u8 } else { 0u8 })
+        dst[0xF0Du64] = 0xA5u8
+    }
     let raw_count: u32 = cnt & (if is_arm9 { 0x1F_FFFFu32 } else if ch == 3u64 { 0xFFFFu32 } else { 0x3FFFu32 })
     let count: u32 = if raw_count == 0u32 { if is_arm9 { 0x20_0000u32 } else if ch == 3u64 { 0x1_0000u32 } else { 0x4000u32 } } else { raw_count }
     let is_32: bool = (cnt & (1u32 << 26u32)) != 0u32
@@ -459,13 +2261,23 @@ pub fn ds_run_dma(mut m: DsMem, is_arm9: bool, ch: u64) {
     let src_ctl: u32 = (cnt >> 23u32) & 3u32
     let repeat: bool = (cnt & (1u32 << 25u32)) != 0u32
     let irq_en: bool = (cnt & (1u32 << 30u32)) != 0u32
+    let mode: u32 = if is_arm9 { (cnt >> 27u32) & 7u32 } else { (cnt >> 28u32) & 3u32 }
+    // Repeat is ignored for immediate DMA to avoid an infinite loop.
+    let repeat_eff: bool = repeat && mode != 0u32
 
     let s: u32 = sad
     let d: u32 = dad
-    let clamped: u32 = if count > 0x2_0000u32 { 0x2_0000u32 } else { count }
+    let max_count: u32 = if is_arm9 { 0x20_0000u32 } else if ch == 3u64 { 0x1_0000u32 } else { 0x4000u32 }
+    let clamped: u32 = if count > max_count { max_count } else { count }
     for _ in 0u32..clamped {
         if is_32 {
-            let v: u32 = ds_mem_read32(m, is_arm9, s)
+            let v: u32 = if (s & ~3u32) == 0x0410_0010u32 {
+                let rv: u32 = ds_cart_read_rom_data32(mut m.cart, is_arm9)
+                ds_cart_port_reload(mut m)
+                rv
+            } else {
+                ds_mem_read32(m, is_arm9, s)
+            }
             ds_mem_write32(mut m, is_arm9, d, v)
         } else {
             let v: u16 = ds_mem_read16(m, is_arm9, s)
@@ -475,14 +2287,23 @@ pub fn ds_run_dma(mut m: DsMem, is_arm9: bool, ch: u64) {
         if dst_ctl == 0u32 || dst_ctl == 3u32 { d = d + step } else if dst_ctl == 1u32 { d = d - step }
     }
     m.dma_transfers = m.dma_transfers + 1u64
-    let new_cnt: u32 = if repeat { cnt } else { cnt & 0x7FFF_FFFFu32 }
+    let new_cnt: u32 = if repeat_eff { cnt } else { cnt & 0x7FFF_FFFFu32 }
     if is_arm9 {
         m.dma9_cnt[ch] = new_cnt
+        if repeat_eff {
+            m.dma9_sad[ch] = s
+            m.dma9_dad[ch] = if dst_ctl == 3u32 { dad } else { d }
+        }
         if irq_en { m.if9 = m.if9 | (1u32 << (8u32 + ch.to_u32())) }
     } else {
         m.dma7_cnt[ch] = new_cnt
+        if repeat_eff {
+            m.dma7_sad[ch] = s
+            m.dma7_dad[ch] = if dst_ctl == 3u32 { dad } else { d }
+        }
         if irq_en { m.if7 = m.if7 | (1u32 << (8u32 + ch.to_u32())) }
     }
+    m.mem_pending.set(m.mem_pending.get() | 16u32)
 }
 
 @overflow(wrap)
@@ -497,7 +2318,7 @@ pub fn ds_trigger_dma_timing(mut m: DsMem, is_arm9: bool, timing: u32) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn ds_mem_inv_ram(mut m: DsMem, a: u32) {
     if m.code_ram_pages[((a >> 12u32) & 0x3FFu32).to_u64()] != 0u8 {
@@ -505,7 +2326,7 @@ pub fn ds_mem_inv_ram(mut m: DsMem, a: u32) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn ds_mem_inv_other(mut m: DsMem) {
     if m.code_other_cached != 0u8 {
@@ -515,6 +2336,7 @@ pub fn ds_mem_inv_other(mut m: DsMem) {
 
 @overflow(wrap)
 pub fn ds_mem_write8(mut m: DsMem, is_arm9: bool, addr: u32, val: u8) {
+    ds_mem_flush_pending(mut m)
     if is_arm9 && addr < m.itcm_end {
         m.itcm[(addr & 0x7FFFu32).to_u64()] = val
         ds_mem_inv_other(mut m)
@@ -531,34 +2353,122 @@ pub fn ds_mem_write8(mut m: DsMem, is_arm9: bool, addr: u32, val: u8) {
             ds_mem_inv_ram(mut m, addr)
         }
         0x03u32 => {
-            if !is_arm9 && (addr & 0x0080_0000u32) != 0u32 {
-                m.arm7_wram[(addr & 0xFFFFu32).to_u64()] = val
-            } else {
-                m.swram[(addr & 0x7FFFu32).to_u64()] = val
-            }
+            ds_wram_write8(mut m, is_arm9, addr, val)
             ds_mem_inv_other(mut m)
         }
         0x04u32 => {
             let reg: u32 = addr & 0x00FF_FFFFu32
-            if reg >= 0x240u32 && reg <= 0x248u32 && is_arm9 {
-                let bank: u64 = (reg - 0x240u32).to_u64()
-                m.vramcnt[bank] = val
-            } else if reg == 0x247u32 && is_arm9 {
-                m.wramcnt = val & 3u8
+            if reg >= 0x0B0u32 && reg < 0x0E0u32 { return }
+            if reg == 0x138u32 || reg == 0x139u32 {
+                ds_rtc_write8(mut m.rtc, reg, val)
+                return
+            }
+            if ds_wramcnt_reg(is_arm9, reg) {
+                m.wramcnt = ds_wramcnt_mask(val)
+                return
+            }
+            if reg == 0x180u32 || reg == 0x182u32 || reg == 0x183u32 { return }
+            if reg == 0x181u32 {
+                let cur: u16 = ds_ipc_sync_of(m, is_arm9)
+                ds_ipc_write_sync(mut m, is_arm9, (cur & 0x00FFu16) | (val.to_u16() << 8u16))
+                return
+            }
+            if reg == 0x184u32 {
+                let cur: u16 = ds_ipc_cnt_of(m, is_arm9)
+                ds_ipc_write_control(mut m, is_arm9, (cur & 0xBF00u16) | val.to_u16())
+                return
+            }
+            if reg == 0x185u32 {
+                let cur: u16 = ds_ipc_cnt_of(m, is_arm9)
+                ds_ipc_write_control(mut m, is_arm9, (cur & 0x00FFu16) | (val.to_u16() << 8u16))
+                return
+            }
+            if reg == 0x186u32 || reg == 0x187u32 { return }
+            if reg == 0x132u32 {
+                let cur: u16 = ds_keycnt_of(m, is_arm9)
+                ds_write_keycnt(mut m, is_arm9, (cur & 0xFF00u16) | val.to_u16())
+                return
+            }
+            if reg == 0x133u32 {
+                let cur: u16 = ds_keycnt_of(m, is_arm9)
+                ds_write_keycnt(mut m, is_arm9, (cur & 0x00FFu16) | (val.to_u16() << 8u16))
+                return
+            }
+            if reg == 0x204u32 {
+                if is_arm9 {
+                    m.exmemcnt_local9 = val & 0x7Fu8
+                    let g: u16 = (m.exmemcnt_global & 0xFF00u16) | val.to_u16()
+                    ds_write_global_exmemcnt(mut m, g)
+                } else {
+                    m.exmemcnt_local7 = val & 0x7Fu8
+                }
+                return
+            }
+            if reg == 0x205u32 {
+                if is_arm9 {
+                    let g: u16 = (m.exmemcnt_global & 0x00FFu16) | (val.to_u16() << 8u16)
+                    ds_write_global_exmemcnt(mut m, g)
+                }
+                return
+            }
+            if ds_mem_cart_io_active(m, addr) {
+                ds_cart_write_io8(mut m.cart, is_arm9, addr, val)
+                ds_cart_port_reload(mut m)
+                return
+            }
+            if ds_mem_is_spi_reg(reg) {
+                m.mem_pending.set(m.mem_pending.get() | 8u32)
+                ds_spi_write8(mut m.spi, reg, val)
+                return
+            }
+            if !is_arm9 && reg == 0x304u32 {
+                m.mem_pending.set(m.mem_pending.get() | 8u32)
+                ds_spi_write8(mut m.spi, reg, val)
+                return
+            }
+            if is_arm9 && reg == 0x060u32 {
+                m.gpu3d.write_rendering_control((m.gpu3d.control & 0x4F00u16) | val.to_u16())
+                return
+            }
+            if is_arm9 && reg == 0x061u32 {
+                m.gpu3d.write_rendering_control((m.gpu3d.control & 0x00FFu16) | (val.to_u16() << 8u16))
+                return
+            }
+            if is_arm9 && reg >= 0x320u32 && reg <= 0x6A3u32 {
+                m.gpu3d.write_reg8(0x0400_0000u32 | reg, val)
+                if reg >= 0x600u32 && reg <= 0x603u32 { ds_mem_g3d_update_gx_irq(mut m) }
+                return
+            }
+            if is_arm9 && reg >= 0x240u32 && reg <= 0x249u32 {
+                if reg == 0x247u32 {
+                    m.wramcnt = val & 3u8
+                } else {
+                    let bank: u64 = if reg <= 0x246u32 { (reg - 0x240u32).to_u64() }
+                        else if reg == 0x248u32 { 7u64 }
+                        else { 8u64 }
+                    m.vramcnt[bank] = val & ds_vramcnt_mask(bank)
+                    m.vramcnt_epoch = m.vramcnt_epoch + 1u64
+                }
             } else if reg == 0x300u32 {
                 if is_arm9 { m.postflg9 = val } else { m.postflg7 = val }
             } else if reg < DS_IO_SIZE.to_u32() {
                 if is_arm9 {
                     m.io9[reg.to_u64()] = val
                 } else {
+                    let oldv: u8 = m.io7[reg.to_u64()]
                     m.io7[reg.to_u64()] = val
+                    if reg >= 0x403u32 && reg < 0x500u32 && ((reg - 0x403u32) & 15u32) == 0u32
+                        && (oldv & 0x80u8) == 0u8 && (val & 0x80u8) != 0u8 {
+                        let ch: u32 = (reg - 0x403u32) / 16u32
+                        m.audio_restart_mask = m.audio_restart_mask | (1u32 << ch)
+                    }
                 }
             } else if is_arm9 && reg >= 0x1000u32 && reg < 0x1100u32 {
                 m.io9[(reg - 0x0800u32).to_u64()] = val
             }
         }
         0x05u32 => { m.palette[(addr & 0x7FFu32).to_u64()] = val }
-        0x06u32 => { m.vram[ds_vram_bank_offset(m, addr)] = val }
+        0x06u32 => { ds_vram_write_cpu(mut m, is_arm9, addr, val) }
         0x07u32 => { m.oam[(addr & 0x7FFu32).to_u64()] = val }
         _ => {}
     }
@@ -566,6 +2476,7 @@ pub fn ds_mem_write8(mut m: DsMem, is_arm9: bool, addr: u32, val: u8) {
 
 @overflow(wrap)
 pub fn ds_mem_write16(mut m: DsMem, is_arm9: bool, addr: u32, val: u16) {
+    ds_mem_flush_pending(mut m)
     let a: u32 = addr & ~1u32
     let seg: u32 = a >> 24u32
     if is_arm9 {
@@ -575,7 +2486,7 @@ pub fn ds_mem_write16(mut m: DsMem, is_arm9: bool, addr: u32, val: u16) {
             ds_mem_inv_other(mut m)
             return
         }
-        if (a - m.dtcm_base) < ds_dtcm_len(m) {
+        if a >= m.dtcm_base && a < m.dtcm_end {
             let dst: [u8] = m.dtcm.slice_mut(0u64, DS_DTCM_SIZE)
             std.bytes.store_u16_le_slice(mut dst, ((a - m.dtcm_base) & 0x3FFEu32).to_u64(), val)
             return
@@ -588,17 +2499,41 @@ pub fn ds_mem_write16(mut m: DsMem, is_arm9: bool, addr: u32, val: u16) {
             ds_mem_inv_ram(mut m, a)
         }
         0x03u32 => {
-            if !is_arm9 && (a & 0x0080_0000u32) != 0u32 {
-                let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
-                std.bytes.store_u16_le_slice(mut dst, (a & 0xFFFEu32).to_u64(), val)
-            } else {
-                let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
-                std.bytes.store_u16_le_slice(mut dst, (a & 0x7FFEu32).to_u64(), val)
-            }
+            ds_wram_write16(mut m, is_arm9, a, val)
             ds_mem_inv_other(mut m)
         }
         0x04u32 => {
             let reg: u32 = a & 0x00FF_FFFFu32
+            if reg == 0x138u32 || reg == 0x139u32 {
+                ds_rtc_write16(mut m.rtc, reg, val)
+                return
+            }
+            if ds_mem_cart_io_active(m, a) {
+                ds_cart_write_io16(mut m.cart, is_arm9, a, val)
+                ds_cart_port_reload(mut m)
+                return
+            }
+            if ds_mem_is_spi_reg(reg) {
+                m.mem_pending.set(m.mem_pending.get() | 8u32)
+                ds_spi_write16(mut m.spi, reg, val)
+                return
+            }
+            if is_arm9 && reg == 0x060u32 {
+                m.gpu3d.write_rendering_control(val)
+                return
+            }
+            if is_arm9 && reg >= 0x320u32 && reg <= 0x6A2u32 {
+                m.gpu3d.write_reg16(0x0400_0000u32 | reg, val)
+                if reg >= 0x600u32 && reg <= 0x602u32 { ds_mem_g3d_update_gx_irq(mut m) }
+                return
+            }
+            if reg >= 0x0B0u32 && reg < 0x0E0u32 {
+                ds_dma_write16(mut m, is_arm9, reg, val)
+                return
+            }
+            if reg >= 0x100u32 && reg <= 0x10Eu32 {
+                ds_timers_sync_read(mut m, is_arm9)
+            }
             match reg {
                 0x000u32 => {
                     if is_arm9 {
@@ -616,38 +2551,76 @@ pub fn ds_mem_write16(mut m: DsMem, is_arm9: bool, addr: u32, val: u16) {
                         m.dispstat7 = (m.dispstat7 & 0x0007u16) | (val & 0xFFF8u16)
                     }
                 }
-                0x180u32 => {
+                0x132u32 => { ds_write_keycnt(mut m, is_arm9, val) }
+                0x180u32 => { ds_ipc_write_sync(mut m, is_arm9, val) }
+                0x182u32 => {}
+                0x184u32 => { ds_ipc_write_control(mut m, is_arm9, val) }
+                0x186u32 => {}
+                0x204u32 => {
                     if is_arm9 {
-                        m.ipcsync9 = (m.ipcsync9 & 0x000Fu16) | (val & 0x4F00u16)
-                        m.ipcsync7 = (m.ipcsync7 & 0xFFF0u16) | ((val >> 8u16) & 0x000Fu16)
-                        if (val & 0x2000u16) != 0u16 && (m.ipcsync7 & 0x4000u16) != 0u16 {
-                            m.if7 = m.if7 | (1u32 << 16u32)
-                        }
+                        m.exmemcnt_local9 = (val & 0xFFu16).to_u8() & 0x7Fu8
+                        ds_write_global_exmemcnt(mut m, val)
                     } else {
-                        m.ipcsync7 = (m.ipcsync7 & 0x000Fu16) | (val & 0x4F00u16)
-                        m.ipcsync9 = (m.ipcsync9 & 0xFFF0u16) | ((val >> 8u16) & 0x000Fu16)
-                        if (val & 0x2000u16) != 0u16 && (m.ipcsync9 & 0x4000u16) != 0u16 {
-                            m.if9 = m.if9 | (1u32 << 16u32)
-                        }
+                        m.exmemcnt_local7 = (val & 0xFFu16).to_u8() & 0x7Fu8
                     }
                 }
+                0x205u32 => {}
+                0x206u32 => {}
                 0x208u32 => {
                     if is_arm9 { m.ime9 = (val & 1u16).to_u32() } else { m.ime7 = (val & 1u16).to_u32() }
                 }
+                0x210u32 => {
+                    if is_arm9 {
+                        m.ie9 = ((m.ie9 & 0xFFFF_0000u32) | val.to_u32()) & 0x003F_3F7Fu32
+                    } else {
+                        m.ie7 = ((m.ie7 & 0xFFFF_0000u32) | val.to_u32()) & 0x01DF_3FFFu32
+                    }
+                }
+                0x212u32 => {
+                    if is_arm9 {
+                        m.ie9 = ((m.ie9 & 0x0000_FFFFu32) | (val.to_u32() << 16u32)) & 0x003F_3F7Fu32
+                    } else {
+                        m.ie7 = ((m.ie7 & 0x0000_FFFFu32) | (val.to_u32() << 16u32)) & 0x01DF_3FFFu32
+                    }
+                }
+                0x214u32 => {
+                    if is_arm9 {
+                        let clr: u32 = val.to_u32()
+                        if ds_mem_g3d_gx_irq_requested(m) { clr = clr & ~(1u32 << 21u32) }
+                        m.if9 = (m.if9 & ~clr) & 0x003F_3F7Fu32
+                    } else {
+                        m.if7 = (m.if7 & ~val.to_u32()) & 0x01DF_3FFFu32
+                    }
+                }
+                0x216u32 => {
+                    if is_arm9 {
+                        let clr: u32 = val.to_u32() << 16u32
+                        if ds_mem_g3d_gx_irq_requested(m) { clr = clr & ~(1u32 << 21u32) }
+                        m.if9 = (m.if9 & ~clr) & 0x003F_3F7Fu32
+                    } else {
+                        m.if7 = (m.if7 & ~(val.to_u32() << 16u32)) & 0x01DF_3FFFu32
+                    }
+                }
                 0x280u32 => {
                     if is_arm9 {
-                        m.div_cnt = (m.div_cnt & 0x4000u16) | (val & 3u16)
-                        ds_mem_update_div(mut m)
+                        m.div_cnt = (m.div_cnt & 0xC000u16) | (val & 3u16)
+                        ds_mem_start_div(mut m)
                     }
                 }
                 0x2B0u32 => {
                     if is_arm9 {
-                        m.sqrt_cnt = val & 1u16
-                        ds_mem_update_sqrt(mut m)
+                        m.sqrt_cnt = (m.sqrt_cnt & 0x8000u16) | (val & 1u16)
+                        ds_mem_start_sqrt(mut m)
                     }
                 }
                 0x304u32 => {
-                    if is_arm9 { m.powcnt1 = val } else { m.powcnt2 = val }
+                    if is_arm9 {
+                        m.powcnt1 = val & 0x820Fu16
+                        m.gpu3d.write_powcnt1(m.powcnt1)
+                    } else {
+                        m.mem_pending.set(m.mem_pending.get() | 8u32)
+                        ds_spi_write16(mut m.spi, 0x304u32, val)
+                    }
                 }
                 0x1000u32 => {
                     if is_arm9 {
@@ -719,8 +2692,15 @@ pub fn ds_mem_write16(mut m: DsMem, is_arm9: bool, addr: u32, val: u16) {
                             let dst: [u8] = m.io9.slice_mut(0u64, DS_IO_SIZE)
                             std.bytes.store_u16_le_slice(mut dst, reg.to_u64(), val)
                         } else {
+                            let old_hi: u8 = m.io7[(reg + 1u32).to_u64()]
+                            let new_hi: u8 = ((val >> 8u16) & 0xFFu16).to_u8()
                             let dst: [u8] = m.io7.slice_mut(0u64, DS_IO_SIZE)
                             std.bytes.store_u16_le_slice(mut dst, reg.to_u64(), val)
+                            if reg >= 0x402u32 && reg < 0x500u32 && ((reg - 0x402u32) & 15u32) == 0u32
+                                && (old_hi & 0x80u8) == 0u8 && (new_hi & 0x80u8) != 0u8 {
+                                let ch: u32 = (reg - 0x402u32) / 16u32
+                                m.audio_restart_mask = m.audio_restart_mask | (1u32 << ch)
+                            }
                         }
                     } else if is_arm9 && reg >= 0x1000u32 && reg < 0x10FFu32 {
                         let dst: [u8] = m.io9.slice_mut(0u64, DS_IO_SIZE)
@@ -737,9 +2717,8 @@ pub fn ds_mem_write16(mut m: DsMem, is_arm9: bool, addr: u32, val: u16) {
             std.bytes.store_u16_le_slice(mut dst, (a & 0x7FEu32).to_u64(), val)
         }
         0x06u32 => {
-            let off: u64 = ds_vram_bank_offset(m, a)
-            let dst: [u8] = m.vram.slice_mut(0u64, DS_VRAM_SIZE)
-            std.bytes.store_u16_le_slice(mut dst, off, val)
+            ds_vram_write_cpu(mut m, is_arm9, a, (val & 0xFFu16).to_u8())
+            ds_vram_write_cpu(mut m, is_arm9, a + 1u32, ((val >> 8u16) & 0xFFu16).to_u8())
         }
         0x07u32 => {
             let dst: [u8] = m.oam.slice_mut(0u64, DS_OAM_SIZE)
@@ -751,6 +2730,7 @@ pub fn ds_mem_write16(mut m: DsMem, is_arm9: bool, addr: u32, val: u16) {
 
 @overflow(wrap)
 pub fn ds_mem_write32(mut m: DsMem, is_arm9: bool, addr: u32, val: u32) {
+    ds_mem_flush_pending(mut m)
     let a: u32 = addr & ~3u32
     let seg: u32 = a >> 24u32
     if is_arm9 {
@@ -760,7 +2740,7 @@ pub fn ds_mem_write32(mut m: DsMem, is_arm9: bool, addr: u32, val: u32) {
             ds_mem_inv_other(mut m)
             return
         }
-        if (a - m.dtcm_base) < ds_dtcm_len(m) {
+        if a >= m.dtcm_base && a < m.dtcm_end {
             let dst: [u8] = m.dtcm.slice_mut(0u64, DS_DTCM_SIZE)
             std.bytes.store_u32_le_slice(mut dst, ((a - m.dtcm_base) & 0x3FFCu32).to_u64(), val)
             return
@@ -773,31 +2753,36 @@ pub fn ds_mem_write32(mut m: DsMem, is_arm9: bool, addr: u32, val: u32) {
             ds_mem_inv_ram(mut m, a)
         }
         0x03u32 => {
-            if !is_arm9 && (a & 0x0080_0000u32) != 0u32 {
-                let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
-                std.bytes.store_u32_le_slice(mut dst, (a & 0xFFFCu32).to_u64(), val)
-            } else {
-                let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
-                std.bytes.store_u32_le_slice(mut dst, (a & 0x7FFCu32).to_u64(), val)
-            }
+            ds_wram_write32(mut m, is_arm9, a, val)
             ds_mem_inv_other(mut m)
         }
         0x04u32 => {
             let reg: u32 = a & 0x00FF_FFFFu32
+            if ds_mem_cart_io_active(m, a) {
+                ds_cart_write_io32(mut m.cart, is_arm9, a, val)
+                ds_cart_port_reload(mut m)
+                return
+            }
+            if is_arm9 && reg == 0x060u32 {
+                m.gpu3d.write_rendering_control((val & 0xFFFFu32).to_u16())
+                return
+            }
+            if is_arm9 && reg >= 0x320u32 && reg <= 0x6A0u32 {
+                m.gpu3d.write_reg32(0x0400_0000u32 | reg, val)
+                if reg == 0x600u32 { ds_mem_g3d_update_gx_irq(mut m) }
+                return
+            }
             if reg >= 0x0B0u32 && reg < 0x0E0u32 {
                 let ch: u64 = ((reg - 0x0B0u32) / 12u32).to_u64()
                 let field: u32 = (reg - 0x0B0u32) % 12u32
                 if field == 0u32 {
-                    if is_arm9 { m.dma9_sad[ch] = val } else { m.dma7_sad[ch] = val }
+                    let nv: u32 = val & ds_dma_sad_mask(is_arm9, ch)
+                    if is_arm9 { m.dma9_sad[ch] = nv } else { m.dma7_sad[ch] = nv }
                 } else if field == 4u32 {
-                    if is_arm9 { m.dma9_dad[ch] = val } else { m.dma7_dad[ch] = val }
+                    let nv: u32 = val & ds_dma_dad_mask(is_arm9, ch)
+                    if is_arm9 { m.dma9_dad[ch] = nv } else { m.dma7_dad[ch] = nv }
                 } else if field == 8u32 {
-                    if is_arm9 { m.dma9_cnt[ch] = val } else { m.dma7_cnt[ch] = val }
-                    let en: bool = (val & 0x8000_0000u32) != 0u32
-                    let mode: u32 = if is_arm9 { (val >> 27u32) & 7u32 } else { (val >> 28u32) & 3u32 }
-                    if en && mode == 0u32 {
-                        ds_run_dma(mut m, is_arm9, ch)
-                    }
+                    ds_dma_write_cnt(mut m, is_arm9, ch, val)
                 }
                 return
             }
@@ -811,44 +2796,69 @@ pub fn ds_mem_write32(mut m: DsMem, is_arm9: bool, addr: u32, val: u32) {
                         std.bytes.store_u32_le_slice(mut dst, 0u64, val)
                     }
                 }
+                0x130u32 => {
+                    let kc: u16 = ((val >> 16u32) & 0xFFFFu32).to_u16()
+                    ds_write_keycnt(mut m, is_arm9, kc)
+                }
+                0x180u32 => { ds_ipc_write_sync(mut m, is_arm9, (val & 0xFFFFu32).to_u16()) }
+                0x184u32 => { ds_ipc_write_control(mut m, is_arm9, (val & 0xFFFFu32).to_u16()) }
+                0x188u32 => { ds_ipc_send(mut m, is_arm9, val) }
+                0x204u32 => {
+                    if is_arm9 {
+                        m.exmemcnt_local9 = (val & 0xFFu32).to_u8() & 0x7Fu8
+                        ds_write_global_exmemcnt(mut m, (val & 0xFFFFu32).to_u16())
+                    } else {
+                        m.exmemcnt_local7 = (val & 0xFFu32).to_u8() & 0x7Fu8
+                    }
+                }
                 0x208u32 => { if is_arm9 { m.ime9 = val & 1u32 } else { m.ime7 = val & 1u32 } }
-                0x210u32 => { if is_arm9 { m.ie9 = val } else { m.ie7 = val } }
-                0x214u32 => { if is_arm9 { m.if9 = m.if9 & ~val } else { m.if7 = m.if7 & ~val } }
+                0x210u32 => {
+                    if is_arm9 { m.ie9 = val & 0x003F_3F7Fu32 } else { m.ie7 = val & 0x01DF_3FFFu32 }
+                }
+                0x214u32 => {
+                    if is_arm9 {
+                        let clr: u32 = val
+                        if ds_mem_g3d_gx_irq_requested(m) { clr = clr & ~(1u32 << 21u32) }
+                        m.if9 = (m.if9 & ~clr) & 0x003F_3F7Fu32
+                    } else {
+                        m.if7 = (m.if7 & ~val) & 0x01DF_3FFFu32
+                    }
+                }
                 0x290u32 => {
                     m.div_numer = (m.div_numer & 0xFFFF_FFFF_0000_0000u64) | val.to_u64()
-                    ds_mem_update_div(mut m)
+                    ds_mem_start_div(mut m)
                 }
                 0x294u32 => {
                     m.div_numer = (m.div_numer & 0x0000_0000_FFFF_FFFFu64) | (val.to_u64() << 32u64)
-                    ds_mem_update_div(mut m)
+                    ds_mem_start_div(mut m)
                 }
                 0x298u32 => {
                     m.div_denom = (m.div_denom & 0xFFFF_FFFF_0000_0000u64) | val.to_u64()
-                    ds_mem_update_div(mut m)
+                    ds_mem_start_div(mut m)
                 }
                 0x29Cu32 => {
                     m.div_denom = (m.div_denom & 0x0000_0000_FFFF_FFFFu64) | (val.to_u64() << 32u64)
-                    ds_mem_update_div(mut m)
+                    ds_mem_start_div(mut m)
                 }
                 0x2B8u32 => {
                     m.sqrt_param = (m.sqrt_param & 0xFFFF_FFFF_0000_0000u64) | val.to_u64()
-                    ds_mem_update_sqrt(mut m)
+                    ds_mem_start_sqrt(mut m)
                 }
                 0x2BCu32 => {
                     m.sqrt_param = (m.sqrt_param & 0x0000_0000_FFFF_FFFFu64) | (val.to_u64() << 32u64)
-                    ds_mem_update_sqrt(mut m)
+                    ds_mem_start_sqrt(mut m)
                 }
                 0x304u32 => {
                     let lo: u16 = (val & 0xFFFFu32).to_u16()
                     let hi: u16 = ((val >> 16u32) & 0xFFFFu32).to_u16()
                     if is_arm9 {
-                        m.powcnt1 = lo
+                        m.powcnt1 = lo & 0x820Fu16
+                        m.gpu3d.write_powcnt1(m.powcnt1)
                         let dst: [u8] = m.io9.slice_mut(0u64, DS_IO_SIZE)
                         std.bytes.store_u16_le_slice(mut dst, 0x306u64, hi)
                     } else {
-                        m.powcnt2 = lo
-                        let dst: [u8] = m.io7.slice_mut(0u64, DS_IO_SIZE)
-                        std.bytes.store_u16_le_slice(mut dst, 0x306u64, hi)
+                        m.mem_pending.set(m.mem_pending.get() | 8u32)
+                        ds_spi_write16(mut m.spi, 0x304u32, lo)
                     }
                 }
                 0x1000u32 => {
@@ -868,9 +2878,10 @@ pub fn ds_mem_write32(mut m: DsMem, is_arm9: bool, addr: u32, val: u32) {
             std.bytes.store_u32_le_slice(mut dst, (a & 0x7FCu32).to_u64(), val)
         }
         0x06u32 => {
-            let off: u64 = ds_vram_bank_offset(m, a)
-            let dst: [u8] = m.vram.slice_mut(0u64, DS_VRAM_SIZE)
-            std.bytes.store_u32_le_slice(mut dst, off, val)
+            ds_vram_write_cpu(mut m, is_arm9, a, (val & 0xFFu32).to_u8())
+            ds_vram_write_cpu(mut m, is_arm9, a + 1u32, ((val >> 8u32) & 0xFFu32).to_u8())
+            ds_vram_write_cpu(mut m, is_arm9, a + 2u32, ((val >> 16u32) & 0xFFu32).to_u8())
+            ds_vram_write_cpu(mut m, is_arm9, a + 3u32, ((val >> 24u32) & 0xFFu32).to_u8())
         }
         0x07u32 => {
             let dst: [u8] = m.oam.slice_mut(0u64, DS_OAM_SIZE)
@@ -883,134 +2894,122 @@ pub fn ds_mem_write32(mut m: DsMem, is_arm9: bool, addr: u32, val: u32) {
 // Inline hot-path fetch/read/write helpers bypassing full IO/VRAM/DMA decode
 // for Main RAM, ITCM, DTCM, Shared WRAM, ARM7 WRAM, and hot LCD/input regs.
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn ds_mem_fetch32_arm9(m: DsMem, pc: u32) -> u32 {
     let a: u32 = pc & ~3u32
     let seg: u32 = a >> 24u32
-    if seg == 0x02u32 && (a - m.dtcm_base) >= ds_dtcm_len(m) {
+    if seg == 0x02u32 && (a < m.dtcm_base || a >= m.dtcm_end) {
         return std.bytes.load_u32_le(m.main_ram.view_of(), (a & 0x3F_FFFCu32).to_u64())
     }
     if a < m.itcm_end {
         return std.bytes.load_u32_le(m.itcm.view_of(), (a & 0x7FFCu32).to_u64())
     }
+    if a >= m.dtcm_base && a < m.dtcm_end {
+        return std.bytes.load_u32_le(m.dtcm.view_of(), ((a - m.dtcm_base) & 0x3FFCu32).to_u64())
+    }
     if seg == 0x03u32 {
-        return std.bytes.load_u32_le(m.swram.view_of(), (a & 0x7FFCu32).to_u64())
+        return ds_wram_read32(m, true, a)
     }
     ds_mem_read32(m, true, a)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn ds_mem_fetch32_arm7(m: DsMem, pc: u32) -> u32 {
-    let a: u32 = pc & ~3u32
-    let seg: u32 = a >> 24u32
+    let seg: u32 = pc >> 24u32
     if seg == 0x02u32 {
-        return std.bytes.load_u32_le(m.main_ram.view_of(), (a & 0x3F_FFFCu32).to_u64())
+        return std.bytes.load_u32_le(m.main_ram.view_of(), (pc & 0x3F_FFFCu32).to_u64())
     }
+    let a: u32 = pc & ~3u32
     if seg == 0x03u32 {
-        if (a & 0x0080_0000u32) != 0u32 {
-            return std.bytes.load_u32_le(m.arm7_wram.view_of(), (a & 0xFFFCu32).to_u64())
-        }
-        return std.bytes.load_u32_le(m.swram.view_of(), (a & 0x7FFCu32).to_u64())
+        return ds_wram_read32(m, false, a)
     }
     ds_mem_read32(m, false, a)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn ds_mem_fetch16_arm9(m: DsMem, pc: u32) -> u16 {
     let a: u32 = pc & ~1u32
     let seg: u32 = a >> 24u32
-    if seg == 0x02u32 && (a - m.dtcm_base) >= ds_dtcm_len(m) {
+    if seg == 0x02u32 && (a < m.dtcm_base || a >= m.dtcm_end) {
         return std.bytes.load_u16_le(m.main_ram.view_of(), (a & 0x3F_FFFEu32).to_u64())
     }
     if a < m.itcm_end {
         return std.bytes.load_u16_le(m.itcm.view_of(), (a & 0x7FFEu32).to_u64())
     }
+    if a >= m.dtcm_base && a < m.dtcm_end {
+        return std.bytes.load_u16_le(m.dtcm.view_of(), ((a - m.dtcm_base) & 0x3FFEu32).to_u64())
+    }
     if seg == 0x03u32 {
-        return std.bytes.load_u16_le(m.swram.view_of(), (a & 0x7FFEu32).to_u64())
+        return ds_wram_read16(m, true, a)
     }
     ds_mem_read16(m, true, a)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn ds_mem_fetch16_arm7(m: DsMem, pc: u32) -> u16 {
-    let a: u32 = pc & ~1u32
-    let seg: u32 = a >> 24u32
+    let seg: u32 = pc >> 24u32
     if seg == 0x02u32 {
-        return std.bytes.load_u16_le(m.main_ram.view_of(), (a & 0x3F_FFFEu32).to_u64())
+        return std.bytes.load_u16_le(m.main_ram.view_of(), (pc & 0x3F_FFFEu32).to_u64())
     }
+    let a: u32 = pc & ~1u32
     if seg == 0x03u32 {
-        if (a & 0x0080_0000u32) != 0u32 {
-            return std.bytes.load_u16_le(m.arm7_wram.view_of(), (a & 0xFFFEu32).to_u64())
-        }
-        return std.bytes.load_u16_le(m.swram.view_of(), (a & 0x7FFEu32).to_u64())
+        return ds_wram_read16(m, false, a)
     }
     ds_mem_read16(m, false, a)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn ds_mem_read32_fast(m: DsMem, is_arm9: bool, addr: u32) -> u32 {
     let a: u32 = addr & ~3u32
     let seg: u32 = a >> 24u32
-    if seg == 0x02u32 {
-        if !is_arm9 || (a - m.dtcm_base) >= ds_dtcm_len(m) {
-            return std.bytes.load_u32_le(m.main_ram.view_of(), (a & 0x3F_FFFCu32).to_u64())
+    if is_arm9 {
+        if a < m.itcm_end {
+            return std.bytes.load_u32_le(m.itcm.view_of(), (a & 0x7FFCu32).to_u64())
         }
-        return std.bytes.load_u32_le(m.dtcm.view_of(), ((a - m.dtcm_base) & 0x3FFCu32).to_u64())
+        if a >= m.dtcm_base && a < m.dtcm_end {
+            return std.bytes.load_u32_le(m.dtcm.view_of(), ((a - m.dtcm_base) & 0x3FFCu32).to_u64())
+        }
     }
-    if is_arm9 && a < m.itcm_end {
-        return std.bytes.load_u32_le(m.itcm.view_of(), (a & 0x7FFCu32).to_u64())
+    if seg == 0x02u32 {
+        return std.bytes.load_u32_le(m.main_ram.view_of(), (a & 0x3F_FFFCu32).to_u64())
     }
     if seg == 0x03u32 {
-        if !is_arm9 && (a & 0x0080_0000u32) != 0u32 {
-            return std.bytes.load_u32_le(m.arm7_wram.view_of(), (a & 0xFFFCu32).to_u64())
-        }
-        return std.bytes.load_u32_le(m.swram.view_of(), (a & 0x7FFCu32).to_u64())
+        return ds_wram_read32(m, is_arm9, a)
     }
-    if a == 0x0400_0130u32 {
-        return m.keyinput.to_u32()
+    if seg == 0x04u32 {
+        if a == 0x0400_0004u32 {
+            return (if is_arm9 { m.dispstat9 } else { m.dispstat7 }).to_u32()
+                | (m.vcount.to_u32() << 16u32)
+        }
+        if a == 0x0400_0130u32 {
+            return m.keyinput.to_u32() | (ds_keycnt_of(m, is_arm9).to_u32() << 16u32)
+        }
+        if a == 0x0400_0000u32 {
+            if is_arm9 {
+                return std.bytes.load_u32_le(m.io9.view_of(), 0u64)
+            }
+            return std.bytes.load_u32_le(m.io7.view_of(), 0u64)
+        }
     }
     ds_mem_read32(m, is_arm9, a)
 }
 
-@inline
+@cold
 @overflow(wrap)
-pub fn ds_mem_write32_fast(mut m: DsMem, is_arm9: bool, addr: u32, val: u32) {
-    let a: u32 = addr & ~3u32
-    let seg: u32 = a >> 24u32
-    if seg == 0x02u32 {
-        if !is_arm9 || (a - m.dtcm_base) >= ds_dtcm_len(m) {
-            let dst: [u8] = m.main_ram.slice_mut(0u64, DS_MAIN_RAM_SIZE)
-            std.bytes.store_u32_le_slice(mut dst, (a & 0x3F_FFFCu32).to_u64(), val)
-            ds_mem_inv_ram(mut m, a)
-            return
-        }
-        let dst: [u8] = m.dtcm.slice_mut(0u64, DS_DTCM_SIZE)
-        std.bytes.store_u32_le_slice(mut dst, ((a - m.dtcm_base) & 0x3FFCu32).to_u64(), val)
-        return
-    }
-    if is_arm9 && a < m.itcm_end {
-        let dst: [u8] = m.itcm.slice_mut(0u64, DS_ITCM_SIZE)
-        std.bytes.store_u32_le_slice(mut dst, (a & 0x7FFCu32).to_u64(), val)
-        ds_mem_inv_other(mut m)
-        return
-    }
-    if seg == 0x03u32 {
-        if !is_arm9 && (a & 0x0080_0000u32) != 0u32 {
-            let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
-            std.bytes.store_u32_le_slice(mut dst, (a & 0xFFFCu32).to_u64(), val)
-            ds_mem_inv_other(mut m)
-            return
-        }
-        let dst: [u8] = m.swram.slice_mut(0u64, DS_SWRAM_SIZE)
-        std.bytes.store_u32_le_slice(mut dst, (a & 0x7FFCu32).to_u64(), val)
-        ds_mem_inv_other(mut m)
-        return
-    }
+priv fn ds_mem_write32_fast_itcm(mut m: DsMem, a: u32, val: u32) {
+    let dst: [u8] = m.itcm.slice_mut(0u64, DS_ITCM_SIZE)
+    std.bytes.store_u32_le_slice(mut dst, (a & 0x7FFCu32).to_u64(), val)
+    ds_mem_inv_other(mut m)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_mem_write32_fast_slow(mut m: DsMem, is_arm9: bool, a: u32, val: u32) {
     if a == 0x0400_0000u32 {
         if is_arm9 {
             let dst: [u8] = m.io9.slice_mut(0u64, DS_IO_SIZE)
@@ -1029,55 +3028,474 @@ pub fn ds_mem_write32_fast(mut m: DsMem, is_arm9: bool, addr: u32, val: u32) {
             let dst: [u8] = m.io9.slice_mut(0u64, DS_IO_SIZE)
             std.bytes.store_u16_le_slice(mut dst, 0x306u64, hi)
         } else {
-            m.powcnt2 = lo
-            let dst: [u8] = m.io7.slice_mut(0u64, DS_IO_SIZE)
-            std.bytes.store_u16_le_slice(mut dst, 0x306u64, hi)
+            m.mem_pending.set(m.mem_pending.get() | 8u32)
+            ds_spi_write16(mut m.spi, 0x304u32, lo)
         }
         return
     }
     ds_mem_write32(mut m, is_arm9, a, val)
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
+pub fn ds_mem_write32_fast(mut m: DsMem, is_arm9: bool, addr: u32, val: u32) {
+    ds_mem_flush_pending(mut m)
+    let a: u32 = addr & ~3u32
+    let seg: u32 = a >> 24u32
+    if is_arm9 {
+        if a < m.itcm_end {
+            ds_mem_write32_fast_itcm(mut m, a, val)
+            return
+        }
+        if a >= m.dtcm_base && a < m.dtcm_end {
+            let dst: [u8] = m.dtcm.slice_mut(0u64, DS_DTCM_SIZE)
+            std.bytes.store_u32_le_slice(mut dst, ((a - m.dtcm_base) & 0x3FFCu32).to_u64(), val)
+            return
+        }
+        if seg == 0x03u32 {
+            ds_wram_write32(mut m, true, a, val)
+            ds_mem_inv_other(mut m)
+            return
+        }
+        if seg == 0x02u32 {
+            let dst: [u8] = m.main_ram.slice_mut(0u64, DS_MAIN_RAM_SIZE)
+            std.bytes.store_u32_le_slice(mut dst, (a & 0x3F_FFFCu32).to_u64(), val)
+            ds_mem_inv_ram(mut m, a)
+            return
+        }
+        ds_mem_write32_fast_slow(mut m, true, a, val)
+        return
+    }
+    if seg == 0x03u32 {
+        if (a & 0x0080_0000u32) != 0u32 {
+            let dst: [u8] = m.arm7_wram.slice_mut(0u64, DS_ARM7_WRAM_SIZE)
+            std.bytes.store_u32_le_slice(mut dst, (a & 0xFFFCu32).to_u64(), val)
+        } else {
+            ds_wram_write32(mut m, false, a, val)
+        }
+        ds_mem_inv_other(mut m)
+        return
+    }
+    if seg == 0x02u32 {
+        let dst: [u8] = m.main_ram.slice_mut(0u64, DS_MAIN_RAM_SIZE)
+        std.bytes.store_u32_le_slice(mut dst, (a & 0x3F_FFFCu32).to_u64(), val)
+        ds_mem_inv_ram(mut m, a)
+        return
+    }
+    ds_mem_write32_fast_slow(mut m, false, a, val)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_mem_write16_fast_itcm(mut m: DsMem, a: u32, val: u16) {
+    let dst: [u8] = m.itcm.slice_mut(0u64, DS_ITCM_SIZE)
+    std.bytes.store_u16_le_slice(mut dst, (a & 0x7FFEu32).to_u64(), val)
+    ds_mem_inv_other(mut m)
+}
+
+@cold
+@overflow(wrap)
+priv fn ds_mem_write16_fast_slow(mut m: DsMem, is_arm9: bool, a: u32, val: u16) {
+    ds_mem_write16(mut m, is_arm9, a, val)
+}
+
+@inline(always)
 @overflow(wrap)
 pub fn ds_mem_write16_fast(mut m: DsMem, is_arm9: bool, addr: u32, val: u16) {
+    ds_mem_flush_pending(mut m)
     let a: u32 = addr & ~1u32
     let seg: u32 = a >> 24u32
+    if is_arm9 {
+        if a < m.itcm_end {
+            ds_mem_write16_fast_itcm(mut m, a, val)
+            return
+        }
+        if a >= m.dtcm_base && a < m.dtcm_end {
+            let dst: [u8] = m.dtcm.slice_mut(0u64, DS_DTCM_SIZE)
+            std.bytes.store_u16_le_slice(mut dst, ((a - m.dtcm_base) & 0x3FFEu32).to_u64(), val)
+            return
+        }
+    }
     if seg == 0x05u32 {
         let dst: [u8] = m.palette.slice_mut(0u64, DS_PALETTE_SIZE)
         std.bytes.store_u16_le_slice(mut dst, (a & 0x7FEu32).to_u64(), val)
         return
     }
     if seg == 0x02u32 {
-        if !is_arm9 || (a - m.dtcm_base) >= ds_dtcm_len(m) {
-            let dst: [u8] = m.main_ram.slice_mut(0u64, DS_MAIN_RAM_SIZE)
-            std.bytes.store_u16_le_slice(mut dst, (a & 0x3F_FFFEu32).to_u64(), val)
-            ds_mem_inv_ram(mut m, a)
-            return
-        }
-        let dst: [u8] = m.dtcm.slice_mut(0u64, DS_DTCM_SIZE)
-        std.bytes.store_u16_le_slice(mut dst, ((a - m.dtcm_base) & 0x3FFEu32).to_u64(), val)
+        let dst: [u8] = m.main_ram.slice_mut(0u64, DS_MAIN_RAM_SIZE)
+        std.bytes.store_u16_le_slice(mut dst, (a & 0x3F_FFFEu32).to_u64(), val)
+        ds_mem_inv_ram(mut m, a)
         return
     }
-    if is_arm9 && a < m.itcm_end {
-        let dst: [u8] = m.itcm.slice_mut(0u64, DS_ITCM_SIZE)
-        std.bytes.store_u16_le_slice(mut dst, (a & 0x7FFEu32).to_u64(), val)
-        ds_mem_inv_other(mut m)
-        return
-    }
-    ds_mem_write16(mut m, is_arm9, a, val)
+    ds_mem_write16_fast_slow(mut m, is_arm9, a, val)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn ds_mem_read16_fast(m: DsMem, is_arm9: bool, addr: u32) -> u16 {
     let a: u32 = addr & ~1u32
     let seg: u32 = a >> 24u32
-    if seg == 0x02u32 && (!is_arm9 || (a - m.dtcm_base) >= ds_dtcm_len(m)) {
+    if is_arm9 {
+        if a < m.itcm_end {
+            return std.bytes.load_u16_le(m.itcm.view_of(), (a & 0x7FFEu32).to_u64())
+        }
+        if a >= m.dtcm_base && a < m.dtcm_end {
+            return std.bytes.load_u16_le(m.dtcm.view_of(), ((a - m.dtcm_base) & 0x3FFEu32).to_u64())
+        }
+    }
+    if seg == 0x02u32 {
         return std.bytes.load_u16_le(m.main_ram.view_of(), (a & 0x3F_FFFEu32).to_u64())
     }
-    if is_arm9 && a < m.itcm_end {
-        return std.bytes.load_u16_le(m.itcm.view_of(), (a & 0x7FFEu32).to_u64())
-    }
     ds_mem_read16(m, is_arm9, a)
+}
+
+test "ds mem wram fast paths legacy and aliases" {
+    let m = ds_mem_new()
+    // Legacy 0xFF: ARM9 and ARM7 share SWRAM; ARM7 0x0380_0000 alias is private WRAM.
+    ds_mem_write32_fast(mut m, true, 0x0300_0010u32, 0x1122_3344u32)
+    assert m.wramcnt == 0xFFu8
+    assert ds_mem_read32_fast(m, true, 0x0300_0010u32) == 0x1122_3344u32
+    assert ds_mem_read32_fast(m, false, 0x0300_0010u32) == 0x1122_3344u32
+    ds_mem_write32_fast(mut m, false, 0x0380_0020u32, 0x5566_7788u32)
+    assert ds_mem_read32_fast(m, false, 0x0380_0020u32) == 0x5566_7788u32
+    assert ds_mem_read32_fast(m, false, 0x0300_0020u32) == 0u32
+    assert ds_mem_read32_fast(m, true, 0x0300_0020u32) == 0u32
+
+    // Layout 3: ARM9 ignored, ARM7 full shared SWRAM, alias still private.
+    ds_mem_write8(mut m, true, 0x0400_0247u32, 3u8)
+    ds_mem_write32_fast(mut m, true, 0x0300_0010u32, 0xDEAD_BEEFu32)
+    assert ds_mem_read32_fast(m, true, 0x0300_0010u32) == 0u32
+    assert ds_mem_read32_fast(m, false, 0x0300_0010u32) == 0x1122_3344u32
+    ds_mem_write32_fast(mut m, false, 0x0380_0020u32, 0x99AA_BBCCu32)
+    assert ds_mem_read32_fast(m, false, 0x0380_0020u32) == 0x99AA_BBCCu32
+
+    // Layout 1: ARM9 upper 16K, ARM7 lower 16K; alias remains private.
+    ds_mem_write8(mut m, true, 0x0400_0247u32, 1u8)
+    ds_mem_write32_fast(mut m, true, 0x0300_0000u32, 0xA1A2_A3A4u32)
+    assert ds_mem_read32_fast(m, false, 0x0300_0000u32) == 0u32
+    ds_mem_write32_fast(mut m, false, 0x0300_0000u32, 0xB1B2_B3B4u32)
+    assert ds_mem_read32_fast(m, false, 0x0300_0000u32) == 0xB1B2_B3B4u32
+    assert ds_mem_read32_fast(m, true, 0x0300_0000u32) == 0xA1A2_A3A4u32
+
+    // Unaligned fast store aligns down; main RAM fast path still works.
+    ds_mem_write32_fast(mut m, false, 0x0380_0022u32, 0xCAFE_1234u32)
+    assert ds_mem_read32(m, false, 0x0380_0020u32) == 0xCAFE_1234u32
+    ds_mem_write32_fast(mut m, true, 0x0200_0004u32, 0x1357_9BDFu32)
+    assert ds_mem_read32_fast(m, true, 0x0200_0004u32) == 0x1357_9BDFu32
+}
+
+test "ds mem fast paths route direct boot dtcm before seg 3 wram" {
+    let m = ds_mem_new()
+    // Direct-boot layout: DTCM at 0x0300_0000 with layout 3 (ARM9 ignores SWRAM).
+    m.dtcm_base = 0x0300_0000u32
+    m.dtcm_end = 0x0300_4000u32
+    ds_mem_write8(mut m, true, 0x0400_0247u32, 3u8)
+
+    ds_mem_write32_fast(mut m, true, 0x0300_0100u32, 0x1122_3344u32)
+    assert ds_mem_read32_fast(m, true, 0x0300_0100u32) == 0x1122_3344u32
+    assert ds_mem_read32(m, true, 0x0300_0100u32) == 0x1122_3344u32
+    assert ds_mem_fetch32_arm9(m, 0x0300_0100u32) == 0x1122_3344u32
+    assert ds_mem_read32_fast(m, false, 0x0300_0100u32) == 0u32
+
+    ds_mem_write16_fast(mut m, true, 0x0300_0202u32, 0xA1B2u16)
+    assert ds_mem_read16_fast(m, true, 0x0300_0202u32) == 0xA1B2u16
+    assert ds_mem_read16(m, true, 0x0300_0202u32) == 0xA1B2u16
+    assert ds_mem_fetch16_arm9(m, 0x0300_0202u32) == 0xA1B2u16
+
+    assert m.dtcm[0x100u64] == 0x44u8
+    assert m.dtcm[0x202u64] == 0xB2u8
+    // ARM7 still writes layout-3 shared WRAM at the same address without
+    // clobbering ARM9 DTCM.
+    ds_mem_write32_fast(mut m, false, 0x0300_0100u32, 0x5566_7788u32)
+    assert ds_mem_read32_fast(m, false, 0x0300_0100u32) == 0x5566_7788u32
+    assert ds_mem_read32_fast(m, true, 0x0300_0100u32) == 0x1122_3344u32
+}
+
+// –––––––––––––––––––––––– SPI/RTC integration tests ––––––––––––––––––––––––
+
+@overflow(wrap)
+priv fn mem_test_rtc_ctrl(mut m: DsMem, v: u16) {
+    ds_mem_write16(mut m, false, 0x0400_0138u32, v)
+}
+
+@overflow(wrap)
+priv fn mem_test_rtc_send(mut m: DsMem, value: u8, data_write: bool) {
+    let bit: u64 = 0u64
+    while bit < 8u64 {
+        let d: u16 = ((value >> bit.to_u8()) & 1u8).to_u16()
+        let base: u16 = if data_write { 0x0070u16 } else { 0x0060u16 }
+        mem_test_rtc_ctrl(mut m, base | 0x0004u16 | 0x0002u16 | d)
+        mem_test_rtc_ctrl(mut m, base | 0x0004u16 | d)
+        bit = bit + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn mem_test_rtc_recv(mut m: DsMem) -> u8 {
+    let base: u16 = 0x0060u16
+    let out: u8 = 0u8
+    let bit: u64 = 0u64
+    while bit < 8u64 {
+        mem_test_rtc_ctrl(mut m, base | 0x0004u16 | 0x0002u16)
+        mem_test_rtc_ctrl(mut m, base | 0x0004u16)
+        let b: u8 = ds_mem_read8(m, false, 0x0400_0138u32) & 1u8
+        out = out | (b << bit.to_u8())
+        bit = bit + 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn mem_test_rtc_read(mut m: DsMem, cmd: u8, n: u64) -> Vec<u8> {
+    mem_test_rtc_ctrl(mut m, 0x0070u16)
+    mem_test_rtc_ctrl(mut m, 0x0076u16)
+    mem_test_rtc_send(mut m, cmd, true)
+    mem_test_rtc_ctrl(mut m, 0x0066u16)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(mem_test_rtc_recv(mut m))
+    }
+    mem_test_rtc_ctrl(mut m, 0x0072u16)
+    out
+}
+
+test "ds mem spi registers route to controller and arm7 audio wifi" {
+    let m = ds_mem_new()
+    // SPICNT/SPIDATA at 0x1C0..0x1C3 through 16-bit and 8-bit accesses.
+    ds_mem_write16(mut m, false, 0x0400_01C0u32, 0x8900u16)
+    assert ds_mem_read16(m, false, 0x0400_01C0u32) == 0x8900u16
+    assert ds_mem_read8(m, false, 0x0400_01C0u32) == 0x00u8
+    assert ds_mem_read8(m, false, 0x0400_01C1u32) == 0x89u8
+    assert m.spi.control == 0x8900u16
+
+    // PMIC device (device 0) write through SPIDATA.
+    ds_mem_write16(mut m, false, 0x0400_01C0u32, 0x8800u16)
+    ds_mem_write8(mut m, false, 0x0400_01C2u32, 0x00u8)
+    ds_mem_write8(mut m, false, 0x0400_01C2u32, 0x03u8)
+    assert m.spi.power.control == 0x03u8
+
+    // AUXSPI alias 0x1A0..0x1A3 routes to the same controller (also on ARM9).
+    ds_mem_write16(mut m, true, 0x0400_01A0u32, 0x8100u16)
+    assert ds_mem_read16(m, true, 0x0400_01A0u32) == 0x8100u16
+    assert ds_mem_read8(m, true, 0x0400_01A1u32) == 0x81u8
+
+    // ARM7 AUDIO_WIFI_POWER_CONTROL at 0x304 (mask 0x03) across widths.
+    ds_mem_write8(mut m, false, 0x0400_0304u32, 0xFFu8)
+    assert m.spi.audio_wifi_power == 0x03u8
+    assert ds_mem_read8(m, false, 0x0400_0304u32) == 0x03u8
+    assert ds_mem_read16(m, false, 0x0400_0304u32) == 0x03u16
+    assert ds_mem_read32(m, false, 0x0400_0304u32) == 0x03u32
+    ds_mem_write16(mut m, false, 0x0400_0304u32, 0x0002u16)
+    assert ds_mem_read8(m, false, 0x0400_0304u32) == 0x02u8
+    ds_mem_write32(mut m, false, 0x0400_0304u32, 0xFFFF_0001u32)
+    assert ds_mem_read8(m, false, 0x0400_0304u32) == 0x01u8
+
+    // ARM9 0x304 stays POWCNT1 and does not touch audio_wifi_power.
+    ds_mem_write16(mut m, true, 0x0400_0304u32, 0x820Fu16)
+    assert ds_mem_read16(m, true, 0x0400_0304u32) == 0x820Fu16
+    assert m.spi.audio_wifi_power == 0x01u8
+}
+
+test "ds touch input updates tsc state and spi device 2 readings" {
+    let m = ds_mem_new()
+    assert m.touch_down == 0u8
+    let inp: dust_common.InputState = dust_common.InputState.default()
+    inp.touch_down = 1u8
+    inp.touch_x = 0x123u16
+    inp.touch_y = 0x456u16
+    ds_apply_input(mut m, inp)
+    assert m.touch_down == 1u8
+    assert m.touch_x == 0x123u16
+    assert m.touch_y == 0x456u16
+    assert m.spi.tsc.pen_down
+    assert m.spi.tsc.x_pos == 0x123u16
+    assert m.spi.tsc.y_pos == 0x456u16
+    assert ds_mem_read16(m, false, 0x0400_0136u32) == 0x003Fu16
+
+    // Read TSC X (channel 5) over SPI device 2, two bytes (hi then lo).
+    ds_mem_write16(mut m, false, 0x0400_01C0u32, 0x8A00u16)
+    ds_mem_write8(mut m, false, 0x0400_01C2u32, 0xD0u8)
+    ds_mem_write8(mut m, false, 0x0400_01C2u32, 0x00u8)
+    let hi: u8 = ds_mem_read8(m, false, 0x0400_01C2u32)
+    ds_mem_write16(mut m, false, 0x0400_01C0u32, 0x8200u16)
+    ds_mem_write8(mut m, false, 0x0400_01C2u32, 0x00u8)
+    let lo: u8 = ds_mem_read8(m, false, 0x0400_01C2u32)
+    let x: u16 = ((hi.to_u16() << 8u16) | lo.to_u16()) >> 3u16
+    assert x == 0x123u16
+
+    // Release clears position like Rust end_touch (x=0, y=0xFFF).
+    let rel: dust_common.InputState = dust_common.InputState.default()
+    ds_apply_input(mut m, rel)
+    assert m.touch_down == 0u8
+    assert m.touch_x == 0u16
+    assert m.touch_y == 0u16
+    assert !m.spi.tsc.pen_down
+    assert m.spi.tsc.x_pos == 0u16
+    assert m.spi.tsc.y_pos == 0xFFFu16
+    assert ds_mem_read16(m, false, 0x0400_0136u32) == 0x007Fu16
+}
+
+test "ds mem rtc bit-bang through 0x138 routes to rtc" {
+    let m = ds_mem_new()
+    assert ds_mem_read16(m, false, 0x0400_0138u32) == 0u16
+    let d: Vec<u8> = mem_test_rtc_read(mut m, 0xA6u8, 7u64)
+    assert d[0u64] == 0x22u8
+    assert d[1u64] == 0x01u8
+    assert d[2u64] == 0x26u8
+    assert d[3u64] == 0x03u8
+    assert d[4u64] == 0x09u8
+    assert d[5u64] == 0x27u8
+    assert d[6u64] == 0x45u8
+    assert m.rtc.control != 0u16
+
+    // Direct 8/16/32-bit control register accesses update the same RTC.
+    ds_mem_write8(mut m, false, 0x0400_0139u32, 0x01u8)
+    assert ds_mem_read8(m, false, 0x0400_0139u32) == 0x01u8
+    ds_mem_write16(mut m, false, 0x0400_0138u32, 0x0076u16)
+    assert ds_mem_read16(m, false, 0x0400_0138u32) == 0x0076u16
+    assert (m.rtc.control & 0xFF00u16) == 0x0000u16
+    ds_mem_write32(mut m, false, 0x0400_0138u32, 0x0000_0072u32)
+    assert ds_mem_read16(m, false, 0x0400_0138u32) == 0x0072u16
+}
+
+test "ds mem cart mapping io and wramcnt high byte" {
+    let m = ds_mem_new()
+    let rom: Vec<u8> = Vec.filled(0x200u64, 0u8)
+    for i in 0u64..0x200u64 { rom[i] = (i & 0xFFu64).to_u8() }
+    m.cart = ds_cart_new(rom.view_of())
+    // 0x08/0x09/0x0A expose GBA-slot open bus, not Slot-1 cartridge ROM.
+    // With EXMEMCNT bit7 clear, ARM9 sees the GBA open-bus pattern.
+    assert ds_mem_read8(m, true, 0x0800_0000u32) == 0x08u8
+    assert ds_mem_read8(m, true, 0x0800_0001u32) == 0xFEu8
+    assert ds_mem_read16(m, true, 0x0800_0000u32) == 0xFE08u16
+    assert ds_mem_read32(m, true, 0x0800_0000u32) == 0xFE09_FE08u32
+    assert ds_mem_read32(m, true, 0x0900_0000u32) == 0xFE09_FE08u32
+    assert ds_mem_read8(m, true, 0x0A00_0000u32) == 0xFFu8
+    assert ds_mem_read16(m, true, 0x0A00_0000u32) == 0xFFFFu16
+    assert ds_mem_read32(m, true, 0x0A00_0000u32) == 0xFFFF_FFFFu32
+    assert ds_mem_read8(m, false, 0x0800_0000u32) == 0u8
+    assert ds_mem_read16(m, false, 0x0800_0000u32) == 0u16
+    assert ds_mem_read32(m, false, 0x0800_0000u32) == 0u32
+    assert ds_mem_read8(m, false, 0x0A00_0000u32) == 0u8
+    assert ds_mem_read32(m, false, 0x0A00_0000u32) == 0u32
+    // EXMEMCNT bit7 switches the slot to ARM7: ARM9 reads 0 and ARM7 sees
+    // the open-bus word (local bits 2..3 select the value).
+    ds_mem_write16(mut m, true, 0x0400_0204u32, 0x0080u16)
+    assert ds_mem_read8(m, true, 0x0800_0000u32) == 0u8
+    assert ds_mem_read16(m, true, 0x0800_0000u32) == 0u16
+    assert ds_mem_read32(m, true, 0x0A00_0000u32) == 0u32
+    assert ds_mem_read16(m, false, 0x0800_0000u32) == 0xFE08u16
+    assert ds_mem_read8(m, false, 0x0800_0001u32) == 0xFEu8
+    assert ds_mem_read32(m, false, 0x0800_0000u32) == 0xFE09_FE08u32
+    assert ds_mem_read8(m, false, 0x0A00_0000u32) == 0xFFu8
+    m.exmemcnt_local7 = 0x04u8
+    assert ds_mem_read16(m, false, 0x0800_0100u32) == 0x0080u16
+    assert ds_mem_read32(m, false, 0x0800_0100u32) == 0x0081_0080u32
+
+    // With a ROM attached, 0x1A0..0x1A3 belong to the cartridge, not DsSpi.
+    ds_mem_write16(mut m, true, 0x0400_01A0u32, 0x8000u16)
+    assert m.cart.auxspicnt == 0x8000u16
+    assert m.spi.control == 0u16
+    // ROMCMD + ROMCTRL chip ID (0x90) then peek/mutating data-port read.
+    ds_mem_write32(mut m, true, 0x0400_01A8u32, 0x0000_0090u32)
+    ds_mem_write32(mut m, true, 0x0400_01ACu32, 0u32)
+    ds_mem_write32(mut m, true, 0x0400_01A4u32, 0x8700_0000u32)
+    assert (m.cart.romctrl & 0x0080_0000u32) != 0u32
+    assert ds_mem_read32(m, true, 0x0410_0010u32) == 0x0000_00C2u32
+    assert ds_mem_read_cart_data32(mut m, true) == 0x0000_00C2u32
+    assert (m.cart.romctrl & 0x8000_0000u32) == 0u32
+
+    // ARM7 sees WRAMCNT as 0x0400_0241 and as the high byte of 0x0400_0240.
+    ds_mem_write8(mut m, true, 0x0400_0247u32, 1u8)
+    assert (ds_mem_read16(m, false, 0x0400_0240u32) >> 8u16) == 1u16
+    ds_mem_write16(mut m, false, 0x0400_0240u32, 0x0200u16)
+    assert ds_mem_read8(m, true, 0x0400_0247u32) == 2u8
+    assert ds_mem_read8(m, false, 0x0400_0241u32) == 2u8
+}
+
+test "ds mem arm7 low bios open bus and dma io7 log" {
+    let m = ds_mem_new()
+    assert ds_mem_read32(m, false, 0x0000_0000u32) == 0u32
+    m.last_bios_word = 0xE60B_1052u32
+    assert ds_mem_read32(m, false, 0x0000_0000u32) == 0xE60B_1052u32
+    assert ds_mem_read16(m, false, 0x0000_0000u32) == 0x1052u16
+    assert ds_mem_read16(m, false, 0x0000_0002u32) == 0xE60Bu16
+    assert ds_mem_read8(m, false, 0x0000_0000u32) == 0x52u8
+    assert ds_mem_read8(m, false, 0x0000_0003u32) == 0xE6u8
+    assert ds_mem_read32(m, true, 0x0000_8000u32) == 0u32
+
+    let d = ds_mem_new()
+    d.dma7_sad[1u64] = 0x0200_0000u32
+    d.dma7_dad[1u64] = 0x0200_0010u32
+    d.dma7_cnt[1u64] = 1u32
+    ds_run_dma(mut d, false, 1u64)
+    assert ds_mem_read32(d, false, 0x0400_0F00u32) == 1u32
+    assert ds_mem_read32(d, false, 0x0400_0F04u32) == 0x0200_0000u32
+    assert ds_mem_read32(d, false, 0x0400_0F08u32) == 0x0200_0010u32
+    assert ds_mem_read8(d, false, 0x0400_0F0Cu32) == 0x01u8
+    assert ds_mem_read8(d, false, 0x0400_0F0Du32) == 0xA5u8
+    d.dma9_sad[2u64] = 0x0200_0020u32
+    d.dma9_dad[2u64] = 0x0200_0030u32
+    d.dma9_cnt[2u64] = 3u32
+    ds_run_dma(mut d, true, 2u64)
+    assert ds_mem_read32(d, false, 0x0400_0F00u32) == 3u32
+    assert ds_mem_read8(d, false, 0x0400_0F0Cu32) == 0x12u8
+    assert ds_mem_read8(d, false, 0x0400_0F0Du32) == 0xA5u8
+}
+
+test "ds mem vram and vramcnt epochs bump on writes only" {
+    let m = ds_mem_new()
+    assert m.vram_epoch == 0u64
+    assert m.vramcnt_epoch == 0u64
+
+    // Enable bank A for A_BG (MST=1): VRAMCNT write bumps vramcnt_epoch.
+    ds_mem_write8(mut m, true, 0x0400_0240u32, 0x81u8)
+    assert m.vramcnt_epoch == 1u64
+    assert ds_mem_read8(m, true, 0x0400_0240u32) == 0x81u8
+    assert m.vramcnt_epoch == 1u64
+
+    // Reads of VRAM do not bump.
+    assert ds_mem_read8(m, true, 0x0600_0000u32) == 0u8
+    assert ds_mem_read16(m, true, 0x0600_0000u32) == 0u16
+    assert ds_mem_read32(m, true, 0x0600_0000u32) == 0u32
+    assert m.vram_epoch == 0u64
+
+    // 8/16/32-bit writes through CPU region bump.
+    ds_mem_write8(mut m, true, 0x0600_0000u32, 0x11u8)
+    assert m.vram_epoch == 1u64
+    ds_mem_write16(mut m, true, 0x0600_0002u32, 0x2233u16)
+    assert m.vram_epoch == 3u64
+    ds_mem_write32(mut m, true, 0x0600_0004u32, 0x4455_6677u32)
+    assert m.vram_epoch == 7u64
+
+    // Fast paths fall through to the slow write for VRAM.
+    ds_mem_write16_fast(mut m, true, 0x0600_0010u32, 0x8899u16)
+    assert m.vram_epoch == 9u64
+    ds_mem_write32_fast(mut m, true, 0x0600_0014u32, 0xAA00_BBCCu32)
+    assert m.vram_epoch == 13u64
+
+    // Direct region helper also bumps.
+    ds_vram_write_region(mut m, DS_VRAM_USE_A_BG, 0u32, 0x55u8)
+    assert m.vram_epoch == 14u64
+
+    // DMA writes to VRAM go through ds_mem_write16.
+    m.dma9_sad[0u64] = 0x0200_0000u32
+    m.dma9_dad[0u64] = 0x0600_0020u32
+    m.dma9_cnt[0u64] = 4u32
+    ds_run_dma(mut m, true, 0u64)
+    assert m.vram_epoch == 22u64
+
+    // WRAMCNT (0x247) does not touch vramcnt_epoch; 16/32-bit writes to
+    // VRAMCNT registers route through ds_mem_write8.
+    ds_mem_write8(mut m, true, 0x0400_0247u32, 1u8)
+    assert m.vramcnt_epoch == 1u64
+    ds_mem_write16(mut m, true, 0x0400_0242u32, 0x8080u16)
+    assert m.vramcnt_epoch == 3u64
+    ds_mem_write32(mut m, true, 0x0400_0244u32, 0x8080_8080u32)
+    assert m.vramcnt_epoch == 6u64
+
+    // A fresh DsMem resets both epochs.
+    let fresh = ds_mem_new()
+    assert fresh.vram_epoch == 0u64
+    assert fresh.vramcnt_epoch == 0u64
 }

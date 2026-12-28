@@ -27,6 +27,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@v1
         with:
@@ -136,7 +141,7 @@ jobs:
             blood --version
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Blood compiler not found (~/.blood/bin/blood missing and vars.BLOOD_DOWNLOAD_URL unset). To enable full Blood checks, C-ABI tests, and Blood vs Rust benchmark runs in CI, set the repository variable BLOOD_DOWNLOAD_URL (Settings -> Secrets and variables -> Actions -> Variables) to a verified Blood release archive or pre-populate ~/.blood in the cache."
+            echo "::notice::Blood compiler not found (~/.blood/bin/blood missing and vars.BLOOD_DOWNLOAD_URL unset). To enable full Blood checks, C-ABI tests, WASM E2E, and Blood vs Rust benchmark runs in CI, set the repository variable BLOOD_DOWNLOAD_URL (Settings -> Secrets and variables -> Actions -> Variables) to a verified Blood release archive or pre-populate ~/.blood in the cache."
           fi
 
       - name: Blood typecheck and unit tests
@@ -159,6 +164,22 @@ jobs:
             -o target/test_cabi
           ./target/test_cabi
 
+      - name: Build Blood WASM core (`dust_wasm`)
+        if: steps.blood.outputs.available == 'true'
+        working-directory: experiments/blood-dust
+        run: |
+          mkdir -p target
+          blood build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt z \
+            -o target/dust_blood.wasm
+          ls -l target/dust_blood.wasm
+
+      - name: Run Blood WASM E2E and homebrew ROM shell checks
+        if: steps.blood.outputs.available == 'true'
+        working-directory: experiments/blood-dust
+        run: |
+          node packages/wasm/run_e2e_wasm.mjs target/dust_blood.wasm
+          node packages/wasm/run_e2e_wasm_rom.mjs target/dust_blood.wasm
+
       - name: Run Blood vs Rust full benchmark suite (3 interleaved runs)
         if: steps.blood.outputs.available == 'true'
         run: |
@@ -171,6 +192,28 @@ jobs:
           ./experiments/blood-dust/bench.sh --homebrew \
             | tee experiments/blood-dust/target/blood-homebrew-report.md
 
+      - name: Run Blood vs Rust ROM comparison (homebrew DS ROM, 30 frames)
+        if: steps.blood.outputs.available == 'true'
+        run: |
+          ./experiments/blood-dust/bench.sh --rom-only \
+            --rom experiments/blood-dust/target/roms/homebrew_ds.nds \
+            --rom-frames 30 --runs 1 \
+            | tee experiments/blood-dust/target/blood-rom-report.md
+
+      - name: Run Blood vs Rust ROM parity (5 homebrew DS ROMs, 30 frames)
+        if: steps.blood.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          for rom in homebrew_ds.nds homebrew_ds_bg4.nds homebrew_ds_obj.nds homebrew_ds_affine.nds homebrew_ds_3d.nds; do
+            echo "==> compare_roms: $rom (30 frames)"
+            python3 experiments/blood-dust/tools/compare_roms.py \
+              --rom "experiments/blood-dust/target/roms/$rom" \
+              --frames 30 \
+              --blood-bin experiments/blood-dust/target/dust-blood-bench \
+              --rust-bin experiments/blood-dust/rust-bench/target/release/dust-rust-bench \
+              --require-all
+          done | tee experiments/blood-dust/target/blood-rom-parity-report.md
+
       - name: Upload benchmark report artifacts
         if: steps.blood.outputs.available == 'true'
         uses: actions/upload-artifact@v4
@@ -179,5 +222,7 @@ jobs:
           path: |
             experiments/blood-dust/target/blood-bench-report.md
             experiments/blood-dust/target/blood-homebrew-report.md
+            experiments/blood-dust/target/blood-rom-report.md
+            experiments/blood-dust/target/blood-rom-parity-report.md
           if-no-files-found: warn
           retention-days: 14

@@ -1,0 +1,2459 @@
+namespace dust_ds
+
+// Versioned, zero-unsafe Nintendo DS savestates covering every subsystem
+// exposed by the Blood DS package:
+//   - DsCore: frame_count, entries, input, audio buffer, mem, arm9/arm7, spu
+//   - DsMem: RAM/TCM/SWRAM/WRAM7, palette, OAM, VRAM, I/O banks, GPU3D,
+//     SPI, RTC, Slot-1 cartridge, VRAMCNT/WRAMCNT/POWCNT, KEYINPUT/EXTKEYIN,
+//     KEYCNT/EXMEMCNT, touch sample, timer clocks, VRAM epochs, DMA, IRQ/IE/IME,
+//     IPC, DIV/SQRT, POSTFLG, code cache metadata
+//   - DsCpu: full ARM9/ARM7 registers, banked regs, SPSRs, CP15, block cache
+//   - DsGpu3d: matrices/lighting/FIFO/geometry RAMs/display latch/renderer
+//     registers, texture VRAM/palette, VRAM sync epoch latches, scratch buffers
+//   - DsSpu: AudioMixer + DsAudio channels/capture/globals + SPU counters
+//   - DsCart: ROM map, ROM commands, backup EEPROM/FRAM/FLASH, KEY1 state
+//   - DsSpi: SPI controller, cycle timing/transfer count, firmware flash, PMIC, TSC
+//   - DsRtc: bit-bang state, latched date/time, alarm/int registers
+//
+// Formats are little-endian with a 12-byte header:
+//   magic u32 ("DSSV" on disk, 0x5653_5344 LE), version u32, kind u32.
+// Version 3 adds IPC FIFO/control/pending and Slot-1 data-port shadow state.
+// Version 4 adds DsCpu timing state (data_cycles, prefetch_nseq); timing
+// tables are rebuilt from CP15 state on load.
+// Version 5 adds DsMem keypad/EXMEMCNT/touch/timer clocks/VRAM epochs and the
+// ARM7 HLE BIOS open-bus word, DsSpi cycle_timing/transfer_cycles, DsGpu3d
+// VRAM sync epoch latches, DsCore scheduler balances, and the remaining
+// DsCpu step_cycles/ARM7/Thumb block caches.
+// Version 6 adds DsCore sched_audio_next (exact next audio-sample timestamp).
+// Version 7 adds DsMem audio_restart_mask (channel stop/start edges between
+// audio sample boundaries).
+// Version 8 adds DsMem div_due/sqrt_due (busy DIV/SQRT completion deadlines);
+// version 7 states are no longer accepted.
+// Loads canonicalize derived invariants (EXMEMCNT -> cart access, non-cyclic
+// SPI transfer count, synced timer clocks, stale GPU VRAM sync latches).
+// Every deserializer validates magic/version/kind, exact buffer sizes and
+// fixed-length vector shapes before assigning state (transactional loads).
+//
+// DsMem owns DsCart/DsSpi/DsRtc, all serialized inside the mem codec, so
+// ds_savestate_save_core/load_core covers the complete DsCore (including ROM
+// bytes and metadata). ds_savestate_save_full/load_full remains a compatible
+// wrapper that also carries explicit standalone cart/spi/rtc views.
+
+pub const DS_SAVESTATE_MAGIC: u32 = 0x5653_5344u32 // "DSSV" little-endian
+pub const DS_SAVESTATE_VERSION: u32 = 8u32
+
+pub const DS_SV_KIND_CORE: u32 = 1u32
+pub const DS_SV_KIND_MEM: u32 = 2u32
+pub const DS_SV_KIND_CPU: u32 = 3u32
+pub const DS_SV_KIND_GPU3D: u32 = 4u32
+pub const DS_SV_KIND_SPU: u32 = 5u32
+pub const DS_SV_KIND_CART: u32 = 6u32
+pub const DS_SV_KIND_SPI: u32 = 7u32
+pub const DS_SV_KIND_RTC: u32 = 8u32
+pub const DS_SV_KIND_FULL: u32 = 9u32
+
+// Caps applied before allocating/reading variable-length fields.
+const DS_SV_MAX_ROM: u64 = 0x2000_0000u64
+const DS_SV_MAX_BACKUP: u64 = 0x10_0000u64
+const DS_SV_MAX_CART_OUTPUT: u64 = 0x4000u64
+const DS_SV_MAX_KEY_BUF: u64 = 0x1000u64
+const DS_SV_MAX_FLASH_CONTENTS: u64 = 0x10_0000u64
+const DS_SV_MAX_AUDIO_SAMPLES: u64 = 1_048_576u64
+const DS_SV_MAX_STR: u64 = 4096u64
+const DS_SV_MAX_CPU_BLOCKS: u64 = DS_BLK_COUNT
+const DS_SV_MAX_CPU_OPS: u64 = DS_BLK_COUNT * DS_BLK_MAX_OPS
+const DS_SV_CODE_RAM_PAGES: u64 = 1024u64
+const DS_SV_G3D_POS_STACK: u64 = 32u64 * 2u64 * 16u64
+const DS_SV_G3D_LINE_COLOR: u64 = 256u64
+const DS_SV_G3D_LINE_DEPTH: u64 = 258u64
+const DS_SV_G3D_FRAME_COLOR: u64 = 192u64 * 256u64
+const DS_SV_G3D_FRAME_DEPTH: u64 = 194u64 * 258u64
+const DS_SV_G3D_FRAME_DONE: u64 = 192u64
+
+@overflow(wrap)
+priv fn ds_sv_write_header(mut out: Vec<u8>, kind: u32) {
+    out.push_u32_le(DS_SAVESTATE_MAGIC)
+    out.push_u32_le(DS_SAVESTATE_VERSION)
+    out.push_u32_le(kind)
+}
+
+@overflow(wrap)
+priv fn ds_sv_read_header(mut r: std.bytes.Reader, kind: u32) -> Result<(), str> {
+    let .Some(magic) = r.u32_le() else { return .Err("truncated DS savestate header") }
+    let .Some(ver) = r.u32_le() else { return .Err("truncated DS savestate header") }
+    let .Some(in_kind) = r.u32_le() else { return .Err("truncated DS savestate header") }
+    if magic != DS_SAVESTATE_MAGIC { return .Err("invalid DS savestate magic") }
+    if ver != DS_SAVESTATE_VERSION { return .Err("unsupported DS savestate version") }
+    if in_kind != kind { return .Err("unexpected DS savestate kind") }
+    .Ok(())
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_bool(mut out: Vec<u8>, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_bool(mut r: std.bytes.Reader) -> Result<bool, str> {
+    let .Some(v) = r.u8() else { return .Err("truncated DS savestate bool") }
+    if v > 1u8 { return .Err("invalid DS savestate bool") }
+    .Ok(v != 0u8)
+}
+
+@overflow(wrap)
+priv fn ds_sv_write_blob(mut out: Vec<u8>, v: [u8]) {
+    out.push_u32_le(v.len().to_u32())
+    if v.len() > 0u64 { out.push_bytes(v) }
+}
+
+@overflow(wrap)
+priv fn ds_sv_read_blob(mut r: std.bytes.Reader, max_len: u64) -> Result<Vec<u8>, str> {
+    let .Some(len_u32) = r.u32_le() else { return .Err("truncated DS savestate blob") }
+    let len: u64 = len_u32.to_u64()
+    if len > max_len || r.remaining() < len {
+        return .Err("invalid DS savestate blob length")
+    }
+    let .Some(src) = r.take(len) else { return .Err("truncated DS savestate blob") }
+    let v: Vec<u8> = Vec.with_capacity<u8>(len)
+    if len > 0u64 { v.push_bytes(src) }
+    .Ok(v)
+}
+
+@overflow(wrap)
+priv fn ds_sv_read_blob_exact(mut r: std.bytes.Reader, expected: u64) -> Result<Vec<u8>, str> {
+    let v: Vec<u8> = ds_sv_read_blob(mut r, expected)?
+    if v.len() != expected { return .Err("bad DS savestate blob length") }
+    .Ok(v)
+}
+
+@overflow(wrap)
+priv fn ds_sv_write_str(mut out: Vec<u8>, v: str) {
+    out.push_u32_le(v.len().to_u32())
+    for i in 0u64..v.len() {
+        out.push_byte(v.byte(i))
+    }
+}
+
+@overflow(wrap)
+priv fn ds_sv_read_str(mut r: std.bytes.Reader) -> Result<str, str> {
+    let .Some(len_u32) = r.u32_le() else { return .Err("truncated DS savestate str") }
+    let len: u64 = len_u32.to_u64()
+    if len > DS_SV_MAX_STR || r.remaining() < len {
+        return .Err("invalid DS savestate str length")
+    }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        let .Some(b) = r.u8() else { return .Err("truncated DS savestate str") }
+        bytes.push_byte(b)
+    }
+    let s: str = try { bytes.to_str()? } catch { _ => return .Err("invalid DS savestate str") }
+    .Ok(s)
+}
+
+@overflow(wrap)
+priv fn ds_sv_write_u8_array(mut out: Vec<u8>, v: [u8]) {
+    for i in 0u64..v.len() {
+        out.push_byte(v[i])
+    }
+}
+
+@overflow(wrap)
+priv fn ds_sv_write_u32_vec(mut out: Vec<u8>, v: [u32]) {
+    out.push_u32_le(v.len().to_u32())
+    for i in 0u64..v.len() {
+        out.push_u32_le(v[i])
+    }
+}
+
+@overflow(wrap)
+priv fn ds_sv_read_u32_vec(mut r: std.bytes.Reader, max_len: u64) -> Result<Vec<u32>, str> {
+    let .Some(len_u32) = r.u32_le() else { return .Err("truncated DS savestate u32 vec") }
+    let len: u64 = len_u32.to_u64()
+    if len > max_len || r.remaining() < len * 4u64 {
+        return .Err("invalid DS savestate u32 vec length")
+    }
+    let v: Vec<u32> = Vec.with_capacity<u32>(len)
+    for _ in 0u64..len {
+        let .Some(x) = r.u32_le() else { return .Err("truncated DS savestate u32 vec") }
+        v.push(x)
+    }
+    .Ok(v)
+}
+
+@overflow(wrap)
+priv fn ds_sv_write_i32_vec(mut out: Vec<u8>, v: [i32]) {
+    out.push_u32_le(v.len().to_u32())
+    for i in 0u64..v.len() {
+        out.push_u32_le(v[i].to_u32())
+    }
+}
+
+@overflow(wrap)
+priv fn ds_sv_read_i32_vec(mut r: std.bytes.Reader, max_len: u64) -> Result<Vec<i32>, str> {
+    let .Some(len_u32) = r.u32_le() else { return .Err("truncated DS savestate i32 vec") }
+    let len: u64 = len_u32.to_u64()
+    if len > max_len || r.remaining() < len * 4u64 {
+        return .Err("invalid DS savestate i32 vec length")
+    }
+    let v: Vec<i32> = Vec.with_capacity<i32>(len)
+    for _ in 0u64..len {
+        let .Some(x) = r.u32_le() else { return .Err("truncated DS savestate i32 vec") }
+        v.push(x.to_i32())
+    }
+    .Ok(v)
+}
+
+// ---------------------------------------------------------------------------
+// SPU / Audio
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ds_sv_put_audio_mixer(mut out: Vec<u8>, m: AudioMixer) {
+    out.push_u32_le(m.channels.len().to_u32())
+    for i in 0u64..m.channels.len() {
+        let ch: AudioChannel = m.channels[i]
+        out.push_byte(ch.fmt)
+        out.push_u32_le(ch.volume.to_u32())
+        out.push_u32_le(ch.volume_shift)
+        out.push_u64_le(ch.pan.to_u64())
+        out.push_u64_le(ch.psg_duty)
+        out.push_u32_le(ch.timer_reload)
+        out.push_u32_le(ch.timer_counter)
+        out.push_u32_le(ch.cur_sample_index.to_u32())
+        out.push_u64_le(ch.cur_src_off)
+        out.push_u64_le(ch.total_size)
+        out.push_u32_le(ch.total_samples.to_u32())
+        out.push_u32_le(ch.loop_start_sample_index.to_u32())
+        out.push_u16_le(ch.last_sample.to_u16())
+        out.push_u16_le(ch.adpcm_value.to_u16())
+        out.push_u16_le(ch.loop_start_adpcm_value.to_u16())
+        out.push_u32_le(ch.adpcm_index.to_u32())
+        out.push_u32_le(ch.loop_start_adpcm_index.to_u32())
+        out.push_byte(ch.adpcm_byte)
+        out.push_u16_le(ch.noise_lfsr)
+    }
+    ds_sv_write_blob(mut out, m.pcm_ram.view_of())
+    out.push_u64_le(m.master_volume.to_u64())
+    out.push_u64_le(m.bias.to_u64())
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_audio_mixer(mut r: std.bytes.Reader) -> Result<AudioMixer, str> {
+    let .Some(ch_count_u32) = r.u32_le() else { return .Err("truncated DS audio mixer") }
+    let ch_count: u64 = ch_count_u32.to_u64()
+    if ch_count != 16u64 { return .Err("bad DS audio mixer channel count") }
+    let channels: Vec<AudioChannel> = Vec.with_capacity<AudioChannel>(ch_count)
+    for _ in 0u64..ch_count {
+        let .Some(fmt) = r.u8() else { return .Err("truncated DS audio mixer") }
+        let .Some(volume) = r.u32_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(volume_shift) = r.u32_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(pan) = r.u64_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(psg_duty) = r.u64_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(timer_reload) = r.u32_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(timer_counter) = r.u32_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(cur_sample_index) = r.u32_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(cur_src_off) = r.u64_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(total_size) = r.u64_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(total_samples) = r.u32_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(loop_start_sample_index) = r.u32_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(last_sample) = r.u16_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(adpcm_value) = r.u16_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(loop_start_adpcm_value) = r.u16_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(adpcm_index) = r.u32_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(loop_start_adpcm_index) = r.u32_le() else { return .Err("truncated DS audio mixer") }
+        let .Some(adpcm_byte) = r.u8() else { return .Err("truncated DS audio mixer") }
+        let .Some(noise_lfsr) = r.u16_le() else { return .Err("truncated DS audio mixer") }
+        channels.push(AudioChannel {
+            fmt: fmt
+            volume: volume.to_i32()
+            volume_shift: volume_shift
+            pan: pan.to_i64()
+            psg_duty: psg_duty
+            timer_reload: timer_reload
+            timer_counter: timer_counter
+            cur_sample_index: cur_sample_index.to_i32()
+            cur_src_off: cur_src_off
+            total_size: total_size
+            total_samples: total_samples.to_i32()
+            loop_start_sample_index: loop_start_sample_index.to_i32()
+            last_sample: last_sample.to_i16()
+            adpcm_value: adpcm_value.to_i16()
+            loop_start_adpcm_value: loop_start_adpcm_value.to_i16()
+            adpcm_index: adpcm_index.to_i32()
+            loop_start_adpcm_index: loop_start_adpcm_index.to_i32()
+            adpcm_byte: adpcm_byte
+            noise_lfsr: noise_lfsr
+        })
+    }
+    let pcm_ram: Vec<u8> = ds_sv_read_blob_exact(mut r, 16u64 * 512u64)?
+    let .Some(master_volume) = r.u64_le() else { return .Err("truncated DS audio mixer") }
+    let .Some(bias) = r.u64_le() else { return .Err("truncated DS audio mixer") }
+    .Ok(AudioMixer {
+        channels: channels
+        pcm_ram: pcm_ram
+        master_volume: master_volume.to_i64()
+        bias: bias.to_i64()
+    })
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_ds_audio_channel(mut out: Vec<u8>, c: DsAudioChannel) {
+    out.push_byte(c.index)
+    out.push_u32_le(c.control)
+    out.push_u32_le(c.seen_control)
+    out.push_u32_le(c.volume.to_u32())
+    out.push_u32_le(c.volume_shift)
+    out.push_u32_le(c.pan.to_u32())
+    out.push_byte(c.repeat_mode)
+    out.push_byte(c.format)
+    ds_sv_put_bool(mut out, c.start)
+    out.push_u32_le(c.src_addr)
+    out.push_u32_le(c.timer_reload)
+    out.push_u32_le(c.timer_counter)
+    out.push_u32_le(c.loop_start)
+    out.push_u32_le(c.loop_len)
+    out.push_u32_le(c.loop_start_sample_index)
+    out.push_u32_le(c.total_size)
+    out.push_u32_le(c.total_samples)
+    out.push_u32_le(c.cur_sample_index.to_u32())
+    out.push_u32_le(c.cur_src_off)
+    out.push_u16_le(c.last_sample.to_u16())
+    out.push_byte(c.fifo_read_pos)
+    out.push_byte(c.fifo_write_pos)
+    ds_sv_write_u8_array(mut out, c.fifo)
+    out.push_u16_le(c.adpcm_value.to_u16())
+    out.push_u16_le(c.loop_start_adpcm_value.to_u16())
+    out.push_u32_le(c.adpcm_index.to_u32())
+    out.push_u32_le(c.loop_start_adpcm_index.to_u32())
+    out.push_byte(c.adpcm_byte)
+    out.push_u16_le(c.noise_lfsr)
+    out.push_u64_le(c.last_update_time)
+    ds_sv_put_bool(mut out, c.raw_stop_pending)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_ds_audio_channel(mut r: std.bytes.Reader) -> Result<DsAudioChannel, str> {
+    let .Some(index) = r.u8() else { return .Err("truncated DS audio channel") }
+    let .Some(control) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(seen_control) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(volume) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(volume_shift) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(pan) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(repeat_mode) = r.u8() else { return .Err("truncated DS audio channel") }
+    let .Some(format) = r.u8() else { return .Err("truncated DS audio channel") }
+    let start: bool = ds_sv_get_bool(mut r)?
+    let .Some(src_addr) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(timer_reload) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(timer_counter) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(loop_start) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(loop_len) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(loop_start_sample_index) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(total_size) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(total_samples) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(cur_sample_index) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(cur_src_off) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(last_sample) = r.u16_le() else { return .Err("truncated DS audio channel") }
+    let .Some(fifo_read_pos) = r.u8() else { return .Err("truncated DS audio channel") }
+    let .Some(fifo_write_pos) = r.u8() else { return .Err("truncated DS audio channel") }
+    let fifo: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        let .Some(b) = r.u8() else { return .Err("truncated DS audio channel") }
+        fifo[i] = b
+    }
+    let .Some(adpcm_value) = r.u16_le() else { return .Err("truncated DS audio channel") }
+    let .Some(loop_start_adpcm_value) = r.u16_le() else { return .Err("truncated DS audio channel") }
+    let .Some(adpcm_index) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(loop_start_adpcm_index) = r.u32_le() else { return .Err("truncated DS audio channel") }
+    let .Some(adpcm_byte) = r.u8() else { return .Err("truncated DS audio channel") }
+    let .Some(noise_lfsr) = r.u16_le() else { return .Err("truncated DS audio channel") }
+    let .Some(last_update_time) = r.u64_le() else { return .Err("truncated DS audio channel") }
+    let raw_stop_pending: bool = ds_sv_get_bool(mut r)?
+    .Ok(DsAudioChannel {
+        index: index
+        control: control
+        seen_control: seen_control
+        volume: volume.to_i32()
+        volume_shift: volume_shift
+        pan: pan.to_i32()
+        repeat_mode: repeat_mode
+        format: format
+        start: start
+        src_addr: src_addr
+        timer_reload: timer_reload
+        timer_counter: timer_counter
+        loop_start: loop_start
+        loop_len: loop_len
+        loop_start_sample_index: loop_start_sample_index
+        total_size: total_size
+        total_samples: total_samples
+        cur_sample_index: cur_sample_index.to_i32()
+        cur_src_off: cur_src_off
+        last_sample: last_sample.to_i16()
+        fifo_read_pos: fifo_read_pos
+        fifo_write_pos: fifo_write_pos
+        fifo: fifo
+        adpcm_value: adpcm_value.to_i16()
+        loop_start_adpcm_value: loop_start_adpcm_value.to_i16()
+        adpcm_index: adpcm_index.to_i32()
+        loop_start_adpcm_index: loop_start_adpcm_index.to_i32()
+        adpcm_byte: adpcm_byte
+        noise_lfsr: noise_lfsr
+        last_update_time: last_update_time
+        raw_stop_pending: raw_stop_pending
+    })
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_ds_audio_capture(mut out: Vec<u8>, c: DsAudioCapture) {
+    out.push_byte(c.control)
+    out.push_byte(c.seen_control)
+    out.push_u16_le(c.seen_buffer_words)
+    ds_sv_put_bool(mut out, c.addition_enabled)
+    out.push_u32_le(c.buffer_pos)
+    out.push_u32_le(c.buffer_len)
+    out.push_u32_le(c.dst_start_addr)
+    out.push_u32_le(c.dst_end_addr)
+    out.push_u32_le(c.cur_dst_addr)
+    out.push_u16_le(c.timer_reload)
+    out.push_u32_le(c.timer_counter)
+    ds_sv_put_bool(mut out, c.fifo_read_half)
+    out.push_byte(c.fifo_write_pos)
+    ds_sv_write_u8_array(mut out, c.fifo)
+    ds_sv_put_bool(mut out, c.raw_stop_pending)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_ds_audio_capture(mut r: std.bytes.Reader) -> Result<DsAudioCapture, str> {
+    let .Some(control) = r.u8() else { return .Err("truncated DS audio capture") }
+    let .Some(seen_control) = r.u8() else { return .Err("truncated DS audio capture") }
+    let .Some(seen_buffer_words) = r.u16_le() else { return .Err("truncated DS audio capture") }
+    let addition_enabled: bool = ds_sv_get_bool(mut r)?
+    let .Some(buffer_pos) = r.u32_le() else { return .Err("truncated DS audio capture") }
+    let .Some(buffer_len) = r.u32_le() else { return .Err("truncated DS audio capture") }
+    let .Some(dst_start_addr) = r.u32_le() else { return .Err("truncated DS audio capture") }
+    let .Some(dst_end_addr) = r.u32_le() else { return .Err("truncated DS audio capture") }
+    let .Some(cur_dst_addr) = r.u32_le() else { return .Err("truncated DS audio capture") }
+    let .Some(timer_reload) = r.u16_le() else { return .Err("truncated DS audio capture") }
+    let .Some(timer_counter) = r.u32_le() else { return .Err("truncated DS audio capture") }
+    let fifo_read_half: bool = ds_sv_get_bool(mut r)?
+    let .Some(fifo_write_pos) = r.u8() else { return .Err("truncated DS audio capture") }
+    let fifo: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        let .Some(b) = r.u8() else { return .Err("truncated DS audio capture") }
+        fifo[i] = b
+    }
+    let raw_stop_pending: bool = ds_sv_get_bool(mut r)?
+    .Ok(DsAudioCapture {
+        control: control
+        seen_control: seen_control
+        seen_buffer_words: seen_buffer_words
+        addition_enabled: addition_enabled
+        buffer_pos: buffer_pos
+        buffer_len: buffer_len
+        dst_start_addr: dst_start_addr
+        dst_end_addr: dst_end_addr
+        cur_dst_addr: cur_dst_addr
+        timer_reload: timer_reload
+        timer_counter: timer_counter
+        fifo_read_half: fifo_read_half
+        fifo_write_pos: fifo_write_pos
+        fifo: fifo
+        raw_stop_pending: raw_stop_pending
+    })
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_ds_audio(mut out: Vec<u8>, a: DsAudio) {
+    out.push_u32_le(a.channels.len().to_u32())
+    for i in 0u64..a.channels.len() {
+        ds_sv_put_ds_audio_channel(mut out, a.channels[i])
+    }
+    out.push_u32_le(a.capture.len().to_u32())
+    for i in 0u64..a.capture.len() {
+        ds_sv_put_ds_audio_capture(mut out, a.capture[i])
+    }
+    out.push_u16_le(a.control)
+    out.push_u16_le(a.seen_control)
+    out.push_u64_le(a.bias.to_u64())
+    out.push_u16_le(a.seen_bias)
+    out.push_u64_le(a.master_volume.to_u64())
+    out.push_u64_le(a.clock)
+    ds_sv_put_bool(mut out, a.use_io9)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_ds_audio(mut r: std.bytes.Reader) -> Result<DsAudio, str> {
+    let .Some(ch_count_u32) = r.u32_le() else { return .Err("truncated DS audio") }
+    let ch_count: u64 = ch_count_u32.to_u64()
+    if ch_count != 16u64 { return .Err("bad DS audio channel count") }
+    let channels: Vec<DsAudioChannel> = Vec.with_capacity<DsAudioChannel>(ch_count)
+    for _ in 0u64..ch_count {
+        channels.push(ds_sv_get_ds_audio_channel(mut r)?)
+    }
+    let .Some(cap_count_u32) = r.u32_le() else { return .Err("truncated DS audio") }
+    let cap_count: u64 = cap_count_u32.to_u64()
+    if cap_count != 2u64 { return .Err("bad DS audio capture count") }
+    let capture: Vec<DsAudioCapture> = Vec.with_capacity<DsAudioCapture>(cap_count)
+    for _ in 0u64..cap_count {
+        capture.push(ds_sv_get_ds_audio_capture(mut r)?)
+    }
+    let .Some(control) = r.u16_le() else { return .Err("truncated DS audio") }
+    let .Some(seen_control) = r.u16_le() else { return .Err("truncated DS audio") }
+    let .Some(bias) = r.u64_le() else { return .Err("truncated DS audio") }
+    let .Some(seen_bias) = r.u16_le() else { return .Err("truncated DS audio") }
+    let .Some(master_volume) = r.u64_le() else { return .Err("truncated DS audio") }
+    let .Some(clock) = r.u64_le() else { return .Err("truncated DS audio") }
+    let use_io9: bool = ds_sv_get_bool(mut r)?
+    .Ok(DsAudio {
+        channels: channels
+        capture: capture
+        control: control
+        seen_control: seen_control
+        bias: bias.to_i64()
+        seen_bias: seen_bias
+        master_volume: master_volume.to_i64()
+        clock: clock
+        use_io9: use_io9
+    })
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_spu(mut out: Vec<u8>, s: DsSpu) {
+    ds_sv_put_audio_mixer(mut out, s.mixer)
+    ds_sv_put_ds_audio(mut out, s.audio)
+    ds_sv_put_bool(mut out, s.enabled)
+    out.push_byte(s.cap0_cnt)
+    out.push_byte(s.cap1_cnt)
+    out.push_u64_le(s.samples_generated)
+    out.push_u64_le(s.cycle_accum)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_spu(mut r: std.bytes.Reader) -> Result<DsSpu, str> {
+    let mixer: AudioMixer = ds_sv_get_audio_mixer(mut r)?
+    let audio: DsAudio = ds_sv_get_ds_audio(mut r)?
+    let enabled: bool = ds_sv_get_bool(mut r)?
+    let .Some(cap0_cnt) = r.u8() else { return .Err("truncated DS spu") }
+    let .Some(cap1_cnt) = r.u8() else { return .Err("truncated DS spu") }
+    let .Some(samples_generated) = r.u64_le() else { return .Err("truncated DS spu") }
+    let .Some(cycle_accum) = r.u64_le() else { return .Err("truncated DS spu") }
+    .Ok(DsSpu {
+        mixer: mixer
+        audio: audio
+        enabled: enabled
+        cap0_cnt: cap0_cnt
+        cap1_cnt: cap1_cnt
+        samples_generated: samples_generated
+        cycle_accum: cycle_accum
+    })
+}
+
+// ---------------------------------------------------------------------------
+// GPU3D
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ds_sv_put_g3d_vertex(mut out: Vec<u8>, v: DsG3dVertex) {
+    out.push_u32_le(v.x.to_u32())
+    out.push_u32_le(v.y.to_u32())
+    out.push_u32_le(v.z.to_u32())
+    out.push_u32_le(v.w.to_u32())
+    out.push_u16_le(v.u.to_u16())
+    out.push_u16_le(v.v.to_u16())
+    out.push_byte(v.r)
+    out.push_byte(v.g)
+    out.push_byte(v.b)
+    out.push_byte(v.a)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_g3d_vertex(mut r: std.bytes.Reader) -> Result<DsG3dVertex, str> {
+    let .Some(x) = r.u32_le() else { return .Err("truncated DS g3d vertex") }
+    let .Some(y) = r.u32_le() else { return .Err("truncated DS g3d vertex") }
+    let .Some(z) = r.u32_le() else { return .Err("truncated DS g3d vertex") }
+    let .Some(w) = r.u32_le() else { return .Err("truncated DS g3d vertex") }
+    let .Some(u) = r.u16_le() else { return .Err("truncated DS g3d vertex") }
+    let .Some(v) = r.u16_le() else { return .Err("truncated DS g3d vertex") }
+    let .Some(rr) = r.u8() else { return .Err("truncated DS g3d vertex") }
+    let .Some(gg) = r.u8() else { return .Err("truncated DS g3d vertex") }
+    let .Some(bb) = r.u8() else { return .Err("truncated DS g3d vertex") }
+    let .Some(aa) = r.u8() else { return .Err("truncated DS g3d vertex") }
+    .Ok(DsG3dVertex {
+        x: x.to_i32()
+        y: y.to_i32()
+        z: z.to_i32()
+        w: w.to_i32()
+        u: u.to_i16()
+        v: v.to_i16()
+        r: rr
+        g: gg
+        b: bb
+        a: aa
+    })
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_screen_vertex(mut out: Vec<u8>, v: DsG3dScreenVertex) {
+    out.push_u16_le(v.x)
+    out.push_u16_le(v.y)
+    out.push_u16_le(v.u.to_u16())
+    out.push_u16_le(v.v.to_u16())
+    out.push_u16_le(v.r)
+    out.push_u16_le(v.g)
+    out.push_u16_le(v.b)
+    out.push_u16_le(v.a)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_screen_vertex(mut r: std.bytes.Reader) -> Result<DsG3dScreenVertex, str> {
+    let .Some(x) = r.u16_le() else { return .Err("truncated DS g3d screen vertex") }
+    let .Some(y) = r.u16_le() else { return .Err("truncated DS g3d screen vertex") }
+    let .Some(u) = r.u16_le() else { return .Err("truncated DS g3d screen vertex") }
+    let .Some(v) = r.u16_le() else { return .Err("truncated DS g3d screen vertex") }
+    let .Some(rr) = r.u16_le() else { return .Err("truncated DS g3d screen vertex") }
+    let .Some(gg) = r.u16_le() else { return .Err("truncated DS g3d screen vertex") }
+    let .Some(bb) = r.u16_le() else { return .Err("truncated DS g3d screen vertex") }
+    let .Some(aa) = r.u16_le() else { return .Err("truncated DS g3d screen vertex") }
+    .Ok(DsG3dScreenVertex {
+        x: x
+        y: y
+        u: u.to_i16()
+        v: v.to_i16()
+        r: rr
+        g: gg
+        b: bb
+        a: aa
+    })
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_g3d_polygon(mut out: Vec<u8>, p: DsG3dPolygon) {
+    for i in 0u64..10u64 { out.push_u16_le(p.verts[i]) }
+    for i in 0u64..10u64 { out.push_u32_le(p.depth_values[i]) }
+    for i in 0u64..10u64 { out.push_u16_le(p.w_values[i]) }
+    out.push_byte(p.top_y)
+    out.push_byte(p.bot_y)
+    out.push_u16_le(p.tex_palette_base)
+    out.push_u32_le(p.tex_params)
+    out.push_u32_le(p.attrs)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_g3d_polygon(mut r: std.bytes.Reader) -> Result<DsG3dPolygon, str> {
+    let verts: [u16; 10] = [0u16; 10]
+    for i in 0u64..10u64 {
+        let .Some(v) = r.u16_le() else { return .Err("truncated DS g3d polygon") }
+        verts[i] = v
+    }
+    let depth_values: [u32; 10] = [0u32; 10]
+    for i in 0u64..10u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS g3d polygon") }
+        depth_values[i] = v
+    }
+    let w_values: [u16; 10] = [0u16; 10]
+    for i in 0u64..10u64 {
+        let .Some(v) = r.u16_le() else { return .Err("truncated DS g3d polygon") }
+        w_values[i] = v
+    }
+    let .Some(top_y) = r.u8() else { return .Err("truncated DS g3d polygon") }
+    let .Some(bot_y) = r.u8() else { return .Err("truncated DS g3d polygon") }
+    let .Some(tex_palette_base) = r.u16_le() else { return .Err("truncated DS g3d polygon") }
+    let .Some(tex_params) = r.u32_le() else { return .Err("truncated DS g3d polygon") }
+    let .Some(attrs) = r.u32_le() else { return .Err("truncated DS g3d polygon") }
+    .Ok(DsG3dPolygon {
+        verts: verts
+        depth_values: depth_values
+        w_values: w_values
+        top_y: top_y
+        bot_y: bot_y
+        tex_palette_base: tex_palette_base
+        tex_params: tex_params
+        attrs: attrs
+    })
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_gpu3d(mut out: Vec<u8>, g: DsGpu3d) {
+    out.push_u32_le(g.mtx_mode)
+    for i in 0u64..16u64 { out.push_u32_le(g.proj_mtx[i].to_u32()) }
+    for i in 0u64..16u64 { out.push_u32_le(g.pos_mtx[i].to_u32()) }
+    for i in 0u64..16u64 { out.push_u32_le(g.dir_mtx[i].to_u32()) }
+    for i in 0u64..16u64 { out.push_u32_le(g.tex_mtx[i].to_u32()) }
+    out.push_u16_le(g.viewport_x)
+    out.push_u16_le(g.viewport_y)
+    out.push_u16_le(g.viewport_w)
+    out.push_u16_le(g.viewport_h)
+    out.push_u64_le(g.cmd_count)
+    out.push_u32_le(g.poly_count)
+    out.push_u32_le(g.vert_count)
+    ds_sv_put_bool(mut out, g.gx_enabled)
+    ds_sv_put_bool(mut out, g.rendering_enabled)
+    out.push_u32_le(g.gx_status)
+    for i in 0u64..16u64 { out.push_u32_le(g.proj_stack[i].to_u32()) }
+    ds_sv_write_i32_vec(mut out, g.pos_stack.view_of())
+    for i in 0u64..16u64 { out.push_u32_le(g.tex_stack[i].to_u32()) }
+    ds_sv_put_bool(mut out, g.proj_stack_pointer)
+    out.push_byte(g.pos_stack_pointer)
+    for i in 0u64..16u64 { out.push_u32_le(g.clip_mtx[i].to_u32()) }
+    ds_sv_put_bool(mut out, g.clip_mtx_dirty)
+    out.push_byte(g.pending_cmd)
+    out.push_byte(g.remaining_params)
+    out.push_byte(g.params_collected)
+    for i in 0u64..32u64 { out.push_u32_le(g.params[i]) }
+    out.push_u32_le(g.vert_color)
+    for i in 0u64..3u64 { out.push_u32_le(g.vert_normal[i].to_u32()) }
+    for i in 0u64..2u64 { out.push_u32_le(g.tex_coords[i].to_u32()) }
+    for i in 0u64..2u64 { out.push_u32_le(g.transformed_tex_coords[i].to_u32()) }
+    for i in 0u64..3u64 { out.push_u16_le(g.last_vtx_coords[i].to_u16()) }
+    for i in 0u64..4u64 { out.push_u32_le(g.diffuse_color[i].to_u32()) }
+    for i in 0u64..4u64 { out.push_u32_le(g.ambient_color[i].to_u32()) }
+    for i in 0u64..4u64 { out.push_u32_le(g.specular_color[i].to_u32()) }
+    for i in 0u64..4u64 { out.push_u32_le(g.emission_color[i].to_u32()) }
+    ds_sv_put_bool(mut out, g.shininess_table_enabled)
+    ds_sv_write_u8_array(mut out, g.shininess_table)
+    for i in 0u64..12u64 { out.push_u32_le(g.light_dir[i].to_u32()) }
+    for i in 0u64..12u64 { out.push_u32_le(g.light_half[i].to_u32()) }
+    for i in 0u64..16u64 { out.push_u32_le(g.light_color[i].to_u32()) }
+    out.push_u32_le(g.tex_params)
+    out.push_u16_le(g.tex_palette_base)
+    out.push_u32_le(g.next_poly_attrs)
+    out.push_u32_le(g.cur_poly_attrs)
+    out.push_u32_le(g.cur_prim_type)
+    out.push_u32_le(g.cur_prim_max_verts)
+    out.push_u32_le(g.cur_prim_vert_index)
+    for i in 0u64..4u64 { ds_sv_put_g3d_vertex(mut out, g.cur_prim_verts[i]) }
+    ds_sv_put_bool(mut out, g.cur_strip_prim_is_odd)
+    ds_sv_put_bool(mut out, g.connect_to_last_strip_prim)
+    out.push_u16_le(g.last_strip_vert_indices[0u64])
+    out.push_u16_le(g.last_strip_vert_indices[1u64])
+    out.push_u32_le(g.cur_packed_commands)
+    out.push_u32_le(g.vp_origin_x)
+    out.push_u32_le(g.vp_origin_y)
+    out.push_u64_le(g.vp_size_x)
+    out.push_u64_le(g.vp_size_y)
+    out.push_u16_le(g.vert_ram_level)
+    out.push_u16_le(g.poly_ram_level)
+    out.push_u32_le(g.vert_ram.len().to_u32())
+    for i in 0u64..g.vert_ram.len() { ds_sv_put_screen_vertex(mut out, g.vert_ram[i]) }
+    out.push_u32_le(g.poly_ram.len().to_u32())
+    for i in 0u64..g.poly_ram.len() { ds_sv_put_g3d_polygon(mut out, g.poly_ram[i]) }
+    ds_sv_put_bool(mut out, g.poly_sorted)
+    ds_sv_put_bool(mut out, g.cur_frame_overflow_poly)
+    ds_sv_put_bool(mut out, g.cur_frame_overflow_vert)
+    out.push_u32_le(g.disp_vert_ram.len().to_u32())
+    for i in 0u64..g.disp_vert_ram.len() { ds_sv_put_screen_vertex(mut out, g.disp_vert_ram[i]) }
+    out.push_u32_le(g.disp_poly_ram.len().to_u32())
+    for i in 0u64..g.disp_poly_ram.len() { ds_sv_put_g3d_polygon(mut out, g.disp_poly_ram[i]) }
+    out.push_u16_le(g.disp_vert_len)
+    out.push_u16_le(g.disp_poly_len)
+    ds_sv_put_bool(mut out, g.has_display)
+    ds_sv_put_bool(mut out, g.disp_polys_sorted)
+    ds_sv_put_bool(mut out, g.disp_w_buffering)
+    out.push_u16_le(g.control)
+    ds_sv_put_bool(mut out, g.w_buffering)
+    out.push_byte(g.alpha_test_ref)
+    out.push_u32_le(g.clear_color)
+    out.push_byte(g.clear_poly_id)
+    out.push_u16_le(g.clear_depth)
+    out.push_byte(g.clear_image_offset[0u64])
+    out.push_byte(g.clear_image_offset[1u64])
+    for i in 0u64..32u64 { out.push_u32_le(g.toon_colors[i]) }
+    for i in 0u64..8u64 { out.push_u32_le(g.edge_colors[i]) }
+    out.push_u32_le(g.fog_color)
+    ds_sv_write_u8_array(mut out, g.fog_densities)
+    out.push_u16_le(g.fog_offset)
+    ds_sv_put_bool(mut out, g.rear_plane_fog_enabled)
+    out.push_byte(g.swap_attrs)
+    ds_sv_put_bool(mut out, g.swap_pending)
+    for i in 0u64..4u64 { out.push_u32_le(g.pos_test_result[i]) }
+    for i in 0u64..3u64 { out.push_u16_le(g.vec_test_result[i]) }
+    ds_sv_write_blob(mut out, g.texture_vram.view_of())
+    ds_sv_write_blob(mut out, g.tex_pal.view_of())
+    ds_sv_write_u32_vec(mut out, g.line_color.view_of())
+    ds_sv_write_u32_vec(mut out, g.line_depth.view_of())
+    ds_sv_write_u32_vec(mut out, g.line_attr.view_of())
+    ds_sv_write_u32_vec(mut out, g.frame_color.view_of())
+    ds_sv_write_u32_vec(mut out, g.frame_depth.view_of())
+    ds_sv_write_u32_vec(mut out, g.frame_attr.view_of())
+    ds_sv_write_blob(mut out, g.frame_done.view_of())
+    out.push_u64_le(g.frame_sig)
+    out.push_u32_le(g.render_epoch)
+    out.push_u64_le(g.sync_vram_epoch)
+    out.push_u64_le(g.sync_vramcnt_epoch)
+}
+
+@overflow(wrap)
+priv fn ds_sv_fill_i32_array(mut r: std.bytes.Reader, mut dst: [i32]) -> Result<(), str> {
+    for i in 0u64..dst.len() {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        dst[i] = v.to_i32()
+    }
+    .Ok(())
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_gpu3d(mut r: std.bytes.Reader, mut g: DsGpu3d) -> Result<(), str> {
+    let .Some(mtx_mode) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    g.mtx_mode = mtx_mode
+    ds_sv_fill_i32_array(mut r, mut g.proj_mtx)?
+    ds_sv_fill_i32_array(mut r, mut g.pos_mtx)?
+    ds_sv_fill_i32_array(mut r, mut g.dir_mtx)?
+    ds_sv_fill_i32_array(mut r, mut g.tex_mtx)?
+    let .Some(viewport_x) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(viewport_y) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(viewport_w) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(viewport_h) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(cmd_count) = r.u64_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(poly_count) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(vert_count) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    g.viewport_x = viewport_x
+    g.viewport_y = viewport_y
+    g.viewport_w = viewport_w
+    g.viewport_h = viewport_h
+    g.cmd_count = cmd_count
+    g.poly_count = poly_count
+    g.vert_count = vert_count
+    g.gx_enabled = ds_sv_get_bool(mut r)?
+    g.rendering_enabled = ds_sv_get_bool(mut r)?
+    let .Some(gx_status) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    g.gx_status = gx_status
+    ds_sv_fill_i32_array(mut r, mut g.proj_stack)?
+    let pos_stack: Vec<i32> = ds_sv_read_i32_vec(mut r, DS_SV_G3D_POS_STACK)?
+    if pos_stack.len() != DS_SV_G3D_POS_STACK { return .Err("bad DS gpu3d pos_stack length") }
+    g.pos_stack = pos_stack
+    ds_sv_fill_i32_array(mut r, mut g.tex_stack)?
+    g.proj_stack_pointer = ds_sv_get_bool(mut r)?
+    let .Some(pos_stack_pointer) = r.u8() else { return .Err("truncated DS gpu3d") }
+    g.pos_stack_pointer = pos_stack_pointer
+    ds_sv_fill_i32_array(mut r, mut g.clip_mtx)?
+    g.clip_mtx_dirty = ds_sv_get_bool(mut r)?
+    let .Some(pending_cmd) = r.u8() else { return .Err("truncated DS gpu3d") }
+    let .Some(remaining_params) = r.u8() else { return .Err("truncated DS gpu3d") }
+    let .Some(params_collected) = r.u8() else { return .Err("truncated DS gpu3d") }
+    g.pending_cmd = pending_cmd
+    g.remaining_params = remaining_params
+    g.params_collected = params_collected
+    for i in 0u64..32u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.params[i] = v
+    }
+    let .Some(vert_color) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    g.vert_color = vert_color
+    for i in 0u64..3u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.vert_normal[i] = v.to_i32()
+    }
+    for i in 0u64..2u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.tex_coords[i] = v.to_i32()
+    }
+    for i in 0u64..2u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.transformed_tex_coords[i] = v.to_i32()
+    }
+    for i in 0u64..3u64 {
+        let .Some(v) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+        g.last_vtx_coords[i] = v.to_i16()
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.diffuse_color[i] = v.to_i32()
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.ambient_color[i] = v.to_i32()
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.specular_color[i] = v.to_i32()
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.emission_color[i] = v.to_i32()
+    }
+    g.shininess_table_enabled = ds_sv_get_bool(mut r)?
+    for i in 0u64..128u64 {
+        let .Some(v) = r.u8() else { return .Err("truncated DS gpu3d") }
+        g.shininess_table[i] = v
+    }
+    for i in 0u64..12u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.light_dir[i] = v.to_i32()
+    }
+    for i in 0u64..12u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.light_half[i] = v.to_i32()
+    }
+    for i in 0u64..16u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.light_color[i] = v.to_i32()
+    }
+    let .Some(tex_params) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(tex_palette_base) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(next_poly_attrs) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(cur_poly_attrs) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    g.tex_params = tex_params
+    g.tex_palette_base = tex_palette_base
+    g.next_poly_attrs = next_poly_attrs
+    g.cur_poly_attrs = cur_poly_attrs
+    let .Some(cur_prim_type) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(cur_prim_max_verts) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(cur_prim_vert_index) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    g.cur_prim_type = cur_prim_type
+    g.cur_prim_max_verts = cur_prim_max_verts
+    g.cur_prim_vert_index = cur_prim_vert_index
+    for i in 0u64..4u64 {
+        g.cur_prim_verts[i] = ds_sv_get_g3d_vertex(mut r)?
+    }
+    g.cur_strip_prim_is_odd = ds_sv_get_bool(mut r)?
+    g.connect_to_last_strip_prim = ds_sv_get_bool(mut r)?
+    let .Some(ls0) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(ls1) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    g.last_strip_vert_indices[0u64] = ls0
+    g.last_strip_vert_indices[1u64] = ls1
+    let .Some(cur_packed_commands) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(vp_origin_x) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(vp_origin_y) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(vp_size_x) = r.u64_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(vp_size_y) = r.u64_le() else { return .Err("truncated DS gpu3d") }
+    g.cur_packed_commands = cur_packed_commands
+    g.vp_origin_x = vp_origin_x
+    g.vp_origin_y = vp_origin_y
+    g.vp_size_x = vp_size_x
+    g.vp_size_y = vp_size_y
+    let .Some(vert_ram_level) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(poly_ram_level) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    g.vert_ram_level = vert_ram_level
+    g.poly_ram_level = poly_ram_level
+    let .Some(vert_ram_len_u32) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let vert_ram_len: u64 = vert_ram_len_u32.to_u64()
+    if vert_ram_len != DS_G3D_VERT_RAM_LEN { return .Err("bad DS gpu3d vert_ram length") }
+    if r.remaining() < vert_ram_len * 16u64 { return .Err("truncated DS gpu3d vert_ram") }
+    let vert_ram: Vec<DsG3dScreenVertex> = Vec.with_capacity<DsG3dScreenVertex>(vert_ram_len)
+    for _ in 0u64..vert_ram_len {
+        vert_ram.push(ds_sv_get_screen_vertex(mut r)?)
+    }
+    g.vert_ram = vert_ram
+    let .Some(poly_ram_len_u32) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let poly_ram_len: u64 = poly_ram_len_u32.to_u64()
+    if poly_ram_len != DS_G3D_POLY_RAM_LEN { return .Err("bad DS gpu3d poly_ram length") }
+    if r.remaining() < poly_ram_len * 92u64 { return .Err("truncated DS gpu3d poly_ram") }
+    let poly_ram: Vec<DsG3dPolygon> = Vec.with_capacity<DsG3dPolygon>(poly_ram_len)
+    for _ in 0u64..poly_ram_len {
+        poly_ram.push(ds_sv_get_g3d_polygon(mut r)?)
+    }
+    g.poly_ram = poly_ram
+    g.poly_sorted = ds_sv_get_bool(mut r)?
+    g.cur_frame_overflow_poly = ds_sv_get_bool(mut r)?
+    g.cur_frame_overflow_vert = ds_sv_get_bool(mut r)?
+    let .Some(disp_vert_len_u32) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let disp_vert_len: u64 = disp_vert_len_u32.to_u64()
+    if disp_vert_len != DS_G3D_VERT_RAM_LEN { return .Err("bad DS gpu3d disp_vert_ram length") }
+    if r.remaining() < disp_vert_len * 16u64 { return .Err("truncated DS gpu3d disp_vert_ram") }
+    let disp_vert_ram: Vec<DsG3dScreenVertex> = Vec.with_capacity<DsG3dScreenVertex>(disp_vert_len)
+    for _ in 0u64..disp_vert_len {
+        disp_vert_ram.push(ds_sv_get_screen_vertex(mut r)?)
+    }
+    g.disp_vert_ram = disp_vert_ram
+    let .Some(disp_poly_len_u32) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let disp_poly_len: u64 = disp_poly_len_u32.to_u64()
+    if disp_poly_len != DS_G3D_POLY_RAM_LEN { return .Err("bad DS gpu3d disp_poly_ram length") }
+    if r.remaining() < disp_poly_len * 92u64 { return .Err("truncated DS gpu3d disp_poly_ram") }
+    let disp_poly_ram: Vec<DsG3dPolygon> = Vec.with_capacity<DsG3dPolygon>(disp_poly_len)
+    for _ in 0u64..disp_poly_len {
+        disp_poly_ram.push(ds_sv_get_g3d_polygon(mut r)?)
+    }
+    g.disp_poly_ram = disp_poly_ram
+    let .Some(disp_vert_len_field) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(disp_poly_len_field) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    g.disp_vert_len = disp_vert_len_field
+    g.disp_poly_len = disp_poly_len_field
+    g.has_display = ds_sv_get_bool(mut r)?
+    g.disp_polys_sorted = ds_sv_get_bool(mut r)?
+    g.disp_w_buffering = ds_sv_get_bool(mut r)?
+    let .Some(control) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    g.control = control
+    g.w_buffering = ds_sv_get_bool(mut r)?
+    let .Some(alpha_test_ref) = r.u8() else { return .Err("truncated DS gpu3d") }
+    let .Some(clear_color) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(clear_poly_id) = r.u8() else { return .Err("truncated DS gpu3d") }
+    let .Some(clear_depth) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(clear_image_offset_0) = r.u8() else { return .Err("truncated DS gpu3d") }
+    let .Some(clear_image_offset_1) = r.u8() else { return .Err("truncated DS gpu3d") }
+    g.alpha_test_ref = alpha_test_ref
+    g.clear_color = clear_color
+    g.clear_poly_id = clear_poly_id
+    g.clear_depth = clear_depth
+    g.clear_image_offset[0u64] = clear_image_offset_0
+    g.clear_image_offset[1u64] = clear_image_offset_1
+    for i in 0u64..32u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.toon_colors[i] = v
+    }
+    for i in 0u64..8u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.edge_colors[i] = v
+    }
+    let .Some(fog_color) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    g.fog_color = fog_color
+    for i in 0u64..32u64 {
+        let .Some(v) = r.u8() else { return .Err("truncated DS gpu3d") }
+        g.fog_densities[i] = v
+    }
+    let .Some(fog_offset) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+    g.fog_offset = fog_offset
+    g.rear_plane_fog_enabled = ds_sv_get_bool(mut r)?
+    let .Some(swap_attrs) = r.u8() else { return .Err("truncated DS gpu3d") }
+    g.swap_attrs = swap_attrs
+    g.swap_pending = ds_sv_get_bool(mut r)?
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+        g.pos_test_result[i] = v
+    }
+    for i in 0u64..3u64 {
+        let .Some(v) = r.u16_le() else { return .Err("truncated DS gpu3d") }
+        g.vec_test_result[i] = v
+    }
+    let texture_vram: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_G3D_TEXTURE_VRAM_LEN)?
+    g.texture_vram = texture_vram
+    let tex_pal: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_G3D_TEX_PAL_LEN)?
+    g.tex_pal = tex_pal
+    let line_color: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_G3D_LINE_COLOR)?
+    if line_color.len() != DS_SV_G3D_LINE_COLOR { return .Err("bad DS gpu3d line_color length") }
+    g.line_color = line_color
+    let line_depth: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_G3D_LINE_DEPTH)?
+    if line_depth.len() != DS_SV_G3D_LINE_DEPTH { return .Err("bad DS gpu3d line_depth length") }
+    g.line_depth = line_depth
+    let line_attr: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_G3D_LINE_DEPTH)?
+    if line_attr.len() != DS_SV_G3D_LINE_DEPTH { return .Err("bad DS gpu3d line_attr length") }
+    g.line_attr = line_attr
+    let frame_color: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_G3D_FRAME_COLOR)?
+    if frame_color.len() != DS_SV_G3D_FRAME_COLOR { return .Err("bad DS gpu3d frame_color length") }
+    g.frame_color = frame_color
+    let frame_depth: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_G3D_FRAME_DEPTH)?
+    if frame_depth.len() != DS_SV_G3D_FRAME_DEPTH { return .Err("bad DS gpu3d frame_depth length") }
+    g.frame_depth = frame_depth
+    let frame_attr: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_G3D_FRAME_DEPTH)?
+    if frame_attr.len() != DS_SV_G3D_FRAME_DEPTH { return .Err("bad DS gpu3d frame_attr length") }
+    g.frame_attr = frame_attr
+    let frame_done: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_SV_G3D_FRAME_DONE)?
+    g.frame_done = frame_done
+    let .Some(frame_sig) = r.u64_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(render_epoch) = r.u32_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(sync_vram_epoch) = r.u64_le() else { return .Err("truncated DS gpu3d") }
+    let .Some(sync_vramcnt_epoch) = r.u64_le() else { return .Err("truncated DS gpu3d") }
+    g.frame_sig = frame_sig
+    g.render_epoch = render_epoch
+    g.sync_vram_epoch = sync_vram_epoch
+    g.sync_vramcnt_epoch = sync_vramcnt_epoch
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DsMem
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ds_sv_put_ipc_fifo(mut out: Vec<u8>, f: DsIpcFifo) {
+    for i in 0u64..16u64 { out.push_u32_le(f.buf[i]) }
+    out.push_u32_le(f.head)
+    out.push_u32_le(f.tail)
+    out.push_u32_le(f.count)
+    out.push_u32_le(f.last)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_ipc_fifo(mut r: std.bytes.Reader) -> Result<DsIpcFifo, str> {
+    let buf: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS ipc fifo") }
+        buf[i] = v
+    }
+    let .Some(head) = r.u32_le() else { return .Err("truncated DS ipc fifo") }
+    let .Some(tail) = r.u32_le() else { return .Err("truncated DS ipc fifo") }
+    let .Some(count) = r.u32_le() else { return .Err("truncated DS ipc fifo") }
+    let .Some(last) = r.u32_le() else { return .Err("truncated DS ipc fifo") }
+    if head >= 16u32 || tail >= 16u32 || count > 16u32 {
+        return .Err("invalid DS ipc fifo shape")
+    }
+    .Ok(DsIpcFifo { buf: buf, head: head, tail: tail, count: count, last: last })
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_cart_port(mut out: Vec<u8>, p: DsCartPort) {
+    ds_sv_put_bool(mut out, p.ready)
+    ds_sv_put_bool(mut out, p.busy)
+    out.push_u32_le(p.pos)
+    out.push_u32_le(p.len)
+    out.push_u32_le(p.data_out)
+    ds_sv_put_bool(mut out, p.irq_pending)
+    ds_sv_put_bool(mut out, p.dirty)
+    ds_sv_put_bool(mut out, p.initialized)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_cart_port(mut r: std.bytes.Reader) -> Result<DsCartPort, str> {
+    let ready: bool = ds_sv_get_bool(mut r)?
+    let busy: bool = ds_sv_get_bool(mut r)?
+    let .Some(pos) = r.u32_le() else { return .Err("truncated DS cart port") }
+    let .Some(len) = r.u32_le() else { return .Err("truncated DS cart port") }
+    let .Some(data_out) = r.u32_le() else { return .Err("truncated DS cart port") }
+    let irq_pending: bool = ds_sv_get_bool(mut r)?
+    let dirty: bool = ds_sv_get_bool(mut r)?
+    let initialized: bool = ds_sv_get_bool(mut r)?
+    .Ok(DsCartPort {
+        ready: ready
+        busy: busy
+        pos: pos
+        len: len
+        data_out: data_out
+        irq_pending: irq_pending
+        dirty: dirty
+        initialized: initialized
+    })
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_mem(mut out: Vec<u8>, m: DsMem) {
+    ds_sv_write_blob(mut out, m.main_ram.view_of())
+    ds_sv_write_blob(mut out, m.itcm.view_of())
+    ds_sv_write_blob(mut out, m.dtcm.view_of())
+    ds_sv_write_blob(mut out, m.swram.view_of())
+    ds_sv_write_blob(mut out, m.arm7_wram.view_of())
+    ds_sv_write_blob(mut out, m.palette.view_of())
+    ds_sv_write_blob(mut out, m.oam.view_of())
+    ds_sv_write_blob(mut out, m.vram.view_of())
+    ds_sv_write_blob(mut out, m.io9.view_of())
+    ds_sv_write_blob(mut out, m.io7.view_of())
+    ds_sv_put_gpu3d(mut out, m.gpu3d)
+    ds_sv_put_spi(mut out, m.spi)
+    ds_sv_put_rtc(mut out, m.rtc)
+    ds_sv_put_cart(mut out, m.cart)
+    ds_sv_write_u8_array(mut out, m.vramcnt)
+    out.push_byte(m.wramcnt)
+    out.push_u16_le(m.powcnt1)
+    out.push_u16_le(m.powcnt2)
+    out.push_u16_le(m.keyinput)
+    out.push_u16_le(m.extkeyin)
+    out.push_u16_le(m.vcount)
+    out.push_u16_le(m.dispstat9)
+    out.push_u16_le(m.dispstat7)
+    out.push_u32_le(m.ime9)
+    out.push_u32_le(m.ime7)
+    out.push_u32_le(m.ie9)
+    out.push_u32_le(m.ie7)
+    out.push_u32_le(m.if9)
+    out.push_u32_le(m.if7)
+    out.push_u32_le(m.dtcm_base)
+    out.push_u32_le(m.dtcm_end)
+    out.push_u32_le(m.itcm_end)
+    out.push_u16_le(m.ipcsync9)
+    out.push_u16_le(m.ipcsync7)
+    ds_sv_put_ipc_fifo(mut out, m.ipc_fifo9.get())
+    ds_sv_put_ipc_fifo(mut out, m.ipc_fifo7.get())
+    out.push_u16_le(m.ipc_cnt9.get())
+    out.push_u16_le(m.ipc_cnt7.get())
+    out.push_u32_le(m.ipc_pending_if9.get())
+    out.push_u32_le(m.ipc_pending_if7.get())
+    ds_sv_put_cart_port(mut out, m.cart_port.get())
+    out.push_u32_le(m.mem_pending.get())
+    for i in 0u64..4u64 { out.push_u32_le(m.dma9_sad[i]) }
+    for i in 0u64..4u64 { out.push_u32_le(m.dma9_dad[i]) }
+    for i in 0u64..4u64 { out.push_u32_le(m.dma9_cnt[i]) }
+    for i in 0u64..4u64 { out.push_u32_le(m.dma7_sad[i]) }
+    for i in 0u64..4u64 { out.push_u32_le(m.dma7_dad[i]) }
+    for i in 0u64..4u64 { out.push_u32_le(m.dma7_cnt[i]) }
+    for i in 0u64..4u64 { out.push_u16_le(m.tm9_reload[i]) }
+    for i in 0u64..4u64 { out.push_u16_le(m.tm9_cnt[i]) }
+    for i in 0u64..4u64 { out.push_u16_le(m.tm9_val[i]) }
+    for i in 0u64..4u64 { out.push_u32_le(m.tm9_sub[i]) }
+    for i in 0u64..4u64 { out.push_u16_le(m.tm7_reload[i]) }
+    for i in 0u64..4u64 { out.push_u16_le(m.tm7_cnt[i]) }
+    for i in 0u64..4u64 { out.push_u16_le(m.tm7_val[i]) }
+    for i in 0u64..4u64 { out.push_u32_le(m.tm7_sub[i]) }
+    out.push_u16_le(m.div_cnt)
+    out.push_u64_le(m.div_numer)
+    out.push_u64_le(m.div_denom)
+    out.push_u64_le(m.div_res)
+    out.push_u64_le(m.div_rem)
+    out.push_u64_le(m.div_due)
+    out.push_u16_le(m.sqrt_cnt)
+    out.push_u64_le(m.sqrt_param)
+    out.push_u32_le(m.sqrt_res)
+    out.push_u64_le(m.sqrt_due)
+    out.push_byte(m.postflg9)
+    out.push_byte(m.postflg7)
+    out.push_u64_le(m.dma_transfers)
+    out.push_u32_le(m.code_epoch)
+    out.push_byte(m.code_other_cached)
+    ds_sv_write_blob(mut out, m.code_ram_pages.view_of())
+    out.push_u16_le(m.keycnt9)
+    out.push_u16_le(m.keycnt7)
+    ds_sv_put_bool(mut out, m.key_irq_triggered9)
+    ds_sv_put_bool(mut out, m.key_irq_triggered7)
+    out.push_u16_le(m.exmemcnt_global)
+    out.push_byte(m.exmemcnt_local9)
+    out.push_byte(m.exmemcnt_local7)
+    out.push_byte(m.touch_down)
+    out.push_u16_le(m.touch_x)
+    out.push_u16_le(m.touch_y)
+    out.push_u64_le(m.tm9_now)
+    out.push_u64_le(m.tm9_synced)
+    out.push_u64_le(m.tm7_now)
+    out.push_u64_le(m.tm7_synced)
+    out.push_u64_le(m.vram_epoch)
+    out.push_u64_le(m.vramcnt_epoch)
+    out.push_u32_le(m.last_bios_word)
+    out.push_u32_le(m.audio_restart_mask)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_mem(mut r: std.bytes.Reader, mut m: DsMem) -> Result<(), str> {
+    let main_ram: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_MAIN_RAM_SIZE)?
+    m.main_ram = main_ram
+    let itcm: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_ITCM_SIZE)?
+    m.itcm = itcm
+    let dtcm: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_DTCM_SIZE)?
+    m.dtcm = dtcm
+    let swram: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_SWRAM_SIZE)?
+    m.swram = swram
+    let arm7_wram: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_ARM7_WRAM_SIZE)?
+    m.arm7_wram = arm7_wram
+    let palette: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_PALETTE_SIZE)?
+    m.palette = palette
+    let oam: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_OAM_SIZE)?
+    m.oam = oam
+    let vram: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_VRAM_SIZE)?
+    m.vram = vram
+    let io9: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_IO_SIZE)?
+    m.io9 = io9
+    let io7: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_IO_SIZE)?
+    m.io7 = io7
+    ds_sv_get_gpu3d(mut r, mut m.gpu3d)?
+    ds_sv_get_spi(mut r, mut m.spi)?
+    ds_sv_get_rtc(mut r, mut m.rtc)?
+    ds_sv_get_cart(mut r, mut m.cart)?
+    for i in 0u64..9u64 {
+        let .Some(v) = r.u8() else { return .Err("truncated DS mem") }
+        m.vramcnt[i] = v
+    }
+    let .Some(wramcnt) = r.u8() else { return .Err("truncated DS mem") }
+    m.wramcnt = wramcnt
+    let .Some(powcnt1) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(powcnt2) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(keyinput) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(extkeyin) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(vcount) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(dispstat9) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(dispstat7) = r.u16_le() else { return .Err("truncated DS mem") }
+    m.powcnt1 = powcnt1
+    m.powcnt2 = powcnt2
+    m.keyinput = keyinput
+    m.extkeyin = extkeyin
+    m.vcount = vcount
+    m.dispstat9 = dispstat9
+    m.dispstat7 = dispstat7
+    let .Some(ime9) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(ime7) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(ie9) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(ie7) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(if9) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(if7) = r.u32_le() else { return .Err("truncated DS mem") }
+    m.ime9 = ime9
+    m.ime7 = ime7
+    m.ie9 = ie9
+    m.ie7 = ie7
+    m.if9 = if9
+    m.if7 = if7
+    let .Some(dtcm_base) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(dtcm_end) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(itcm_end) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(ipcsync9) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(ipcsync7) = r.u16_le() else { return .Err("truncated DS mem") }
+    m.dtcm_base = dtcm_base
+    m.dtcm_end = dtcm_end
+    m.itcm_end = itcm_end
+    m.ipcsync9 = ipcsync9
+    m.ipcsync7 = ipcsync7
+    let ipc_fifo9: DsIpcFifo = ds_sv_get_ipc_fifo(mut r)?
+    let ipc_fifo7: DsIpcFifo = ds_sv_get_ipc_fifo(mut r)?
+    let .Some(ipc_cnt9) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(ipc_cnt7) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(ipc_pending_if9) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(ipc_pending_if7) = r.u32_le() else { return .Err("truncated DS mem") }
+    let cart_port: DsCartPort = ds_sv_get_cart_port(mut r)?
+    let .Some(mem_pending) = r.u32_le() else { return .Err("truncated DS mem") }
+    m.ipc_fifo9.set(ipc_fifo9)
+    m.ipc_fifo7.set(ipc_fifo7)
+    m.ipc_cnt9.set(ipc_cnt9)
+    m.ipc_cnt7.set(ipc_cnt7)
+    m.ipc_pending_if9.set(ipc_pending_if9)
+    m.ipc_pending_if7.set(ipc_pending_if7)
+    m.cart_port.set(cart_port)
+    m.mem_pending.set(mem_pending)
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS mem") }
+        m.dma9_sad[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS mem") }
+        m.dma9_dad[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS mem") }
+        m.dma9_cnt[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS mem") }
+        m.dma7_sad[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS mem") }
+        m.dma7_dad[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS mem") }
+        m.dma7_cnt[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u16_le() else { return .Err("truncated DS mem") }
+        m.tm9_reload[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u16_le() else { return .Err("truncated DS mem") }
+        m.tm9_cnt[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u16_le() else { return .Err("truncated DS mem") }
+        m.tm9_val[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS mem") }
+        m.tm9_sub[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u16_le() else { return .Err("truncated DS mem") }
+        m.tm7_reload[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u16_le() else { return .Err("truncated DS mem") }
+        m.tm7_cnt[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u16_le() else { return .Err("truncated DS mem") }
+        m.tm7_val[i] = v
+    }
+    for i in 0u64..4u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS mem") }
+        m.tm7_sub[i] = v
+    }
+    let .Some(div_cnt) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(div_numer) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(div_denom) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(div_res) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(div_rem) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(div_due) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(sqrt_cnt) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(sqrt_param) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(sqrt_res) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(sqrt_due) = r.u64_le() else { return .Err("truncated DS mem") }
+    m.div_cnt = div_cnt
+    m.div_numer = div_numer
+    m.div_denom = div_denom
+    m.div_res = div_res
+    m.div_rem = div_rem
+    m.div_due = div_due
+    m.sqrt_cnt = sqrt_cnt
+    m.sqrt_param = sqrt_param
+    m.sqrt_res = sqrt_res
+    m.sqrt_due = sqrt_due
+    let .Some(postflg9) = r.u8() else { return .Err("truncated DS mem") }
+    let .Some(postflg7) = r.u8() else { return .Err("truncated DS mem") }
+    m.postflg9 = postflg9
+    m.postflg7 = postflg7
+    let .Some(dma_transfers) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(code_epoch) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(code_other_cached) = r.u8() else { return .Err("truncated DS mem") }
+    m.dma_transfers = dma_transfers
+    m.code_epoch = code_epoch
+    m.code_other_cached = code_other_cached
+    let code_ram_pages: Vec<u8> = ds_sv_read_blob_exact(mut r, DS_SV_CODE_RAM_PAGES)?
+    m.code_ram_pages = code_ram_pages
+    let .Some(keycnt9) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(keycnt7) = r.u16_le() else { return .Err("truncated DS mem") }
+    let key_irq_triggered9: bool = ds_sv_get_bool(mut r)?
+    let key_irq_triggered7: bool = ds_sv_get_bool(mut r)?
+    let .Some(exmemcnt_global) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(exmemcnt_local9) = r.u8() else { return .Err("truncated DS mem") }
+    let .Some(exmemcnt_local7) = r.u8() else { return .Err("truncated DS mem") }
+    let .Some(touch_down) = r.u8() else { return .Err("truncated DS mem") }
+    let .Some(touch_x) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(touch_y) = r.u16_le() else { return .Err("truncated DS mem") }
+    let .Some(tm9_now) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(tm9_synced_raw) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(tm7_now) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(tm7_synced_raw) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(vram_epoch) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(vramcnt_epoch) = r.u64_le() else { return .Err("truncated DS mem") }
+    let .Some(last_bios_word) = r.u32_le() else { return .Err("truncated DS mem") }
+    let .Some(audio_restart_mask) = r.u32_le() else { return .Err("truncated DS mem") }
+    if (exmemcnt_global & 0x177Fu16) != 0u16 || (exmemcnt_global & 0x6000u16) != 0x6000u16 {
+        return .Err("invalid DS mem exmemcnt_global")
+    }
+    if exmemcnt_local9 > 0x7Fu8 || exmemcnt_local7 > 0x7Fu8 {
+        return .Err("invalid DS mem exmemcnt_local")
+    }
+    if touch_down > 1u8 || touch_x > 0x0FFFu16 || touch_y > 0x0FFFu16 {
+        return .Err("invalid DS mem touch sample")
+    }
+    let tm9_synced: u64 = if tm9_synced_raw > tm9_now { tm9_now } else { tm9_synced_raw }
+    let tm7_synced: u64 = if tm7_synced_raw > tm7_now { tm7_now } else { tm7_synced_raw }
+    m.keycnt9 = keycnt9
+    m.keycnt7 = keycnt7
+    m.key_irq_triggered9 = key_irq_triggered9
+    m.key_irq_triggered7 = key_irq_triggered7
+    m.exmemcnt_global = exmemcnt_global
+    m.exmemcnt_local9 = exmemcnt_local9
+    m.exmemcnt_local7 = exmemcnt_local7
+    m.touch_down = touch_down
+    m.touch_x = touch_x
+    m.touch_y = touch_y
+    m.tm9_now = tm9_now
+    m.tm9_synced = tm9_synced
+    m.tm7_now = tm7_now
+    m.tm7_synced = tm7_synced
+    m.vram_epoch = vram_epoch
+    m.vramcnt_epoch = vramcnt_epoch
+    m.last_bios_word = last_bios_word
+    m.audio_restart_mask = audio_restart_mask
+    ds_cart_set_arm7_access(mut m.cart, (m.exmemcnt_global & 0x0800u16) != 0u16)
+    if m.gpu3d.sync_vram_epoch == 0xFFFF_FFFF_FFFF_FFFFu64
+        || m.gpu3d.sync_vramcnt_epoch == 0xFFFF_FFFF_FFFF_FFFFu64
+        || m.gpu3d.sync_vram_epoch > m.vram_epoch
+        || m.gpu3d.sync_vramcnt_epoch > m.vramcnt_epoch {
+        m.gpu3d.sync_vram_epoch = 0xFFFF_FFFF_FFFF_FFFFu64
+        m.gpu3d.sync_vramcnt_epoch = 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DsCpu
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ds_sv_put_cpu(mut out: Vec<u8>, c: DsCpu) {
+    ds_sv_put_bool(mut out, c.is_arm9)
+    for i in 0u64..16u64 { out.push_u32_le(c.regs[i]) }
+    out.push_u32_le(c.cpsr)
+    out.push_u32_le(c.spsr_irq)
+    out.push_u32_le(c.spsr_svc)
+    out.push_u32_le(c.spsr_abt)
+    out.push_u32_le(c.spsr_und)
+    out.push_u32_le(c.spsr_fiq)
+    out.push_u32_le(c.r13_irq)
+    out.push_u32_le(c.r14_irq)
+    out.push_u32_le(c.r13_svc)
+    out.push_u32_le(c.r14_svc)
+    out.push_u32_le(c.r13_abt)
+    out.push_u32_le(c.r14_abt)
+    out.push_u32_le(c.r13_und)
+    out.push_u32_le(c.r14_und)
+    out.push_u32_le(c.r13_fiq)
+    out.push_u32_le(c.r14_fiq)
+    out.push_u32_le(c.r8_fiq)
+    out.push_u32_le(c.r9_fiq)
+    out.push_u32_le(c.r10_fiq)
+    out.push_u32_le(c.r11_fiq)
+    out.push_u32_le(c.r12_fiq)
+    out.push_u32_le(c.r8_usr)
+    out.push_u32_le(c.r9_usr)
+    out.push_u32_le(c.r10_usr)
+    out.push_u32_le(c.r11_usr)
+    out.push_u32_le(c.r12_usr)
+    out.push_u32_le(c.sys_sp)
+    out.push_u32_le(c.sys_lr)
+    ds_sv_put_bool(mut out, c.intr_waiting)
+    out.push_u32_le(c.intr_wait_mask)
+    ds_sv_put_bool(mut out, c.irq_hle_active)
+    out.push_u32_le(c.irq_hle_ret_pc)
+    ds_sv_put_bool(mut out, c.halted)
+    out.push_u64_le(c.cycles)
+    out.push_byte(c.data_cycles)
+    ds_sv_put_bool(mut out, c.prefetch_nseq)
+    out.push_u64_le(c.startup_cycles)
+    out.push_u32_le(c.cp15_ctrl)
+    out.push_u32_le(c.cp15_dtcm_ctrl)
+    out.push_u32_le(c.cp15_itcm_ctrl)
+    for i in 0u64..8u64 { out.push_u32_le(c.cp15_pu[i]) }
+    out.push_u32_le(c.cp15_dcache_cfg)
+    out.push_u32_le(c.cp15_icache_cfg)
+    out.push_u32_le(c.cp15_writebuf_cfg)
+    out.push_u32_le(c.cp15_pu_data_perms)
+    out.push_u32_le(c.cp15_pu_code_perms)
+    out.push_u32_le(c.cp15_dcache_lock)
+    out.push_u32_le(c.cp15_icache_lock)
+    out.push_u32_le(c.cp15_trace_pid)
+    ds_sv_write_u32_vec(mut out, c.blk_tags.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk_epochs.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk_nops.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk_cycles.view_of())
+    ds_sv_write_blob(mut out, c.blk_exit.view_of())
+    ds_sv_write_blob(mut out, c.blk_fast.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk_target.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk_ops.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk_imm.view_of())
+    out.push_u64_le(c.step_cycles)
+    ds_sv_write_u32_vec(mut out, c.blk7_tags.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk7_epochs.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk7_nops.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk7_cycles.view_of())
+    ds_sv_write_blob(mut out, c.blk7_exit.view_of())
+    ds_sv_write_blob(mut out, c.blk7_fast.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk7_target.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk7_ops.view_of())
+    ds_sv_write_u32_vec(mut out, c.blk7_imm.view_of())
+    ds_sv_write_u32_vec(mut out, c.th_tags.view_of())
+    ds_sv_write_u32_vec(mut out, c.th_epochs.view_of())
+    ds_sv_write_u32_vec(mut out, c.th_nops.view_of())
+    ds_sv_write_u32_vec(mut out, c.th_cycles.view_of())
+    ds_sv_write_blob(mut out, c.th_exit.view_of())
+    ds_sv_write_u32_vec(mut out, c.th_target.view_of())
+    ds_sv_write_u32_vec(mut out, c.th_cond.view_of())
+    ds_sv_write_u32_vec(mut out, c.th_alt.view_of())
+    ds_sv_write_u32_vec(mut out, c.th_ops.view_of())
+    ds_sv_write_u32_vec(mut out, c.th_imm.view_of())
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_cpu(mut r: std.bytes.Reader, mut c: DsCpu) -> Result<(), str> {
+    let is_arm9: bool = ds_sv_get_bool(mut r)?
+    if is_arm9 != c.is_arm9 { return .Err("DS savestate CPU type mismatch") }
+    for i in 0u64..16u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS cpu") }
+        c.regs[i] = v
+    }
+    let .Some(cpsr) = r.u32_le() else { return .Err("truncated DS cpu") }
+    c.cpsr = cpsr
+    let .Some(spsr_irq) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(spsr_svc) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(spsr_abt) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(spsr_und) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(spsr_fiq) = r.u32_le() else { return .Err("truncated DS cpu") }
+    c.spsr_irq = spsr_irq
+    c.spsr_svc = spsr_svc
+    c.spsr_abt = spsr_abt
+    c.spsr_und = spsr_und
+    c.spsr_fiq = spsr_fiq
+    let .Some(r13_irq) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r14_irq) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r13_svc) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r14_svc) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r13_abt) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r14_abt) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r13_und) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r14_und) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r13_fiq) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r14_fiq) = r.u32_le() else { return .Err("truncated DS cpu") }
+    c.r13_irq = r13_irq
+    c.r14_irq = r14_irq
+    c.r13_svc = r13_svc
+    c.r14_svc = r14_svc
+    c.r13_abt = r13_abt
+    c.r14_abt = r14_abt
+    c.r13_und = r13_und
+    c.r14_und = r14_und
+    c.r13_fiq = r13_fiq
+    c.r14_fiq = r14_fiq
+    let .Some(r8_fiq) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r9_fiq) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r10_fiq) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r11_fiq) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r12_fiq) = r.u32_le() else { return .Err("truncated DS cpu") }
+    c.r8_fiq = r8_fiq
+    c.r9_fiq = r9_fiq
+    c.r10_fiq = r10_fiq
+    c.r11_fiq = r11_fiq
+    c.r12_fiq = r12_fiq
+    let .Some(r8_usr) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r9_usr) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r10_usr) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r11_usr) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(r12_usr) = r.u32_le() else { return .Err("truncated DS cpu") }
+    c.r8_usr = r8_usr
+    c.r9_usr = r9_usr
+    c.r10_usr = r10_usr
+    c.r11_usr = r11_usr
+    c.r12_usr = r12_usr
+    let .Some(sys_sp) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(sys_lr) = r.u32_le() else { return .Err("truncated DS cpu") }
+    c.sys_sp = sys_sp
+    c.sys_lr = sys_lr
+    c.intr_waiting = ds_sv_get_bool(mut r)?
+    let .Some(intr_wait_mask) = r.u32_le() else { return .Err("truncated DS cpu") }
+    c.intr_wait_mask = intr_wait_mask
+    c.irq_hle_active = ds_sv_get_bool(mut r)?
+    let .Some(irq_hle_ret_pc) = r.u32_le() else { return .Err("truncated DS cpu") }
+    c.irq_hle_ret_pc = irq_hle_ret_pc
+    c.halted = ds_sv_get_bool(mut r)?
+    let .Some(cycles) = r.u64_le() else { return .Err("truncated DS cpu") }
+    c.cycles = cycles
+    let .Some(data_cycles) = r.u8() else { return .Err("truncated DS cpu") }
+    c.data_cycles = data_cycles
+    c.prefetch_nseq = ds_sv_get_bool(mut r)?
+    let .Some(startup_cycles) = r.u64_le() else { return .Err("truncated DS cpu") }
+    c.startup_cycles = startup_cycles
+    let .Some(cp15_ctrl) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(cp15_dtcm_ctrl) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(cp15_itcm_ctrl) = r.u32_le() else { return .Err("truncated DS cpu") }
+    c.cp15_ctrl = cp15_ctrl
+    c.cp15_dtcm_ctrl = cp15_dtcm_ctrl
+    c.cp15_itcm_ctrl = cp15_itcm_ctrl
+    for i in 0u64..8u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS cpu") }
+        c.cp15_pu[i] = v
+    }
+    let .Some(cp15_dcache_cfg) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(cp15_icache_cfg) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(cp15_writebuf_cfg) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(cp15_pu_data_perms) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(cp15_pu_code_perms) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(cp15_dcache_lock) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(cp15_icache_lock) = r.u32_le() else { return .Err("truncated DS cpu") }
+    let .Some(cp15_trace_pid) = r.u32_le() else { return .Err("truncated DS cpu") }
+    c.cp15_dcache_cfg = cp15_dcache_cfg
+    c.cp15_icache_cfg = cp15_icache_cfg
+    c.cp15_writebuf_cfg = cp15_writebuf_cfg
+    c.cp15_pu_data_perms = cp15_pu_data_perms
+    c.cp15_pu_code_perms = cp15_pu_code_perms
+    c.cp15_dcache_lock = cp15_dcache_lock
+    c.cp15_icache_lock = cp15_icache_lock
+    c.cp15_trace_pid = cp15_trace_pid
+    ds_cpu_rebuild_timings(mut c)
+    let blk_tags: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk_epochs: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk_nops: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk_cycles: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk_exit: Vec<u8> = ds_sv_read_blob(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk_fast: Vec<u8> = ds_sv_read_blob(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk_target: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk_ops: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_OPS)?
+    let blk_imm: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_OPS)?
+    let exp_b: u64 = if c.is_arm9 { DS_BLK_COUNT } else { 0u64 }
+    let exp_o: u64 = if c.is_arm9 { DS_BLK_COUNT * DS_BLK_MAX_OPS } else { 0u64 }
+    if blk_tags.len() != exp_b || blk_epochs.len() != exp_b
+        || blk_nops.len() != exp_b || blk_cycles.len() != exp_b
+        || blk_exit.len() != exp_b || blk_fast.len() != exp_b
+        || blk_target.len() != exp_b || blk_ops.len() != exp_o
+        || blk_imm.len() != exp_o {
+        return .Err("bad DS cpu block cache shape")
+    }
+    c.blk_tags = blk_tags
+    c.blk_epochs = blk_epochs
+    c.blk_nops = blk_nops
+    c.blk_cycles = blk_cycles
+    c.blk_exit = blk_exit
+    c.blk_fast = blk_fast
+    c.blk_target = blk_target
+    c.blk_ops = blk_ops
+    c.blk_imm = blk_imm
+    let .Some(step_cycles) = r.u64_le() else { return .Err("truncated DS cpu") }
+    let blk7_tags: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk7_epochs: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk7_nops: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk7_cycles: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk7_exit: Vec<u8> = ds_sv_read_blob(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk7_fast: Vec<u8> = ds_sv_read_blob(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk7_target: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let blk7_ops: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_OPS)?
+    let blk7_imm: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_OPS)?
+    let th_tags: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let th_epochs: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let th_nops: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let th_cycles: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let th_exit: Vec<u8> = ds_sv_read_blob(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let th_target: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let th_cond: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let th_alt: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_BLOCKS)?
+    let th_ops: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_OPS)?
+    let th_imm: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_CPU_OPS)?
+    let exp_b7: u64 = if c.is_arm9 { 0u64 } else { DS_BLK_COUNT }
+    let exp_o7: u64 = if c.is_arm9 { 0u64 } else { DS_BLK_COUNT * DS_BLK_MAX_OPS }
+    if blk7_tags.len() != exp_b7 || blk7_epochs.len() != exp_b7
+        || blk7_nops.len() != exp_b7 || blk7_cycles.len() != exp_b7
+        || blk7_exit.len() != exp_b7 || blk7_fast.len() != exp_b7
+        || blk7_target.len() != exp_b7 || blk7_ops.len() != exp_o7
+        || blk7_imm.len() != exp_o7 {
+        return .Err("bad DS cpu arm7 block cache shape")
+    }
+    if th_tags.len() != DS_BLK_COUNT || th_epochs.len() != DS_BLK_COUNT
+        || th_nops.len() != DS_BLK_COUNT || th_cycles.len() != DS_BLK_COUNT
+        || th_exit.len() != DS_BLK_COUNT || th_target.len() != DS_BLK_COUNT
+        || th_cond.len() != DS_BLK_COUNT || th_alt.len() != DS_BLK_COUNT
+        || th_ops.len() != DS_SV_MAX_CPU_OPS || th_imm.len() != DS_SV_MAX_CPU_OPS {
+        return .Err("bad DS cpu thumb block cache shape")
+    }
+    c.step_cycles = step_cycles
+    c.blk7_tags = blk7_tags
+    c.blk7_epochs = blk7_epochs
+    c.blk7_nops = blk7_nops
+    c.blk7_cycles = blk7_cycles
+    c.blk7_exit = blk7_exit
+    c.blk7_fast = blk7_fast
+    c.blk7_target = blk7_target
+    c.blk7_ops = blk7_ops
+    c.blk7_imm = blk7_imm
+    c.th_tags = th_tags
+    c.th_epochs = th_epochs
+    c.th_nops = th_nops
+    c.th_cycles = th_cycles
+    c.th_exit = th_exit
+    c.th_target = th_target
+    c.th_cond = th_cond
+    c.th_alt = th_alt
+    c.th_ops = th_ops
+    c.th_imm = th_imm
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DsCart
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ds_sv_put_cart(mut out: Vec<u8>, c: DsCart) {
+    ds_sv_write_blob(mut out, c.rom.view_of())
+    out.push_u32_le(c.rom_mask)
+    out.push_u32_le(c.chip_id)
+    out.push_byte(c.stage)
+    out.push_u16_le(c.auxspicnt)
+    out.push_u32_le(c.romctrl)
+    ds_sv_write_u8_array(mut out, c.romcmd)
+    ds_sv_write_blob(mut out, c.rom_output.view_of())
+    out.push_u32_le(c.rom_output_len)
+    out.push_u32_le(c.rom_output_pos)
+    out.push_u32_le(c.rom_data_out)
+    ds_sv_put_bool(mut out, c.spi_last_hold)
+    out.push_byte(c.spi_data_out)
+    ds_sv_put_bool(mut out, c.arm7_access)
+    ds_sv_put_bool(mut out, c.arm9_access)
+    ds_sv_put_bool(mut out, c.irq_pending)
+    ds_sv_put_bool(mut out, c.cycle_timing)
+    out.push_u64_le(c.rom_pending_cycles)
+    out.push_u64_le(c.spi_pending_cycles)
+    out.push_byte(c.backup_kind)
+    ds_sv_write_blob(mut out, c.backup.view_of())
+    ds_sv_put_bool(mut out, c.backup_dirty)
+    out.push_byte(c.backup_status)
+    out.push_byte(c.backup_cur_cmd)
+    out.push_byte(c.backup_cur_pos)
+    out.push_u32_le(c.backup_cur_addr)
+    ds_sv_put_bool(mut out, c.backup_powered_down)
+    ds_sv_put_bool(mut out, c.backup_has_ir)
+    out.push_byte(c.backup_ir_cmd)
+    ds_sv_put_bool(mut out, c.backup_first_ir_data)
+    ds_sv_write_blob(mut out, c.flash_write_buffer.view_of())
+    out.push_byte(c.flash_write_buffer_end)
+    out.push_u16_le(c.flash_write_buffer_len)
+    ds_sv_write_u8_array(mut out, c.flash_id)
+    ds_sv_put_bool(mut out, c.key_present)
+    ds_sv_write_u32_vec(mut out, c.key_buf.view_of())
+    for i in 0u64..3u64 { out.push_u32_le(c.key_code[i]) }
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_cart(mut r: std.bytes.Reader, mut c: DsCart) -> Result<(), str> {
+    let rom: Vec<u8> = ds_sv_read_blob(mut r, DS_SV_MAX_ROM)?
+    let .Some(rom_mask) = r.u32_le() else { return .Err("truncated DS cart") }
+    let .Some(chip_id) = r.u32_le() else { return .Err("truncated DS cart") }
+    let .Some(stage) = r.u8() else { return .Err("truncated DS cart") }
+    let .Some(auxspicnt) = r.u16_le() else { return .Err("truncated DS cart") }
+    let .Some(romctrl) = r.u32_le() else { return .Err("truncated DS cart") }
+    let romcmd: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        let .Some(v) = r.u8() else { return .Err("truncated DS cart") }
+        romcmd[i] = v
+    }
+    let rom_output: Vec<u8> = ds_sv_read_blob(mut r, DS_SV_MAX_CART_OUTPUT)?
+    let .Some(rom_output_len) = r.u32_le() else { return .Err("truncated DS cart") }
+    let .Some(rom_output_pos) = r.u32_le() else { return .Err("truncated DS cart") }
+    let .Some(rom_data_out) = r.u32_le() else { return .Err("truncated DS cart") }
+    let spi_last_hold: bool = ds_sv_get_bool(mut r)?
+    let .Some(spi_data_out) = r.u8() else { return .Err("truncated DS cart") }
+    let arm7_access: bool = ds_sv_get_bool(mut r)?
+    let arm9_access: bool = ds_sv_get_bool(mut r)?
+    let irq_pending: bool = ds_sv_get_bool(mut r)?
+    let cycle_timing: bool = ds_sv_get_bool(mut r)?
+    let .Some(rom_pending_cycles) = r.u64_le() else { return .Err("truncated DS cart") }
+    let .Some(spi_pending_cycles) = r.u64_le() else { return .Err("truncated DS cart") }
+    let .Some(backup_kind) = r.u8() else { return .Err("truncated DS cart") }
+    let backup: Vec<u8> = ds_sv_read_blob(mut r, DS_SV_MAX_BACKUP)?
+    let backup_dirty: bool = ds_sv_get_bool(mut r)?
+    let .Some(backup_status) = r.u8() else { return .Err("truncated DS cart") }
+    let .Some(backup_cur_cmd) = r.u8() else { return .Err("truncated DS cart") }
+    let .Some(backup_cur_pos) = r.u8() else { return .Err("truncated DS cart") }
+    let .Some(backup_cur_addr) = r.u32_le() else { return .Err("truncated DS cart") }
+    let backup_powered_down: bool = ds_sv_get_bool(mut r)?
+    let backup_has_ir: bool = ds_sv_get_bool(mut r)?
+    let .Some(backup_ir_cmd) = r.u8() else { return .Err("truncated DS cart") }
+    let backup_first_ir_data: bool = ds_sv_get_bool(mut r)?
+    let flash_write_buffer: Vec<u8> = ds_sv_read_blob(mut r, 1024u64)?
+    if flash_write_buffer.len() != 256u64 { return .Err("bad DS cart flash buffer length") }
+    let .Some(flash_write_buffer_end) = r.u8() else { return .Err("truncated DS cart") }
+    let .Some(flash_write_buffer_len) = r.u16_le() else { return .Err("truncated DS cart") }
+    let flash_id: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        let .Some(v) = r.u8() else { return .Err("truncated DS cart") }
+        flash_id[i] = v
+    }
+    let key_present: bool = ds_sv_get_bool(mut r)?
+    let key_buf: Vec<u32> = ds_sv_read_u32_vec(mut r, DS_SV_MAX_KEY_BUF)?
+    if key_present && key_buf.len() < 0x412u64 {
+        return .Err("bad DS cart key buffer length")
+    }
+    let key_code: [u32; 3] = [0u32; 3]
+    for i in 0u64..3u64 {
+        let .Some(v) = r.u32_le() else { return .Err("truncated DS cart") }
+        key_code[i] = v
+    }
+    c.rom = rom
+    c.rom_mask = rom_mask
+    c.chip_id = chip_id
+    c.stage = stage
+    c.auxspicnt = auxspicnt
+    c.romctrl = romctrl
+    c.romcmd = romcmd
+    c.rom_output = rom_output
+    c.rom_output_len = rom_output_len
+    c.rom_output_pos = rom_output_pos
+    c.rom_data_out = rom_data_out
+    c.spi_last_hold = spi_last_hold
+    c.spi_data_out = spi_data_out
+    c.arm7_access = arm7_access
+    c.arm9_access = arm9_access
+    c.irq_pending = irq_pending
+    c.cycle_timing = cycle_timing
+    c.rom_pending_cycles = rom_pending_cycles
+    c.spi_pending_cycles = spi_pending_cycles
+    c.backup_kind = backup_kind
+    c.backup = backup
+    c.backup_dirty = backup_dirty
+    c.backup_status = backup_status
+    c.backup_cur_cmd = backup_cur_cmd
+    c.backup_cur_pos = backup_cur_pos
+    c.backup_cur_addr = backup_cur_addr
+    c.backup_powered_down = backup_powered_down
+    c.backup_has_ir = backup_has_ir
+    c.backup_ir_cmd = backup_ir_cmd
+    c.backup_first_ir_data = backup_first_ir_data
+    c.flash_write_buffer = flash_write_buffer
+    c.flash_write_buffer_end = flash_write_buffer_end
+    c.flash_write_buffer_len = flash_write_buffer_len
+    c.flash_id = flash_id
+    c.key_present = key_present
+    c.key_buf = key_buf
+    c.key_code = key_code
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DsSpi / DsFlash / DsPower / DsTsc
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ds_sv_put_flash(mut out: Vec<u8>, f: DsFlash) {
+    ds_sv_write_blob(mut out, f.contents.view_of())
+    out.push_u32_le(f.len_mask)
+    ds_sv_write_u8_array(mut out, f.id)
+    out.push_byte(f.status)
+    ds_sv_put_bool(mut out, f.powered_down)
+    out.push_byte(f.cur_command)
+    out.push_byte(f.cur_command_pos)
+    out.push_u32_le(f.cur_addr)
+    ds_sv_write_u8_array(mut out, f.write_buffer)
+    out.push_byte(f.write_buffer_end)
+    out.push_u16_le(f.write_buffer_len)
+    out.push_u32_le(f.busy_cycles)
+    out.push_byte(f.pending_cmd)
+    out.push_u32_le(f.pending_addr)
+    ds_sv_put_bool(mut out, f.dirty)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_flash(mut r: std.bytes.Reader, mut f: DsFlash) -> Result<(), str> {
+    let contents: Vec<u8> = ds_sv_read_blob(mut r, DS_SV_MAX_FLASH_CONTENTS)?
+    let .Some(len_mask) = r.u32_le() else { return .Err("truncated DS flash") }
+    let id: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        let .Some(v) = r.u8() else { return .Err("truncated DS flash") }
+        id[i] = v
+    }
+    let .Some(status) = r.u8() else { return .Err("truncated DS flash") }
+    let powered_down: bool = ds_sv_get_bool(mut r)?
+    let .Some(cur_command) = r.u8() else { return .Err("truncated DS flash") }
+    let .Some(cur_command_pos) = r.u8() else { return .Err("truncated DS flash") }
+    let .Some(cur_addr) = r.u32_le() else { return .Err("truncated DS flash") }
+    let write_buffer: [u8; 256] = [0u8; 256]
+    for i in 0u64..256u64 {
+        let .Some(v) = r.u8() else { return .Err("truncated DS flash") }
+        write_buffer[i] = v
+    }
+    let .Some(write_buffer_end) = r.u8() else { return .Err("truncated DS flash") }
+    let .Some(write_buffer_len) = r.u16_le() else { return .Err("truncated DS flash") }
+    let .Some(busy_cycles) = r.u32_le() else { return .Err("truncated DS flash") }
+    let .Some(pending_cmd) = r.u8() else { return .Err("truncated DS flash") }
+    let .Some(pending_addr) = r.u32_le() else { return .Err("truncated DS flash") }
+    let dirty: bool = ds_sv_get_bool(mut r)?
+    f.contents = contents
+    f.len_mask = len_mask
+    f.id = id
+    f.status = status
+    f.powered_down = powered_down
+    f.cur_command = cur_command
+    f.cur_command_pos = cur_command_pos
+    f.cur_addr = cur_addr
+    f.write_buffer = write_buffer
+    f.write_buffer_end = write_buffer_end
+    f.write_buffer_len = write_buffer_len
+    f.busy_cycles = busy_cycles
+    f.pending_cmd = pending_cmd
+    f.pending_addr = pending_addr
+    f.dirty = dirty
+    .Ok(())
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_power(mut out: Vec<u8>, p: DsPower) {
+    ds_sv_put_bool(mut out, p.is_ds_lite)
+    out.push_byte(p.reg_mask)
+    out.push_byte(p.cur_reg_index)
+    out.push_byte(p.control)
+    out.push_byte(p.sound_level)
+    out.push_byte(p.power_led_state)
+    ds_sv_put_bool(mut out, p.battery_low)
+    ds_sv_put_bool(mut out, p.mic_amplifier_enabled)
+    out.push_byte(p.mic_amplifier_gain_control)
+    out.push_byte(p.mic_amplifier_gain)
+    out.push_byte(p.ds_lite_backlight_control)
+    out.push_byte(p.ds_lite_backlight_level)
+    ds_sv_put_bool(mut out, p.shutdown_requested)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_power(mut r: std.bytes.Reader, mut p: DsPower) -> Result<(), str> {
+    p.is_ds_lite = ds_sv_get_bool(mut r)?
+    let .Some(reg_mask) = r.u8() else { return .Err("truncated DS power") }
+    let .Some(cur_reg_index) = r.u8() else { return .Err("truncated DS power") }
+    let .Some(control) = r.u8() else { return .Err("truncated DS power") }
+    let .Some(sound_level) = r.u8() else { return .Err("truncated DS power") }
+    let .Some(power_led_state) = r.u8() else { return .Err("truncated DS power") }
+    let battery_low: bool = ds_sv_get_bool(mut r)?
+    let mic_amplifier_enabled: bool = ds_sv_get_bool(mut r)?
+    let .Some(mic_amplifier_gain_control) = r.u8() else { return .Err("truncated DS power") }
+    let .Some(mic_amplifier_gain) = r.u8() else { return .Err("truncated DS power") }
+    let .Some(ds_lite_backlight_control) = r.u8() else { return .Err("truncated DS power") }
+    let .Some(ds_lite_backlight_level) = r.u8() else { return .Err("truncated DS power") }
+    let shutdown_requested: bool = ds_sv_get_bool(mut r)?
+    p.reg_mask = reg_mask
+    p.cur_reg_index = cur_reg_index
+    p.control = control
+    p.sound_level = sound_level
+    p.power_led_state = power_led_state
+    p.battery_low = battery_low
+    p.mic_amplifier_enabled = mic_amplifier_enabled
+    p.mic_amplifier_gain_control = mic_amplifier_gain_control
+    p.mic_amplifier_gain = mic_amplifier_gain
+    p.ds_lite_backlight_control = ds_lite_backlight_control
+    p.ds_lite_backlight_level = ds_lite_backlight_level
+    p.shutdown_requested = shutdown_requested
+    .Ok(())
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_tsc(mut out: Vec<u8>, t: DsTsc) {
+    ds_sv_put_bool(mut out, t.is_ds_lite)
+    out.push_u16_le(t.x_pos)
+    out.push_u16_le(t.y_pos)
+    ds_sv_put_bool(mut out, t.pen_down)
+    out.push_byte(t.pos)
+    out.push_byte(t.cur_control_byte)
+    out.push_u16_le(t.data_out)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_tsc(mut r: std.bytes.Reader, mut t: DsTsc) -> Result<(), str> {
+    t.is_ds_lite = ds_sv_get_bool(mut r)?
+    let .Some(x_pos) = r.u16_le() else { return .Err("truncated DS tsc") }
+    let .Some(y_pos) = r.u16_le() else { return .Err("truncated DS tsc") }
+    let pen_down: bool = ds_sv_get_bool(mut r)?
+    let .Some(pos) = r.u8() else { return .Err("truncated DS tsc") }
+    let .Some(cur_control_byte) = r.u8() else { return .Err("truncated DS tsc") }
+    let .Some(data_out) = r.u16_le() else { return .Err("truncated DS tsc") }
+    t.x_pos = x_pos
+    t.y_pos = y_pos
+    t.pen_down = pen_down
+    t.pos = pos
+    t.cur_control_byte = cur_control_byte
+    t.data_out = data_out
+    .Ok(())
+}
+
+@overflow(wrap)
+priv fn ds_sv_put_spi(mut out: Vec<u8>, s: DsSpi) {
+    out.push_u16_le(s.control)
+    out.push_byte(s.data_out)
+    ds_sv_put_bool(mut out, s.firmware_hold)
+    ds_sv_put_bool(mut out, s.power_hold)
+    ds_sv_put_bool(mut out, s.touchscreen_hold)
+    ds_sv_put_bool(mut out, s.irq_pending)
+    out.push_byte(s.audio_wifi_power)
+    ds_sv_put_flash(mut out, s.firmware)
+    ds_sv_put_power(mut out, s.power)
+    ds_sv_put_tsc(mut out, s.tsc)
+    ds_sv_put_bool(mut out, s.cycle_timing)
+    out.push_u32_le(s.transfer_cycles)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_spi(mut r: std.bytes.Reader, mut s: DsSpi) -> Result<(), str> {
+    let .Some(control) = r.u16_le() else { return .Err("truncated DS spi") }
+    let .Some(data_out) = r.u8() else { return .Err("truncated DS spi") }
+    let firmware_hold: bool = ds_sv_get_bool(mut r)?
+    let power_hold: bool = ds_sv_get_bool(mut r)?
+    let touchscreen_hold: bool = ds_sv_get_bool(mut r)?
+    let irq_pending: bool = ds_sv_get_bool(mut r)?
+    let .Some(audio_wifi_power) = r.u8() else { return .Err("truncated DS spi") }
+    ds_sv_get_flash(mut r, mut s.firmware)?
+    ds_sv_get_power(mut r, mut s.power)?
+    ds_sv_get_tsc(mut r, mut s.tsc)?
+    let cycle_timing: bool = ds_sv_get_bool(mut r)?
+    let .Some(transfer_cycles_raw) = r.u32_le() else { return .Err("truncated DS spi") }
+    if transfer_cycles_raw > 512u32 { return .Err("invalid DS spi transfer_cycles") }
+    let transfer_cycles: u32 = if cycle_timing { transfer_cycles_raw } else { 0u32 }
+    s.control = control
+    s.data_out = data_out
+    s.firmware_hold = firmware_hold
+    s.power_hold = power_hold
+    s.touchscreen_hold = touchscreen_hold
+    s.irq_pending = irq_pending
+    s.audio_wifi_power = audio_wifi_power
+    s.cycle_timing = cycle_timing
+    s.transfer_cycles = transfer_cycles
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DsRtc
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ds_sv_put_rtc(mut out: Vec<u8>, r: DsRtc) {
+    ds_sv_write_u8_array(mut out, r.latched_date_time)
+    ds_sv_put_bool(mut out, r.date_written)
+    ds_sv_put_bool(mut out, r.time_written)
+    out.push_byte(r.last_date_time_write_index)
+    out.push_u16_le(r.control)
+    out.push_byte(r.data)
+    out.push_byte(r.data_pos)
+    out.push_byte(r.data_bit)
+    out.push_byte(r.cur_reg)
+    ds_sv_put_bool(mut out, r.reading)
+    out.push_byte(r.status1)
+    out.push_byte(r.status2)
+    ds_sv_write_u8_array(mut out, r.int1)
+    ds_sv_write_u8_array(mut out, r.int2)
+    out.push_byte(r.clock_adjust)
+    out.push_byte(r.free_reg)
+    out.push_byte(r.date_year)
+    out.push_byte(r.date_month)
+    out.push_byte(r.date_day)
+    out.push_byte(r.date_dow)
+    out.push_byte(r.time_hour)
+    out.push_byte(r.time_minute)
+    out.push_byte(r.time_second)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_rtc(mut r: std.bytes.Reader, mut out: DsRtc) -> Result<(), str> {
+    let latched_date_time: [u8; 7] = [0u8; 7]
+    for i in 0u64..7u64 {
+        let .Some(v) = r.u8() else { return .Err("truncated DS rtc") }
+        latched_date_time[i] = v
+    }
+    let date_written: bool = ds_sv_get_bool(mut r)?
+    let time_written: bool = ds_sv_get_bool(mut r)?
+    let .Some(last_date_time_write_index) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(control) = r.u16_le() else { return .Err("truncated DS rtc") }
+    let .Some(data) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(data_pos) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(data_bit) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(cur_reg) = r.u8() else { return .Err("truncated DS rtc") }
+    let reading: bool = ds_sv_get_bool(mut r)?
+    let .Some(status1) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(status2) = r.u8() else { return .Err("truncated DS rtc") }
+    let int1: [u8; 3] = [0u8; 3]
+    for i in 0u64..3u64 {
+        let .Some(v) = r.u8() else { return .Err("truncated DS rtc") }
+        int1[i] = v
+    }
+    let int2: [u8; 3] = [0u8; 3]
+    for i in 0u64..3u64 {
+        let .Some(v) = r.u8() else { return .Err("truncated DS rtc") }
+        int2[i] = v
+    }
+    let .Some(clock_adjust) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(free_reg) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(date_year) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(date_month) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(date_day) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(date_dow) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(time_hour) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(time_minute) = r.u8() else { return .Err("truncated DS rtc") }
+    let .Some(time_second) = r.u8() else { return .Err("truncated DS rtc") }
+    out.latched_date_time = latched_date_time
+    out.date_written = date_written
+    out.time_written = time_written
+    out.last_date_time_write_index = last_date_time_write_index
+    out.control = control
+    out.data = data
+    out.data_pos = data_pos
+    out.data_bit = data_bit
+    out.cur_reg = cur_reg
+    out.reading = reading
+    out.status1 = status1
+    out.status2 = status2
+    out.int1 = int1
+    out.int2 = int2
+    out.clock_adjust = clock_adjust
+    out.free_reg = free_reg
+    out.date_year = date_year
+    out.date_month = date_month
+    out.date_day = date_day
+    out.date_dow = date_dow
+    out.time_hour = time_hour
+    out.time_minute = time_minute
+    out.time_second = time_second
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DsCore payload + public API
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ds_sv_put_core_payload(mut out: Vec<u8>, c: DsCore) {
+    out.push_u64_le(c.frame_count)
+    out.push_u32_le(c.arm9_entry)
+    out.push_u32_le(c.arm7_entry)
+    out.push_u64_le(c.balance9.to_u64())
+    out.push_u64_le(c.balance7.to_u64())
+    out.push_u64_le(c.sched_audio_next)
+    out.push_u32_le(c.input.buttons)
+    out.push_u16_le(c.input.lx.to_u16())
+    out.push_u16_le(c.input.ly.to_u16())
+    out.push_u16_le(c.input.rx.to_u16())
+    out.push_u16_le(c.input.ry.to_u16())
+    out.push_byte(c.input.touch_down)
+    out.push_u16_le(c.input.touch_x)
+    out.push_u16_le(c.input.touch_y)
+    out.push_u32_le(c.audio.sample_rate)
+    out.push_u32_le(c.audio.samples.len().to_u32())
+    for i in 0u64..c.audio.samples.len() {
+        out.push_u16_le(c.audio.samples[i].to_u16())
+    }
+    ds_sv_write_blob(mut out, c.rom_bytes.view_of())
+    out.push_u32_le(dust_common.ConsoleKind.to_u32(c.metadata.console))
+    ds_sv_write_str(mut out, c.metadata.title)
+    ds_sv_write_str(mut out, c.metadata.publisher)
+    out.push_u64_le(c.metadata.title_id)
+    ds_sv_put_mem(mut out, c.mem)
+    ds_sv_put_cpu(mut out, c.arm9)
+    ds_sv_put_cpu(mut out, c.arm7)
+    ds_sv_put_spu(mut out, c.spu)
+}
+
+@overflow(wrap)
+priv fn ds_sv_get_core_payload(mut r: std.bytes.Reader, mut c: DsCore) -> Result<(), str> {
+    let .Some(frame_count) = r.u64_le() else { return .Err("truncated DS core") }
+    let .Some(arm9_entry) = r.u32_le() else { return .Err("truncated DS core") }
+    let .Some(arm7_entry) = r.u32_le() else { return .Err("truncated DS core") }
+    let .Some(balance9) = r.u64_le() else { return .Err("truncated DS core") }
+    let .Some(balance7) = r.u64_le() else { return .Err("truncated DS core") }
+    let .Some(sched_audio_next) = r.u64_le() else { return .Err("truncated DS core") }
+    let .Some(buttons) = r.u32_le() else { return .Err("truncated DS core") }
+    let .Some(lx) = r.u16_le() else { return .Err("truncated DS core") }
+    let .Some(ly) = r.u16_le() else { return .Err("truncated DS core") }
+    let .Some(rx) = r.u16_le() else { return .Err("truncated DS core") }
+    let .Some(ry) = r.u16_le() else { return .Err("truncated DS core") }
+    let .Some(touch_down) = r.u8() else { return .Err("truncated DS core") }
+    let .Some(touch_x) = r.u16_le() else { return .Err("truncated DS core") }
+    let .Some(touch_y) = r.u16_le() else { return .Err("truncated DS core") }
+    let .Some(sample_rate) = r.u32_le() else { return .Err("truncated DS core") }
+    let .Some(sample_count_u32) = r.u32_le() else { return .Err("truncated DS core") }
+    let sample_count: u64 = sample_count_u32.to_u64()
+    if sample_count > DS_SV_MAX_AUDIO_SAMPLES || r.remaining() < sample_count * 2u64 {
+        return .Err("invalid DS core audio buffer length")
+    }
+    let samples: Vec<i16> = Vec.with_capacity<i16>(sample_count)
+    for _ in 0u64..sample_count {
+        let .Some(v) = r.u16_le() else { return .Err("truncated DS core audio") }
+        samples.push(v.to_i16())
+    }
+    let rom_bytes: Vec<u8> = ds_sv_read_blob(mut r, DS_SV_MAX_ROM)?
+    let .Some(console_raw) = r.u32_le() else { return .Err("truncated DS core metadata") }
+    let console: dust_common.ConsoleKind = match dust_common.ConsoleKind.from_u32(console_raw) {
+        .Some(k) => k
+        .None => { return .Err("invalid DS core console kind") }
+    }
+    let title: str = ds_sv_read_str(mut r)?
+    let publisher: str = ds_sv_read_str(mut r)?
+    let .Some(title_id) = r.u64_le() else { return .Err("truncated DS core metadata") }
+    let tmp_mem: DsMem = ds_mem_new()
+    ds_sv_get_mem(mut r, mut tmp_mem)?
+    let tmp_arm9: DsCpu = ds_cpu_new(true, 0u32, 0u32)
+    ds_sv_get_cpu(mut r, mut tmp_arm9)?
+    let tmp_arm7: DsCpu = ds_cpu_new(false, 0u32, 0u32)
+    ds_sv_get_cpu(mut r, mut tmp_arm7)?
+    let tmp_spu: DsSpu = ds_sv_get_spu(mut r)?
+    c.frame_count = frame_count
+    c.arm9_entry = arm9_entry
+    c.arm7_entry = arm7_entry
+    c.balance9 = balance9.to_i64()
+    c.balance7 = balance7.to_i64()
+    c.sched_audio_next = sched_audio_next
+    c.input = dust_common.InputState {
+        buttons: buttons
+        lx: lx.to_i16()
+        ly: ly.to_i16()
+        rx: rx.to_i16()
+        ry: ry.to_i16()
+        touch_down: touch_down
+        touch_x: touch_x
+        touch_y: touch_y
+    }
+    c.audio = dust_common.AudioBuffer {
+        sample_rate: sample_rate
+        samples: samples
+    }
+    c.rom_bytes = rom_bytes
+    c.metadata = dust_common.RomMetadata.new(console, title, publisher, title_id)
+    c.mem = tmp_mem
+    c.arm9 = tmp_arm9
+    c.arm7 = tmp_arm7
+    c.spu = tmp_spu
+    .Ok(())
+}
+
+pub fn ds_savestate_hash(data: [u8]) -> u64 {
+    dust_common.fnv1a_bytes(dust_common.fnv1a_init(), data)
+}
+
+// ---- DsCore ----
+
+@overflow(wrap)
+pub fn ds_savestate_save_core(c: DsCore) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(DS_MAIN_RAM_SIZE + DS_VRAM_SIZE + 4_000_000u64)
+    ds_sv_write_header(mut out, DS_SV_KIND_CORE)
+    ds_sv_put_core_payload(mut out, c)
+    out
+}
+
+@overflow(wrap)
+pub fn ds_savestate_load_core(mut c: DsCore, data: [u8]) -> Result<(), str> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    ds_sv_read_header(mut r, DS_SV_KIND_CORE)?
+    ds_sv_get_core_payload(mut r, mut c)?
+    if r.remaining() != 0u64 { return .Err("trailing bytes in DS core savestate") }
+    .Ok(())
+}
+
+// ---- DsMem ----
+
+@overflow(wrap)
+pub fn ds_savestate_save_mem(m: DsMem) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(DS_MAIN_RAM_SIZE + DS_VRAM_SIZE + 1_500_000u64)
+    ds_sv_write_header(mut out, DS_SV_KIND_MEM)
+    ds_sv_put_mem(mut out, m)
+    out
+}
+
+@overflow(wrap)
+pub fn ds_savestate_load_mem(mut m: DsMem, data: [u8]) -> Result<(), str> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    ds_sv_read_header(mut r, DS_SV_KIND_MEM)?
+    let tmp: DsMem = ds_mem_new()
+    ds_sv_get_mem(mut r, mut tmp)?
+    if r.remaining() != 0u64 { return .Err("trailing bytes in DS mem savestate") }
+    m = tmp
+    .Ok(())
+}
+
+// ---- DsCpu ----
+
+@overflow(wrap)
+pub fn ds_savestate_save_cpu(c: DsCpu) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(16_384u64)
+    ds_sv_write_header(mut out, DS_SV_KIND_CPU)
+    ds_sv_put_cpu(mut out, c)
+    out
+}
+
+@overflow(wrap)
+pub fn ds_savestate_load_cpu(mut c: DsCpu, data: [u8]) -> Result<(), str> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    ds_sv_read_header(mut r, DS_SV_KIND_CPU)?
+    let tmp: DsCpu = ds_cpu_new(c.is_arm9, 0u32, 0u32)
+    ds_sv_get_cpu(mut r, mut tmp)?
+    if r.remaining() != 0u64 { return .Err("trailing bytes in DS cpu savestate") }
+    c = tmp
+    .Ok(())
+}
+
+// ---- DsGpu3d ----
+
+@overflow(wrap)
+pub fn ds_savestate_save_gpu3d(g: DsGpu3d) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(2_000_000u64)
+    ds_sv_write_header(mut out, DS_SV_KIND_GPU3D)
+    ds_sv_put_gpu3d(mut out, g)
+    out
+}
+
+@overflow(wrap)
+pub fn ds_savestate_load_gpu3d(mut g: DsGpu3d, data: [u8]) -> Result<(), str> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    ds_sv_read_header(mut r, DS_SV_KIND_GPU3D)?
+    let tmp: DsGpu3d = ds_gpu3d_new()
+    ds_sv_get_gpu3d(mut r, mut tmp)?
+    if r.remaining() != 0u64 { return .Err("trailing bytes in DS gpu3d savestate") }
+    g = tmp
+    .Ok(())
+}
+
+// ---- DsSpu ----
+
+@overflow(wrap)
+pub fn ds_savestate_save_spu(s: DsSpu) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(65_536u64)
+    ds_sv_write_header(mut out, DS_SV_KIND_SPU)
+    ds_sv_put_spu(mut out, s)
+    out
+}
+
+@overflow(wrap)
+pub fn ds_savestate_load_spu(mut s: DsSpu, data: [u8]) -> Result<(), str> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    ds_sv_read_header(mut r, DS_SV_KIND_SPU)?
+    let tmp: DsSpu = ds_sv_get_spu(mut r)?
+    if r.remaining() != 0u64 { return .Err("trailing bytes in DS spu savestate") }
+    s = tmp
+    .Ok(())
+}
+
+// ---- DsCart ----
+
+@overflow(wrap)
+priv fn ds_sv_fresh_cart() -> DsCart {
+    let empty: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    ds_cart_new(empty.view_of())
+}
+
+@overflow(wrap)
+pub fn ds_savestate_save_cart(c: DsCart) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(DS_SV_MAX_CART_OUTPUT + 131_072u64)
+    ds_sv_write_header(mut out, DS_SV_KIND_CART)
+    ds_sv_put_cart(mut out, c)
+    out
+}
+
+@overflow(wrap)
+pub fn ds_savestate_load_cart(mut c: DsCart, data: [u8]) -> Result<(), str> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    ds_sv_read_header(mut r, DS_SV_KIND_CART)?
+    let tmp: DsCart = ds_sv_fresh_cart()
+    ds_sv_get_cart(mut r, mut tmp)?
+    if r.remaining() != 0u64 { return .Err("trailing bytes in DS cart savestate") }
+    c = tmp
+    .Ok(())
+}
+
+// ---- DsSpi ----
+
+@overflow(wrap)
+pub fn ds_savestate_save_spi(s: DsSpi) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(DS_SV_MAX_FLASH_CONTENTS + 4096u64)
+    ds_sv_write_header(mut out, DS_SV_KIND_SPI)
+    ds_sv_put_spi(mut out, s)
+    out
+}
+
+@overflow(wrap)
+pub fn ds_savestate_load_spi(mut s: DsSpi, data: [u8]) -> Result<(), str> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    ds_sv_read_header(mut r, DS_SV_KIND_SPI)?
+    let tmp: DsSpi = ds_spi_new()
+    ds_sv_get_spi(mut r, mut tmp)?
+    if r.remaining() != 0u64 { return .Err("trailing bytes in DS spi savestate") }
+    s = tmp
+    .Ok(())
+}
+
+// ---- DsRtc ----
+
+@overflow(wrap)
+pub fn ds_savestate_save_rtc(r: DsRtc) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(128u64)
+    ds_sv_write_header(mut out, DS_SV_KIND_RTC)
+    ds_sv_put_rtc(mut out, r)
+    out
+}
+
+@overflow(wrap)
+pub fn ds_savestate_load_rtc(mut r_target: DsRtc, data: [u8]) -> Result<(), str> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    ds_sv_read_header(mut r, DS_SV_KIND_RTC)?
+    let tmp: DsRtc = ds_rtc_new()
+    ds_sv_get_rtc(mut r, mut tmp)?
+    if r.remaining() != 0u64 { return .Err("trailing bytes in DS rtc savestate") }
+    r_target = tmp
+    .Ok(())
+}
+
+// ---- Full container (core + cart + spi + rtc) ----
+
+@overflow(wrap)
+pub fn ds_savestate_save_full(c: DsCore, cart: DsCart, spi: DsSpi, rtc: DsRtc) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(
+        DS_MAIN_RAM_SIZE + DS_VRAM_SIZE + DS_SV_MAX_FLASH_CONTENTS + 6_000_000u64
+    )
+    ds_sv_write_header(mut out, DS_SV_KIND_FULL)
+    ds_sv_put_cart(mut out, cart)
+    ds_sv_put_spi(mut out, spi)
+    ds_sv_put_rtc(mut out, rtc)
+    ds_sv_put_core_payload(mut out, c)
+    out
+}
+
+@overflow(wrap)
+pub fn ds_savestate_load_full(
+    mut c: DsCore,
+    mut cart: DsCart,
+    mut spi: DsSpi,
+    mut rtc: DsRtc,
+    data: [u8]
+) -> Result<(), str> {
+    let r: std.bytes.Reader = std.bytes.Reader.new(data)
+    ds_sv_read_header(mut r, DS_SV_KIND_FULL)?
+    let tmp_cart: DsCart = ds_sv_fresh_cart()
+    ds_sv_get_cart(mut r, mut tmp_cart)?
+    let tmp_spi: DsSpi = ds_spi_new()
+    ds_sv_get_spi(mut r, mut tmp_spi)?
+    let tmp_rtc: DsRtc = ds_rtc_new()
+    ds_sv_get_rtc(mut r, mut tmp_rtc)?
+    ds_sv_get_core_payload(mut r, mut c)?
+    if r.remaining() != 0u64 { return .Err("trailing bytes in DS full savestate") }
+    cart = tmp_cart
+    spi = tmp_spi
+    rtc = tmp_rtc
+    .Ok(())
+}

@@ -8,9 +8,11 @@
 //!    `core/src/audio/{audio.rs,channel.rs}` for pure bit-exact DSP parity.
 
 use crate::common::{
-    fnv1a_init, fnv1a_u16, fnv1a_u32, percentiles_ns, BenchResult,
+    fnv1a_bytes, fnv1a_init, fnv1a_u16, fnv1a_u32, fnv1a_u64, percentiles_ns, BenchResult,
 };
 use core::cell::UnsafeCell;
+use std::cell::RefCell;
+use std::rc::Rc;
 use dust_core::{
     audio,
     cpu::{interpreter::Interpreter, jit::Jit, Engine},
@@ -1074,20 +1076,185 @@ pub fn run_all() -> Vec<BenchResult> {
 
 pub const DS_E2E_FRAMES: usize = 60;
 
-struct Dummy3dRendererRx(Scanline<u32>);
+mod soft3d {
+    use super::*;
+    use std::{
+        hint,
+        sync::{
+            atomic::{AtomicBool, AtomicU8, Ordering},
+            Arc,
+        },
+        thread,
+    };
 
-impl Dummy3dRendererRx {
-    fn new() -> Self {
-        Self(Scanline([0u32; SCREEN_WIDTH]))
+    struct SharedData {
+        rendering_data: Box<UnsafeCell<dust_soft_3d::RenderingData>>,
+        scanline_buffer: Box<UnsafeCell<[Scanline<u32>; SCREEN_HEIGHT]>>,
+        processing_scanline: AtomicU8,
+        stopped: AtomicBool,
     }
-}
 
-impl dust_core::gpu::engine_3d::SoftRendererRx for Dummy3dRendererRx {
-    fn start_frame(&mut self) {}
-    fn read_scanline(&mut self) -> &Scanline<u32> {
-        &self.0
+    unsafe impl Sync for SharedData {}
+
+    pub struct Tx {
+        shared_data: Arc<SharedData>,
+        thread: Option<thread::JoinHandle<()>>,
     }
-    fn skip_scanline(&mut self) {}
+
+    impl Tx {
+        fn wait_for_frame_end(&self) {
+            while {
+                let processing_scanline = self.shared_data.processing_scanline.load(Ordering::Acquire);
+                processing_scanline == u8::MAX || processing_scanline < SCREEN_HEIGHT as u8
+            } {
+                hint::spin_loop();
+            }
+        }
+    }
+
+    impl Renderer3dTx for Tx {
+        fn set_capture_enabled(&mut self, _capture_enabled: bool) {}
+
+        fn swap_buffers(
+            &mut self,
+            vert_ram: &[ScreenVertex],
+            poly_ram: &[Polygon],
+            state: &RenderingState,
+        ) {
+            self.wait_for_frame_end();
+            unsafe { &mut *self.shared_data.rendering_data.get() }
+                .prepare(vert_ram, poly_ram, state);
+        }
+
+        fn repeat_last_frame(&mut self, state: &RenderingState) {
+            self.wait_for_frame_end();
+            unsafe { &mut *self.shared_data.rendering_data.get() }
+                .repeat_last_frame(state);
+        }
+
+        fn start_rendering(
+            &mut self,
+            texture: &Bytes<0x8_0000>,
+            tex_pal: &Bytes<0x1_8000>,
+            state: &RenderingState,
+        ) {
+            unsafe { &mut *self.shared_data.rendering_data.get() }
+                .copy_vram(texture, tex_pal, state);
+            self.shared_data
+                .processing_scanline
+                .store(u8::MAX, Ordering::Release);
+            self.thread.as_ref().unwrap().thread().unpark();
+        }
+
+        fn skip_rendering(&mut self) {}
+    }
+
+    impl Drop for Tx {
+        fn drop(&mut self) {
+            if let Some(thread) = self.thread.take() {
+                self.shared_data.stopped.store(true, Ordering::Relaxed);
+                thread.thread().unpark();
+                let _ = thread.join();
+                self.shared_data
+                    .processing_scanline
+                    .store(SCREEN_HEIGHT as u8, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub struct Rx {
+        next_scanline: u8,
+        shared_data: Arc<SharedData>,
+    }
+
+    impl Rx {
+        fn wait_for_line(&self, line: u8) {
+            while {
+                let processing_scanline = self.shared_data.processing_scanline.load(Ordering::Acquire);
+                processing_scanline == u8::MAX || processing_scanline <= line
+            } {
+                hint::spin_loop();
+            }
+        }
+    }
+
+    impl dust_core::gpu::engine_3d::SoftRendererRx for Rx {
+        fn start_frame(&mut self) {
+            self.next_scanline = 0;
+        }
+
+        fn read_scanline(&mut self) -> &Scanline<u32> {
+            self.wait_for_line(self.next_scanline);
+            let result = unsafe {
+                &(&*self.shared_data.scanline_buffer.get())[self.next_scanline as usize]
+            };
+            self.next_scanline += 1;
+            result
+        }
+
+        fn skip_scanline(&mut self) {
+            self.next_scanline += 1;
+        }
+    }
+
+    pub fn init() -> (Tx, Rx) {
+        let shared_data = Arc::new(unsafe {
+            SharedData {
+                rendering_data: Box::new_zeroed().assume_init(),
+                scanline_buffer: Box::new_zeroed().assume_init(),
+                processing_scanline: AtomicU8::new(SCREEN_HEIGHT as u8),
+                stopped: AtomicBool::new(false),
+            }
+        });
+        let rx = Rx {
+            next_scanline: 0,
+            shared_data: Arc::clone(&shared_data),
+        };
+        (
+            Tx {
+                shared_data: Arc::clone(&shared_data),
+                thread: Some(
+                    thread::Builder::new()
+                        .name("3D rendering".to_owned())
+                        .spawn(move || {
+                            let mut raw_renderer = dust_soft_3d::Renderer::new();
+                            loop {
+                                if shared_data.stopped.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                if shared_data
+                                    .processing_scanline
+                                    .compare_exchange(u8::MAX, 0, Ordering::Acquire, Ordering::Acquire)
+                                    .is_ok()
+                                {
+                                    let rendering_data = unsafe { &*shared_data.rendering_data.get() };
+                                    raw_renderer.start_frame(rendering_data);
+                                    raw_renderer.render_line(0, rendering_data);
+                                    for y in 0..192 {
+                                        let scanline = &mut unsafe { &mut *shared_data.scanline_buffer.get() }
+                                            [y as usize];
+                                        if y < 191 {
+                                            raw_renderer.render_line(y + 1, rendering_data);
+                                        }
+                                        raw_renderer.postprocess_line(y, scanline, rendering_data);
+                                        let _ = shared_data.processing_scanline.compare_exchange(
+                                            y,
+                                            y + 1,
+                                            Ordering::Release,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                } else {
+                                    thread::park();
+                                }
+                            }
+                        })
+                        .expect("couldn't spawn 3D rendering thread"),
+                ),
+            },
+            rx,
+        )
+    }
 }
 
 pub fn build_synthetic_nds() -> Vec<u8> {
@@ -1146,7 +1313,12 @@ pub fn build_synthetic_nds() -> Vec<u8> {
     rom
 }
 
-fn build_e2e_emu<E: Engine>(rom_bytes: &[u8], engine: E) -> Emu<E> {
+fn build_ds_emu<E: Engine>(
+    rom_bytes: &[u8],
+    engine: E,
+    audio_backend: Box<dyn audio::Backend>,
+    audio_sample_chunk_size: u16,
+) -> Emu<E> {
     let model = Model::Ds;
     let firmware = Flash::new(
         SaveContents::Existing(firmware::default(model)),
@@ -1159,21 +1331,41 @@ fn build_e2e_emu<E: Engine>(rom_bytes: &[u8], engine: E) -> Emu<E> {
     boxed[..rom_bytes.len()].copy_from_slice(rom_bytes);
     let rom: Box<dyn ds_slot::rom::Contents> = Box::new(boxed);
     let spi = ds_slot::spi::Empty::new().into();
-    let renderer_2d = dust_soft_2d::sync::Renderer::new(Box::new(Dummy3dRendererRx::new()));
+    let (renderer_3d_tx, renderer_3d_rx) = soft3d::init();
+    let renderer_2d = dust_soft_2d::sync::Renderer::new(Box::new(renderer_3d_rx));
     let mut builder = Builder::new(
         firmware,
         Some(rom),
         spi,
-        Box::new(audio::DummyBackend),
+        audio_backend,
         None,
         Box::new(rtc::DummyBackend),
         Box::new(renderer_2d),
-        Box::new(Dummy3dRendererTx),
+        Box::new(renderer_3d_tx),
         None,
     );
     builder.model = model;
     builder.direct_boot = true;
+    builder.audio_sample_chunk_size = audio_sample_chunk_size;
+    if let Ok(path) = std::env::var("DUST_ARM7_BIOS") {
+        if let Ok(data) = std::fs::read(path) {
+            if data.len() == dust_core::cpu::arm7::BIOS_SIZE {
+                let mut buf = zeroed_box::<Bytes<{ dust_core::cpu::arm7::BIOS_SIZE }>>();
+                buf.copy_from_slice(&data);
+                builder.arm7_bios = Some(buf);
+            }
+        }
+    }
     builder.build(engine).ok().unwrap()
+}
+
+fn build_e2e_emu<E: Engine>(rom_bytes: &[u8], engine: E) -> Emu<E> {
+    build_ds_emu(
+        rom_bytes,
+        engine,
+        Box::new(audio::DummyBackend),
+        audio::DEFAULT_OUTPUT_SAMPLE_CHUNK_SIZE,
+    )
 }
 
 fn ds_keys_for_frame(frame_idx: usize) -> dust_core::emu::input::Keys {
@@ -1251,7 +1443,155 @@ pub fn run_ds_e2e_benches(frames: usize) -> Vec<(&'static str, BenchResult)> {
     vec![("e2e", interp), ("ref", jit)]
 }
 
-pub fn run_ds_rom_bench(path: &std::path::Path, frames: usize) -> Result<BenchResult, String> {
+// ---------------------------------------------------------------------------
+// 5. Real ROM benchmark (`--rom <path.nds> --frames <N>`)
+// ---------------------------------------------------------------------------
+//
+// `ROM_RESULT` hash scheme (shared with the Blood harness):
+// - All hashes are FNV-1a 64-bit: offset basis 0xCBF29CE484222325, prime 0x100000001B3.
+// - `fb_hash`: every framebuffer pixel as u32 little-endian, top screen (0) then bottom
+//   screen (1), 2 * 256 * 192 pixels total.
+// - `ram_hash`: raw bytes of the 4 MiB DS main RAM (0x0200_0000..0x0240_0000).
+// - `audio_hash`: captured stereo output samples as i16 little-endian, interleaved L,R,
+//   in emission order. dust-core outputs u16 samples in 0..=0x3FF; each is cast to i16
+//   (`sample as i16`, so 0 silence stays 0). Capture runs with chunk size 1 to keep all
+//   samples, including the tail that the default 0x200 chunk would retain.
+// - `state_hash`: FNV-1a over the u64 frame count (frames executed) as 8 bytes LE.
+// - `audio_samples`: total number of i16 samples hashed (2 per stereo frame).
+
+struct CaptureAudioBackend {
+    samples: Rc<RefCell<Vec<i16>>>,
+}
+
+impl audio::Backend for CaptureAudioBackend {
+    fn handle_sample_chunk(&mut self, samples: &mut Vec<[audio::OutputSample; 2]>) {
+        let mut out = self.samples.borrow_mut();
+        for &[l, r] in samples.iter() {
+            out.push(l as i16);
+            out.push(r as i16);
+        }
+        samples.clear();
+    }
+}
+
+pub struct DsRomResult {
+    pub bench: BenchResult,
+    pub frames: usize,
+    pub total_ns: u64,
+    pub fb_hash: u64,
+    pub ram_hash: u64,
+    pub audio_hash: u64,
+    pub audio_samples: usize,
+    pub state_hash: u64,
+}
+
+impl DsRomResult {
+    pub fn print_rom_result(&self) {
+        let total_ms = self.total_ns as f64 / 1_000_000.0;
+        let ms_per_frame = total_ms / self.frames as f64;
+        let fps = if self.total_ns == 0 {
+            0.0
+        } else {
+            self.frames as f64 * 1_000_000_000.0 / self.total_ns as f64
+        };
+        println!(
+            "ROM_RESULT console=ds name=ds_rom frames={} ms={:.3} ms_per_frame={:.3} fps={:.2} fb_hash=0x{:016x} ram_hash=0x{:016x} audio_hash=0x{:016x} audio_samples={} state_hash=0x{:016x}",
+            self.frames,
+            total_ms,
+            ms_per_frame,
+            fps,
+            self.fb_hash,
+            self.ram_hash,
+            self.audio_hash,
+            self.audio_samples,
+            self.state_hash
+        );
+    }
+}
+
+fn ds_rom_hashes<E: Engine>(emu: &Emu<E>, audio: &[i16], frames: usize) -> (u64, u64, u64, u64) {
+    let mut fb_hash = fnv1a_init();
+    let fb = emu.gpu.renderer_2d().framebuffer();
+    for screen in 0..2 {
+        for &px in &fb[screen] {
+            fb_hash = fnv1a_u32(fb_hash, px);
+        }
+    }
+    // Non-debugger DS main RAM window is 4 MiB (mask 0x3F_FFFF).
+    let ram = unsafe { std::slice::from_raw_parts(emu.main_mem().as_ptr(), 0x40_0000) };
+    let ram_hash = fnv1a_bytes(fnv1a_init(), ram);
+    let mut audio_hash = fnv1a_init();
+    for &sample in audio {
+        audio_hash = fnv1a_bytes(audio_hash, &sample.to_le_bytes());
+    }
+    let state_hash = fnv1a_u64(fnv1a_init(), frames as u64);
+    (fb_hash, ram_hash, audio_hash, state_hash)
+}
+
+pub fn run_ds_rom_bench(
+    path: &std::path::Path,
+    frames: usize,
+) -> Result<DsRomResult, String> {
+    use dust_core::emu::input::Keys;
     let rom = std::fs::read(path).map_err(|e| format!("failed to read DS ROM: {e}"))?;
-    Ok(run_ds_e2e_once(&rom, frames, "ds_rom", || Interpreter))
+    let audio_samples = Rc::new(RefCell::new(Vec::<i16>::new()));
+    let backend = Box::new(CaptureAudioBackend {
+        samples: Rc::clone(&audio_samples),
+    });
+    let mut emu = build_ds_emu(&rom, Interpreter, backend, 1);
+    let mut samples = Vec::with_capacity(frames);
+    let all_keys = Keys::A
+        | Keys::B
+        | Keys::SELECT
+        | Keys::START
+        | Keys::RIGHT
+        | Keys::LEFT
+        | Keys::UP
+        | Keys::DOWN
+        | Keys::R
+        | Keys::L;
+    let t_total_0 = Instant::now();
+    for f in 0..frames {
+        emu.release_keys(all_keys);
+        emu.press_keys(ds_keys_for_frame(f));
+        let t0 = Instant::now();
+        let _ = emu.run();
+        let dt = t0.elapsed().as_nanos() as u64;
+        samples.push(dt);
+    }
+    let total_ns = t_total_0.elapsed().as_nanos() as u64;
+    let chk = ds_e2e_checksum(&emu);
+    let audio = audio_samples.borrow();
+    let audio_count = audio.len();
+    let (fb_hash, ram_hash, audio_hash, state_hash) = ds_rom_hashes(&emu, &audio, frames);
+    if std::env::var("DUST_DEBUG_STATE").is_ok() {
+        let r9 = emu.arm9.regs();
+        let r7 = emu.arm7.regs();
+        println!("RUST_STATE pc9={:08x} pc7={:08x} sp9={:08x} sp7={:08x} cpsr9={:08x} cpsr7={:08x}", r9.gprs[15], r7.gprs[15], r9.gprs[13], r7.gprs[13], 0u32, 0u32);
+    }
+    if let Ok(path) = std::env::var("DUST_DUMP_RAM") {
+        let ram = unsafe { std::slice::from_raw_parts(emu.main_mem().as_ptr(), 0x40_0000) };
+        let _ = std::fs::write(path, ram);
+    }
+    drop(audio);
+    let (p50_ns, p99_ns) = percentiles_ns(&mut samples);
+    Ok(DsRomResult {
+        bench: BenchResult {
+            console: "ds",
+            name: "ds_rom",
+            unit: "fps",
+            ns: total_ns,
+            ops: frames as u64,
+            p50_ns,
+            p99_ns,
+            checksum: chk,
+        },
+        frames,
+        total_ns,
+        fb_hash,
+        ram_hash,
+        audio_hash,
+        audio_samples: audio_count,
+        state_hash,
+    })
 }

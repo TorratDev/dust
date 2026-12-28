@@ -76,6 +76,186 @@ def parse_bench_output(stdout: str, child_rss_kb: int) -> List[Dict[str, object]
     return rows
 
 
+def parse_rom_results(stdout: str) -> List[Dict[str, str]]:
+    rows: List[Dict[str, str]] = []
+    for line in stdout.splitlines():
+        kv = parse_kv_line(line, "ROM_RESULT")
+        if kv is not None:
+            rows.append(kv)
+    return rows
+
+
+def aggregate_rom(samples: List[Dict[str, str]]) -> Dict[str, object]:
+    return {
+        "frames": int(samples[0]["frames"]),
+        "ms": float(statistics.median(float(s["ms"]) for s in samples)),
+        "ms_per_frame": float(statistics.median(float(s["ms_per_frame"]) for s in samples)),
+        "fps": float(statistics.median(float(s["fps"]) for s in samples)),
+        "fb_hash": samples[0].get("fb_hash", ""),
+        "ram_hash": samples[0].get("ram_hash", ""),
+        "audio_hash": samples[0].get("audio_hash", ""),
+        "audio_samples": samples[0].get("audio_samples", ""),
+        "state_hash": samples[0].get("state_hash", ""),
+    }
+
+
+def rom_hash_signature(samples: List[Dict[str, str]]) -> set:
+    keys = ("fb_hash", "ram_hash", "audio_hash", "audio_samples", "state_hash")
+    return {tuple(s.get(k, "") for k in keys) for s in samples}
+
+
+def run_rom_report(args: argparse.Namespace) -> int:
+    try:
+        with open(args.rom_blood_out, "r", encoding="utf-8") as f:
+            blood = parse_rom_results(f.read())
+        with open(args.rom_rust_out, "r", encoding="utf-8") as f:
+            rust = parse_rom_results(f.read())
+    except OSError as exc:
+        sys.stderr.write(f"error: cannot read ROM_RESULT logs: {exc}\n")
+        return 2
+    if not blood or not rust:
+        sys.stderr.write(
+            f"error: missing ROM_RESULT lines (blood={len(blood)}, rust={len(rust)})\n"
+        )
+        return 2
+    b = aggregate_rom(blood)
+    r = aggregate_rom(rust)
+    b_msf = float(b["ms_per_frame"])
+    r_msf = float(r["ms_per_frame"])
+    ratio = (r_msf / b_msf) if b_msf > 0.0 else 0.0
+
+    consistent = len(rom_hash_signature(blood)) == 1 and len(rom_hash_signature(rust)) == 1
+    parity_ok = args.rom_parity.upper() == "PASS" and consistent
+    parity = "PASS" if parity_ok else "FAIL"
+
+    name = os.path.basename(args.rom_label)
+    print(
+        f"## Real ROM Benchmark (`{name}`, frames=`{args.rom_frames}`, "
+        f"runs=`{len(blood)}`/`{len(rust)}` interleaved)"
+    )
+    print()
+    print(f"ROM: `{args.rom_label}`")
+    print()
+    print("`Blood/Rust` is time ratio (`rust_ms_per_frame / blood_ms_per_frame`, `>1.00x` means Blood is faster).")
+    print()
+    print(
+        "| ROM | Frames | Blood ms/frame | Rust ms/frame | Blood FPS | Rust FPS | "
+        "Blood/Rust | Parity |"
+    )
+    print("|---|---:|---:|---:|---:|---:|---:|---|")
+    print(
+        f"| `{name}` | {int(b['frames'])} | {b_msf:,.3f} | {r_msf:,.3f} | "
+        f"{float(b['fps']):,.2f} | {float(r['fps']):,.2f} | **{ratio:.2f}x** | "
+        f"{'PASS' if parity_ok else '**FAIL**'} |"
+    )
+    if not consistent:
+        print()
+        print("_Note: hashes differed across interleaved runs._")
+    return 0 if parity_ok else 2
+
+
+def run_rom_manifest_report(args: argparse.Namespace) -> int:
+    try:
+        with open(args.rom_manifest, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError as exc:
+        sys.stderr.write(f"error: cannot read ROM manifest: {exc}\n")
+        return 2
+
+    entries = []
+    for lineno, raw in enumerate(lines, 1):
+        line = raw.rstrip("\r\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 4:
+            sys.stderr.write(f"error: malformed ROM manifest line {lineno}: expected 4 tab-separated fields\n")
+            return 2
+        entries.append(parts)
+    if not entries:
+        sys.stderr.write("error: ROM manifest is empty\n")
+        return 2
+
+    rows = []
+    for label, blood_path, rust_path, parity_arg in entries:
+        try:
+            with open(blood_path, "r", encoding="utf-8") as f:
+                blood = parse_rom_results(f.read())
+            with open(rust_path, "r", encoding="utf-8") as f:
+                rust = parse_rom_results(f.read())
+        except OSError as exc:
+            sys.stderr.write(f"error: cannot read ROM_RESULT logs for {label}: {exc}\n")
+            return 2
+        if not blood or not rust:
+            sys.stderr.write(
+                f"error: missing ROM_RESULT lines for {label} (blood={len(blood)}, rust={len(rust)})\n"
+            )
+            return 2
+        b = aggregate_rom(blood)
+        r = aggregate_rom(rust)
+        consistent = len(rom_hash_signature(blood)) == 1 and len(rom_hash_signature(rust)) == 1
+        parity_ok = parity_arg.upper() == "PASS" and consistent
+        rows.append((label, b, r, parity_ok, consistent, len(blood), len(rust)))
+
+    first_b_runs = rows[0][5]
+    first_r_runs = rows[0][6]
+    print(
+        f"## Real ROM Benchmark Suite (`{len(rows)} ROMs`, frames=`{args.rom_frames}`, "
+        f"runs=`{first_b_runs}`/`{first_r_runs}` interleaved)"
+    )
+    print()
+    print("`Blood/Rust` is time ratio (`rust_ms_per_frame / blood_ms_per_frame`, `>1.00x` means Blood is faster).")
+    print()
+    print(
+        "| ROM | Frames | Blood ms/frame | Rust ms/frame | Blood FPS | Rust FPS | "
+        "Blood/Rust | Parity |"
+    )
+    print("|---|---:|---:|---:|---:|---:|---:|---|")
+
+    total_b_msf = 0.0
+    total_r_msf = 0.0
+    total_frames = 0
+    ratios = []
+    all_parity = True
+    all_consistent = True
+    for label, b, r, parity_ok, consistent, _b_runs, _r_runs in rows:
+        name = os.path.basename(label)
+        b_msf = float(b["ms_per_frame"])
+        r_msf = float(r["ms_per_frame"])
+        ratio = (r_msf / b_msf) if b_msf > 0.0 else 0.0
+        total_b_msf += b_msf
+        total_r_msf += r_msf
+        total_frames += int(b["frames"])
+        ratios.append(ratio)
+        all_parity = all_parity and parity_ok
+        all_consistent = all_consistent and consistent
+        print(
+            f"| `{name}` | {int(b['frames'])} | {b_msf:,.3f} | {r_msf:,.3f} | "
+            f"{float(b['fps']):,.2f} | {float(r['fps']):,.2f} | **{ratio:.2f}x** | "
+            f"{'PASS' if parity_ok else '**FAIL**'} |"
+        )
+
+    n = len(rows)
+    total_b_fps = (n * 1000.0 / total_b_msf) if total_b_msf > 0.0 else 0.0
+    total_r_fps = (n * 1000.0 / total_r_msf) if total_r_msf > 0.0 else 0.0
+    pos = [x for x in ratios if x > 0.0]
+    geomean = math.exp(sum(math.log(x) for x in pos) / len(pos)) if len(pos) == n and n > 0 else 0.0
+    print(
+        f"| **Total / geomean ({n} ROMs)** | {total_frames} | {total_b_msf:,.3f} | "
+        f"{total_r_msf:,.3f} | {total_b_fps:,.2f} | {total_r_fps:,.2f} | "
+        f"**{geomean:.2f}x** | {'PASS' if all_parity else '**FAIL**'} |"
+    )
+    print()
+    print(
+        "_Total ms/frame sums one frame per ROM; aggregate FPS is `ROMs × 1000 / total ms/frame`; "
+        "speedup is the geometric mean of per-ROM Blood/Rust ratios._"
+    )
+    if not all_consistent:
+        print()
+        print("_Note: hashes differed across interleaved runs._")
+    return 0 if all_parity else 2
+
+
 def compute_throughput(ops: float, ns: float, unit: str) -> float:
     if ns <= 0.0:
         return 0.0
@@ -252,6 +432,15 @@ def main() -> int:
     parser.add_argument("--e2e-wasm-size", type=int, default=0)
     parser.add_argument("--e2e-wasm-gzip-size", type=int, default=0)
     parser.add_argument("--skip-wasm", action="store_true")
+    parser.add_argument("--rom-blood-out", help="File with Blood ROM_RESULT lines (ROM report mode).")
+    parser.add_argument("--rom-rust-out", help="File with Rust ROM_RESULT lines (ROM report mode).")
+    parser.add_argument("--rom-label", default="rom.nds", help="ROM path/label for the ROM report.")
+    parser.add_argument("--rom-frames", type=int, default=30, help="Frames per ROM in the ROM report.")
+    parser.add_argument("--rom-parity", default="PASS", help="Parity status from compare_roms.py (PASS/FAIL).")
+    parser.add_argument(
+        "--rom-manifest",
+        help="TSV manifest (label, blood_out, rust_out, parity) for a combined multi-ROM report.",
+    )
     args = parser.parse_args()
 
     if args.runs < 1:
@@ -260,6 +449,18 @@ def main() -> int:
     if args.frames < 1:
         sys.stderr.write("error: --frames must be >= 1\n")
         return 1
+
+    if args.rom_manifest:
+        if args.rom_blood_out or args.rom_rust_out:
+            sys.stderr.write("error: --rom-manifest cannot be combined with --rom-blood-out/--rom-rust-out\n")
+            return 1
+        return run_rom_manifest_report(args)
+
+    if args.rom_blood_out or args.rom_rust_out:
+        if not (args.rom_blood_out and args.rom_rust_out):
+            sys.stderr.write("error: --rom-blood-out and --rom-rust-out must be passed together\n")
+            return 1
+        return run_rom_report(args)
 
     if args.homebrew:
         args.suite = "homebrew"

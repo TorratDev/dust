@@ -1,0 +1,337 @@
+namespace dust_ds
+
+// Timings model tests. Expected values are derived directly from Rust:
+// core/src/cpu/arm9/bus/timings.rs, core/src/cpu/arm7/bus/timings.rs,
+// core/src/cpu/arm9/cp15/timings.rs, cp15.rs, interpreter/arm9.rs, arm7.rs,
+// arm/mem.rs and emu.rs.
+
+@overflow(wrap)
+priv fn tt_assert9(t: DsTimings, addr: u32, rn32: u8, rs32: u8, rn16: u8, wn32: u8, ws32: u8, wn16: u8, code: u8) {
+    let c: DsArm9Cycles = ds_timings_arm9_cycles(t, addr)
+    assert c.r_n32_data == rn32
+    assert c.r_s32_data == rs32
+    assert c.r_n16_data == rn16
+    assert c.w_n32_data == wn32
+    assert c.w_s32_data == ws32
+    assert c.w_n16_data == wn16
+    assert c.code == code
+}
+
+@overflow(wrap)
+priv fn tt_assert7(t: DsTimings, addr: u32, n32: u8, s32: u8, n16: u8, s16: u8) {
+    let c: DsArm7Cycles = ds_timings_arm7_cycles(t, addr)
+    assert c.n32 == n32
+    assert c.s32 == s32
+    assert c.n16 == n16
+    assert c.s16 == s16
+}
+
+@overflow(wrap)
+priv fn tt_pu_ctrl(base: u32, shift: u32, enabled: bool) -> u32 {
+    let v: u32 = (base & 0xFFFF_F000u32) | ((shift & 0x1Fu32) << 1u32)
+    if enabled { v | 1u32 } else { v }
+}
+
+test "timings init cp15 and arm9 arm7 bus tables" {
+    let t: DsTimings = ds_timings_new()
+    assert t.cp15_control == 0x0005_2078u32
+    assert t.cp15_dtcm_control == 0x0300_000Au32
+    assert t.cp15_itcm_control == 0x0000_0020u32
+    assert t.cp15_dtcm_base == 0x0300_0000u32
+    assert t.cp15_dtcm_end == 0x0300_3FFFu32
+    assert t.cp15_itcm_upper == 0x01FF_FFFFu32
+    assert t.cp15_pu[0u64] == 0u32
+    assert t.cp15_pu[7u64] == 0u32
+
+    // ARM9 system-bus regions (cp15 timings copied from bus timings).
+    tt_assert9(t, 0x0200_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+    tt_assert9(t, 0x0200_1000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+    tt_assert9(t, 0x02FF_FFFFu32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+    tt_assert9(t, 0x0500_0000u32, 10u8, 4u8, 8u8, 10u8, 4u8, 8u8, 10u8)
+    tt_assert9(t, 0x0600_0000u32, 10u8, 4u8, 8u8, 10u8, 4u8, 8u8, 10u8)
+    tt_assert9(t, 0x06FF_FFFFu32, 10u8, 4u8, 8u8, 10u8, 4u8, 8u8, 10u8)
+    // Rust has no timing entry for the 0x07 VRAM mirror range.
+    tt_assert9(t, 0x0700_0000u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+    // ROM, I/O, BIOS, SWRAM outside DTCM: default.
+    tt_assert9(t, 0x0800_0000u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+    tt_assert9(t, 0x0400_0000u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+    tt_assert9(t, 0xFFFF_0000u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+    tt_assert9(t, 0x0300_4000u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+    tt_assert9(t, 0x0380_0000u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+    // ITCM 32 MiB (0x0000_0000..=0x01FF_FFFF): all 1 cycle.
+    tt_assert9(t, 0x0000_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8)
+    tt_assert9(t, 0x01FF_FFFFu32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8)
+    // DTCM 16 KiB at 0x0300_0000: data r/w 1, code stays system-bus (8).
+    tt_assert9(t, 0x0300_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 8u8)
+    tt_assert9(t, 0x0300_3FFFu32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 8u8)
+    tt_assert9(t, 0x0300_4000u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+
+    // ARM7 static 32 KiB table.
+    tt_assert7(t, 0x0200_0000u32, 9u8, 2u8, 8u8, 1u8)
+    tt_assert7(t, 0x02FF_FFFFu32, 9u8, 2u8, 8u8, 1u8)
+    tt_assert7(t, 0x0600_0000u32, 2u8, 2u8, 1u8, 1u8)
+    tt_assert7(t, 0x06FF_FFFFu32, 2u8, 2u8, 1u8, 1u8)
+    tt_assert7(t, 0x0000_0000u32, 1u8, 1u8, 1u8, 1u8)
+    tt_assert7(t, 0x0300_0000u32, 1u8, 1u8, 1u8, 1u8)
+    tt_assert7(t, 0x0400_0000u32, 1u8, 1u8, 1u8, 1u8)
+    tt_assert7(t, 0x0800_0000u32, 1u8, 1u8, 1u8, 1u8)
+}
+
+test "timings fetch and data cycle helpers arm9 and arm7" {
+    let t: DsTimings = ds_timings_new()
+
+    // ARM9 code fetches/refills.
+    assert ds_timings_arm9_code_cycles(t, 0x0200_0000u32) == 18u8
+    assert ds_timings_arm9_reload_arm(t, 0x0200_0000u32) == 36u8
+    assert ds_timings_arm9_reload_arm(t, 0x0000_0000u32) == 2u8
+    assert ds_timings_arm9_reload_thumb(t, 0x0200_0000u32) == 19u8
+    assert ds_timings_arm9_reload_thumb(t, 0x0200_0002u32) == 36u8
+    assert ds_timings_arm9_fetch_step(t, 0x0200_0000u32, 1u8) == 18u8
+    assert ds_timings_arm9_fetch_step(t, 0x0200_0000u32, 20u8) == 20u8
+    assert ds_timings_arm9_fetch_step(t, 0x0000_0000u32, 8u8) == 8u8
+    // Cross-page Thumb refill differs between pipeline and no-pipeline paths.
+    assert ds_timings_arm9_reload_thumb_pipeline(t, 0x01FF_FFFEu32) == 19u8
+    assert ds_timings_arm9_reload_thumb(t, 0x01FF_FFFEu32) == 2u8
+
+    // ARM9 generic fetch helper routes through ARM/Thumb refill.
+    assert ds_timings_fetch_cycles(t, true, 0x0200_0000u32, false, false) == 36u8
+    assert ds_timings_fetch_cycles(t, true, 0x0200_0000u32, true, false) == 19u8
+
+    // ARM9 single-access data timings.
+    assert ds_timings_data_cycles(t, true, 0x0200_0000u32, 4u8, false, false) == 20u8
+    assert ds_timings_data_cycles(t, true, 0x0200_0000u32, 4u8, false, true) == 4u8
+    assert ds_timings_data_cycles(t, true, 0x0200_0000u32, 4u8, true, false) == 20u8
+    assert ds_timings_data_cycles(t, true, 0x0200_0000u32, 4u8, true, true) == 4u8
+    assert ds_timings_data_cycles(t, true, 0x0200_0000u32, 2u8, false, false) == 18u8
+    assert ds_timings_data_cycles(t, true, 0x0200_0000u32, 1u8, true, false) == 18u8
+    assert ds_timings_data_cycles(t, true, 0x0600_0000u32, 4u8, false, false) == 10u8
+    assert ds_timings_data_cycles(t, true, 0x0600_0000u32, 4u8, false, true) == 4u8
+    assert ds_timings_data_cycles(t, true, 0x0600_0000u32, 2u8, false, false) == 8u8
+    assert ds_timings_data_cycles(t, true, 0x0800_0000u32, 4u8, false, false) == 8u8
+    assert ds_timings_data_cycles(t, true, 0x0000_0000u32, 4u8, true, false) == 1u8
+    assert ds_timings_data_cycles(t, true, 0x0300_0000u32, 2u8, false, false) == 1u8
+
+    // ARM9 LDM/STM chaining (n32 first, s32 follow-ups, last overlaps next fetch).
+    let b1: (u32, u8) = ds_timings_arm9_block_transfer(t, 0x0200_0000u32, 1u32, false)
+    assert b1.0 == 0u32
+    assert b1.1 == 20u8
+    let b2: (u32, u8) = ds_timings_arm9_block_transfer(t, 0x0200_0000u32, 2u32, false)
+    assert b2.0 == 20u32
+    assert b2.1 == 4u8
+    let b3: (u32, u8) = ds_timings_arm9_block_transfer(t, 0x0200_0000u32, 3u32, false)
+    assert b3.0 == 24u32
+    assert b3.1 == 4u8
+    let bs: (u32, u8) = ds_timings_arm9_block_transfer(t, 0x0200_0000u32, 3u32, true)
+    assert bs.0 == 24u32
+    assert bs.1 == 4u8
+    assert ds_timings_arm9_fetch_step(t, 0x0200_0000u32, b3.1) == 18u8
+
+    // ARM7 pipeline fetch: KByte boundary or prefetch_nseq selects nonseq.
+    assert ds_timings_arm7_fetch_cycles(t, 0x0200_0000u32, false, false) == 9u8
+    assert ds_timings_arm7_fetch_cycles(t, 0x0200_0004u32, false, false) == 2u8
+    assert ds_timings_arm7_fetch_cycles(t, 0x0200_0004u32, false, true) == 9u8
+    assert ds_timings_arm7_fetch_cycles(t, 0x0200_0400u32, false, false) == 9u8
+    assert ds_timings_arm7_fetch_cycles(t, 0x0200_0002u32, true, false) == 1u8
+    assert ds_timings_arm7_fetch_cycles(t, 0x0200_0002u32, true, true) == 8u8
+    assert ds_timings_arm7_fetch_cycles(t, 0x0200_0000u32, true, false) == 8u8
+    assert ds_timings_arm7_fetch_cycles(t, 0x0600_0004u32, false, false) == 2u8
+    assert ds_timings_arm7_fetch_cycles(t, 0x0600_0004u32, false, true) == 2u8
+
+    // ARM7 no-pipeline charge: s + (nseq ? n : s).
+    assert ds_timings_arm7_fetch_no_pipeline(t, 0x0200_0004u32, false, false) == 4u8
+    assert ds_timings_arm7_fetch_no_pipeline(t, 0x0200_0004u32, false, true) == 11u8
+    assert ds_timings_arm7_fetch_no_pipeline(t, 0x0200_0002u32, true, false) == 2u8
+    assert ds_timings_arm7_fetch_no_pipeline(t, 0x0200_0002u32, true, true) == 9u8
+    assert ds_timings_fetch_cycles(t, false, 0x0200_0004u32, false, true) == 9u8
+
+    // ARM7 data timings are read/write-symmetric and only have n/s fields.
+    assert ds_timings_data_cycles(t, false, 0x0200_0000u32, 4u8, false, false) == 9u8
+    assert ds_timings_data_cycles(t, false, 0x0200_0000u32, 4u8, true, false) == 9u8
+    assert ds_timings_data_cycles(t, false, 0x0200_0000u32, 4u8, false, true) == 2u8
+    assert ds_timings_data_cycles(t, false, 0x0200_0000u32, 2u8, false, false) == 8u8
+    assert ds_timings_data_cycles(t, false, 0x0200_0000u32, 2u8, false, true) == 1u8
+    assert ds_timings_data_cycles(t, false, 0x0600_0000u32, 4u8, false, false) == 2u8
+    assert ds_timings_data_cycles(t, false, 0x0600_0000u32, 2u8, false, false) == 1u8
+    assert ds_timings_data_cycles(t, false, 0x0800_0000u32, 4u8, false, false) == 1u8
+    assert ds_timings_arm7_block_transfer(t, 0x0200_0000u32, 1u32, false) == 9u32
+    assert ds_timings_arm7_block_transfer(t, 0x0200_0000u32, 2u32, false) == 11u32
+    assert ds_timings_arm7_block_transfer(t, 0x0200_0000u32, 3u32, true) == 13u32
+    assert ds_timings_arm7_block_transfer(t, 0x0600_0000u32, 3u32, false) == 6u32
+}
+
+@overflow(wrap)
+priv fn tt_setup_cached_main_region(mut t: DsTimings) {
+    // Region 0: 0x0200_0000 size 64 KiB (shift 15), region 1: same base 16 KiB (shift 13).
+    ds_timings_cp15_pu_region(mut t, 0u32, tt_pu_ctrl(0x0200_0000u32, 15u32, true))
+    ds_timings_cp15_write(mut t, 2u32, 0u32, 0u32, 1u32) // data cache region 0
+    ds_timings_cp15_write(mut t, 2u32, 0u32, 1u32, 1u32) // code cache region 0
+    ds_timings_cp15_write(mut t, 1u32, 0u32, 0u32, 0x0005_307Du32) // PU+dcache+icache
+}
+
+test "timings cp15 pu cache control and quirks" {
+    let t: DsTimings = ds_timings_new()
+
+    // Configure region while PU is disabled: table must stay on sys bus.
+    ds_timings_cp15_pu_region(mut t, 0u32, tt_pu_ctrl(0x0200_0000u32, 15u32, true))
+    ds_timings_cp15_write(mut t, 2u32, 0u32, 0u32, 1u32)
+    ds_timings_cp15_write(mut t, 2u32, 0u32, 1u32, 1u32)
+    tt_assert9(t, 0x0200_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+    // C3 write buffer config and C5/C7/C13 writes have no timing effect.
+    ds_timings_cp15_write(mut t, 3u32, 0u32, 0u32, 0xFFu32)
+    ds_timings_cp15_write(mut t, 5u32, 0u32, 2u32, 0x0000_0003u32)
+    ds_timings_cp15_write(mut t, 7u32, 0u32, 4u32, 0u32)
+    ds_timings_cp15_write(mut t, 13u32, 0u32, 1u32, 0x1234u32)
+    assert t.cp15_writebuf_cfg == 0xFFu32
+    tt_assert9(t, 0x0200_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+
+    // Enable PU + both caches: region0 gets CODE_CACHE_AVG / DATA_CACHE_AVG.
+    ds_timings_cp15_write(mut t, 1u32, 0u32, 0u32, 0x0005_307Du32)
+    assert t.cp15_control == 0x0005_307Du32
+    tt_assert9(t, 0x0200_0000u32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+    tt_assert9(t, 0x0200_FFFFu32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+    // Outside PU region (no active region): sys bus timings.
+    tt_assert9(t, 0x0201_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+    // TCM overlays preserved by full remap.
+    tt_assert9(t, 0x0000_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8)
+    tt_assert9(t, 0x0300_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 8u8)
+
+    // Disabling data cache (PU stays enabled) uses a partial remap: Rust
+    // copy_sys_bus resets code timing too because R_CODE is not in the mask.
+    ds_timings_cp15_write(mut t, 1u32, 0u32, 0u32, 0x0005_3079u32)
+    tt_assert9(t, 0x0200_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+    // DTCM data stays 1, ITCM data stays 1 but ITCM code dropped to sys 8.
+    tt_assert9(t, 0x0300_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 8u8)
+    tt_assert9(t, 0x0000_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 8u8)
+
+    // Toggling the code cache bit also goes through copy_sys_bus with only
+    // R_CODE in its partial remap mask; data timings stay sys bus here.
+    ds_timings_cp15_write(mut t, 1u32, 0u32, 0u32, 0x0005_2079u32)
+    tt_assert9(t, 0x0200_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+
+    // Re-enabling full cache from PU on keeps cache attrs, full remap (R_CODE
+    // changed along with data bit): but our control value changes bit2+bit12.
+    ds_timings_cp15_write(mut t, 1u32, 0u32, 0u32, 0x0005_307Du32)
+    tt_assert9(t, 0x0200_0000u32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+    tt_assert9(t, 0x0000_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8)
+
+    // Disabling PU alone restores sys bus and TCM overlays.
+    ds_timings_cp15_write(mut t, 1u32, 0u32, 0u32, 0x0005_307Cu32)
+    tt_assert9(t, 0x0200_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+    tt_assert9(t, 0x0000_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8)
+    tt_assert9(t, 0x0300_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 8u8)
+}
+
+test "timings cp15 tcm load mode and base size updates" {
+    let t: DsTimings = ds_timings_new()
+
+    // DTCM Normal -> Load: reads go to system bus, writes stay in DTCM.
+    ds_timings_cp15_write(mut t, 1u32, 0u32, 0u32, 0x0007_2078u32)
+    assert t.cp15_control == 0x0007_2078u32
+    tt_assert9(t, 0x0300_0000u32, 8u8, 2u8, 8u8, 1u8, 1u8, 1u8, 8u8)
+    tt_assert9(t, 0x0300_3FFFu32, 8u8, 2u8, 8u8, 1u8, 1u8, 1u8, 8u8)
+    // ITCM still Normal.
+    tt_assert9(t, 0x0000_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8)
+    // DTCM Load -> Normal restores read timings.
+    ds_timings_cp15_write(mut t, 1u32, 0u32, 0u32, 0x0005_2078u32)
+    tt_assert9(t, 0x0300_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 8u8)
+
+    // ITCM Normal -> Load: code/reads go to system bus, writes stay 1.
+    ds_timings_cp15_write(mut t, 1u32, 0u32, 0u32, 0x000D_2078u32)
+    tt_assert9(t, 0x0000_0000u32, 8u8, 2u8, 8u8, 1u8, 1u8, 1u8, 8u8)
+    tt_assert9(t, 0x01FF_FFFFu32, 8u8, 2u8, 8u8, 1u8, 1u8, 1u8, 8u8)
+    tt_assert9(t, 0x0300_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 8u8)
+    ds_timings_cp15_write(mut t, 1u32, 0u32, 0u32, 0x0005_2078u32)
+    tt_assert9(t, 0x0000_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8)
+
+    // Shrink ITCM to 8 KiB (shift 4 -> control 0x08, upper 0x1FFF).
+    ds_timings_cp15_write(mut t, 9u32, 1u32, 1u32, 0x0300_0008u32)
+    assert t.cp15_itcm_control == 0x0000_0008u32
+    assert t.cp15_itcm_upper == 0x0000_1FFFu32
+    tt_assert9(t, 0x0000_1FFCu32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8)
+    tt_assert9(t, 0x0000_2000u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+    tt_assert9(t, 0x01FF_FFF0u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+
+    // Move DTCM to 0x027C_0000 (16 KiB): old range reverts, new range data=1
+    // with code from main RAM sys bus (18).
+    ds_timings_cp15_write(mut t, 9u32, 1u32, 0u32, 0x027C_000Au32)
+    assert t.cp15_dtcm_base == 0x027C_0000u32
+    assert t.cp15_dtcm_end == 0x027C_3FFFu32
+    tt_assert9(t, 0x0300_0000u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+    tt_assert9(t, 0x0300_3FFFu32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+    tt_assert9(t, 0x027C_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 18u8)
+    tt_assert9(t, 0x027C_3FFFu32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 18u8)
+    tt_assert9(t, 0x027C_4000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+}
+
+test "timings cp15 pu priority region enable move and disable" {
+    let t: DsTimings = ds_timings_new()
+    // region0: 64 KiB at 0x0200_0000; region1: 16 KiB same base, higher priority.
+    ds_timings_cp15_pu_region(mut t, 0u32, tt_pu_ctrl(0x0200_0000u32, 15u32, true))
+    ds_timings_cp15_pu_region(mut t, 1u32, tt_pu_ctrl(0x0200_0000u32, 13u32, true))
+    // Only region0 has caches configured; region1 is active but not cachable.
+    ds_timings_cp15_write(mut t, 2u32, 0u32, 0u32, 1u32)
+    ds_timings_cp15_write(mut t, 2u32, 0u32, 1u32, 1u32)
+    ds_timings_cp15_write(mut t, 1u32, 0u32, 0u32, 0x0005_307Du32)
+    // Region1 (higher priority) overrides with uncached timings in its 16 KiB.
+    tt_assert9(t, 0x0200_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+    tt_assert9(t, 0x0200_3FFFu32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+    tt_assert9(t, 0x0200_4000u32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+    tt_assert9(t, 0x0200_FFFFu32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+
+    // Disabling region1 triggers remap_all: region0 now applies everywhere.
+    ds_timings_cp15_pu_region(mut t, 1u32, tt_pu_ctrl(0x0200_0000u32, 13u32, false))
+    tt_assert9(t, 0x0200_0000u32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+    tt_assert9(t, 0x0200_3FFFu32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+
+    // Moving an enabled region remaps everything (old range back to sys bus).
+    ds_timings_cp15_pu_region(mut t, 0u32, tt_pu_ctrl(0x0201_0000u32, 15u32, true))
+    tt_assert9(t, 0x0200_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+    tt_assert9(t, 0x0201_0000u32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+    tt_assert9(t, 0x0201_FFFFu32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+    tt_assert9(t, 0x0202_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+
+    // C2 data/code cache config changes only touch the changed region range.
+    ds_timings_cp15_write(mut t, 2u32, 0u32, 0u32, 0u32) // data cache off
+    tt_assert9(t, 0x0201_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 1u8)
+    ds_timings_cp15_write(mut t, 2u32, 0u32, 0u32, 1u32) // data cache on
+    tt_assert9(t, 0x0201_0000u32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+}
+
+test "timings wram layouts reset page and immutable bus regions" {
+    let t: DsTimings = ds_timings_new()
+    // WRAMCNT layouts 0..3 route different backing stores but timings depend
+    // only on addresses: ARM9 0x0300_0000..3FFF is DTCM data=1, rest of WRAM
+    // is default 8/2/8; ARM7 WRAM/shared WRAM always default 1/1/1/1.
+    let layout: u32 = 0u32
+    while layout < 4u32 {
+        tt_assert9(t, 0x0300_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 8u8)
+        tt_assert9(t, 0x0300_4000u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+        tt_assert9(t, 0x0380_0000u32, 8u8, 2u8, 8u8, 8u8, 2u8, 8u8, 8u8)
+        tt_assert7(t, 0x0300_0000u32, 1u8, 1u8, 1u8, 1u8)
+        tt_assert7(t, 0x0300_4000u32, 1u8, 1u8, 1u8, 1u8)
+        tt_assert7(t, 0x0380_0000u32, 1u8, 1u8, 1u8, 1u8)
+        layout = layout + 1u32
+    }
+
+    // reset_page recomputes canonical ARM9 pages and static ARM7 pages.
+    ds_timings_reset_page(mut t, true, 0x0200_0000u32)
+    ds_timings_reset_page(mut t, true, 0x0000_0000u32)
+    ds_timings_reset_page(mut t, true, 0x0300_0000u32)
+    ds_timings_reset_page(mut t, true, 0x0600_0000u32)
+    ds_timings_reset_page(mut t, false, 0x0200_0000u32)
+    ds_timings_reset_page(mut t, false, 0x0600_0000u32)
+    tt_assert9(t, 0x0200_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+    tt_assert9(t, 0x0000_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8)
+    tt_assert9(t, 0x0300_0000u32, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 8u8)
+    tt_assert9(t, 0x0600_0000u32, 10u8, 4u8, 8u8, 10u8, 4u8, 8u8, 10u8)
+    tt_assert7(t, 0x0200_0000u32, 9u8, 2u8, 8u8, 1u8)
+    tt_assert7(t, 0x0600_0000u32, 2u8, 2u8, 1u8, 1u8)
+
+    // reset_page on a cached+PUs state matches full remap for that page.
+    tt_setup_cached_main_region(mut t)
+    tt_assert9(t, 0x0200_0000u32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+    ds_timings_reset_page(mut t, true, 0x0200_0000u32)
+    tt_assert9(t, 0x0200_0000u32, 3u8, 1u8, 3u8, 3u8, 1u8, 3u8, 1u8)
+    ds_timings_reset_page(mut t, true, 0x0201_0000u32)
+    tt_assert9(t, 0x0201_0000u32, 20u8, 4u8, 18u8, 20u8, 4u8, 18u8, 18u8)
+}

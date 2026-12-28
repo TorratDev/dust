@@ -111,6 +111,7 @@ pub fn dust_wasm_run_frame(handle: u64, mut fb_out: [u32], mut audio_out: [i16])
                     let s: [i16] = c.audio_samples()
                     let n: u64 = if aud_len < s.len() { aud_len } else { s.len() }
                     for i in 0u64..n { audio_out[i] = s[i] }
+                    for i in n..aud_len { audio_out[i] = 0i16 }
                 }
                 .Ds(c)
             }
@@ -121,6 +122,7 @@ pub fn dust_wasm_run_frame(handle: u64, mut fb_out: [u32], mut audio_out: [i16])
                     let s: [i16] = c.audio_samples()
                     let n: u64 = if aud_len < s.len() { aud_len } else { s.len() }
                     for i in 0u64..n { audio_out[i] = s[i] }
+                    for i in n..aud_len { audio_out[i] = 0i16 }
                 }
                 .Ctr(c)
             }
@@ -131,6 +133,7 @@ pub fn dust_wasm_run_frame(handle: u64, mut fb_out: [u32], mut audio_out: [i16])
                     let s: [i16] = c.audio_samples()
                     let n: u64 = if aud_len < s.len() { aud_len } else { s.len() }
                     for i in 0u64..n { audio_out[i] = s[i] }
+                    for i in n..aud_len { audio_out[i] = 0i16 }
                 }
                 .Nx(c)
             }
@@ -140,6 +143,7 @@ pub fn dust_wasm_run_frame(handle: u64, mut fb_out: [u32], mut audio_out: [i16])
         for i in 0u64..px_n {
             fb_out[i] = inst.fb.pixels[i]
         }
+        for i in px_n..fb_out.len() { fb_out[i] = 0u32 }
         if outcome == .Shutdown { 1i32 } else { 0i32 }
     }
     match res {
@@ -161,6 +165,34 @@ pub fn dust_wasm_reset(handle: u64) -> i32 {
         }
         inst.kind = updated
         if ok { 0i32 } else { -1i32 }
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
+@export("dust_wasm_main_ram")
+pub fn dust_wasm_main_ram(handle: u64, mut out: [u8]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let copied: i32 = 0i32
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => {
+                let ram_len: u64 = c.mem.main_ram.len()
+                let out_len: u64 = out.len()
+                let n: u64 = if out_len < ram_len { out_len } else { ram_len }
+                for i in 0u64..n { out[i] = c.mem.main_ram[i] }
+                for i in n..out_len { out[i] = 0u8 }
+                copied = n.to_i32()
+                .Ds(c)
+            }
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.kind = updated
+        copied
     }
     match res {
         .Some(v) => v

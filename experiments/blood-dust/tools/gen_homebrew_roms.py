@@ -25,6 +25,7 @@ from typing import List
 
 AL = 0xE
 NE = 0x1
+EQ = 0x0
 
 
 def _arm_ror_imm(val: int) -> int:
@@ -419,6 +420,824 @@ def build_homebrew_ds() -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# 1b. Additional NDS renderer-parity ROMs (BG text 4bpp, OBJ, affine)
+# ---------------------------------------------------------------------------
+
+
+def arm_cmp_imm(rn: int, imm: int, cond: int = AL) -> int:
+    return arm_dp_imm(10, 0, rn, imm, s=1, cond=cond)
+
+
+def arm_tst_imm(rn: int, imm: int, cond: int = AL) -> int:
+    return arm_dp_imm(8, 0, rn, imm, s=1, cond=cond)
+
+
+class _ArmAsm:
+    """Tiny symbolic A32 emitter with a trailing literal pool."""
+
+    def __init__(self) -> None:
+        self.code: List[int] = []
+        self.lits: List[int] = []
+        self._lit_fix: List[tuple[int, int, int]] = []
+        self._branch_fix: List[tuple[int, str, int, bool]] = []
+        self.labels: dict[str, int] = {}
+        self._uid = 0
+
+    def new_label(self, prefix: str = "L") -> str:
+        self._uid += 1
+        return f"{prefix}_{self._uid}"
+
+    def place(self, label: str) -> None:
+        self.labels[label] = len(self.code)
+
+    def emit(self, word: int) -> None:
+        self.code.append(word & 0xFFFFFFFF)
+
+    def mov_imm(self, rd: int, imm: int) -> None:
+        try:
+            self.emit(arm_mov_imm(rd, imm))
+        except ValueError:
+            self.ldr_lit(rd, imm)
+
+    def ldr_lit(self, rd: int, val: int) -> None:
+        slot = len(self.lits)
+        self.lits.append(val & 0xFFFFFFFF)
+        self._lit_fix.append((len(self.code), rd, slot))
+        self.code.append(0)
+
+    def b(self, label: str, cond: int = AL, link: bool = False) -> None:
+        idx = len(self.code)
+        self.code.append(0)
+        self._branch_fix.append((idx, label, cond, link))
+
+    def finish(self) -> List[int]:
+        lit_base = len(self.code)
+        for val in self.lits:
+            self.code.append(val)
+        for idx, rd, slot in self._lit_fix:
+            self.code[idx] = arm_ldr_lit(rd, idx, lit_base + slot)
+        for idx, label, cond, link in self._branch_fix:
+            self.code[idx] = arm_branch(idx, self.labels[label], link=link, cond=cond)
+        return self.code
+
+
+def _scale_to(asm: _ArmAsm, dst: int, src: int, coef: int) -> None:
+    if coef == 1:
+        asm.emit(arm_mov_reg(dst, src))
+    elif coef == 2:
+        asm.emit(arm_mov_reg(dst, src, 0, 1))
+    elif coef == 3:
+        asm.emit(arm_add_reg(dst, src, src, 0, 1))
+    elif coef == 5:
+        asm.emit(arm_add_reg(dst, src, src, 0, 2))
+    elif coef == 6:
+        asm.emit(arm_mov_reg(dst, src, 0, 2))
+        asm.emit(arm_add_reg(dst, dst, src, 0, 1))
+    elif coef == 7:
+        asm.emit(arm_mov_reg(dst, src, 0, 3))
+        asm.emit(arm_sub_reg(dst, dst, src))
+    else:
+        raise ValueError(f"unsupported scale coefficient: {coef}")
+
+
+def _emit_linear3(
+    asm: _ArmAsm,
+    dst: int,
+    ra: int,
+    ca: int,
+    rb: int,
+    cb: int,
+    rc: int,
+    cc: int,
+    tmp: int,
+) -> None:
+    _scale_to(asm, dst, ra, ca)
+    _scale_to(asm, tmp, rb, cb)
+    asm.emit(arm_add_reg(dst, dst, tmp))
+    _scale_to(asm, tmp, rc, cc)
+    asm.emit(arm_add_reg(dst, dst, tmp))
+
+
+def _emit_linear2(
+    asm: _ArmAsm, dst: int, ra: int, ca: int, rb: int, cb: int, tmp: int
+) -> None:
+    _scale_to(asm, dst, ra, ca)
+    _scale_to(asm, tmp, rb, cb)
+    asm.emit(arm_add_reg(dst, dst, tmp))
+
+
+def _emit_palette(asm: _ArmAsm, base_addr: int, kind: str) -> None:
+    asm.mov_imm(0, base_addr)
+    asm.ldr_lit(1, 0x2463 if kind == "bg" else 0x0000)
+    asm.emit(arm_strh_imm(1, 0, 0))
+    asm.emit(arm_add_imm(0, 0, 2))
+    asm.mov_imm(1, 1)          # c
+    asm.mov_imm(9, 255)        # remaining entries 1..255
+    loop = asm.new_label("pal")
+    asm.place(loop)
+    if kind == "bg":
+        # r = (c*7 + 5) & 31
+        asm.emit(arm_mov_reg(2, 1, 0, 3))
+        asm.emit(arm_sub_reg(2, 2, 1))
+        asm.emit(arm_add_imm(2, 2, 5))
+        asm.emit(arm_and_imm(2, 2, 31))
+        # g = (c*11 + 13) & 31
+        asm.emit(arm_mov_reg(3, 1, 0, 3))
+        asm.emit(arm_add_reg(3, 3, 1, 0, 1))
+        asm.emit(arm_add_reg(3, 3, 1))
+        asm.emit(arm_add_imm(3, 3, 13))
+        asm.emit(arm_and_imm(3, 3, 31))
+        # b = (c*5 + 19) & 31
+        asm.emit(arm_add_reg(4, 1, 1, 0, 2))
+        asm.emit(arm_add_imm(4, 4, 19))
+        asm.emit(arm_and_imm(4, 4, 31))
+    else:
+        # r = (c*13 + 3) & 31
+        asm.emit(arm_mov_reg(2, 1, 0, 3))
+        asm.emit(arm_add_reg(2, 2, 1, 0, 2))
+        asm.emit(arm_add_reg(2, 2, 1))
+        asm.emit(arm_add_imm(2, 2, 3))
+        asm.emit(arm_and_imm(2, 2, 31))
+        # g = (c*7 + 21) & 31
+        asm.emit(arm_mov_reg(3, 1, 0, 3))
+        asm.emit(arm_sub_reg(3, 3, 1))
+        asm.emit(arm_add_imm(3, 3, 21))
+        asm.emit(arm_and_imm(3, 3, 31))
+        # b = (c*9 + 11) & 31
+        asm.emit(arm_mov_reg(4, 1, 0, 3))
+        asm.emit(arm_add_reg(4, 4, 1))
+        asm.emit(arm_add_imm(4, 4, 11))
+        asm.emit(arm_and_imm(4, 4, 31))
+    asm.emit(arm_mov_reg(5, 3, 0, 5))   # g << 5
+    asm.emit(arm_mov_reg(6, 4, 0, 10))  # b << 10
+    asm.emit(arm_orr_reg(2, 2, 5))
+    asm.emit(arm_orr_reg(2, 2, 6))
+    asm.emit(arm_orr_imm(2, 2, 0x8000))
+    asm.emit(arm_strh_imm(2, 0, 0))
+    asm.emit(arm_add_imm(0, 0, 2))
+    asm.emit(arm_add_imm(1, 1, 1))
+    asm.emit(arm_sub_imm(9, 9, 1, s=1))
+    asm.b(loop, cond=NE)
+
+
+def _emit_tiles4bpp(
+    asm: _ArmAsm, base_addr: int, tile_count: int, kind: str
+) -> None:
+    cfg = {
+        "bg0": dict(cond_b=2, cond_delta=1, c0=(5, 3, 2), c1=(7, 2, 3)),
+        "bg1": dict(cond_b=1, cond_delta=1, c0=(3, 5, 1), c1=(5, 7, 3)),
+        "obj": dict(cond_b=1, cond_delta=2, c0=(3, 5, 7), c1=(7, 2, 3)),
+    }[kind]
+    asm.mov_imm(0, base_addr)
+    asm.mov_imm(8, 0)              # t
+    asm.mov_imm(7, tile_count)
+    outer = asm.new_label("t4_outer")
+    asm.place(outer)
+    asm.mov_imm(9, 0)              # y
+    asm.mov_imm(11, 8)
+    yloop = asm.new_label("t4_y")
+    asm.place(yloop)
+    asm.mov_imm(10, 0)             # b byte within row (even)
+    asm.mov_imm(12, 2)             # 2 halfwords per tile row
+
+    def emit_byte() -> None:
+        # r1 = condition base = t + y + cond_b * b
+        _scale_to(asm, 1, 10, cfg["cond_b"])
+        asm.emit(arm_add_reg(1, 1, 8))
+        asm.emit(arm_add_reg(1, 1, 9))
+        # r3 = v0
+        c0 = cfg["c0"]
+        _emit_linear3(asm, 3, 8, c0[0], 9, c0[1], 10, c0[2], 4)
+        asm.emit(arm_and_imm(3, 3, 7))
+        asm.emit(arm_add_imm(3, 3, 1))
+        asm.emit(arm_and_imm(2, 1, 3))
+        asm.emit(arm_cmp_imm(2, 0))
+        asm.emit(arm_mov_imm(3, 0, cond=EQ))
+        # r6 = v1
+        c1 = cfg["c1"]
+        _emit_linear3(asm, 6, 8, c1[0], 9, c1[1], 10, c1[2], 4)
+        asm.emit(arm_and_imm(6, 6, 7))
+        asm.emit(arm_add_imm(6, 6, 1))
+        asm.emit(arm_add_imm(2, 1, cfg["cond_delta"]))
+        asm.emit(arm_and_imm(2, 2, 3))
+        asm.emit(arm_cmp_imm(2, 0))
+        asm.emit(arm_mov_imm(6, 0, cond=EQ))
+        # pack byte into r3
+        asm.emit(arm_mov_reg(6, 6, 0, 4))
+        asm.emit(arm_orr_reg(3, 3, 6))
+
+    bloop = asm.new_label("t4_b")
+    asm.place(bloop)
+    # 8-bit writes to VRAM are dropped by the core, so pair bytes into STRH.
+    emit_byte()
+    asm.emit(arm_mov_reg(5, 3))
+    asm.emit(arm_add_imm(10, 10, 1))
+    emit_byte()
+    asm.emit(arm_mov_reg(3, 3, 0, 8))
+    asm.emit(arm_orr_reg(5, 3, 5))
+    asm.emit(arm_strh_imm(5, 0, 0))
+    asm.emit(arm_add_imm(0, 0, 2))
+    asm.emit(arm_add_imm(10, 10, 1))
+    asm.emit(arm_sub_imm(12, 12, 1, s=1))
+    asm.b(bloop, cond=NE)
+    asm.emit(arm_add_imm(9, 9, 1))
+    asm.emit(arm_sub_imm(11, 11, 1, s=1))
+    asm.b(yloop, cond=NE)
+    asm.emit(arm_add_imm(8, 8, 1))
+    asm.emit(arm_sub_imm(7, 7, 1, s=1))
+    asm.b(outer, cond=NE)
+
+
+def _emit_bg4_map(asm: _ArmAsm, base_addr: int, variant: int) -> None:
+    asm.mov_imm(0, base_addr)
+    asm.mov_imm(8, 0)              # ty
+    asm.mov_imm(7, 32)
+    outer = asm.new_label("map_outer")
+    asm.place(outer)
+    asm.mov_imm(9, 0)              # tx
+    asm.mov_imm(11, 32)
+    inner = asm.new_label("map_inner")
+    asm.place(inner)
+    if variant == 0:
+        # cond = (tx + 2*ty) & 7
+        asm.emit(arm_mov_reg(2, 8, 0, 1))
+        asm.emit(arm_add_reg(2, 2, 9))
+        asm.emit(arm_and_imm(2, 2, 7))
+        asm.emit(arm_cmp_imm(2, 0))
+        # tile = (3*tx + 5*ty) & 31, zero on cond
+        _emit_linear2(asm, 4, 9, 3, 8, 5, 5)
+        asm.emit(arm_and_imm(4, 4, 31))
+        asm.emit(arm_mov_imm(4, 0, cond=EQ))
+        # hflip/vflip/palette bank
+        asm.emit(arm_and_imm(5, 9, 1))
+        asm.emit(arm_mov_reg(5, 5, 0, 10))
+        asm.emit(arm_and_imm(6, 8, 1))
+        asm.emit(arm_mov_reg(6, 6, 0, 11))
+        asm.emit(arm_add_reg(12, 9, 8))
+        asm.emit(arm_and_imm(12, 12, 15))
+        asm.emit(arm_mov_reg(12, 12, 0, 12))
+    else:
+        # cond = (tx + ty) & 7
+        asm.emit(arm_add_reg(2, 9, 8))
+        asm.emit(arm_and_imm(2, 2, 7))
+        asm.emit(arm_cmp_imm(2, 0))
+        # tile = (7*tx + 3*ty) & 31
+        _emit_linear2(asm, 4, 9, 7, 8, 3, 5)
+        asm.emit(arm_and_imm(4, 4, 31))
+        asm.emit(arm_mov_imm(4, 0, cond=EQ))
+        # hflip/vflip from high bits, palette bank from tx + 2*ty
+        asm.emit(arm_mov_reg(5, 9, 1, 1))
+        asm.emit(arm_and_imm(5, 5, 1))
+        asm.emit(arm_mov_reg(5, 5, 0, 10))
+        asm.emit(arm_mov_reg(6, 8, 1, 1))
+        asm.emit(arm_and_imm(6, 6, 1))
+        asm.emit(arm_mov_reg(6, 6, 0, 11))
+        asm.emit(arm_mov_reg(12, 8, 0, 1))
+        asm.emit(arm_add_reg(12, 12, 9))
+        asm.emit(arm_and_imm(12, 12, 15))
+        asm.emit(arm_mov_reg(12, 12, 0, 12))
+    asm.emit(arm_orr_reg(4, 4, 5))
+    asm.emit(arm_orr_reg(4, 4, 6))
+    asm.emit(arm_orr_reg(4, 4, 12))
+    asm.emit(arm_strh_imm(4, 0, 0))
+    asm.emit(arm_add_imm(0, 0, 2))
+    asm.emit(arm_add_imm(9, 9, 1))
+    asm.emit(arm_sub_imm(11, 11, 1, s=1))
+    asm.b(inner, cond=NE)
+    asm.emit(arm_add_imm(8, 8, 1))
+    asm.emit(arm_sub_imm(7, 7, 1, s=1))
+    asm.b(outer, cond=NE)
+
+
+def _emit_affine_tiles(asm: _ArmAsm, base_addr: int, tile_count: int) -> None:
+    asm.mov_imm(0, base_addr)
+    asm.mov_imm(8, 0)              # t
+    asm.mov_imm(7, tile_count)
+    outer = asm.new_label("af_outer")
+    asm.place(outer)
+    asm.mov_imm(9, 0)              # y
+    asm.mov_imm(11, 8)
+    yloop = asm.new_label("af_y")
+    asm.place(yloop)
+    asm.mov_imm(10, 0)             # x (even)
+    asm.mov_imm(12, 4)             # 4 halfword pairs per tile row
+
+    def emit_pixel() -> None:
+        asm.emit(arm_add_reg(2, 8, 9))
+        asm.emit(arm_add_reg(2, 2, 10))
+        asm.emit(arm_and_imm(2, 2, 7))
+        asm.emit(arm_cmp_imm(2, 0))
+        _emit_linear3(asm, 3, 8, 3, 9, 7, 10, 5, 4)
+        asm.emit(arm_and_imm(3, 3, 0x3F))
+        asm.emit(arm_add_imm(3, 3, 1))
+        asm.emit(arm_mov_imm(3, 0, cond=EQ))
+
+    xloop = asm.new_label("af_x")
+    asm.place(xloop)
+    emit_pixel()
+    asm.emit(arm_mov_reg(5, 3))
+    asm.emit(arm_add_imm(10, 10, 1))
+    emit_pixel()
+    asm.emit(arm_mov_reg(3, 3, 0, 8))
+    asm.emit(arm_orr_reg(5, 3, 5))
+    asm.emit(arm_strh_imm(5, 0, 0))
+    asm.emit(arm_add_imm(0, 0, 2))
+    asm.emit(arm_add_imm(10, 10, 1))
+    asm.emit(arm_sub_imm(12, 12, 1, s=1))
+    asm.b(xloop, cond=NE)
+    asm.emit(arm_add_imm(9, 9, 1))
+    asm.emit(arm_sub_imm(11, 11, 1, s=1))
+    asm.b(yloop, cond=NE)
+    asm.emit(arm_add_imm(8, 8, 1))
+    asm.emit(arm_sub_imm(7, 7, 1, s=1))
+    asm.b(outer, cond=NE)
+
+
+def _emit_affine_map(asm: _ArmAsm, base_addr: int, variant: int) -> None:
+    asm.mov_imm(0, base_addr)
+    asm.mov_imm(8, 0)              # ty
+    asm.mov_imm(7, 32)
+    outer = asm.new_label("amap_outer")
+    asm.place(outer)
+    asm.mov_imm(9, 0)              # tx (even)
+    asm.mov_imm(11, 16)            # 16 halfword pairs per map row
+
+    def emit_entry() -> None:
+        if variant == 0:
+            _emit_linear2(asm, 2, 9, 3, 8, 5, 4)
+        else:
+            _emit_linear2(asm, 2, 9, 6, 8, 3, 4)
+            asm.emit(arm_add_imm(2, 2, 5))
+        asm.emit(arm_and_imm(2, 2, 31))
+
+    inner = asm.new_label("amap_inner")
+    asm.place(inner)
+    emit_entry()
+    asm.emit(arm_mov_reg(5, 2))
+    asm.emit(arm_add_imm(9, 9, 1))
+    emit_entry()
+    asm.emit(arm_mov_reg(2, 2, 0, 8))
+    asm.emit(arm_orr_reg(5, 2, 5))
+    asm.emit(arm_strh_imm(5, 0, 0))
+    asm.emit(arm_add_imm(0, 0, 2))
+    asm.emit(arm_add_imm(9, 9, 1))
+    asm.emit(arm_sub_imm(11, 11, 1, s=1))
+    asm.b(inner, cond=NE)
+    asm.emit(arm_add_imm(8, 8, 1))
+    asm.emit(arm_sub_imm(7, 7, 1, s=1))
+    asm.b(outer, cond=NE)
+
+
+def _sprite_attr(
+    x: int,
+    y: int,
+    tile: int,
+    prio: int,
+    pal: int,
+    size: int = 0,
+    xflip: bool = False,
+    yflip: bool = False,
+    shape: int = 0,
+    mode: int = 0,
+) -> tuple[int, int, int]:
+    attr0 = (y & 0xFF) | ((mode & 3) << 10) | ((shape & 3) << 14)
+    attr1 = (
+        (x & 0x1FF)
+        | ((1 if xflip else 0) << 12)
+        | ((1 if yflip else 0) << 13)
+        | ((size & 3) << 14)
+    )
+    attr2 = (tile & 0x3FF) | ((prio & 3) << 10) | ((pal & 15) << 12)
+    return attr0, attr1, attr2
+
+
+def _emit_oam(asm: _ArmAsm, sprites: List[tuple[int, int, int]]) -> None:
+    # Disable all 128 OBJs first (normal-OBJ disable bit = attr0 bit 9).
+    asm.mov_imm(0, 0x07000000)
+    asm.mov_imm(1, 0x0200)
+    asm.mov_imm(2, 0)
+    asm.mov_imm(3, 128)
+    loop = asm.new_label("oam_clear")
+    asm.place(loop)
+    asm.emit(arm_strh_imm(1, 0, 0))
+    asm.emit(arm_strh_imm(2, 0, 2))
+    asm.emit(arm_strh_imm(2, 0, 4))
+    asm.emit(arm_add_imm(0, 0, 8))
+    asm.emit(arm_sub_imm(3, 3, 1, s=1))
+    asm.b(loop, cond=NE)
+    # Active sprites at OAM entries 0..N-1.
+    asm.mov_imm(0, 0x07000000)
+    for attr0, attr1, attr2 in sprites:
+        asm.ldr_lit(1, (attr0 & 0xFFFF) | ((attr1 & 0xFFFF) << 16))
+        asm.ldr_lit(2, attr2 & 0xFFFF)
+        asm.emit(arm_ldst_imm(1, 0, 0, False))
+        asm.emit(arm_strh_imm(2, 0, 4))
+        asm.emit(arm_add_imm(0, 0, 8))
+
+
+def _make_bg4_sprites() -> List[tuple[int, int, int]]:
+    sprites = []
+    for i in range(16):
+        x = (i * 15 + 13) % 244
+        y = (i * 11 + 7) % 180
+        large = i in (3, 9, 14)
+        tile = ((i & 3) * 4) if large else (i & 15)
+        sprites.append(
+            _sprite_attr(
+                x,
+                y,
+                tile,
+                prio=i % 3,
+                pal=(i * 3) & 15,
+                size=1 if large else 0,
+                xflip=bool(i & 2),
+                yflip=bool(i & 4),
+            )
+        )
+    return sprites
+
+
+def _make_obj_sprites() -> List[tuple[int, int, int]]:
+    sprites = []
+    for i in range(24):
+        x = (i * 23 + 9) % 220
+        y = (i * 19 + 5) % 170
+        kind = i % 6
+        if kind == 0:
+            shape, size, tilesz = 0, 1, 4
+        elif kind == 1:
+            shape, size, tilesz = 1, 0, 2
+        elif kind == 2:
+            shape, size, tilesz = 2, 0, 2
+        else:
+            shape, size, tilesz = 0, 0, 1
+        if tilesz == 4:
+            tile = (i % 4) * 4
+        elif tilesz == 2:
+            tile = (i % 8) * 2
+        else:
+            tile = i % 16
+        sprites.append(
+            _sprite_attr(
+                x,
+                y,
+                tile,
+                prio=i % 4,
+                pal=(i * 5 + 1) & 15,
+                size=size,
+                xflip=bool(i & 1),
+                yflip=bool(i & 2),
+                shape=shape,
+            )
+        )
+    return sprites
+
+
+def _make_affine_sprites() -> List[tuple[int, int, int]]:
+    sprites = []
+    for i in range(8):
+        x = (i * 29 + 15) % 220
+        y = (i * 17 + 11) % 160
+        large = i in (2, 6)
+        tile = ((i & 3) * 4) if large else (i & 15)
+        sprites.append(
+            _sprite_attr(
+                x,
+                y,
+                tile,
+                prio=i % 3,
+                pal=(i * 7 + 2) & 15,
+                size=1 if large else 0,
+                xflip=bool(i & 1),
+                yflip=bool(i & 2),
+            )
+        )
+    return sprites
+
+
+def _build_arm7_render_loop() -> List[int]:
+    a7: List[int] = []
+    a7.append(arm_mov_imm(0, 0x04000000))
+    a7.append(arm_mov_imm(1, 0))
+    a7.append(arm_ldst_imm(1, 0, 0x208, False))    # IME7 = 0
+    a7.append(arm_mov_imm(1, 1))
+    a7.append(arm_ldst_imm(1, 0, 0x210, False))    # IE7 = VBlank
+    a7.append(arm_ldst_imm(1, 0, 0x214, False))    # IF7 ack
+    a7.append(arm_mov_imm(2, 0x03800000))          # ARM7 WRAM base
+    a7.append(arm_mov_imm(3, 0))
+    loop_idx = len(a7)
+    a7.append(arm_add_imm(3, 3, 1))
+    a7.append(arm_eor_reg(4, 3, 3, shift_type=0, shift_imm=3))
+    a7.append(arm_ldst_imm(4, 2, 0, False))
+    a7.append(arm_branch(len(a7), loop_idx))
+    return a7
+
+
+def _build_homebrew_ds_render(scene: str) -> bytes:
+    asm = _ArmAsm()
+
+    # Common engine setup: IRQs masked, Engine A BG/OBJ VRAM banks mapped, power on.
+    asm.mov_imm(4, 0x04000000)
+    asm.mov_imm(0, 0)
+    asm.emit(arm_ldst_imm(0, 4, 0x208, False))                  # IME = 0
+    asm.emit(arm_ldst_imm(0, 4, 0x210, False))                  # IE = 0
+    asm.mov_imm(0, 1)
+    asm.emit(arm_ldst_imm(0, 4, 0x214, False))                  # IF ack
+    asm.mov_imm(0, 0x81)                                        # VRAMCNT_A: A BG
+    asm.emit(arm_ldst_imm(0, 4, 0x240, False, is_byte=True))
+    asm.mov_imm(0, 0x82)                                        # VRAMCNT_B: A OBJ
+    asm.emit(arm_ldst_imm(0, 4, 0x241, False, is_byte=True))
+    asm.mov_imm(0, 0x8003)                                      # POWCNT1
+    asm.emit(arm_ldst_imm(0, 4, 0x304, False))
+
+    bg_cnts: List[tuple[int, int]] = []
+    scrolls: List[tuple[int, int]] = []
+    affine_writes: List[tuple[int, int]] = []
+
+    if scene == "bg4":
+        _emit_palette(asm, 0x05000000, "bg")
+        _emit_palette(asm, 0x05000200, "obj")
+        _emit_tiles4bpp(asm, 0x06000000, 32, "bg0")
+        _emit_tiles4bpp(asm, 0x06004000, 32, "bg1")
+        _emit_bg4_map(asm, 0x06008000, 0)
+        _emit_bg4_map(asm, 0x06008800, 1)
+        _emit_tiles4bpp(asm, 0x06400000, 16, "obj")
+        _emit_oam(asm, _make_bg4_sprites())
+        bg_cnts = [(0x08, 0x1001), (0x0A, 0x1106)]  # BG0 prio1, BG1 prio2
+        scrolls = [(0x10, 0x00050003), (0x14, 0x0002000B)]
+        dispcnt = 0x00011310  # mode0, 1D OBJ, BG0+BG1+OBJ, display mode 1
+        title, game_code = b"DUSTHBBG4", b"DBG4"
+    elif scene == "obj":
+        _emit_palette(asm, 0x05000000, "bg")
+        _emit_palette(asm, 0x05000200, "obj")
+        _emit_tiles4bpp(asm, 0x06000000, 32, "bg1")
+        _emit_bg4_map(asm, 0x06008000, 1)
+        _emit_tiles4bpp(asm, 0x06400000, 16, "obj")
+        _emit_oam(asm, _make_obj_sprites())
+        bg_cnts = [(0x08, 0x1002)]                  # BG0 prio2
+        scrolls = [(0x10, 0x00030005)]
+        dispcnt = 0x00011110  # mode0, 1D OBJ, BG0+OBJ, display mode 1
+        title, game_code = b"DUSTHBOBJ", b"DOBJ"
+    elif scene == "affine":
+        _emit_palette(asm, 0x05000000, "bg")
+        _emit_palette(asm, 0x05000200, "obj")
+        _emit_affine_tiles(asm, 0x06000000, 32)
+        _emit_affine_map(asm, 0x06008000, 0)
+        _emit_affine_map(asm, 0x06008800, 1)
+        _emit_tiles4bpp(asm, 0x06400000, 16, "obj")
+        _emit_oam(asm, _make_affine_sprites())
+        bg_cnts = [
+            (0x0C, 0x5001),  # BG2: prio1, char 0, map 0x8000, 256x256 affine
+            (0x0E, 0x7102),  # BG3: prio2, char 0, map 0x8800, overflow wrap
+        ]
+        affine_writes = [
+            (0x20, 0xFF8000E0),  # BG2 PA=224, PB=-128
+            (0x24, 0x00E00060),  # BG2 PC=96, PD=224
+            (0x28, 0x00002000),  # BG2X = 32 px
+            (0x2C, 0x00001800),  # BG2Y = 24 px
+            (0x30, 0x00000180),  # BG3 PA=384, PB=0
+            (0x34, 0x01800000),  # BG3 PC=0, PD=384
+            (0x38, 0x00000A00),  # BG3X = 10 px
+            (0x3C, 0x00001400),  # BG3Y = 20 px
+        ]
+        dispcnt = 0x00011C12  # mode2, 1D OBJ, BG2+BG3+OBJ, display mode 1
+        title, game_code = b"DUSTHBAFF", b"DAFF"
+    else:
+        raise ValueError(f"unknown DS render scene: {scene}")
+
+    # Display configuration (reload IO base because data loops clobbered registers).
+    asm.mov_imm(4, 0x04000000)
+    for offset, value in bg_cnts:
+        asm.ldr_lit(1, value)
+        asm.emit(arm_strh_imm(1, 4, offset))
+    for offset, value in scrolls:
+        asm.ldr_lit(1, value)
+        asm.emit(arm_ldst_imm(1, 4, offset, False))
+    for offset, value in affine_writes:
+        asm.ldr_lit(1, value)
+        asm.emit(arm_ldst_imm(1, 4, offset, False))
+    asm.ldr_lit(1, dispcnt)
+    asm.emit(arm_ldst_imm(1, 4, 0x000, False))
+
+    main_loop = asm.new_label("main")
+    asm.place(main_loop)
+    asm.b(main_loop)
+
+    a9 = asm.finish()
+    a7 = _build_arm7_render_loop()
+
+    rom_size = 0x40000
+    arm9_offset = 0x200
+    arm7_offset = 0x8000
+    arm9_addr = 0x02000000
+    arm7_addr = 0x02380000
+    assert arm9_offset + len(a9) * 4 <= arm7_offset, "ARM9 overlaps ARM7"
+
+    rom = bytearray(rom_size)
+    rom[0x000 : 0x000 + len(title)] = title
+    rom[0x00C:0x010] = game_code
+    rom[0x010:0x012] = b"00"
+    rom[0x01E] = 1
+    struct.pack_into("<IIII", rom, 0x20, arm9_offset, arm9_addr, arm9_addr, len(a9) * 4)
+    struct.pack_into("<IIII", rom, 0x30, arm7_offset, arm7_addr, arm7_addr, len(a7) * 4)
+    struct.pack_into("<II", rom, 0x80, arm7_offset + len(a7) * 4, 0x4000)
+
+    for i, w in enumerate(a9):
+        struct.pack_into("<I", rom, arm9_offset + i * 4, w & 0xFFFFFFFF)
+    for i, w in enumerate(a7):
+        struct.pack_into("<I", rom, arm7_offset + i * 4, w & 0xFFFFFFFF)
+
+    crc = modbus_crc16(bytes(rom[:0x15E]))
+    struct.pack_into("<H", rom, 0x15E, crc)
+    return bytes(rom)
+
+
+def build_homebrew_ds_bg4() -> bytes:
+    return _build_homebrew_ds_render("bg4")
+
+
+def build_homebrew_ds_obj() -> bytes:
+    return _build_homebrew_ds_render("obj")
+
+
+def build_homebrew_ds_affine() -> bytes:
+    return _build_homebrew_ds_render("affine")
+
+
+# ---------------------------------------------------------------------------
+# 1c. NDS 3D renderer-parity ROM (GX geometry + textured quad + soft raster)
+# ---------------------------------------------------------------------------
+
+
+def _ds_3d_tex_color(c: int) -> int:
+    r = (c * 3 + 1) & 31
+    g = (c * 5 + 3) & 31
+    b = (c * 7 + 5) & 31
+    return 0x8000 | r | (g << 5) | (b << 10)
+
+
+def _ds_3d_texture_words() -> List[int]:
+    # 16x16 4bpp (16-color palette) texture, 2 texels per byte, 8 bytes/row.
+    data = bytearray(128)
+    for ty in range(16):
+        for tx in range(16):
+            idx = (tx * 3 + ty * 5 + ((tx * ty) >> 1) + 1) & 15
+            byte_i = ty * 8 + (tx >> 1)
+            data[byte_i] |= idx << (4 if (tx & 1) else 0)
+    return [int.from_bytes(data[i : i + 4], "little") for i in range(0, len(data), 4)]
+
+
+def _ds_3d_tex_palette_words() -> List[int]:
+    words = []
+    for pair in range(8):
+        lo = _ds_3d_tex_color(pair * 2)
+        hi = _ds_3d_tex_color(pair * 2 + 1)
+        words.append(lo | (hi << 16))
+    return words
+
+
+def _emit_store_words(asm: _ArmAsm, addr: int, words: List[int]) -> None:
+    asm.mov_imm(0, addr)
+    for word in words:
+        asm.ldr_lit(1, word)
+        asm.emit(arm_ldst_imm(1, 0, 0, False))
+        asm.emit(arm_add_imm(0, 0, 4))
+
+
+def build_homebrew_ds_3d() -> bytes:
+    """Build a deterministic NDS 3D parity ROM.
+
+    Maps VRAM bank A (MST=3, offset 0) to 3D texture VRAM and bank E (MST=3) to
+    texture palette VRAM after filling them through temporary BG/LCDC CPU
+    mappings. Bank B (MST=1, offset 0) holds a deterministic BG1 4bpp pattern
+    that sits behind the 3D layer (and keeps the framebuffer non-uniform in
+    harnesses without a 3D rasterizer). A full-screen 16x16 4bpp textured quad
+    is rebuilt and swapped every frame; the ARM9 polls DISPSTAT9 VBlank edges
+    so both event-driven (Rust) and frame-sliced (Blood) schedulers latch one
+    identical display list per frame.
+    """
+    asm = _ArmAsm()
+
+    # IRQ masks + temporary BG mapping of bank A to upload texture bytes.
+    asm.mov_imm(4, 0x04000000)
+    asm.mov_imm(0, 0)
+    asm.emit(arm_ldst_imm(0, 4, 0x208, False))                  # IME = 0
+    asm.emit(arm_ldst_imm(0, 4, 0x210, False))                  # IE = 0
+    asm.mov_imm(0, 1)
+    asm.emit(arm_ldst_imm(0, 4, 0x214, False))                  # IF ack
+    asm.mov_imm(0, 0x81)                                        # VRAMCNT_A: BG 0 (temp)
+    asm.emit(arm_ldst_imm(0, 4, 0x240, False, is_byte=True))
+    _emit_store_words(asm, 0x06000000, _ds_3d_texture_words())
+    asm.mov_imm(0, 0x83)                                        # VRAMCNT_A: texture 0
+    asm.emit(arm_ldst_imm(0, 4, 0x240, False, is_byte=True))
+
+    # Bank E: temporary LCDC mapping (0x06880000) to upload texture palette.
+    asm.mov_imm(0, 0x80)                                        # VRAMCNT_E: LCDC (temp)
+    asm.emit(arm_ldst_imm(0, 4, 0x244, False, is_byte=True))
+    _emit_store_words(asm, 0x06880000, _ds_3d_tex_palette_words())
+    asm.mov_imm(0, 0x83)                                        # VRAMCNT_E: texture palette
+    asm.emit(arm_ldst_imm(0, 4, 0x244, False, is_byte=True))
+
+    # Bank B: BG VRAM for the 2D BG1 fallback pattern.
+    asm.mov_imm(0, 0x81)                                        # VRAMCNT_B: BG 0
+    asm.emit(arm_ldst_imm(0, 4, 0x241, False, is_byte=True))
+    _emit_palette(asm, 0x05000000, "bg")
+    _emit_tiles4bpp(asm, 0x06000000, 32, "bg1")
+    _emit_bg4_map(asm, 0x06008000, 1)
+
+    # Display and 3D rendering-engine setup (data loops clobbered r4).
+    asm.mov_imm(4, 0x04000000)
+    asm.ldr_lit(0, 0x800F)                                      # POWCNT1: display+2D+3D
+    asm.emit(arm_ldst_imm(0, 4, 0x304, False))
+    asm.mov_imm(0, 0)                                           # BG0 (3D) prio 0
+    asm.emit(arm_strh_imm(0, 4, 0x08))
+    asm.ldr_lit(0, 0x1001)                                      # BG1 prio 1, map 0x8000
+    asm.emit(arm_strh_imm(0, 4, 0x0A))
+    asm.mov_imm(0, 0)                                           # BG1 scroll 0,0
+    asm.emit(arm_ldst_imm(0, 4, 0x14, False))
+    asm.mov_imm(0, 1)                                           # DISP3DCNT: texture on
+    asm.emit(arm_strh_imm(0, 4, 0x060))
+    asm.ldr_lit(0, 0x001F2882)                                  # clear RGB5 + alpha 31
+    asm.emit(arm_ldst_imm(0, 4, 0x350, False))
+    asm.ldr_lit(0, 0x00007FFF)                                  # clear depth far
+    asm.emit(arm_ldst_imm(0, 4, 0x354, False))
+    asm.ldr_lit(0, 0x00010308)                                  # mode1, BG0 3D, BG1
+    asm.emit(arm_ldst_imm(0, 4, 0x000, False))
+
+    def gx(cmd: int, *params: int) -> None:
+        asm.ldr_lit(1, cmd)
+        asm.emit(arm_ldst_imm(1, 4, 0x400, False))
+        for param in params:
+            asm.ldr_lit(1, param & 0xFFFFFFFF)
+            asm.emit(arm_ldst_imm(1, 4, 0x400, False))
+
+    main_loop = asm.new_label("main")
+    asm.place(main_loop)
+
+    gx(0x10, 0)                                                 # MTX_MODE projection
+    gx(0x15)                                                    # MTX_IDENTITY
+    gx(0x10, 1)                                                 # MTX_MODE position
+    gx(0x15)                                                    # MTX_IDENTITY
+    gx(0x10, 3)                                                 # MTX_MODE texture
+    gx(0x15)                                                    # MTX_IDENTITY
+    gx(0x60, 0xBFFF0000)                                        # VIEWPORT 0,0..255,191
+    gx(0x20, 0x00007FFF)                                        # COLOR white
+    gx(0x29, 0x001F00C0)                                        # alpha 31, front+back
+    gx(0x2A, 0x0C900000)                                        # 16x16 16-color (4bpp) tex
+    gx(0x2B, 0)                                                 # PLTT_BASE 0
+    gx(0x40, 1)                                                 # BEGIN_VTXS QUADS
+    for x, y, u, v in (
+        (-4096, 4096, 0, 0),                                    # TL
+        (4096, 4096, 255, 0),                                   # TR
+        (4096, -4096, 255, 255),                                # BR
+        (-4096, -4096, 0, 255),                                 # BL
+    ):
+        gx(0x22, (u & 0xFFFF) | ((v & 0xFFFF) << 16))
+        gx(0x23, (x & 0xFFFF) | ((y & 0xFFFF) << 16), 0)
+    gx(0x41)                                                    # END_VTXS
+    gx(0x50, 0)                                                 # SWAP_BUFFERS
+
+    wait_set = asm.new_label("vbset")
+    asm.place(wait_set)
+    asm.emit(arm_ldst_imm(6, 4, 0x4, True))                     # DISPSTAT9
+    asm.emit(arm_tst_imm(6, 1))
+    asm.b(wait_set, cond=EQ)
+    wait_clear = asm.new_label("vbclr")
+    asm.place(wait_clear)
+    asm.emit(arm_ldst_imm(6, 4, 0x4, True))
+    asm.emit(arm_tst_imm(6, 1))
+    asm.b(wait_clear, cond=NE)
+    asm.b(main_loop)
+
+    a9 = asm.finish()
+    a7 = _build_arm7_render_loop()
+
+    rom_size = 0x40000
+    arm9_offset = 0x200
+    arm7_offset = 0x8000
+    arm9_addr = 0x02000000
+    arm7_addr = 0x02380000
+    assert arm9_offset + len(a9) * 4 <= arm7_offset, "ARM9 overlaps ARM7"
+
+    title, game_code = b"DUSTHB3D", b"D3D0"
+    rom = bytearray(rom_size)
+    rom[0x000 : 0x000 + len(title)] = title
+    rom[0x00C:0x010] = game_code
+    rom[0x010:0x012] = b"00"
+    rom[0x01E] = 1
+    struct.pack_into("<IIII", rom, 0x20, arm9_offset, arm9_addr, arm9_addr, len(a9) * 4)
+    struct.pack_into("<IIII", rom, 0x30, arm7_offset, arm7_addr, arm7_addr, len(a7) * 4)
+    struct.pack_into("<II", rom, 0x80, arm7_offset + len(a7) * 4, 0x4000)
+    for i, w in enumerate(a9):
+        struct.pack_into("<I", rom, arm9_offset + i * 4, w & 0xFFFFFFFF)
+    for i, w in enumerate(a7):
+        struct.pack_into("<I", rom, arm7_offset + i * 4, w & 0xFFFFFFFF)
+    crc = modbus_crc16(bytes(rom[:0x15E]))
+    struct.pack_into("<H", rom, 0x15E, crc)
+    return bytes(rom)
+
+
+# ---------------------------------------------------------------------------
 # 2. Nintendo 3DS (.3dsx)
 # ---------------------------------------------------------------------------
 
@@ -764,6 +1583,10 @@ def main(argv: List[str]) -> int:
         ("ds", "homebrew_ds.nds", build_homebrew_ds()),
         ("3ds", "homebrew_3ds.3dsx", build_homebrew_3ds()),
         ("switch", "homebrew_nx.nro", build_homebrew_nx()),
+        ("ds", "homebrew_ds_bg4.nds", build_homebrew_ds_bg4()),
+        ("ds", "homebrew_ds_obj.nds", build_homebrew_ds_obj()),
+        ("ds", "homebrew_ds_affine.nds", build_homebrew_ds_affine()),
+        ("ds", "homebrew_ds_3d.nds", build_homebrew_ds_3d()),
     ]
     summary = []
     for console, filename, payload in artifacts:

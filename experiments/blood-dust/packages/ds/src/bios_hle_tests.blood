@@ -1,0 +1,917 @@
+namespace dust_ds
+
+// Tests for the ARM7/ARM9 HLE BIOS SWI implementation.
+
+@overflow(wrap)
+priv fn bh_test_write_bytes(mut mem: DsMem, is_arm9: bool, addr: u32, bytes: [u8]) {
+    for i in 0u64..bytes.len() {
+        ds_mem_write8(mut mem, is_arm9, addr + i.to_u32(), bytes[i])
+    }
+}
+
+priv fn bh_test_expect_bytes(mem: DsMem, is_arm9: bool, addr: u32, expected: [u8]) {
+    for i in 0u64..expected.len() {
+        assert ds_mem_read8(mem, is_arm9, addr + i.to_u32()) == expected[i]
+    }
+}
+
+priv fn bh_test_check_bytes(mem: DsMem, is_arm9: bool, addr: u32, expected: [u8]) -> bool {
+    for i in 0u64..expected.len() {
+        if ds_mem_read8(mem, is_arm9, addr + i.to_u32()) != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "bios hle div and sqrt swis" {
+    let mem: DsMem = ds_mem_new()
+    let cpu: DsCpu = ds_cpu_new(false, 0u32, 0u32)
+    cpu.regs[0u64] = 1234u32
+    cpu.regs[1u64] = 10u32
+    assert ds_bios_hle7_swi(mut cpu, mut mem, 0x09u32)
+    assert cpu.regs[0u64] == 123u32
+    assert cpu.regs[1u64] == 4u32
+    assert cpu.regs[3u64] == 123u32
+
+    cpu.regs[0u64] = (-1234i32).to_u32()
+    cpu.regs[1u64] = 10u32
+    assert ds_bios_hle9_swi(mut cpu, mut mem, 0x09u32)
+    assert cpu.regs[0u64] == (-123i32).to_u32()
+    assert cpu.regs[1u64] == (-4i32).to_u32()
+    assert cpu.regs[3u64] == 123u32
+
+    cpu.regs[0u64] = 77u32
+    cpu.regs[1u64] = 0u32
+    cpu.regs[3u64] = 99u32
+    assert ds_bios_hle7_swi(mut cpu, mut mem, 0x09u32)
+    assert cpu.regs[0u64] == 0u32
+    assert cpu.regs[1u64] == 77u32
+    assert cpu.regs[3u64] == 0u32
+
+    cpu.regs[0u64] = 0x8000_0000u32
+    cpu.regs[1u64] = 0xFFFF_FFFFu32
+    assert ds_bios_hle7_swi(mut cpu, mut mem, 0x09u32)
+    assert cpu.regs[0u64] == 0x8000_0000u32
+    assert cpu.regs[1u64] == 0u32
+    assert cpu.regs[3u64] == 0x8000_0000u32
+
+    cpu.regs[0u64] = 10000u32
+    assert ds_bios_hle9_swi(mut cpu, mut mem, 0x0Du32)
+    assert cpu.regs[0u64] == 100u32
+    cpu.regs[0u64] = 0xFFFF_FFFFu32
+    assert ds_bios_hle7_swi(mut cpu, mut mem, 0x0Du32)
+    assert cpu.regs[0u64] == 0xFFFFu32
+}
+
+test "bios hle cpu set and fast set copy and fill" {
+    let mem: DsMem = ds_mem_new()
+    let cpu: DsCpu = ds_cpu_new(true, 0u32, 0u32)
+    for i in 0u32..8u32 {
+        ds_mem_write16(mut mem, true, 0x0200_1000u32 + i * 2u32, (0x1000u32 + i).to_u16())
+    }
+    // CpuSet 16-bit copy, 8 halfwords.
+    cpu.regs[0u64] = 0x0200_1000u32
+    cpu.regs[1u64] = 0x0200_2000u32
+    cpu.regs[2u64] = 8u32
+    assert ds_bios_hle9_swi(mut cpu, mut mem, 0x0Bu32)
+    assert cpu.regs[0u64] == 0x0200_1010u32
+    assert cpu.regs[1u64] == 0x0200_2010u32
+    for i in 0u32..8u32 {
+        assert ds_mem_read16(mem, true, 0x0200_2000u32 + i * 2u32) == (0x1000u32 + i).to_u16()
+    }
+
+    // CpuSet fixed 32-bit fill, 4 words.
+    cpu.regs[0u64] = 0x0200_1000u32
+    cpu.regs[1u64] = 0x0200_3000u32
+    cpu.regs[2u64] = 0x0500_0004u32
+    assert ds_bios_hle7_swi(mut cpu, mut mem, 0x0Bu32)
+    assert cpu.regs[0u64] == 0x0200_1010u32
+    assert cpu.regs[1u64] == 0x0200_3010u32
+    for i in 0u32..4u32 {
+        assert ds_mem_read32(mem, true, 0x0200_3000u32 + i * 4u32) == 0x1001_1000u32
+    }
+
+    // CpuFastSet copy 10 words; r3 receives word at index (10 & ~7) - 6 = 2.
+    for i in 0u32..10u32 {
+        ds_mem_write32(mut mem, true, 0x0200_4000u32 + i * 4u32, 0xAA00_0000u32 + i)
+    }
+    cpu.regs[0u64] = 0x0200_4000u32
+    cpu.regs[1u64] = 0x0200_5000u32
+    cpu.regs[2u64] = 10u32
+    cpu.regs[3u64] = 0xDEADu32
+    assert ds_bios_hle9_swi(mut cpu, mut mem, 0x0Cu32)
+    assert cpu.regs[0u64] == 0x0200_4028u32
+    assert cpu.regs[1u64] == 0x0200_5028u32
+    assert cpu.regs[3u64] == 0xAA00_0002u32
+    for i in 0u32..10u32 {
+        assert ds_mem_read32(mem, true, 0x0200_5000u32 + i * 4u32) == 0xAA00_0000u32 + i
+    }
+
+    // CpuFastSet fixed fill 3 words.
+    cpu.regs[0u64] = 0x0200_4000u32
+    cpu.regs[1u64] = 0x0200_6000u32
+    cpu.regs[2u64] = 0x0100_0003u32
+    cpu.regs[3u64] = 0u32
+    assert ds_bios_hle7_swi(mut cpu, mut mem, 0x0Cu32)
+    assert cpu.regs[0u64] == 0x0200_400Cu32
+    assert cpu.regs[1u64] == 0x0200_600Cu32
+    assert cpu.regs[3u64] == 0xAA00_0000u32
+    for i in 0u32..3u32 {
+        assert ds_mem_read32(mem, true, 0x0200_6000u32 + i * 4u32) == 0xAA00_0000u32
+    }
+}
+
+test "bios hle crc16 isdebugger waitbyloop halt and custom" {
+    let mem: DsMem = ds_mem_new()
+    let cpu7: DsCpu = ds_cpu_new(false, 0u32, 0u32)
+    let cpu9: DsCpu = ds_cpu_new(true, 0u32, 0u32)
+    let data: [u8] = [0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8]
+    bh_test_write_bytes(mut mem, true, 0x0200_1000u32, data)
+    cpu9.regs[0u64] = 0xFFFFu32
+    cpu9.regs[1u64] = 0x0200_1000u32
+    cpu9.regs[2u64] = 8u32
+    cpu9.regs[3u64] = 0xDEADu32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x0Eu32)
+    assert cpu9.regs[0u64] == 0x37DDu32
+    assert cpu9.regs[1u64] == 0x0200_1008u32
+    assert cpu9.regs[2u64] == 8u32
+    assert cpu9.regs[3u64] == 0x3837u32
+    // Zero length keeps init crc and r3.
+    cpu7.regs[0u64] = 0x1234u32
+    cpu7.regs[1u64] = 0x0200_1000u32
+    cpu7.regs[2u64] = 0u32
+    cpu7.regs[3u64] = 0xBEEFu32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x0Eu32)
+    assert cpu7.regs[0u64] == 0x1234u32
+    assert cpu7.regs[1u64] == 0x0200_1000u32
+    assert cpu7.regs[3u64] == 0xBEEFu32
+
+    // IsDebugger destroys its scratch halfword and reports normal console.
+    ds_mem_write16(mut mem, true, 0x027F_FFF8u32, 0xFFFFu16)
+    ds_mem_write16(mut mem, false, 0x027F_FFFAu32, 0xFFFFu16)
+    cpu9.regs[0u64] = 5u32
+    cpu9.regs[1u64] = 6u32
+    cpu9.regs[2u64] = 7u32
+    cpu9.regs[3u64] = 8u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x0Fu32)
+    assert cpu9.regs[0u64] == 0u32
+    assert cpu9.regs[1u64] == 0u32
+    assert cpu9.regs[2u64] == 7u32
+    assert cpu9.regs[3u64] == 0x027F_FFE0u32
+    assert ds_mem_read16(mem, true, 0x027F_FFF8u32) == 0u16
+    assert ds_mem_read16(mem, false, 0x027F_FFFAu32) == 0xFFFFu16
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x0Fu32)
+    assert ds_mem_read16(mem, false, 0x027F_FFFAu32) == 0u16
+    assert cpu7.regs[3u64] == 0x027F_FFE0u32
+
+    // WaitByLoop advances cycles and returns (iterations - 1).min(0).
+    cpu7.cycles = 0u64
+    cpu7.regs[0u64] = 5u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x03u32)
+    assert cpu7.regs[0u64] == 0u32
+    assert cpu7.cycles == 20u64
+    cpu7.regs[0u64] = 0u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x03u32)
+    assert cpu7.regs[0u64] == 0xFFFF_FFFFu32
+    assert cpu7.cycles == 24u64
+    cpu9.cycles = 0u64
+    cpu9.regs[0u64] = 3u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x03u32)
+    assert cpu9.regs[0u64] == 0u32
+    assert cpu9.cycles == 48u64
+
+    // Halt: ARM7 preserves r0, ARM9 destroys r0.
+    cpu7.regs[0u64] = 0x1234u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x06u32)
+    assert cpu7.halted
+    assert cpu7.regs[0u64] == 0x1234u32
+    cpu9.regs[0u64] = 0x1234u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x06u32)
+    assert cpu9.halted
+    assert cpu9.regs[0u64] == 0u32
+
+    // CustomHalt (ARM7 0x1F and 0x07) writes HALTCNT and halts.
+    cpu7.halted = false
+    cpu7.regs[2u64] = 0x80u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x1Fu32)
+    assert cpu7.halted
+    assert ds_mem_read8(mem, false, 0x0400_0301u32) == 0x80u8
+    cpu7.halted = false
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x07u32)
+    assert cpu7.halted
+    assert ds_mem_read8(mem, false, 0x0400_0301u32) == 0xC0u8
+    // CustomPost (ARM9 0x1F) writes POSTFLG.
+    cpu9.regs[0u64] = 1u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x1Fu32)
+    assert mem.postflg9 == 1u8
+    assert !ds_bios_hle7_swi(mut cpu7, mut mem, 0x17u32)
+    assert !ds_bios_hle9_swi(mut cpu9, mut mem, 0x07u32)
+}
+
+test "bios hle intrwait vblank and resume" {
+    let mem: DsMem = ds_mem_new()
+    let arm7: DsCpu = ds_cpu_new(false, 0u32, 0u32)
+    ds_mem_write32(mut mem, false, 0x0380_FFF8u32, 0x30u32)
+    arm7.regs[0u64] = 1u32
+    arm7.regs[1u64] = 0x10u32
+    arm7.regs[2u64] = 0x99u32
+    arm7.regs[3u64] = 0x77u32
+    assert ds_bios_hle7_swi(mut arm7, mut mem, 0x04u32)
+    assert arm7.halted
+    assert arm7.intr_waiting
+    assert arm7.intr_wait_mask == 0x10u32
+    assert mem.ime7 == 1u32
+    assert arm7.regs[0u64] == 1u32
+    assert arm7.regs[1u64] == 0x10u32
+    assert arm7.regs[2u64] == 0x99u32
+    assert arm7.regs[3u64] == 0x77u32
+    assert ds_mem_read32(mem, false, 0x0380_FFF8u32) == 0x20u32
+    assert !ds_bios_hle7_resume_intr_wait(mut arm7, mut mem)
+    assert arm7.halted
+    ds_mem_write32(mut mem, false, 0x0380_FFF8u32, 0x30u32)
+    assert ds_bios_hle7_resume_intr_wait(mut arm7, mut mem)
+    assert !arm7.halted
+    assert !arm7.intr_waiting
+    assert arm7.regs[0u64] == 1u32
+    assert ds_mem_read32(mem, false, 0x0380_FFF8u32) == 0x20u32
+
+    // ARM9 uses DTCM+0x3FF8 and keeps r1 across VBlankIntrWait.
+    mem.dtcm_base = 0x0300_0000u32
+    mem.dtcm_end = 0x0300_4000u32
+    let arm9: DsCpu = ds_cpu_new(true, 0u32, 0u32)
+    ds_mem_write32(mut mem, true, 0x0300_3FF8u32, 2u32)
+    arm9.regs[1u64] = 0x55u32
+    assert ds_bios_hle9_swi(mut arm9, mut mem, 0x05u32)
+    assert arm9.halted
+    assert arm9.intr_waiting
+    assert arm9.intr_wait_mask == 1u32
+    assert mem.ime9 == 1u32
+    assert arm9.regs[0u64] == 1u32
+    assert arm9.regs[1u64] == 0x55u32
+    assert ds_mem_read32(mem, true, 0x0300_3FF8u32) == 2u32
+    assert !ds_bios_hle9_resume_intr_wait(mut arm9, mut mem)
+    ds_mem_write32(mut mem, true, 0x0300_3FF8u32, 1u32)
+    assert ds_bios_hle9_resume_intr_wait(mut arm9, mut mem)
+    assert !arm9.halted
+    assert !arm9.intr_waiting
+    assert ds_mem_read32(mem, true, 0x0300_3FF8u32) == 0u32
+}
+
+test "bios hle arm7 sound bias and tables" {
+    let mem: DsMem = ds_mem_new()
+    let cpu7: DsCpu = ds_cpu_new(false, 0u32, 0u32)
+    // Upper bits preserved; ramp 0x100 -> 0 over 256 steps with delay 2.
+    ds_mem_write16(mut mem, false, 0x0400_0504u32, 0x0D00u16)
+    cpu7.regs[0u64] = 0u32
+    cpu7.regs[1u64] = 2u32
+    cpu7.cycles = 0u64
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x08u32)
+    assert ds_mem_read16(mem, false, 0x0400_0504u32) == 0x0C00u16
+    assert cpu7.regs[3u64] == 0x0400_0504u32
+    assert cpu7.cycles == 2048u64
+    // Ramp 0 -> 0x200 with delay 0 (treated as 1) = 512 * 4 cycles.
+    cpu7.regs[0u64] = 1u32
+    cpu7.regs[1u64] = 0u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x08u32)
+    assert ds_mem_read16(mem, false, 0x0400_0504u32) == 0x0E00u16
+    assert cpu7.cycles == 4096u64
+
+    // GetPitchTable / GetVolumeTable / GetSineTable (bounds quirk kept from Rust).
+    cpu7.regs[0u64] = 1u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x1Bu32)
+    assert cpu7.regs[0u64] == 0x003Bu32
+    assert cpu7.regs[1u64] == 0x3CF0u32
+    cpu7.regs[0u64] = 0x2D3u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x1Cu32)
+    assert cpu7.regs[0u64] == 0x7Fu32
+    assert cpu7.regs[1u64] == 0x3CF0u32
+    cpu7.regs[0u64] = 1u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x1Au32)
+    assert cpu7.regs[0u64] == 0u32
+    assert cpu7.regs[1u64] == 0x3CF0u32
+    // ARM9 does not own the sound table SWIs.
+    let cpu9: DsCpu = ds_cpu_new(true, 0u32, 0u32)
+    assert !ds_bios_hle9_swi(mut cpu9, mut mem, 0x1Bu32)
+}
+
+test "bios hle lz77 rl and bitunpack decompression" {
+    let mem: DsMem = ds_mem_new()
+    let cpu9: DsCpu = ds_cpu_new(true, 0u32, 0u32)
+    let cpu7: DsCpu = ds_cpu_new(false, 0u32, 0u32)
+
+    // LZ77 6x 'A' (literal + overlapping backref).
+    let lz: [u8] = [0x10u8, 0x06u8, 0x00u8, 0x00u8, 0x40u8, 0x41u8, 0x40u8, 0x00u8]
+    let lz_out: [u8] = [0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8]
+    bh_test_write_bytes(mut mem, true, 0x0200_1000u32, lz)
+    cpu9.regs[0u64] = 0x0200_1000u32
+    cpu9.regs[1u64] = 0x0200_2000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x11u32)
+    bh_test_expect_bytes(mem, true, 0x0200_2000u32, lz_out)
+    assert cpu9.regs[0u64] == 0x0200_1008u32
+    assert cpu9.regs[1u64] == 0x0200_2006u32
+    // Write16 variant on ARM7 (VRAM-safe disp=1 => distance 2): "ABABAB".
+    let lz16: [u8] = [0x10u8, 0x06u8, 0x00u8, 0x00u8, 0x20u8, 0x41u8, 0x42u8, 0x10u8, 0x01u8]
+    let lz16_out: [u8] = [0x41u8, 0x42u8, 0x41u8, 0x42u8, 0x41u8, 0x42u8]
+    bh_test_write_bytes(mut mem, false, 0x0200_1050u32, lz16)
+    cpu7.regs[0u64] = 0x0200_1050u32
+    cpu7.regs[1u64] = 0x0200_2100u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x12u32)
+    bh_test_expect_bytes(mem, true, 0x0200_2100u32, lz16_out)
+
+    // RL "BBBB" + "XYZ" with 4-byte zero padding.
+    let rl: [u8] = [0x30u8, 0x07u8, 0x00u8, 0x00u8, 0x81u8, 0x42u8, 0x02u8, 0x58u8, 0x59u8, 0x5Au8]
+    let rl_out: [u8] = [0x42u8, 0x42u8, 0x42u8, 0x42u8, 0x58u8, 0x59u8, 0x5Au8, 0x00u8]
+    bh_test_write_bytes(mut mem, true, 0x0200_1100u32, rl)
+    cpu9.regs[0u64] = 0x0200_1100u32
+    cpu9.regs[1u64] = 0x0200_2200u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x14u32)
+    bh_test_expect_bytes(mem, true, 0x0200_2200u32, rl_out)
+    assert cpu9.regs[1u64] == 0x0200_2208u32
+    cpu7.regs[0u64] = 0x0200_1100u32
+    cpu7.regs[1u64] = 0x0200_2300u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x15u32)
+    bh_test_expect_bytes(mem, true, 0x0200_2300u32, rl_out)
+
+    // BitUnPack 1bpp -> 4bpp, offset 2, with and without zero flag.
+    ds_mem_write8(mut mem, true, 0x0200_1200u32, 0xA5u8)
+    ds_mem_write16(mut mem, true, 0x0200_1300u32, 1u16)
+    ds_mem_write8(mut mem, true, 0x0200_1302u32, 1u8)
+    ds_mem_write8(mut mem, true, 0x0200_1303u32, 4u8)
+    ds_mem_write32(mut mem, true, 0x0200_1304u32, 2u32)
+    cpu9.regs[0u64] = 0x0200_1200u32
+    cpu9.regs[1u64] = 0x0200_2400u32
+    cpu9.regs[2u64] = 0x0200_1300u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x10u32)
+    let bu0: [u8] = [0x03u8, 0x03u8, 0x30u8, 0x30u8]
+    bh_test_expect_bytes(mem, true, 0x0200_2400u32, bu0)
+    assert cpu9.regs[0u64] == 0x0200_1201u32
+    assert cpu9.regs[1u64] == 0x0200_2404u32
+
+    ds_mem_write32(mut mem, true, 0x0200_1304u32, 0x8000_0002u32)
+    cpu9.regs[0u64] = 0x0200_1200u32
+    cpu9.regs[1u64] = 0x0200_2500u32
+    cpu9.regs[2u64] = 0x0200_1300u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x10u32)
+    let bu1: [u8] = [0x23u8, 0x23u8, 0x32u8, 0x32u8]
+    bh_test_expect_bytes(mem, true, 0x0200_2500u32, bu1)
+}
+
+test "bios hle huffman and diff filters" {
+    let mem: DsMem = ds_mem_new()
+    let cpu9: DsCpu = ds_cpu_new(true, 0u32, 0u32)
+    // 8-bit Huffman "ABAB".
+    let h8: [u8] = [0x28u8, 0x04u8, 0x00u8, 0x00u8, 0x01u8, 0xC0u8, 0x41u8, 0x42u8, 0x00u8, 0x00u8, 0x00u8, 0x50u8]
+    let h8_out: [u8] = [0x41u8, 0x42u8, 0x41u8, 0x42u8]
+    bh_test_write_bytes(mut mem, true, 0x0200_1400u32, h8)
+    cpu9.regs[0u64] = 0x0200_1400u32
+    cpu9.regs[1u64] = 0x0200_2600u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x13u32)
+    bh_test_expect_bytes(mem, true, 0x0200_2600u32, h8_out)
+    assert cpu9.regs[0u64] == 0x0200_140Cu32
+    assert cpu9.regs[1u64] == 0x0200_2604u32
+
+    // 4-bit Huffman symbols [3, A, A, 3] -> bytes [A3, 3A].
+    let h4: [u8] = [0x24u8, 0x02u8, 0x00u8, 0x00u8, 0x01u8, 0xC0u8, 0x03u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x60u8]
+    bh_test_write_bytes(mut mem, true, 0x0200_1500u32, h4)
+    cpu9.regs[0u64] = 0x0200_1500u32
+    cpu9.regs[1u64] = 0x0200_2700u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x13u32)
+    assert ds_mem_read8(mem, true, 0x0200_2700u32) == 0xA3u8
+    assert ds_mem_read8(mem, true, 0x0200_2701u32) == 0x3Au8
+
+    // Diff8 unfilter (ARM7 0x16 and ARM9 0x16).
+    let d8: [u8] = [0x81u8, 0x05u8, 0x00u8, 0x00u8, 10u8, 5u8, 251u8, 0u8, 246u8]
+    let d8_out: [u8] = [10u8, 15u8, 10u8, 10u8, 0u8]
+    bh_test_write_bytes(mut mem, true, 0x0200_1600u32, d8)
+    cpu9.regs[0u64] = 0x0200_1600u32
+    cpu9.regs[1u64] = 0x0200_2800u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x16u32)
+    bh_test_expect_bytes(mem, true, 0x0200_2800u32, d8_out)
+    // Diff16 header/units.
+    let d16: [u8] = [0x82u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x50u8, 0x00u8, 0xFEu8, 0xFFu8]
+    let d16_out: [u8] = [0x00u8, 0x01u8, 0x50u8, 0x01u8, 0x4Eu8, 0x01u8]
+    bh_test_write_bytes(mut mem, true, 0x0200_1700u32, d16)
+    cpu9.regs[0u64] = 0x0200_1700u32
+    cpu9.regs[1u64] = 0x0200_2A00u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x18u32)
+    bh_test_expect_bytes(mem, true, 0x0200_2A00u32, d16_out)
+}
+
+test "bios hle irq dispatch and undefined vectors" {
+    let mem: DsMem = ds_mem_new()
+    mem.dtcm_base = 0x0300_0000u32
+    mem.dtcm_end = 0x0300_4000u32
+    let arm9: DsCpu = ds_cpu_new(true, 0u32, 0u32)
+    let arm7: DsCpu = ds_cpu_new(false, 0u32, 0u32)
+    ds_mem_write32(mut mem, true, 0x0300_3FFCu32, 0x0200_1234u32)
+    let r0_9: u32 = ds_bios_hle9_irq(mut arm9, mut mem)
+    assert r0_9 == 0x0300_4000u32
+    assert arm9.regs[14u64] == 0xFFFF_0204u32
+    assert arm9.regs[15u64] == 0x0200_1234u32
+    assert (arm9.cpsr & DS_CPSR_T) == 0u32
+    // Thumb bit selects Thumb state and clears bit0.
+    ds_mem_write32(mut mem, true, 0x0300_3FFCu32, 0x0200_1235u32)
+    let _ = ds_bios_hle9_irq(mut arm9, mut mem)
+    assert arm9.regs[15u64] == 0x0200_1234u32
+    assert (arm9.cpsr & DS_CPSR_T) != 0u32
+
+    arm7.cpsr = arm7.cpsr | DS_CPSR_T
+    ds_mem_write32(mut mem, false, 0x0380_FFFCu32, 0x0200_5677u32)
+    let r0_7: u32 = ds_bios_hle7_irq(mut arm7, mut mem)
+    assert r0_7 == 0x0400_0000u32
+    assert arm7.regs[14u64] == 0x0000_0204u32
+    assert arm7.regs[15u64] == 0x0200_5674u32
+    assert (arm7.cpsr & DS_CPSR_T) == 0u32
+
+    ds_bios_hle7_undefined(mut arm7)
+    assert arm7.regs[15u64] == 0x0000_0004u32
+    ds_bios_hle9_undefined(mut arm9)
+    assert arm9.regs[15u64] == 0xFFFF_0004u32
+}
+
+@overflow(wrap)
+priv fn bh_test_build_lz77_cycles(cycles: u32) -> (Vec<u8>, Vec<u8>) {
+    let total: u32 = (cycles / 2u32) * 203u32
+    let src: Vec<u8> = Vec.new<u8>()
+    let out: Vec<u8> = Vec.new<u8>()
+    src.push(0x10u8)
+    src.push((total & 0xFFu32).to_u8())
+    src.push(((total >> 8u32) & 0xFFu32).to_u8())
+    src.push(((total >> 16u32) & 0xFFu32).to_u8())
+    for g in 0u32..cycles {
+        if (g & 1u32) == 0u32 {
+            // Literal 0x41 then 7 backrefs of length 18 repeating previous byte.
+            src.push(0x7Fu8)
+            src.push(0x41u8)
+            out.push(0x41u8)
+            for _ in 0u32..7u32 {
+                src.push(0xF0u8)
+                src.push(0x00u8)
+                for _ in 0u32..18u32 {
+                    out.push(0x41u8)
+                }
+            }
+        } else {
+            // Four literals then four backrefs length 18 repeating previous byte.
+            src.push(0x0Fu8)
+            src.push(0x42u8); out.push(0x42u8)
+            src.push(0x43u8); out.push(0x43u8)
+            src.push(0x44u8); out.push(0x44u8)
+            src.push(0x45u8); out.push(0x45u8)
+            for _ in 0u32..4u32 {
+                src.push(0xF0u8)
+                src.push(0x00u8)
+                for _ in 0u32..18u32 {
+                    out.push(0x45u8)
+                }
+            }
+        }
+    }
+    (src, out)
+}
+
+@overflow(wrap)
+priv fn bh_test_build_rl_cycles(cycles: u32) -> (Vec<u8>, Vec<u8>) {
+    let total: u32 = cycles * 258u32
+    let src: Vec<u8> = Vec.new<u8>()
+    let out: Vec<u8> = Vec.new<u8>()
+    src.push(0x30u8)
+    src.push((total & 0xFFu32).to_u8())
+    src.push(((total >> 8u32) & 0xFFu32).to_u8())
+    src.push(((total >> 16u32) & 0xFFu32).to_u8())
+    for _ in 0u32..cycles {
+        // Run of 130 bytes (0x80 | (130-3) = 0xFF) value 0x55.
+        src.push(0xFFu8)
+        src.push(0x55u8)
+        for _ in 0u32..130u32 {
+            out.push(0x55u8)
+        }
+        // Literal block of 128 bytes (control 127).
+        src.push(0x7Fu8)
+        for i in 0u32..128u32 {
+            let v: u8 = (((i & 0xFFu32) ^ 0x5Au32) & 0xFFu32).to_u8()
+            src.push(v)
+            out.push(v)
+        }
+    }
+    (src, out)
+}
+
+@overflow(wrap)
+priv fn bh_test_build_huff(total: u32) -> (Vec<u8>, Vec<u8>) {
+    let src: Vec<u8> = Vec.new<u8>()
+    let out: Vec<u8> = Vec.new<u8>()
+    src.push(0x08u8)
+    src.push((total & 0xFFu32).to_u8())
+    src.push(((total >> 8u32) & 0xFFu32).to_u8())
+    src.push(((total >> 16u32) & 0xFFu32).to_u8())
+    src.push(0x01u8)
+    src.push(0xC0u8)
+    src.push(0x41u8)
+    src.push(0x42u8)
+    let nbytes: u32 = (total + 7u32) / 8u32
+    for _ in 0u32..nbytes {
+        src.push(0xAAu8)
+    }
+    for i in 0u32..total {
+        if (i & 1u32) == 0u32 {
+            out.push(0x42u8)
+        } else {
+            out.push(0x41u8)
+        }
+    }
+    (src, out)
+}
+
+@overflow(wrap)
+priv fn bh_test_build_lz77_w16(cycles: u32) -> (Vec<u8>, Vec<u8>) {
+    let total: u32 = cycles * 110u32
+    let src: Vec<u8> = Vec.new<u8>()
+    let out: Vec<u8> = Vec.new<u8>()
+    src.push(0x10u8)
+    src.push((total & 0xFFu32).to_u8())
+    src.push(((total >> 8u32) & 0xFFu32).to_u8())
+    src.push(((total >> 16u32) & 0xFFu32).to_u8())
+    for _ in 0u32..cycles {
+        src.push(0x3Fu8)
+        src.push(0x41u8)
+        src.push(0x42u8)
+        for _ in 0u32..55u32 {
+            out.push(0x41u8)
+            out.push(0x42u8)
+        }
+        for _ in 0u32..6u32 {
+            src.push(0xF0u8)
+            src.push(0x01u8)
+        }
+    }
+    (src, out)
+}
+
+@overflow(wrap)
+priv fn bh_test_crc16_ref(init: u32, data: [u8]) -> u32 {
+    let nib: [u16; 16] = [
+        0x0000u16, 0xCC01u16, 0xD801u16, 0x1400u16,
+        0xF001u16, 0x3C00u16, 0x2800u16, 0xE401u16,
+        0xA001u16, 0x6C00u16, 0x7800u16, 0xB401u16,
+        0x5000u16, 0x9C01u16, 0x8801u16, 0x4400u16,
+    ]
+    let crc: u16 = init.to_u16()
+    let i: u64 = 0u64
+    while i + 1u64 < data.len() {
+        let last: u32 = data[i].to_u32() | (data[i + 1u64].to_u32() << 8u32)
+        let shift: u32 = 0u32
+        while shift < 16u32 {
+            let crc_xor: u16 = nib[(crc.to_u32() & 0xFu32).to_u64()]
+            crc = ((crc >> 4u16) ^ crc_xor) ^ nib[((last >> shift) & 0xFu32).to_u64()]
+            shift = shift + 4u32
+        }
+        i = i + 2u64
+    }
+    crc.to_u32()
+}
+
+test "bios hle fast paths large decompression and filters" {
+    let mem: DsMem = ds_mem_new()
+    let cpu9: DsCpu = ds_cpu_new(true, 0u32, 0u32)
+    let cpu7: DsCpu = ds_cpu_new(false, 0u32, 0u32)
+    let SRC: u32 = 0x0201_0000u32
+    let DST: u32 = 0x0204_0000u32
+
+    // LZ77 8-bit and 16-bit write variants, 2030 output bytes.
+    let (lz, lz_out) = bh_test_build_lz77_cycles(20u32)
+    bh_test_write_bytes(mut mem, true, SRC, lz.view_of())
+    cpu9.regs[0u64] = SRC
+    cpu9.regs[1u64] = DST
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x11u32)
+    assert bh_test_check_bytes(mem, true, DST, lz_out.view_of())
+    assert cpu9.regs[0u64] == SRC + lz.len().to_u32()
+    assert cpu9.regs[1u64] == DST + lz_out.len().to_u32()
+    let (lz16, lz16_out) = bh_test_build_lz77_w16(20u32)
+    bh_test_write_bytes(mut mem, true, SRC + 0x800u32, lz16.view_of())
+    cpu7.regs[0u64] = SRC + 0x800u32
+    cpu7.regs[1u64] = DST + 0x1000u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x12u32)
+    assert bh_test_check_bytes(mem, true, DST + 0x1000u32, lz16_out.view_of())
+    assert cpu7.regs[0u64] == SRC + 0x800u32 + lz16.len().to_u32()
+    assert cpu7.regs[1u64] == DST + 0x1000u32 + lz16_out.len().to_u32()
+
+    // RL 8-bit and 16-bit, including 4-byte zero padding.
+    let (rl, rl_out) = bh_test_build_rl_cycles(4u32)
+    bh_test_write_bytes(mut mem, true, SRC + 0x100u32, rl.view_of())
+    cpu9.regs[0u64] = SRC + 0x100u32
+    cpu9.regs[1u64] = DST + 0x2000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x14u32)
+    assert bh_test_check_bytes(mem, true, DST + 0x2000u32, rl_out.view_of())
+    assert cpu9.regs[0u64] == SRC + 0x100u32 + rl.len().to_u32()
+    assert cpu9.regs[1u64] == DST + 0x2000u32 + rl_out.len().to_u32()
+    cpu9.regs[0u64] = SRC + 0x100u32
+    cpu9.regs[1u64] = DST + 0x3000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x15u32)
+    assert bh_test_check_bytes(mem, true, DST + 0x3000u32, rl_out.view_of())
+
+    // Huffman 8-bit, 4096 output bytes.
+    let (hf, hf_out) = bh_test_build_huff(4096u32)
+    bh_test_write_bytes(mut mem, true, SRC + 0x200u32, hf.view_of())
+    cpu9.regs[0u64] = SRC + 0x200u32
+    cpu9.regs[1u64] = DST + 0x4000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x13u32)
+    assert bh_test_check_bytes(mem, true, DST + 0x4000u32, hf_out.view_of())
+    assert cpu9.regs[0u64] == SRC + 0x200u32 + hf.len().to_u32()
+    assert cpu9.regs[1u64] == DST + 0x4000u32 + 4096u32
+
+    // Diff8 2048 bytes and Diff16 2048 bytes with a known ramp.
+    let d8: Vec<u8> = Vec.new<u8>()
+    let d8_out: Vec<u8> = Vec.new<u8>()
+    d8.push(0x81u8); d8.push(0x00u8); d8.push(0x08u8); d8.push(0x00u8)
+    let acc8: u32 = 0u32
+    for i in 0u32..2048u32 {
+        let d: u8 = ((i * 7u32 + 3u32) & 0xFFu32).to_u8()
+        d8.push(d)
+        acc8 = (acc8 + d.to_u32()) & 0xFFu32
+        d8_out.push(acc8.to_u8())
+    }
+    bh_test_write_bytes(mut mem, true, SRC + 0x400u32, d8.view_of())
+    cpu9.regs[0u64] = SRC + 0x400u32
+    cpu9.regs[1u64] = DST + 0x5000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x16u32)
+    assert bh_test_check_bytes(mem, true, DST + 0x5000u32, d8_out.view_of())
+
+    let d16: Vec<u8> = Vec.new<u8>()
+    let d16_out: Vec<u8> = Vec.new<u8>()
+    // remaining = 1024 bytes -> 512 halfwords.
+    d16.push(0x82u8); d16.push(0x00u8); d16.push(0x04u8); d16.push(0x00u8)
+    let acc16: u32 = 0u32
+    for i in 0u32..512u32 {
+        let h: u32 = (i * 13u32 + 5u32) & 0xFFFFu32
+        d16.push((h & 0xFFu32).to_u8())
+        d16.push(((h >> 8u32) & 0xFFu32).to_u8())
+        acc16 = (acc16 + h) & 0xFFFFu32
+        d16_out.push((acc16 & 0xFFu32).to_u8())
+        d16_out.push(((acc16 >> 8u32) & 0xFFu32).to_u8())
+    }
+    bh_test_write_bytes(mut mem, true, SRC + 0x1800u32, d16.view_of())
+    cpu9.regs[0u64] = SRC + 0x1800u32
+    cpu9.regs[1u64] = DST + 0x6000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x18u32)
+    assert bh_test_check_bytes(mem, true, DST + 0x6000u32, d16_out.view_of())
+
+    // Diff16 odd remaining byte still reads/writes one extra halfword.
+    let d16odd: [u8] = [0x82u8, 0x05u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x05u8, 0x00u8, 0xFCu8, 0xFFu8]
+    bh_test_write_bytes(mut mem, true, SRC + 0x1F00u32, d16odd)
+    cpu9.regs[0u64] = SRC + 0x1F00u32
+    cpu9.regs[1u64] = DST + 0x7000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x18u32)
+    let d16odd_out: [u8] = [0x10u8, 0x00u8, 0x15u8, 0x00u8, 0x11u8, 0x00u8]
+    assert bh_test_check_bytes(mem, true, DST + 0x7000u32, d16odd_out)
+
+    // BitUnPack 1->8 expanding 256 source bytes to 2048 output bytes.
+    let INFO: u32 = 0x0202_0000u32
+    let bs: Vec<u8> = Vec.new<u8>()
+    let bo: Vec<u8> = Vec.new<u8>()
+    for i in 0u32..256u32 {
+        let v: u8 = ((i * 37u32 + 17u32) & 0xFFu32).to_u8()
+        bs.push(v)
+        for bit in 0u32..8u32 {
+            let one: bool = ((v.to_u32() >> bit) & 1u32) != 0u32
+            bo.push(if one { 8u8 } else { 0u8 })
+        }
+    }
+    bh_test_write_bytes(mut mem, true, SRC + 0x2000u32, bs.view_of())
+    ds_mem_write16(mut mem, true, INFO, 256u16)
+    ds_mem_write8(mut mem, true, INFO + 2u32, 1u8)
+    ds_mem_write8(mut mem, true, INFO + 3u32, 8u8)
+    ds_mem_write32(mut mem, true, INFO + 4u32, 7u32)
+    cpu9.regs[0u64] = SRC + 0x2000u32
+    cpu9.regs[1u64] = DST + 0x8000u32
+    cpu9.regs[2u64] = INFO
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x10u32)
+    assert bh_test_check_bytes(mem, true, DST + 0x8000u32, bo.view_of())
+    assert cpu9.regs[0u64] == SRC + 0x2000u32 + 256u32
+    assert cpu9.regs[1u64] == DST + 0x8000u32 + 2048u32
+}
+
+test "bios hle fast paths crc sqrt div parity" {
+    let mem: DsMem = ds_mem_new()
+    let cpu9: DsCpu = ds_cpu_new(true, 0u32, 0u32)
+    let cpu7: DsCpu = ds_cpu_new(false, 0u32, 0u32)
+    let SRC: u32 = 0x0201_0000u32
+    let WRAM: u32 = 0x0300_0000u32
+    let data: Vec<u8> = Vec.new<u8>()
+    for i in 0u32..1024u32 {
+        let v: u8 = ((i * 29u32 + 11u32) & 0xFFu32).to_u8()
+        data.push(v)
+    }
+    bh_test_write_bytes(mut mem, true, SRC, data.view_of())
+    bh_test_write_bytes(mut mem, false, WRAM, data.view_of())
+    // Fast main-RAM path vs slow WRAM path vs independent nibble reference.
+    let ref_crc: u32 = bh_test_crc16_ref(0xABCDu32, data.view_of())
+    cpu9.regs[0u64] = 0xABCDu32
+    cpu9.regs[1u64] = SRC
+    cpu9.regs[2u64] = 1024u32
+    cpu9.regs[3u64] = 0x1234u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x0Eu32)
+    assert cpu9.regs[0u64] == ref_crc
+    assert cpu9.regs[1u64] == SRC + 1024u32
+    let fast_last: u32 = cpu9.regs[3u64]
+    cpu9.regs[0u64] = 0xABCDu32
+    cpu9.regs[1u64] = WRAM
+    cpu9.regs[2u64] = 1024u32
+    cpu9.regs[3u64] = 0x1234u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x0Eu32)
+    assert cpu9.regs[0u64] == ref_crc
+    assert cpu9.regs[1u64] == WRAM + 1024u32
+    assert cpu9.regs[3u64] == fast_last
+
+    // Source range crossing from main RAM alias into WRAM falls back slow.
+    ds_mem_write16(mut mem, false, 0x02FF_FFFEu32, 0x1111u16)
+    ds_mem_write16(mut mem, false, 0x0300_0000u32, 0x2222u16)
+    let cross_ref: u32 = bh_test_crc16_ref(0xFFFFu32, [0x11u8, 0x11u8, 0x22u8, 0x22u8])
+    cpu7.regs[0u64] = 0xFFFFu32
+    cpu7.regs[1u64] = 0x02FF_FFFEu32
+    cpu7.regs[2u64] = 4u32
+    cpu7.regs[3u64] = 0u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x0Eu32)
+    assert cpu7.regs[0u64] == cross_ref
+    assert cpu7.regs[1u64] == 0x0300_0002u32
+
+    // Sqrt boundary/edge values.
+    let sq: [u32; 16] = [
+        0u32, 1u32, 2u32, 3u32, 4u32, 8u32, 9u32, 15u32,
+        16u32, 255u32, 256u32, 65535u32, 65536u32,
+        0x7FFF_FFFFu32, 0x8000_0000u32, 0xFFFF_FFFFu32
+    ]
+    let sq_exp: [u32; 16] = [
+        0u32, 1u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32,
+        4u32, 15u32, 16u32, 255u32, 256u32,
+        46340u32, 46340u32, 65535u32
+    ]
+    for i in 0u64..16u64 {
+        cpu9.regs[0u64] = sq[i]
+        assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x0Du32)
+        assert cpu9.regs[0u64] == sq_exp[i]
+    }
+    let p: u32 = 65535u32
+    cpu9.regs[0u64] = p * p
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x0Du32)
+    assert cpu9.regs[0u64] == 65535u32
+    cpu9.regs[0u64] = p * p - 1u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x0Du32)
+    assert cpu9.regs[0u64] == 65534u32
+
+    // Div sign and minimum-value cases.
+    cpu9.regs[0u64] = 0x8000_0000u32
+    cpu9.regs[1u64] = 1u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x09u32)
+    assert cpu9.regs[0u64] == 0x8000_0000u32
+    assert cpu9.regs[1u64] == 0u32
+    assert cpu9.regs[3u64] == 0x8000_0000u32
+    cpu9.regs[0u64] = 0x8000_0000u32
+    cpu9.regs[1u64] = 2u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x09u32)
+    assert cpu9.regs[0u64] == 0xC000_0000u32
+    assert cpu9.regs[1u64] == 0u32
+    assert cpu9.regs[3u64] == 0x4000_0000u32
+    cpu9.regs[0u64] = (-7i32).to_u32()
+    cpu9.regs[1u64] = 2u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x09u32)
+    assert cpu9.regs[0u64] == (-3i32).to_u32()
+    assert cpu9.regs[1u64] == (-1i32).to_u32()
+    assert cpu9.regs[3u64] == 3u32
+    cpu9.regs[0u64] = 7u32
+    cpu9.regs[1u64] = 0x8000_0000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x09u32)
+    assert cpu9.regs[0u64] == 0u32
+    assert cpu9.regs[1u64] == 7u32
+    assert cpu9.regs[3u64] == 0u32
+}
+
+test "bios hle fast paths region boundaries tcm and code invalidation" {
+    let mem: DsMem = ds_mem_new()
+    let cpu9: DsCpu = ds_cpu_new(true, 0u32, 0u32)
+    let cpu7: DsCpu = ds_cpu_new(false, 0u32, 0u32)
+    let SRC: u32 = 0x0201_0000u32
+    let DST: u32 = 0x0204_0000u32
+    let INFO: u32 = 0x0202_0000u32
+
+    // CpuSet source crossing from main RAM alias into WRAM.
+    ds_mem_write16(mut mem, true, 0x02FF_FFFCu32, 0x0102u16)
+    ds_mem_write16(mut mem, true, 0x02FF_FFFEu32, 0x0304u16)
+    ds_mem_write16(mut mem, true, 0x0300_0000u32, 0x0506u16)
+    ds_mem_write16(mut mem, true, 0x0300_0002u32, 0x0708u16)
+    cpu9.regs[0u64] = 0x02FF_FFFCu32
+    cpu9.regs[1u64] = DST
+    cpu9.regs[2u64] = 4u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x0Bu32)
+    let crossed: [u8] = [0x02u8, 0x01u8, 0x04u8, 0x03u8, 0x06u8, 0x05u8, 0x08u8, 0x07u8]
+    assert bh_test_check_bytes(mem, true, DST, crossed)
+
+    // CpuSet destination crossing main RAM 4 MiB alias boundary.
+    cpu9.regs[0u64] = DST
+    cpu9.regs[1u64] = 0x023F_FFFCu32
+    cpu9.regs[2u64] = 4u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x0Bu32)
+    assert ds_mem_read16(mem, true, 0x023F_FFFCu32) == 0x0102u16
+    assert ds_mem_read16(mem, true, 0x0240_0000u32) == 0x0506u16
+
+    // ARM9 DTCM overlapping main RAM disables all fast paths.
+    mem.dtcm_base = 0x0200_0000u32
+    mem.dtcm_end = 0x0200_4000u32
+    ds_mem_write32(mut mem, false, 0x0200_0000u32, 0xDEAD_BEEFu32)
+    cpu9.regs[0u64] = DST
+    cpu9.regs[1u64] = 0x0200_0000u32
+    cpu9.regs[2u64] = 0x0500_0002u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x0Bu32)
+    assert ds_mem_read32(mem, true, 0x0200_0000u32) == 0x0304_0102u32
+    assert ds_mem_read32(mem, false, 0x0200_0000u32) == 0xDEAD_BEEFu32
+    // Diff8 into the same overlapped range must write DTCM, not main RAM.
+    let d8: [u8] = [0x81u8, 0x04u8, 0x00u8, 0x00u8, 1u8, 2u8, 3u8, 4u8]
+    bh_test_write_bytes(mut mem, false, 0x0201_1000u32, d8)
+    cpu9.regs[0u64] = 0x0201_1000u32
+    cpu9.regs[1u64] = 0x0200_0000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x16u32)
+    let d8_out: [u8] = [1u8, 3u8, 6u8, 10u8]
+    assert bh_test_check_bytes(mem, true, 0x0200_0000u32, d8_out)
+    assert ds_mem_read32(mem, false, 0x0200_0000u32) == 0xDEAD_BEEFu32
+    mem.dtcm_base = 0x027C_0000u32
+    mem.dtcm_end = 0x027C_4000u32
+
+    // LZ77 destination crossing from main RAM alias into WRAM (slow path).
+    let lz: [u8] = [0x10u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8, 0x49u8, 0x4Au8, 0x4Bu8, 0x4Cu8]
+    bh_test_write_bytes(mut mem, true, SRC, lz)
+    cpu9.regs[0u64] = SRC
+    cpu9.regs[1u64] = 0x02FF_FFFAu32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x11u32)
+    let lz_cross: [u8] = [0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8]
+    assert bh_test_check_bytes(mem, true, 0x02FF_FFFAu32, lz_cross)
+
+    // RL destination crossing into WRAM too.
+    let rl: [u8] = [0x30u8, 0x08u8, 0x00u8, 0x00u8, 0x85u8, 0x77u8, 0x01u8, 0x11u8, 0x22u8]
+    bh_test_write_bytes(mut mem, true, SRC + 0x100u32, rl)
+    cpu9.regs[0u64] = SRC + 0x100u32
+    cpu9.regs[1u64] = 0x02FF_FFFCu32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x14u32)
+    let rl_cross: [u8] = [0x77u8, 0x77u8, 0x77u8, 0x77u8, 0x77u8, 0x77u8, 0x77u8, 0x77u8]
+    assert bh_test_check_bytes(mem, true, 0x02FF_FFFCu32, rl_cross)
+
+    // LZ77 source crossing from main RAM alias into WRAM (slow path).
+    let lz_src_cross: [u8] = [0x10u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8]
+    bh_test_write_bytes(mut mem, true, 0x02FF_FFF8u32, lz_src_cross)
+    cpu9.regs[0u64] = 0x02FF_FFF8u32
+    cpu9.regs[1u64] = DST + 0x2000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x11u32)
+    assert bh_test_check_bytes(mem, true, DST + 0x2000u32, [0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8])
+
+    // Huffman with header/tree at main RAM end and bitstream in WRAM.
+    let hf_cross: [u8] = [0x08u8, 0x04u8, 0x00u8, 0x00u8, 0x01u8, 0xC0u8, 0x41u8, 0x42u8, 0x00u8, 0x00u8, 0x00u8, 0x50u8]
+    bh_test_write_bytes(mut mem, true, 0x02FF_FFF8u32, hf_cross)
+    cpu9.regs[0u64] = 0x02FF_FFF8u32
+    cpu9.regs[1u64] = DST + 0x3000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x13u32)
+    assert bh_test_check_bytes(mem, true, DST + 0x3000u32, [0x41u8, 0x42u8, 0x41u8, 0x42u8])
+    assert cpu9.regs[0u64] == 0x0300_0004u32
+
+    // BitUnPack destination crossing into WRAM.
+    ds_mem_write8(mut mem, true, SRC + 0x300u32, 0x01u8)
+    ds_mem_write8(mut mem, true, SRC + 0x301u32, 0x80u8)
+    ds_mem_write16(mut mem, true, INFO, 2u16)
+    ds_mem_write8(mut mem, true, INFO + 2u32, 1u8)
+    ds_mem_write8(mut mem, true, INFO + 3u32, 8u8)
+    ds_mem_write32(mut mem, true, INFO + 4u32, 0x10u32)
+    cpu9.regs[0u64] = SRC + 0x300u32
+    cpu9.regs[1u64] = 0x02FF_FFF8u32
+    cpu9.regs[2u64] = INFO
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x10u32)
+    // 0x01 bits LSB-first: 1,0,0,0,0,0,0,0 -> [0x11,0,0,0,0,0,0,0].
+    // 0x80 bits LSB-first: 0,0,0,0,0,0,0,1 -> [0,0,0,0,0,0,0,0x11].
+    assert bh_test_check_bytes(
+        mem, true, 0x02FF_FFF8u32,
+        [0x11u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x11u8]
+    )
+    assert cpu9.regs[1u64] == 0x0300_0008u32
+
+    // Code-page invalidation from fast CpuSet and fast Diff8 writes.
+    mem.code_ram_pages[(((DST + 0x1000u32) >> 12u32) & 0x3FFu32).to_u64()] = 1u8
+    let epoch0: u32 = mem.code_epoch
+    cpu9.regs[0u64] = DST
+    cpu9.regs[1u64] = DST + 0x1000u32
+    cpu9.regs[2u64] = 0x0100_0008u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x0Cu32)
+    assert mem.code_epoch > epoch0
+    let epoch1: u32 = mem.code_epoch
+    let d8b: [u8] = [0x81u8, 0x04u8, 0x00u8, 0x00u8, 1u8, 1u8, 1u8, 1u8]
+    bh_test_write_bytes(mut mem, true, SRC + 0x200u32, d8b)
+    cpu9.regs[0u64] = SRC + 0x200u32
+    cpu9.regs[1u64] = DST + 0x1000u32
+    assert ds_bios_hle9_swi(mut cpu9, mut mem, 0x16u32)
+    assert mem.code_epoch > epoch1
+    // Invalidation still happens on the slow path (ARM7 write crossing).
+    mem.code_ram_pages[((0x02FF_F000u32 >> 12u32) & 0x3FFu32).to_u64()] = 1u8
+    let epoch2: u32 = mem.code_epoch
+    cpu7.regs[0u64] = SRC
+    cpu7.regs[1u64] = 0x02FF_FFFCu32
+    cpu7.regs[2u64] = 4u32
+    assert ds_bios_hle7_swi(mut cpu7, mut mem, 0x0Bu32)
+    assert mem.code_epoch > epoch2
+}

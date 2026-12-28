@@ -10,12 +10,20 @@ const consoleLabelEl = document.getElementById("consoleLabel");
 const frameCountEl = document.getElementById("frameCount");
 const fpsCounterEl = document.getElementById("fpsCounter");
 const rendererLabelEl = document.getElementById("rendererLabel");
+const audioLabelEl = document.getElementById("audioLabel");
+const fbLabelEl = document.getElementById("fbLabel");
+const frameHashEl = document.getElementById("frameHash");
 const canvas = document.getElementById("screen");
 
+// DS frame rate is 59.826 Hz; keep emulated time aligned to real time.
+const EMU_FPS = 59.82600195;
+const FRAME_MS = 1000 / EMU_FPS;
+const MAX_FRAMES_PER_RAF = 3;
+
 const CONSOLES = {
-  0: { kind: 0, label: "DS", w: 256, h: 384, px: 256 * 384 },
-  1: { kind: 1, label: "3DS", w: 400, h: 480, px: 400 * 240 + 320 * 240 },
-  2: { kind: 2, label: "Switch", w: 1280, h: 720, px: 1280 * 720 },
+  0: { kind: 0, label: "DS", w: 256, h: 384, px: 256 * 384, sampleRate: 32768, audioSamples: 547 * 2 },
+  1: { kind: 1, label: "3DS", w: 400, h: 480, px: 400 * 240 + 320 * 240, sampleRate: 32728, audioSamples: 546 * 2 },
+  2: { kind: 2, label: "Switch", w: 1280, h: 720, px: 1280 * 720, sampleRate: 48000, audioSamples: 800 * 2 },
 };
 
 const gl = canvas.getContext("webgl2", { antialias: false });
@@ -32,10 +40,18 @@ let fbWidth = 256;
 let fbHeight = 384;
 let ctrStaging = null;
 let audPtr = 0;
-const audLen = 1600;
+let audLen = 1092;
+let audioActive = false;
+let audioResetPending = false;
 let paused = false;
 let rafId = 0;
 let buttons = 0;
+let touchDown = false;
+let touchX = 0;
+let touchY = 0;
+let activePointerId = null;
+let mouseDown = false;
+let activeTouchId = null;
 let audioCtx = null;
 let audioNode = null;
 let hasSaveState = false;
@@ -45,6 +61,17 @@ let savedState = null;
 let totalFrames = 0;
 let fpsWindowFrames = 0;
 let fpsWindowStart = performance.now();
+
+// Fixed-timestep pacing state: one DS frame is FRAME_MS of wall time.
+let pacingAccMs = FRAME_MS;
+let pacingLastTs = 0;
+let pacingArmed = false;
+
+function resetPacing() {
+  pacingAccMs = FRAME_MS;
+  pacingLastTs = 0;
+  pacingArmed = false;
+}
 
 // WebGL2 fullscreen quad setup for RGBA8 blitting
 let tex = null;
@@ -114,20 +141,190 @@ window.addEventListener("keyup", (e) => {
   const mask = KEY_MAP[e.code];
   if (mask) buttons &= ~mask;
 });
+// DS touchscreen: map canvas bottom screen (256x192) to TSC 12-bit ADC
+// coordinates (x 0..4095, y 0..3071), matching dust-core's frontend mapping.
+function resetTouchInput() {
+  touchDown = false;
+  touchX = 0;
+  touchY = 0;
+  activePointerId = null;
+  mouseDown = false;
+  activeTouchId = null;
+}
+
+function updateTouchFromClient(clientX, clientY, clampToBottom) {
+  if (!activeConsole || activeConsole.kind !== 0) return false;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  const w = canvas.width;
+  const h = canvas.height;
+  const mid = h / 2;
+  let px = ((clientX - rect.left) * w) / rect.width;
+  let py = ((clientY - rect.top) * h) / rect.height;
+  if (clampToBottom) {
+    px = Math.min(Math.max(px, 0), w - 1);
+    py = Math.min(Math.max(py, mid), h - 1);
+  } else if (px < 0 || py < mid || px >= w || py >= h) {
+    return false;
+  }
+  touchDown = true;
+  touchX = Math.min(Math.max(Math.floor((px * 4096) / w), 0), 4095);
+  touchY = Math.min(Math.max(Math.floor(((py - mid) * 3072) / mid), 0), 3071);
+  return true;
+}
+
+function onPointerDown(e) {
+  if (activePointerId !== null) return;
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  if (!updateTouchFromClient(e.clientX, e.clientY, false)) return;
+  activePointerId = e.pointerId;
+  if (canvas.setPointerCapture) {
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {}
+  }
+  if (e.preventDefault) e.preventDefault();
+}
+
+function onPointerMove(e) {
+  if (e.pointerId !== activePointerId) return;
+  updateTouchFromClient(e.clientX, e.clientY, true);
+  if (e.preventDefault) e.preventDefault();
+}
+
+function onPointerUp(e) {
+  if (e.pointerId !== activePointerId) return;
+  resetTouchInput();
+  if (e.preventDefault) e.preventDefault();
+}
+
+function onMouseDown(e) {
+  if (e.button !== 0) return;
+  if (!updateTouchFromClient(e.clientX, e.clientY, false)) return;
+  mouseDown = true;
+  if (e.preventDefault) e.preventDefault();
+}
+
+function onMouseMove(e) {
+  if (!mouseDown) return;
+  updateTouchFromClient(e.clientX, e.clientY, true);
+  if (e.preventDefault) e.preventDefault();
+}
+
+function onMouseUp(e) {
+  if (!mouseDown) return;
+  resetTouchInput();
+  if (e.preventDefault) e.preventDefault();
+}
+
+function onTouchStart(e) {
+  if (activeTouchId !== null) {
+    if (e.preventDefault) e.preventDefault();
+    return;
+  }
+  const t = e.changedTouches && e.changedTouches[0];
+  if (!t) return;
+  if (!updateTouchFromClient(t.clientX, t.clientY, false)) return;
+  activeTouchId = t.identifier;
+  if (e.preventDefault) e.preventDefault();
+}
+
+function onTouchMove(e) {
+  if (activeTouchId === null) return;
+  const list = e.changedTouches || [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].identifier !== activeTouchId) continue;
+    updateTouchFromClient(list[i].clientX, list[i].clientY, true);
+    if (e.preventDefault) e.preventDefault();
+    break;
+  }
+}
+
+function onTouchEnd(e) {
+  if (activeTouchId === null) return;
+  const list = e.changedTouches || [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].identifier !== activeTouchId) continue;
+    resetTouchInput();
+    if (e.preventDefault) e.preventDefault();
+    break;
+  }
+}
+
+if (typeof window.PointerEvent !== "undefined") {
+  canvas.addEventListener("pointerdown", onPointerDown);
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("pointercancel", onPointerUp);
+} else {
+  canvas.addEventListener("mousedown", onMouseDown);
+  window.addEventListener("mousemove", onMouseMove);
+  window.addEventListener("mouseup", onMouseUp);
+  canvas.addEventListener("touchstart", onTouchStart, { passive: false });
+  canvas.addEventListener("touchmove", onTouchMove, { passive: false });
+  canvas.addEventListener("touchend", onTouchEnd, { passive: false });
+  canvas.addEventListener("touchcancel", onTouchEnd, { passive: false });
+}
+
 window.addEventListener("blur", () => {
   buttons = 0;
+  resetTouchInput();
 });
 
 function setStatus(msg) {
   statusEl.textContent = msg;
 }
 
+function setCanvasSize(w, h) {
+  canvas.width = w;
+  canvas.height = h;
+  canvas.style.aspectRatio = `${w} / ${h}`;
+}
+
 function resetTelemetry() {
   totalFrames = 0;
   fpsWindowFrames = 0;
   fpsWindowStart = performance.now();
+  resetPacing();
   frameCountEl.textContent = "0";
   fpsCounterEl.textContent = "0.0";
+  frameHashEl.textContent = "—";
+  audioActive = false;
+}
+
+function hashFramebuffer() {
+  if (!exports || !fbPtr || !fbPixels) return "—";
+  const words = new Uint32Array(exports.memory.buffer, fbPtr, fbPixels);
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < words.length; i++) {
+    h ^= words[i];
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+function updateDiagnostics() {
+  if (!activeConsole) {
+    audioLabelEl.textContent = "—";
+    fbLabelEl.textContent = "—";
+    return;
+  }
+  fbLabelEl.textContent = `${fbWidth}x${fbHeight} (${activeConsole.px} px)`;
+  if (!audioCtx || !audioNode) {
+    audioLabelEl.textContent = `${activeConsole.sampleRate} Hz (unavailable)`;
+  } else {
+    const mode = audioActive ? "active" : "silent";
+    audioLabelEl.textContent = `${activeConsole.sampleRate}->${audioCtx.sampleRate} Hz (${mode})`;
+  }
+}
+
+function configureAudio(sampleRate) {
+  audioResetPending = true;
+  audioActive = false;
+  if (audioNode) {
+    audioNode.port.postMessage({ type: "config", sampleRate });
+    audioResetPending = false;
+  }
 }
 
 function updateSaveStateButtons() {
@@ -151,8 +348,15 @@ async function initAudio() {
   if (!audioCtx) {
     audioCtx = new AudioContext({ sampleRate: 48000 });
     await audioCtx.audioWorklet.addModule("./audio-worklet.js");
-    audioNode = new AudioWorkletNode(audioCtx, "dust-pcm-processor");
+    audioNode = new AudioWorkletNode(audioCtx, "dust-pcm-processor", {
+      numberOfInputs: 0,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+    });
     audioNode.connect(audioCtx.destination);
+  }
+  if (audioResetPending || activeConsole) {
+    configureAudio(activeConsole?.sampleRate ?? 32768);
   }
   if (audioCtx.state === "suspended") {
     await audioCtx.resume();
@@ -172,9 +376,12 @@ function freeCore() {
     exports.blood_free(audPtr, audLen * 2);
     audPtr = 0;
   }
+  if (audioNode) audioNode.port.postMessage({ type: "reset" });
+  audioActive = false;
   ctrStaging = null;
   activeConsole = null;
   consoleLabelEl.textContent = "—";
+  updateDiagnostics();
   updateSaveStateButtons();
 }
 
@@ -224,27 +431,103 @@ function presentFrame() {
   }
 }
 
+function postAudio() {
+  if (!audioNode || !activeConsole) {
+    audioActive = false;
+    return;
+  }
+  const want = activeConsole.audioSamples;
+  const pcm = new Int16Array(want);
+  const avail = Math.min(want, audLen);
+  if (avail > 0) {
+    const src = new Int16Array(exports.memory.buffer, audPtr, avail);
+    pcm.set(src);
+  }
+  // Rest of pcm stays zero-filled if the core produced fewer samples.
+  let any = false;
+  for (let i = 0; i < want; i++) {
+    if (pcm[i] !== 0) {
+      any = true;
+      break;
+    }
+  }
+  audioActive = any;
+  if (!any) return;
+  audioNode.port.postMessage(pcm, [pcm.buffer]);
+}
+
 function loop() {
+  const now = performance.now();
   if (!paused && coreHandle !== 0n) {
-    exports.dust_wasm_set_input(coreHandle, buttons, 0, 0, 0, 0, 0, 0, 0);
-    exports.dust_wasm_run_frame(coreHandle, fbPtr, fbPixels, audPtr, audLen);
-    presentFrame();
-    if (audioNode) {
-      const pcm = new Int16Array(exports.memory.buffer, audPtr, audLen);
-      audioNode.port.postMessage(pcm.slice());
+    if (!pacingArmed) {
+      pacingArmed = true;
+      pacingLastTs = now;
+    } else {
+      let dt = now - pacingLastTs;
+      pacingLastTs = now;
+      if (dt < 0) dt = 0;
+      const maxCatchupMs = FRAME_MS * MAX_FRAMES_PER_RAF;
+      if (dt > maxCatchupMs) dt = maxCatchupMs;
+      pacingAccMs += dt;
     }
 
-    totalFrames += 1;
-    fpsWindowFrames += 1;
-    frameCountEl.textContent = String(totalFrames);
-    const now = performance.now();
-    const elapsed = now - fpsWindowStart;
-    if (elapsed >= 500) {
-      const fps = (fpsWindowFrames * 1000) / elapsed;
-      fpsCounterEl.textContent = fps.toFixed(1);
-      fpsWindowFrames = 0;
-      fpsWindowStart = now;
+    exports.dust_wasm_set_input(
+      coreHandle,
+      buttons,
+      0,
+      0,
+      0,
+      0,
+      touchDown ? 1 : 0,
+      touchX,
+      touchY
+    );
+    let ran = 0;
+    let rc = 0;
+    while (pacingAccMs >= FRAME_MS && ran < MAX_FRAMES_PER_RAF) {
+      pacingAccMs -= FRAME_MS;
+      rc = exports.dust_wasm_run_frame(coreHandle, fbPtr, fbPixels, audPtr, audLen);
+      if (rc < 0) {
+        audioActive = false;
+        break;
+      }
+      // Each emulated frame emits its own PCM packet; silent frames skip
+      // posting so the worklet drains and underruns to silence naturally.
+      postAudio();
+      ran += 1;
+      totalFrames += 1;
+      fpsWindowFrames += 1;
+      if (rc !== 0) break;
     }
+    // Do not let a backlog build up on slow CPUs/hidden tabs.
+    if (pacingAccMs >= FRAME_MS) pacingAccMs = 0;
+
+    if (ran > 0) {
+      presentFrame();
+      frameCountEl.textContent = String(totalFrames);
+      const t = performance.now();
+      const elapsed = t - fpsWindowStart;
+      if (elapsed >= 500) {
+        const fps = (fpsWindowFrames * 1000) / elapsed;
+        const ratio = fps / EMU_FPS;
+        fpsCounterEl.textContent = `${fps.toFixed(1)} (${ratio.toFixed(2)}x)`;
+        frameHashEl.textContent = hashFramebuffer();
+        fpsWindowFrames = 0;
+        fpsWindowStart = t;
+      }
+      updateDiagnostics();
+    }
+    if (rc !== 0) {
+      paused = true;
+      pauseBtn.textContent = "Resume";
+      pacingAccMs = 0;
+      setStatus(rc < 0 ? `Core run_frame failed (rc=${rc})` : "Program exited (Shutdown)");
+    }
+  } else {
+    // Paused/idle: discard wall time so resume does not burst frames.
+    pacingArmed = false;
+    pacingAccMs = FRAME_MS;
+    pacingLastTs = now;
   }
   rafId = requestAnimationFrame(loop);
 }
@@ -279,8 +562,7 @@ consoleSelect.addEventListener("change", () => {
   if (coreHandle === 0n) {
     const val = consoleSelect.value;
     const cfg = val === "auto" ? CONSOLES[0] : (CONSOLES[Number(val)] ?? CONSOLES[0]);
-    canvas.width = cfg.w;
-    canvas.height = cfg.h;
+    setCanvasSize(cfg.w, cfg.h);
   }
 });
 
@@ -289,6 +571,7 @@ romInput.addEventListener("change", async (e) => {
   if (!file || !exports) return;
   await initAudio().catch(() => {});
   cancelAnimationFrame(rafId);
+  resetTouchInput();
   freeCore();
   const cfg = resolveConsole(file.name);
   const data = new Uint8Array(await file.arrayBuffer());
@@ -307,18 +590,20 @@ romInput.addEventListener("change", async (e) => {
   fbWidth = cfg.w;
   fbHeight = cfg.h;
   fbPixels = cfg.px;
-  canvas.width = fbWidth;
-  canvas.height = fbHeight;
+  audLen = cfg.audioSamples;
+  setCanvasSize(fbWidth, fbHeight);
   fbPtr = exports.blood_alloc(fbPixels * 4, 16) >>> 0;
   audPtr = exports.blood_alloc(audLen * 2, 16) >>> 0;
+  configureAudio(cfg.sampleRate);
   paused = false;
   pauseBtn.textContent = "Pause";
   pauseBtn.disabled = false;
   resetBtn.disabled = false;
   consoleLabelEl.textContent = cfg.label;
   resetTelemetry();
+  updateDiagnostics();
   updateSaveStateButtons();
-  setStatus(`Running ${file.name} (${cfg.label}, ${data.length} bytes)`);
+  setStatus(`Running ${file.name} (${cfg.label}, ${data.length} bytes, audio ${cfg.sampleRate} Hz)`);
   rafId = requestAnimationFrame(loop);
 });
 
@@ -333,8 +618,11 @@ pauseBtn.addEventListener("click", () => {
 
 resetBtn.addEventListener("click", () => {
   if (coreHandle === 0n) return;
+  resetTouchInput();
   const rc = exports.dust_wasm_reset(coreHandle);
+  if (audioNode) audioNode.port.postMessage({ type: "reset" });
   resetTelemetry();
+  updateDiagnostics();
   setStatus(rc === 0 ? `Reset ${activeConsole?.label ?? "core"}` : `Reset failed (rc=${rc})`);
 });
 
