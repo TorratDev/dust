@@ -2,7 +2,21 @@ Package {
     name: "dust_desktop_control"
     version: "0.1.0"
     entry: "dust_desktop_control.main"
-    caps: [.Fs, .Stdio]
+    caps: [.Fs, .Stdio, .Env]
+    ffi: Ffi {
+        symbols: [
+            "dust_uds_listen",
+            "dust_uds_accept",
+            "dust_uds_read",
+            "dust_uds_write",
+            "dust_uds_close",
+            "dust_uds_cleanup",
+        ]
+        common: Link {
+            c_sources: ["c/uds_server.c"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra"]
+        }
+    }
     deps: [
         Dep { name: "dust_common" }
         Dep { name: "dust_ds" }

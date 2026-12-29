@@ -7,6 +7,9 @@ struct FakeSession {
     pub frames: u64
     pub path: str
     pub memory: Vec<u8>
+    pub saved: Vec<u8>
+    pub audio: Vec<i16>
+    pub input: dust_common.InputState
 }
 
 fn FakeSession.new() -> FakeSession {
@@ -17,6 +20,9 @@ fn FakeSession.new() -> FakeSession {
         frames: 0u64
         path: ""
         memory: [1u8, 2u8, 3u8, 4u8]
+        saved: [7u8, 8u8, 9u8]
+        audio: [100i16, -200i16, 300i16]
+        input: dust_common.InputState.default()
     }
 }
 
@@ -45,6 +51,7 @@ impl Session for FakeSession {
         s.title = "FAKE"
         s.frames = 0u64
         s.path = path.clone()
+        s.input = dust_common.InputState.default()
         .Ok(fake_status(s))
     }
 
@@ -74,6 +81,56 @@ impl Session for FakeSession {
         let out: Vec<u8> = Vec.with_capacity(len)
         for i in 0u64..len {
             out.push(s.memory[addr + i])
+        }
+        .Ok(out)
+    }
+
+    fn reset(mut s: FakeSession) -> Result<SessionStatus, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        s.frames = 0u64
+        .Ok(fake_status(s))
+    }
+
+    fn save_state(mut s: FakeSession) -> Result<Vec<u8>, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let out: Vec<u8> = Vec.with_capacity(s.saved.len())
+        out.push_bytes(s.saved.view_of())
+        .Ok(out)
+    }
+
+    fn load_state(mut s: FakeSession, data: [u8]) -> Result<SessionStatus, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        if data.len() == 0u64 {
+            return .Err("empty state")
+        }
+        let out: Vec<u8> = Vec.with_capacity(data.len())
+        out.push_bytes(data)
+        s.saved = out
+        s.frames = data[0u64].to_u64()
+        .Ok(fake_status(s))
+    }
+
+    fn set_input(mut s: FakeSession, input: dust_common.InputState) -> Result<SessionStatus, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        s.input = input
+        .Ok(fake_status(s))
+    }
+
+    fn audio_samples(mut s: FakeSession) -> Result<Vec<i16>, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let out: Vec<i16> = Vec.with_capacity(s.audio.len())
+        for i in 0u64..s.audio.len() {
+            out.push(s.audio[i])
         }
         .Ok(out)
     }
@@ -319,4 +376,259 @@ test "real DustSession loads runs and reads memory without a GPU" {
     }
     assert img.width == 256u32 && img.height == 384u32
     assert img.rgba.len() == 256u64 * 384u64 * 4u64
+}
+
+test "server config parses socket flag env help and errors" {
+    let no_env: Option<str> = .None
+    let none_args: [str] = []
+    let def: ServerConfig = parse_server_args(none_args, no_env)
+    assert def.error.len() == 0u64 && !def.use_socket
+
+    let flag_args: [str] = ["--socket", "/tmp/a.sock"]
+    let from_flag: ServerConfig = parse_server_args(flag_args, no_env)
+    assert from_flag.error.len() == 0u64 && from_flag.use_socket
+    assert from_flag.socket_path == "/tmp/a.sock"
+
+    let eq_args: [str] = ["--socket=/tmp/b.sock"]
+    let from_eq: ServerConfig = parse_server_args(eq_args, no_env)
+    assert from_eq.error.len() == 0u64 && from_eq.use_socket
+    assert from_eq.socket_path == "/tmp/b.sock"
+
+    let env_socket: Option<str> = .Some("/tmp/env.sock")
+    let from_env: ServerConfig = parse_server_args(none_args, env_socket)
+    assert from_env.error.len() == 0u64 && from_env.use_socket
+    assert from_env.socket_path == "/tmp/env.sock"
+
+    let override_args: [str] = ["--socket", "/tmp/flag.sock"]
+    let overridden: ServerConfig = parse_server_args(override_args, .Some("/tmp/env.sock"))
+    assert overridden.socket_path == "/tmp/flag.sock"
+
+    let help_args: [str] = ["--help"]
+    let help_cfg: ServerConfig = parse_server_args(help_args, no_env)
+    assert help_cfg.help && help_cfg.error.len() == 0u64
+
+    let missing_args: [str] = ["--socket"]
+    assert parse_server_args(missing_args, no_env).error.len() > 0u64
+    let empty_args: [str] = ["--socket="]
+    assert parse_server_args(empty_args, no_env).error.len() > 0u64
+    let unknown_args: [str] = ["--bogus"]
+    assert parse_server_args(unknown_args, no_env).error.len() > 0u64
+    let positional_args: [str] = ["extra"]
+    assert parse_server_args(positional_args, no_env).error.len() > 0u64
+}
+
+test "line framer splits partial CRLF lines and final chunk" {
+    let framer: LineFramer = LineFramer.new()
+    let first: Vec<u8> = std.bytes.of_str("{\"a\":1}\r\n{\"b\":2}\n{\"c\"")
+    framer.push(first.view_of())
+
+    match framer.pop() {
+        .Some(line) => assert line == "{\"a\":1}"
+        .None => assert false
+    }
+    match framer.pop() {
+        .Some(line) => assert line == "{\"b\":2}"
+        .None => assert false
+    }
+    assert framer.pop() is .None
+
+    let second: Vec<u8> = std.bytes.of_str(":3}")
+    framer.push(second.view_of())
+    match framer.take_final() {
+        .Some(line) => assert line == "{\"c\":3}"
+        .None => assert false
+    }
+    assert framer.take_final() is .None
+
+    let empty: Vec<u8> = std.bytes.of_str("")
+    framer.push(empty.view_of())
+    assert framer.pop() is .None
+}
+
+test "dispatch reset set_input audio_hash audio_samples and fb_hash via fake session" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+        let pre_audio: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"audio_samples\"}") ?? ""
+        assert error_code(pre_audio) == RPC_SERVER_ERROR
+        let pre_input: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"set_input\",\"params\":{\"buttons\":[\"A\"]}}") ?? ""
+        assert error_code(pre_input) == RPC_SERVER_ERROR
+        let pre_reset: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"reset\"}") ?? ""
+        assert error_code(pre_reset) == RPC_SERVER_ERROR
+
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let load_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}") ?? ""
+        assert field(field(parse_reply(load_reply), "result"), "loaded").as_bool() == .Some(true)
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"run_frames\",\"params\":{\"frames\":5}}")
+        assert session.frames == 5u64
+
+        let reset_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"reset\"}") ?? ""
+        let reset_res = field(parse_reply(reset_reply), "result")
+        assert field(reset_res, "loaded").as_bool() == .Some(true)
+        assert field(reset_res, "frames").as_u64() == .Some(0u64)
+        assert session.frames == 0u64
+
+        let input_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"set_input\",\"params\":{\"buttons\":[\"A\",\"B\",\"START\"],\"lx\":-100,\"ly\":200,\"rx\":0,\"ry\":-32768,\"touch_down\":true,\"touch_x\":10,\"touch_y\":20}}") ?? ""
+        let input_res = field(parse_reply(input_reply), "result")
+        assert field(input_res, "loaded").as_bool() == .Some(true)
+        assert session.input.buttons == (dust_common.BTN_A | dust_common.BTN_B | dust_common.BTN_START)
+        assert session.input.lx == -100i16 && session.input.ly == 200i16
+        assert session.input.ry == -32768i16
+        assert session.input.touch_down == 1u8
+        assert session.input.touch_x == 10u16 && session.input.touch_y == 20u16
+
+        let mask_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"set_input\",\"params\":{\"buttons\":5}}") ?? ""
+        assert field(field(parse_reply(mask_reply), "result"), "loaded").as_bool() == .Some(true)
+        assert session.input.buttons == 5u32 && session.input.lx == 0i16 && session.input.touch_down == 0u8
+
+        let bad_button: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"set_input\",\"params\":{\"buttons\":[\"NOPE\"]}}") ?? ""
+        assert error_code(bad_button) == RPC_INVALID_PARAMS
+        let bad_button_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"set_input\",\"params\":{\"buttons\":true}}") ?? ""
+        assert error_code(bad_button_type) == RPC_INVALID_PARAMS
+        let bad_axis: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"set_input\",\"params\":{\"lx\":40000}}") ?? ""
+        assert error_code(bad_axis) == RPC_INVALID_PARAMS
+        let bad_touch: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"set_input\",\"params\":{\"touch_down\":1}}") ?? ""
+        assert error_code(bad_touch) == RPC_INVALID_PARAMS
+        let bad_coord: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"set_input\",\"params\":{\"touch_x\":70000}}") ?? ""
+        assert error_code(bad_coord) == RPC_INVALID_PARAMS
+
+        let audio_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"audio_hash\"}") ?? ""
+        let audio_res = field(parse_reply(audio_reply), "result")
+        let expected_hash: u64 = dust_common.fnv1a_init()
+        expected_hash = dust_common.fnv1a_u16(expected_hash, 100i16.to_u16())
+        expected_hash = dust_common.fnv1a_u16(expected_hash, (-200i16).to_u16())
+        expected_hash = dust_common.fnv1a_u16(expected_hash, 300i16.to_u16())
+        assert field(audio_res, "hash").as_str() == .Some(hex_u64(expected_hash))
+        assert field(audio_res, "samples").as_u64() == .Some(3u64)
+
+        let samples_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"audio_samples\"}") ?? ""
+        let samples_res = field(parse_reply(samples_reply), "result")
+        assert field(samples_res, "count").as_u64() == .Some(3u64)
+        match field(samples_res, "samples") {
+            std.json.Value.List { items } => {
+                assert items.len() == 3u64
+                assert items[0u64].as_i64() == .Some(100i64)
+                assert items[1u64].as_i64() == .Some(-200i64)
+                assert items[2u64].as_i64() == .Some(300i64)
+            }
+            _ => assert false
+        }
+
+        let fb_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"fb_hash\"}") ?? ""
+        let fb_res = field(parse_reply(fb_reply), "result")
+        assert field(fb_res, "hash").as_str() == .Some(hex_u64(0x1234u64))
+        assert field(fb_res, "width").as_u64() == .Some(2u64)
+        assert field(fb_res, "height").as_u64() == .Some(1u64)
+    }
+}
+
+test "dispatch save_state load_state inline and file via fake session" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+        let pre_save: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"save_state\"}") ?? ""
+        assert error_code(pre_save) == RPC_SERVER_ERROR
+
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}")
+
+        let inline_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"save_state\"}") ?? ""
+        let inline_res = field(parse_reply(inline_reply), "result")
+        let expected_hash: u64 = dust_common.fnv1a_bytes(dust_common.fnv1a_init(), session.saved.view_of())
+        let saved_vec: Vec<u8> = [7u8, 8u8, 9u8]
+        let expected_b64: str = std.enc.base64_str(saved_vec.view_of(), .Standard)
+        assert field(inline_res, "bytes").as_u64() == .Some(3u64)
+        assert field(inline_res, "hash").as_str() == .Some(hex_u64(expected_hash))
+        assert field(inline_res, "base64").as_str() == .Some(expected_b64)
+
+        let path_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"save_state\",\"params\":{\"path\":\"/state.bin\"}}") ?? ""
+        let path_res = field(parse_reply(path_reply), "result")
+        assert field(path_res, "path").as_str() == .Some("/state.bin")
+        assert field(path_res, "bytes").as_u64() == .Some(3u64)
+        let written: Vec<u8> = std.sys.Fs.read("/state.bin")?
+        assert written.len() == 3u64 && written[0u64] == 7u8 && written[1u64] == 8u8 && written[2u64] == 9u8
+        let bad_path_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"save_state\",\"params\":{\"path\":5}}") ?? ""
+        assert error_code(bad_path_type) == RPC_INVALID_PARAMS
+
+        let b64_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"load_state\",\"params\":{\"base64\":\"AQID\"}}") ?? ""
+        let b64_res = field(parse_reply(b64_reply), "result")
+        assert field(b64_res, "frames").as_u64() == .Some(1u64)
+        assert session.saved.len() == 3u64 && session.saved[0u64] == 1u8 && session.saved[2u64] == 3u8
+
+        let load_vec: Vec<u8> = [9u8, 8u8, 7u8, 6u8]
+        std.sys.Fs.write("/load.bin", load_vec)?
+        let file_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"load_state\",\"params\":{\"path\":\"/load.bin\"}}") ?? ""
+        let file_res = field(parse_reply(file_reply), "result")
+        assert field(file_res, "frames").as_u64() == .Some(9u64)
+        assert session.saved.len() == 4u64 && session.saved[3u64] == 6u8
+
+        let bad_b64: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"load_state\",\"params\":{\"base64\":\"!!!\"}}") ?? ""
+        assert error_code(bad_b64) == RPC_INVALID_PARAMS
+        let missing: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":28,\"method\":\"load_state\",\"params\":{}}") ?? ""
+        assert error_code(missing) == RPC_INVALID_PARAMS
+        let empty_b64: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"load_state\",\"params\":{\"base64\":\"\"}}") ?? ""
+        assert error_code(empty_b64) == RPC_INVALID_PARAMS
+        let missing_file: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"load_state\",\"params\":{\"path\":\"/nope.bin\"}}") ?? ""
+        assert error_code(missing_file) == RPC_SERVER_ERROR
+        let empty_state: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"load_state\",\"params\":{\"base64\":\"\"}}") ?? ""
+        assert error_code(empty_state) == RPC_INVALID_PARAMS
+    }
+}
+
+test "real DustSession reset input audio and savestate roundtrip" {
+    let rom: Vec<u8> = dust_ds.build_synthetic_nds()
+    let session: DustSession = DustSession.new()
+    let input: dust_common.InputState = dust_common.InputState.default()
+    input.buttons = dust_common.BTN_A
+    input.touch_down = 1u8
+    input.touch_x = 128u16
+    input.touch_y = 96u16
+    let pre_input = dust_desktop_control.Session.set_input(mut session, input)
+    assert pre_input is .Err
+    let st: SessionStatus = match dust_desktop_control.Session.load_rom(mut session, "synthetic.nds", rom.view_of()) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert st.loaded
+    let set_st: SessionStatus = match dust_desktop_control.Session.set_input(mut session, input) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert set_st.loaded
+    let run_st: SessionStatus = match dust_desktop_control.Session.run_frames(mut session, 1u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert run_st.frames == 1u64
+    let samples: Vec<i16> = match dust_desktop_control.Session.audio_samples(mut session) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert samples.len() > 0u64
+    let state: Vec<u8> = match dust_desktop_control.Session.save_state(mut session) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert state.len() > 64u64
+    let _ = match dust_desktop_control.Session.run_frames(mut session, 1u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert session.frames == 2u64
+    let loaded_st: SessionStatus = match dust_desktop_control.Session.load_state(mut session, state.view_of()) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert loaded_st.frames == 1u64 && session.frames == 1u64
+    assert session.input.buttons == dust_common.BTN_A && session.input.touch_down == 1u8
+    let reset_st: SessionStatus = match dust_desktop_control.Session.reset(mut session) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert reset_st.frames == 0u64 && reset_st.loaded
+    let after_reset: SessionStatus = match dust_desktop_control.Session.run_frames(mut session, 1u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert after_reset.frames == 1u64
 }

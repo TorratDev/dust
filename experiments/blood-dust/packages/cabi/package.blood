@@ -15,7 +15,16 @@ Package {
             "dust_core_load_state",
             "dust_core_read_memory",
             "dust_core_write_memory",
-            "dust_core_screen_layout"
+            "dust_core_screen_layout",
+            "dust_core_set_backup",
+            "dust_core_backup_kind",
+            "dust_core_battery_size",
+            "dust_core_battery_read",
+            "dust_core_battery_write",
+            "dust_core_audio_sample_rate",
+            "dust_core_audio_channels",
+            "dust_core_audio_sample_count",
+            "dust_core_read_audio"
         ]
     }
     deps: [

@@ -1,0 +1,409 @@
+namespace desktop_hub
+
+pub const SETTING_COUNT: u64 = 5u64
+
+@derive(Eq, Show, Copy)
+pub enum Screen {
+    Hub
+    Settings
+    Saves
+}
+
+@derive(Eq, Show)
+pub enum HubAction {
+    LaunchRom(str)
+    OpenSettings
+    OpenSaves
+    Quit
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsAction {
+    ToggleIntegerScale
+    ToggleVsync
+    ToggleTheme
+    ToggleAudio
+    ToggleGamepad
+    Back
+}
+
+@derive(Copy, Eq, Show)
+pub enum SavesAction {
+    Select(u64)
+    Save(u64)
+    Load(u64)
+    Back
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Hub(HubAction)
+    Settings(SettingsAction)
+    Saves(SavesAction)
+    Move(i64)
+    Activate
+}
+
+@derive(Eq, Show)
+pub struct RomEntry {
+    pub name: str
+    pub path: str
+    pub last_played: str
+}
+
+@derive(Eq, Show)
+pub struct SaveSlot {
+    pub index: u64
+    pub name: str
+    pub summary: str
+    pub used: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct SettingsModel {
+    pub integer_scale: bool = true
+    pub vsync: bool = true
+    pub dark_theme: bool = true
+    pub audio: bool = true
+    pub gamepad: bool = true
+}
+
+pub struct HubState {
+    pub screen: Screen = .Hub
+    pub recents: Vec<RomEntry> = []
+    pub selected_recent: u64 = 0u64
+    pub settings: SettingsModel = SettingsModel {}
+    pub selected_setting: u64 = 0u64
+    pub saves: Vec<SaveSlot> = []
+    pub selected_save: u64 = 0u64
+    pub last_hub_action: Option<HubAction> = .None
+    pub last_settings_action: Option<SettingsAction> = .None
+    pub last_saves_action: Option<SavesAction> = .None
+}
+
+pub struct HubApp {
+    pub state: HubState
+}
+
+pub fn rom_fingerprint(path: str) -> u64 {
+    dust_common.fnv1a_str(dust_common.fnv1a_init(), path)
+}
+
+priv fn wrap_index(current: u64, len: u64, delta: i64) -> u64 {
+    if len == 0u64 { return 0u64 }
+    let cur: u64 = if current >= len { 0u64 } else { current }
+    if delta == 0i64 { return cur }
+    let mag: u64 = if delta < 0i64 { (0i64 - delta).to_u64() } else { delta.to_u64() }
+    let step: u64 = mag % len
+    if step == 0u64 { return cur }
+    if delta < 0i64 {
+        if cur >= step { cur - step } else { len - (step - cur) }
+    } else {
+        let next: u64 = cur + step
+        if next >= len { next - len } else { next }
+    }
+}
+
+priv fn selected_slot_used(s: HubState) -> bool {
+    if s.saves.len() == 0u64 || s.selected_save >= s.saves.len() { return false }
+    s.saves[s.selected_save].used
+}
+
+priv fn launch_selected(mut s: HubState) {
+    if s.recents.len() == 0u64 || s.selected_recent >= s.recents.len() { return }
+    let path: str = s.recents[s.selected_recent].path.clone()
+    s.last_hub_action = .Some(HubAction.LaunchRom(path))
+}
+
+priv fn toggle_setting(mut s: HubState, index: u64) {
+    match index {
+        0u64 => {
+            s.settings.integer_scale = !s.settings.integer_scale
+            s.last_settings_action = .Some(SettingsAction.ToggleIntegerScale)
+        }
+        1u64 => {
+            s.settings.vsync = !s.settings.vsync
+            s.last_settings_action = .Some(SettingsAction.ToggleVsync)
+        }
+        2u64 => {
+            s.settings.dark_theme = !s.settings.dark_theme
+            s.last_settings_action = .Some(SettingsAction.ToggleTheme)
+        }
+        3u64 => {
+            s.settings.audio = !s.settings.audio
+            s.last_settings_action = .Some(SettingsAction.ToggleAudio)
+        }
+        4u64 => {
+            s.settings.gamepad = !s.settings.gamepad
+            s.last_settings_action = .Some(SettingsAction.ToggleGamepad)
+        }
+        _ => {}
+    }
+}
+
+priv fn save_slot(mut s: HubState, index: u64) {
+    if index >= s.saves.len() { return }
+    s.saves[index].used = true
+    s.saves[index].summary = "Saved just now"
+    s.last_saves_action = .Some(SavesAction.Save(index))
+}
+
+priv fn load_slot(mut s: HubState, index: u64) {
+    if index >= s.saves.len() || !s.saves[index].used { return }
+    s.last_saves_action = .Some(SavesAction.Load(index))
+}
+
+priv fn apply_hub(mut s: HubState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    s.last_hub_action = .None
+    s.last_settings_action = .None
+    s.last_saves_action = .None
+    match msg {
+        .Hub(action) => match action {
+            .LaunchRom(path) => { s.last_hub_action = .Some(HubAction.LaunchRom(path.clone())) }
+            .OpenSettings => {
+                s.screen = .Settings
+                s.selected_setting = 0u64
+                s.last_hub_action = .Some(HubAction.OpenSettings)
+            }
+            .OpenSaves => {
+                s.screen = .Saves
+                s.selected_save = 0u64
+                s.last_hub_action = .Some(HubAction.OpenSaves)
+            }
+            .Quit => {
+                s.last_hub_action = .Some(HubAction.Quit)
+                cmds.quit()
+            }
+        }
+        .Settings(action) => match action {
+            .ToggleIntegerScale => toggle_setting(mut s, 0u64)
+            .ToggleVsync => toggle_setting(mut s, 1u64)
+            .ToggleTheme => toggle_setting(mut s, 2u64)
+            .ToggleAudio => toggle_setting(mut s, 3u64)
+            .ToggleGamepad => toggle_setting(mut s, 4u64)
+            .Back => {
+                s.screen = .Hub
+                s.last_settings_action = .Some(SettingsAction.Back)
+            }
+        }
+        .Saves(action) => match action {
+            .Select(i) => {
+                if i < s.saves.len() {
+                    s.selected_save = i
+                    s.last_saves_action = .Some(SavesAction.Select(i))
+                }
+            }
+            .Save(i) => save_slot(mut s, i)
+            .Load(i) => load_slot(mut s, i)
+            .Back => {
+                s.screen = .Hub
+                s.last_saves_action = .Some(SavesAction.Back)
+            }
+        }
+        .Move(delta) => match s.screen {
+            .Hub => {
+                if s.recents.len() > 0u64 {
+                    s.selected_recent = wrap_index(s.selected_recent, s.recents.len(), delta)
+                }
+            }
+            .Settings => {
+                s.selected_setting = wrap_index(s.selected_setting, SETTING_COUNT, delta)
+            }
+            .Saves => {
+                if s.saves.len() > 0u64 {
+                    s.selected_save = wrap_index(s.selected_save, s.saves.len(), delta)
+                }
+            }
+        }
+        .Activate => match s.screen {
+            .Hub => launch_selected(mut s)
+            .Settings => toggle_setting(mut s, s.selected_setting)
+            .Saves => save_slot(mut s, s.selected_save)
+        }
+    }
+}
+
+pub fn on(mut s: HubState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    apply_hub(mut s, msg, mut cmds)
+    move cmds
+}
+
+impl ui.App<Msg> for HubApp {
+    fn draw(s: HubApp, mut v: ui.View<Msg>) {
+        draw(s.state, mut v)
+    }
+    fn on(mut s: HubApp, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        apply_hub(mut s.state, msg, mut cmds)
+    }
+}
+
+priv fn row_style(mut v: ui.View<Msg>, t: ui.Theme, selected: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 8.0)
+        radius: 8.0
+        bg: .Some(if selected { ui.Color.over_srgb(t.surface, t.text, 0.08) } else { t.surface })
+        border_w: 1.0
+        border: .Some(if selected { t.accent } else { t.border })
+    })
+}
+
+priv fn text_style(mut v: ui.View<Msg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(color)
+        font: ui.Font.sized(size, face)
+    })
+}
+
+priv fn setting_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    selected: bool,
+    t: ui.Theme,
+    move msg: Msg,
+) {
+    let row = row_style(mut v, t, selected)
+    let label_st = text_style(mut v, t.text, 13.0, ui.FACE_MEDIUM)
+    let value_st = text_style(mut v, t.muted, 12.0, ui.FACE_MONO)
+    v.row(key, ui.Box { style: row, h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, label_st)
+        v.spacer("gap", .Fill, .Fill)
+        v.text("value", value, value_st)
+    }
+}
+
+pub fn draw(s: HubState, mut v: ui.View<Msg>) {
+    match s.screen {
+        .Hub => draw_hub(s, mut v)
+        .Settings => draw_settings(s, mut v)
+        .Saves => draw_saves(s, mut v)
+    }
+}
+
+pub fn draw_hub(s: HubState, mut v: ui.View<Msg>) {
+    let theme: ui.tokens.Theme = if s.settings.dark_theme { .Dark } else { .Light }
+    let t: ui.Theme = if s.settings.dark_theme { ui.Theme.dark() } else { ui.Theme.light() }
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title_st = text_style(mut v, t.text, 24.0, ui.FACE_SEMIBOLD)
+    let subtitle_st = text_style(mut v, t.muted, 13.0, ui.FACE_REGULAR)
+    let name_st = text_style(mut v, t.text, 13.5, ui.FACE_MEDIUM)
+    let muted_st = text_style(mut v, t.muted, 11.5, ui.FACE_REGULAR)
+    let launch_btn = ui.kit.ButtonStyle { kind: .Primary, disabled: s.recents.len() == 0u64 }
+    let secondary = ui.kit.ButtonStyle { kind: .Secondary }
+    let ghost = ui.kit.ButtonStyle { kind: .Ghost }
+    v.col("root", ui.Box { style: root, h: .Fill, gap: 16.0 }) { mut v =>
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Move(-1i64))
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Move(1i64))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Activate)
+        v.col("header", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("title", "Dust", title_st)
+            v.text("subtitle", "Start Hub", subtitle_st)
+        }
+        v.col("recents", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            ui.kit.section_heading(mut v, "heading", "Recent ROMs", theme)
+            if s.recents.len() == 0u64 {
+                v.text("empty", "No recent ROMs. Open a ROM to get started.", muted_st)
+            } else {
+                for i in 0..s.recents.len() {
+                    let selected = i == s.selected_recent
+                    let row = row_style(mut v, t, selected)
+                    v.row_ix(i, ui.Box { style: row, gap: 12.0, align: .Center }) { mut v =>
+                        v.on_click(.Hub(.LaunchRom(s.recents[i].path.clone())))
+                        v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("name", s.recents[i].name, name_st)
+                            v.text("path", s.recents[i].path, muted_st)
+                        }
+                        v.text("played", s.recents[i].last_played, muted_st)
+                    }
+                }
+            }
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "launch", "Launch", launch_btn, theme, .Activate)
+            ui.kit.button(mut v, "saves", "Saves", secondary, theme, .Hub(.OpenSaves))
+            ui.kit.button(mut v, "settings", "Settings", secondary, theme, .Hub(.OpenSettings))
+            ui.kit.button(mut v, "quit", "Quit", ghost, theme, .Hub(.Quit))
+        }
+    }
+}
+
+pub fn draw_settings(s: HubState, mut v: ui.View<Msg>) {
+    let theme: ui.tokens.Theme = if s.settings.dark_theme { .Dark } else { .Light }
+    let t: ui.Theme = if s.settings.dark_theme { ui.Theme.dark() } else { ui.Theme.light() }
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title_st = text_style(mut v, t.text, 24.0, ui.FACE_SEMIBOLD)
+    let subtitle_st = text_style(mut v, t.muted, 13.0, ui.FACE_REGULAR)
+    let back_btn = ui.kit.ButtonStyle { kind: .Ghost }
+    v.col("root", ui.Box { style: root, h: .Fill, gap: 16.0 }) { mut v =>
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Move(-1i64))
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Move(1i64))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Activate)
+        v.col("header", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("title", "Settings", title_st)
+            v.text("subtitle", "Desktop settings", subtitle_st)
+        }
+        v.col("display", ui.Box { gap: 8.0 }) { mut v =>
+            ui.kit.section_heading(mut v, "heading", "Display", theme)
+            setting_row(mut v, "scale", "Integer scale", if s.settings.integer_scale { "On" } else { "Off" }, s.selected_setting == 0u64, t, .Settings(.ToggleIntegerScale))
+            setting_row(mut v, "vsync", "VSync", if s.settings.vsync { "On" } else { "Off" }, s.selected_setting == 1u64, t, .Settings(.ToggleVsync))
+            setting_row(mut v, "theme", "Theme", if s.settings.dark_theme { "Dark" } else { "Light" }, s.selected_setting == 2u64, t, .Settings(.ToggleTheme))
+        }
+        v.col("input", ui.Box { gap: 8.0 }) { mut v =>
+            ui.kit.section_heading(mut v, "heading", "Input and sound", theme)
+            setting_row(mut v, "audio", "Audio", if s.settings.audio { "On" } else { "Off" }, s.selected_setting == 3u64, t, .Settings(.ToggleAudio))
+            setting_row(mut v, "gamepad", "Gamepad", if s.settings.gamepad { "On" } else { "Off" }, s.selected_setting == 4u64, t, .Settings(.ToggleGamepad))
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "back", "Back", back_btn, theme, .Settings(.Back))
+        }
+    }
+}
+
+pub fn draw_saves(s: HubState, mut v: ui.View<Msg>) {
+    let theme: ui.tokens.Theme = if s.settings.dark_theme { .Dark } else { .Light }
+    let t: ui.Theme = if s.settings.dark_theme { ui.Theme.dark() } else { ui.Theme.light() }
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title_st = text_style(mut v, t.text, 24.0, ui.FACE_SEMIBOLD)
+    let subtitle_st = text_style(mut v, t.muted, 13.0, ui.FACE_REGULAR)
+    let name_st = text_style(mut v, t.text, 13.5, ui.FACE_MEDIUM)
+    let muted_st = text_style(mut v, t.muted, 11.5, ui.FACE_REGULAR)
+    let value_st = text_style(mut v, t.accent, 11.5, ui.FACE_MONO)
+    let save_btn = ui.kit.ButtonStyle { kind: .Primary, disabled: s.saves.len() == 0u64 }
+    let load_btn = ui.kit.ButtonStyle { kind: .Secondary, disabled: !selected_slot_used(s) }
+    let ghost = ui.kit.ButtonStyle { kind: .Ghost }
+    v.col("root", ui.Box { style: root, h: .Fill, gap: 16.0 }) { mut v =>
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Move(-1i64))
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Move(1i64))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Activate)
+        v.col("header", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("title", "Savestates", title_st)
+            v.text("subtitle", "Choose a slot to save or load", subtitle_st)
+        }
+        v.col("slots", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            ui.kit.section_heading(mut v, "heading", "Save slots", theme)
+            if s.saves.len() == 0u64 {
+                v.text("empty", "No save slots available.", muted_st)
+            } else {
+                for i in 0..s.saves.len() {
+                    let selected = i == s.selected_save
+                    let row = row_style(mut v, t, selected)
+                    v.row_ix(i, ui.Box { style: row, gap: 12.0, align: .Center }) { mut v =>
+                        v.on_click(.Saves(.Select(i)))
+                        v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("name", s.saves[i].name, name_st)
+                            v.text("summary", s.saves[i].summary, muted_st)
+                        }
+                        v.text("state", if s.saves[i].used { "Used" } else { "Empty" }, value_st)
+                    }
+                }
+            }
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "save", "Save", save_btn, theme, .Saves(.Save(s.selected_save)))
+            ui.kit.button(mut v, "load", "Load", load_btn, theme, .Saves(.Load(s.selected_save)))
+            ui.kit.button(mut v, "back", "Back", ghost, theme, .Saves(.Back))
+        }
+    }
+}

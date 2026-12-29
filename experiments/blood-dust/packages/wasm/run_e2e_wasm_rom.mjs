@@ -155,6 +155,8 @@ for (const name of [
   "dust_wasm_set_input",
   "dust_wasm_run_frame",
   "dust_wasm_reset",
+  "dust_wasm_save_state",
+  "dust_wasm_load_state",
 ]) {
   if (!(name in exports)) {
     console.error(`missing wasm export: ${name}`);
@@ -172,6 +174,63 @@ if (!hasRamExport) {
 const FB_PIXELS = 256 * 384;
 const AUDIO_BUF_LEN = 2048; // larger than 548 stereo samples; trailing entries zero-filled
 const RAM_SIZE = 4 * 1024 * 1024;
+const SAVE_REPLAY_FRAMES = 8;
+
+function bytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function saveStateBytes(handle, neededPtr) {
+  const query = exports.dust_wasm_save_state(handle, 0, 0, neededPtr, 1);
+  if (query !== -2) return { ok: false, rc: query };
+  const needed = Number(new DataView(exports.memory.buffer).getBigUint64(neededPtr, true));
+  if (needed <= 0) return { ok: false, rc: query, needed };
+  const ptr = exports.blood_alloc(needed, 16) >>> 0;
+  if (!ptr) return { ok: false, rc: query, needed, alloc: true };
+  try {
+    const rc = exports.dust_wasm_save_state(handle, ptr, needed, neededPtr, 1);
+    if (rc !== 0) return { ok: false, rc, needed };
+    return {
+      ok: true,
+      needed,
+      bytes: new Uint8Array(exports.memory.buffer, ptr, needed).slice(),
+    };
+  } finally {
+    exports.blood_free(ptr, needed);
+  }
+}
+
+function loadStateBytes(handle, bytes) {
+  const ptr = exports.blood_alloc(bytes.length, 16) >>> 0;
+  if (!ptr) return -3;
+  try {
+    new Uint8Array(exports.memory.buffer).set(bytes, ptr);
+    return exports.dust_wasm_load_state(handle, ptr, bytes.length);
+  } finally {
+    exports.blood_free(ptr, bytes.length);
+  }
+}
+
+function runFramesCapture(handle, fbPtr, audPtr, ramPtr, startFrame, frameCount) {
+  const audioState = fnvInit();
+  for (let i = 0; i < frameCount; i++) {
+    const f = startFrame + i;
+    exports.dust_wasm_set_input(handle, INPUT_BUTTONS[f % INPUT_BUTTONS.length], 0, 0, 0, 0, 0, 0, 0);
+    const rc = exports.dust_wasm_run_frame(handle, fbPtr, FB_PIXELS, audPtr, AUDIO_BUF_LEN);
+    if (rc < 0) return { ok: false, rc };
+    fnvBytes(audioState, new Uint8Array(exports.memory.buffer, audPtr, AUDIO_BUF_LEN * 2));
+  }
+  const fbBytes = new Uint8Array(exports.memory.buffer, fbPtr, FB_PIXELS * 4).slice();
+  let ramBytes = null;
+  if (hasRamExport) {
+    const copied = exports.dust_wasm_main_ram(handle, ramPtr, RAM_SIZE);
+    if (copied !== RAM_SIZE) return { ok: false, rc: copied, ram: true };
+    ramBytes = new Uint8Array(exports.memory.buffer, ramPtr, RAM_SIZE).slice();
+  }
+  return { ok: true, fbBytes, ramBytes, audioHash: fnvValue(audioState) };
+}
 
 for (const romCase of ROM_CASES) {
   const romBytes = fs.readFileSync(path.join(romDir, romCase.file));
@@ -296,6 +355,92 @@ for (const romCase of ROM_CASES) {
       `silence=${okSilence ? "OK" : "FAIL"}`,
       `colors=${uniqueColors}`,
       `content=${romCase.minColors ? (okColors ? "OK" : "FAIL") : "n/a"}`,
+    ].join(" ")
+  );
+
+  // Savestate determinism: save at frame FRAMES, advance SAVE_REPLAY_FRAMES,
+  // reload, replay the same frames, and compare framebuffer/RAM/audio/state.
+  const neededPtr = exports.blood_alloc(8, 8) >>> 0;
+  const saved0 = saveStateBytes(handle, neededPtr);
+  let svOk = check(saved0.ok, `${romCase.file}: save_state failed rc=${saved0.rc}`);
+  let svChanged = false;
+  let svRestore = false;
+  let svFb = false;
+  let svRam = true;
+  let svAudio = false;
+  let svState = false;
+  if (svOk) {
+    const runA = runFramesCapture(handle, fbPtr, audPtr, ramPtr, FRAMES, SAVE_REPLAY_FRAMES);
+    const saved1 = saveStateBytes(handle, neededPtr);
+    if (
+      check(
+        runA.ok && saved1.ok,
+        `${romCase.file}: savestate replay A failed run=${runA.rc} save=${saved1.rc}`
+      )
+    ) {
+      svChanged = check(
+        !bytesEqual(saved0.bytes, saved1.bytes),
+        `${romCase.file}: savestate bytes unchanged after replay frames`
+      );
+      const perturb = runFramesCapture(
+        handle,
+        fbPtr,
+        audPtr,
+        ramPtr,
+        FRAMES + SAVE_REPLAY_FRAMES,
+        3
+      );
+      if (check(perturb.ok, `${romCase.file}: savestate perturb run failed rc=${perturb.rc}`)) {
+        const loadRc = loadStateBytes(handle, saved0.bytes);
+        const restored = saveStateBytes(handle, neededPtr);
+        svRestore = check(
+          loadRc === 0 && restored.ok && bytesEqual(restored.bytes, saved0.bytes),
+          `${romCase.file}: load_state restore failed load=${loadRc} resave=${restored.rc}`
+        );
+        const runB = runFramesCapture(handle, fbPtr, audPtr, ramPtr, FRAMES, SAVE_REPLAY_FRAMES);
+        const saved2 = saveStateBytes(handle, neededPtr);
+        if (
+          check(
+            runB.ok && saved2.ok,
+            `${romCase.file}: savestate replay B failed run=${runB.rc} save=${saved2.rc}`
+          )
+        ) {
+          svFb = check(
+            bytesEqual(runA.fbBytes, runB.fbBytes),
+            `${romCase.file}: savestate framebuffer bytes mismatch`
+          );
+          if (hasRamExport) {
+            svRam = check(
+              bytesEqual(runA.ramBytes, runB.ramBytes),
+              `${romCase.file}: savestate main RAM bytes mismatch`
+            );
+          }
+          svAudio = check(
+            runA.audioHash === runB.audioHash,
+            `${romCase.file}: savestate audio hash mismatch ${hex64(runA.audioHash)} vs ${hex64(runB.audioHash)}`
+          );
+          svState = check(
+            bytesEqual(saved1.bytes, saved2.bytes),
+            `${romCase.file}: savestate bytes mismatch after replay`
+          );
+        }
+      }
+    }
+  }
+  exports.blood_free(neededPtr, 8);
+  const svAll = svOk && svChanged && svRestore && svFb && svRam && svAudio && svState;
+  console.log(
+    [
+      `SAVESTATE_E2E rom=${romCase.file}`,
+      `frames=${FRAMES}+${SAVE_REPLAY_FRAMES}`,
+      `state_bytes=${saved0.needed ?? 0}`,
+      `changed=${svChanged ? 1 : 0}`,
+      `restore=${svRestore ? 1 : 0}`,
+      `fb=${svFb ? 1 : 0}`,
+      `ram=${hasRamExport ? (svRam ? 1 : 0) : "skip"}`,
+      `audio=${svAudio ? 1 : 0}`,
+      `state=${svState ? 1 : 0}`,
+      `ok=${svAll ? 1 : 0}`,
     ].join(" ")
   );
 
@@ -518,5 +663,5 @@ if (failures.length > 0) {
   process.exit(1);
 }
 console.log(
-  `E2E_OK roms=${ROM_CASES.length} frames=${FRAMES} ram_checked=${hasRamExport ? 1 : 0} shell=1`
+  `E2E_OK roms=${ROM_CASES.length} frames=${FRAMES} ram_checked=${hasRamExport ? 1 : 0} savestate_checked=1 shell=1`
 );

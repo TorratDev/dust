@@ -1,0 +1,389 @@
+namespace desktop_config
+
+fn expect_ok_config(result: Result<Config, str>) -> Config {
+    match result {
+        .Ok(c) => c.clone()
+        .Err(_) => {
+            assert false
+            Config.default()
+        }
+    }
+}
+
+test "defaults cover every section and default keyboard bindings" {
+    let cfg: Config = Config.default()
+    assert cfg.paths.rom_dir == DEFAULT_ROM_DIR
+    assert cfg.paths.saves_dir == DEFAULT_SAVES_DIR
+    assert cfg.paths.states_dir == DEFAULT_STATES_DIR
+    assert cfg.paths.firmware_dir == DEFAULT_FIRMWARE_DIR
+    assert cfg.ui.scale == DEFAULT_SCALE
+    assert cfg.ui.integer_scale == true
+    assert cfg.ui.rotation == 0u16
+    assert cfg.ui.show_fps == false
+    assert cfg.audio.enabled == true
+    assert cfg.audio.volume_percent == 100u8
+    assert cfg.audio.buffer_ms == 32u16
+    assert cfg.emulation.vsync == true
+    assert cfg.emulation.frame_limit_hz == 60u32
+    assert cfg.emulation.fast_forward == false
+    assert cfg.emulation.pause_on_focus_loss == true
+    assert cfg.debug.debug_views == false
+    assert cfg.agent.enabled == false
+    assert cfg.agent.socket_path == DEFAULT_AGENT_SOCKET
+
+    let game: GameOverride = GameOverride.default()
+    assert game.paths is .None
+    assert game.ui is .None
+    assert game.audio is .None
+    assert game.emulation is .None
+    assert game.input is .None
+    assert game.debug is .None
+    assert game.agent is .None
+
+    let resolved: ResolvedConfig = resolve(cfg, game)
+    assert resolved.ui_scale() == DEFAULT_SCALE
+    assert resolved.ui.scale.origin is .Default
+    assert resolved.rom_dir() == DEFAULT_ROM_DIR
+    assert resolved.rom_dir_origin_check()
+    assert resolved.audio_enabled() == true
+    assert resolved.volume_percent() == 100u8
+    assert resolved.vsync() == true
+    assert resolved.frame_limit_hz() == 60u32
+    assert resolved.fast_forward() == false
+    assert resolved.pause_on_focus_loss() == true
+    assert resolved.debug_views() == false
+    assert resolved.agent_enabled() == false
+    assert resolved.agent_socket_path() == DEFAULT_AGENT_SOCKET
+    assert resolved.key_binding("a") == .Some("z")
+    assert resolved.key_binding_origin("a") == .Some(Origin.Default)
+    assert resolved.key_binding("start") == .Some("Enter")
+}
+
+priv fn ResolvedConfig.rom_dir_origin_check(r: ResolvedConfig) -> bool {
+    r.paths.rom_dir.origin is .Default
+}
+
+test "config JSON roundtrip preserves all sections and input bindings" {
+    let cfg: Config = Config.default()
+    cfg.paths.rom_dir = "roms/ds"
+    cfg.paths.saves_dir = "saves/ds"
+    cfg.paths.states_dir = "states/ds"
+    cfg.paths.firmware_dir = "firmware/ds"
+    cfg.ui.scale = 3u8
+    cfg.ui.integer_scale = false
+    cfg.ui.rotation = 90u16
+    cfg.ui.show_fps = true
+    cfg.audio.enabled = false
+    cfg.audio.volume_percent = 42u8
+    cfg.audio.buffer_ms = 64u16
+    cfg.emulation.vsync = false
+    cfg.emulation.frame_limit_hz = 120u32
+    cfg.emulation.fast_forward = true
+    cfg.emulation.pause_on_focus_loss = false
+    cfg.input.keyboard.insert("a", "q")
+    cfg.input.keyboard.insert("pause", "Escape")
+    cfg.debug.debug_views = true
+    cfg.agent.enabled = true
+    cfg.agent.socket_path = "/tmp/dust-test.sock"
+
+    let text: str = encode_config(cfg)
+    let back: Config = expect_ok_config(parse_config(text))
+    assert back.paths.rom_dir == "roms/ds"
+    assert back.paths.saves_dir == "saves/ds"
+    assert back.paths.states_dir == "states/ds"
+    assert back.paths.firmware_dir == "firmware/ds"
+    assert back.ui.scale == 3u8
+    assert back.ui.integer_scale == false
+    assert back.ui.rotation == 90u16
+    assert back.ui.show_fps == true
+    assert back.audio.enabled == false
+    assert back.audio.volume_percent == 42u8
+    assert back.audio.buffer_ms == 64u16
+    assert back.emulation.vsync == false
+    assert back.emulation.frame_limit_hz == 120u32
+    assert back.emulation.fast_forward == true
+    assert back.emulation.pause_on_focus_loss == false
+    assert back.input.keyboard.get_cloned_str("a") == .Some("q")
+    assert back.input.keyboard.get_cloned_str("pause") == .Some("Escape")
+    assert back.debug.debug_views == true
+    assert back.agent.enabled == true
+    assert back.agent.socket_path == "/tmp/dust-test.sock"
+
+    let second: Config = expect_ok_config(parse_config(encode_config(back)))
+    assert second.input.keyboard.get_cloned_str("a") == .Some("q")
+    assert second.agent.socket_path == "/tmp/dust-test.sock"
+}
+
+test "missing, unknown and future JSON fields are tolerated" {
+    let cfg: Config = expect_ok_config(parse_config(
+        "{\"ui\":{\"scale\":4,\"future_flag\":true},\"unknown_top\":{\"x\":[1,2,3]}}"
+    ))
+    assert cfg.ui.scale == 4u8
+    assert cfg.ui.integer_scale == true
+    assert cfg.ui.rotation == 0u16
+    assert cfg.audio.volume_percent == 100u8
+    assert cfg.paths.rom_dir == DEFAULT_ROM_DIR
+    assert cfg.debug.debug_views == false
+
+    let empty: Config = expect_ok_config(parse_config("{}"))
+    assert empty.ui.scale == DEFAULT_SCALE
+    assert empty.agent.socket_path == DEFAULT_AGENT_SOCKET
+
+    let game_result = parse_game_override(
+        "{\"ui\":{\"scale\":3,\"future\":false},\"future_section\":{\"a\":1}}"
+    )
+    let game: GameOverride = match game_result {
+        .Ok(g) => g
+        .Err(_) => {
+            assert false
+            GameOverride.default()
+        }
+    }
+    match game.ui {
+        .Some(o) => assert o.scale == .Some(3u8),
+        .None => assert false,
+    }
+    assert game.audio is .None
+}
+
+test "per-game overrides win over global and default with clamping" {
+    let global: Config = Config.default()
+    global.ui.scale = 3u8
+    global.ui.rotation = 450u16
+    global.audio.volume_percent = 50u8
+    global.debug.debug_views = true
+    global.paths.rom_dir = "global-roms"
+
+    let game: GameOverride = GameOverride.default()
+    game.ui = .Some(UiOverride { scale: .Some(99u8) })
+    game.audio = .Some(AudioOverride { volume_percent: .Some(150u8), buffer_ms: .Some(1u16) })
+    game.emulation = .Some(EmulationOverride { frame_limit_hz: .Some(1000u32) })
+    game.paths = .Some(PathsOverride { rom_dir: .Some("game-roms") })
+    game.agent = .Some(AgentOverride { enabled: .Some(true) })
+
+    let resolved: ResolvedConfig = resolve(global, game)
+    assert resolved.ui_scale() == SCALE_MAX
+    assert resolved.ui.scale.origin is .Game
+    assert resolved.ui.integer_scale.value == true
+    assert resolved.ui.integer_scale.origin is .Default
+    assert resolved.ui.rotation.value == 90u16
+    assert resolved.ui.rotation.origin is .Global
+    assert resolved.audio.volume_percent.value == 100u8
+    assert resolved.audio.volume_percent.origin is .Game
+    assert resolved.audio.buffer_ms.value == BUFFER_MS_MIN
+    assert resolved.audio.buffer_ms.origin is .Game
+    assert resolved.audio.enabled.value == true
+    assert resolved.audio.enabled.origin is .Default
+    assert resolved.emulation.frame_limit_hz.value == FRAME_LIMIT_MAX_HZ
+    assert resolved.emulation.frame_limit_hz.origin is .Game
+    assert resolved.paths.rom_dir.value == "game-roms"
+    assert resolved.paths.rom_dir.origin is .Game
+    assert resolved.paths.saves_dir.value == DEFAULT_SAVES_DIR
+    assert resolved.paths.saves_dir.origin is .Default
+    assert resolved.agent.enabled.value == true
+    assert resolved.agent.enabled.origin is .Game
+    assert resolved.agent.socket_path.origin is .Default
+    assert resolved.debug_views() == true
+    assert resolved.debug.debug_views.origin is .Global
+}
+
+test "validation clamps numeric ranges and normalizes paths and bindings" {
+    let cfg: Config = Config.default()
+    cfg.paths.rom_dir = "   "
+    cfg.paths.saves_dir = "  mysaves  "
+    cfg.ui.scale = 0u8
+    cfg.ui.rotation = 450u16
+    cfg.audio.volume_percent = 250u8
+    cfg.audio.buffer_ms = 1000u16
+    cfg.emulation.frame_limit_hz = 1u32
+    cfg.agent.socket_path = ""
+    cfg.input.keyboard.insert("  a  ", "  q  ")
+    cfg.input.keyboard.insert("", "x")
+    cfg.input.keyboard.insert("pause", "   ")
+
+    let v: Config = Config.validated(cfg)
+    assert v.paths.rom_dir == DEFAULT_ROM_DIR
+    assert v.paths.saves_dir == "mysaves"
+    assert v.ui.scale == SCALE_MIN
+    assert v.ui.rotation == 90u16
+    assert v.audio.volume_percent == VOLUME_MAX
+    assert v.audio.buffer_ms == BUFFER_MS_MAX
+    assert v.emulation.frame_limit_hz == FRAME_LIMIT_MIN_HZ
+    assert v.agent.socket_path == DEFAULT_AGENT_SOCKET
+    assert v.input.keyboard.get_cloned_str("a") == .Some("q")
+    assert v.input.keyboard.get_cloned_str("") is .None
+    assert v.input.keyboard.get_cloned_str("pause") is .None
+    assert clamp_scale(1u8) == 1u8
+    assert clamp_scale(4u8) == 4u8
+    assert clamp_rotation(720u16) == 0u16
+    assert clamp_rotation(135u16) == 90u16
+}
+
+test "keyboard remaps merge defaults, global and game entries in order" {
+    let global: Config = Config.default()
+    global.input.keyboard.insert("a", "q")
+    global.input.keyboard.insert("pause", "Escape")
+    global.input.keyboard.insert("never", "   ")
+    global.input.keyboard.insert("", "ignored")
+
+    let game: GameOverride = GameOverride.default()
+    let keyboard: std.Map<str, str> = std.Map.new()
+    keyboard.insert("a", "m")
+    keyboard.insert("b", "y")
+    game.input = .Some(InputOverride { keyboard: keyboard })
+
+    let resolved: ResolvedConfig = resolve(global, game)
+    assert resolved.key_binding("a") == .Some("m")
+    assert resolved.key_binding_origin("a") == .Some(Origin.Game)
+    assert resolved.key_binding("b") == .Some("y")
+    assert resolved.key_binding_origin("b") == .Some(Origin.Game)
+    assert resolved.key_binding("pause") == .Some("Escape")
+    assert resolved.key_binding_origin("pause") == .Some(Origin.Global)
+    assert resolved.key_binding("start") == .Some("Enter")
+    assert resolved.key_binding_origin("start") == .Some(Origin.Default)
+    assert resolved.key_binding("never") is .None
+    assert resolved.key_binding("") is .None
+    assert resolved.key_binding("missing") is .None
+    assert resolved.key_binding_origin("missing") is .None
+}
+
+test "malformed and wrong-shape JSON are rejected with a message" {
+    let bad = parse_config("{not json")
+    assert bad is .Err
+    match bad {
+        .Err(message) => assert message.len > 0u64,
+        .Ok(_) => assert false,
+    }
+
+    assert parse_config("") is .Err
+    assert parse_config("{\"ui\":{\"scale\":\"huge\"}}") is .Err
+    assert parse_config("{\"ui\":{\"scale\":-1}}") is .Err
+    assert parse_config("{\"ui\":{\"scale\":null}}") is .Err
+    assert parse_config("{\"ui\":{\"scale\":300}}") is .Err
+    assert parse_game_override("[1,2]") is .Err
+    assert parse_game_override("{\"ui\":{\"scale\":true}}") is .Err
+}
+
+test "save and load config roundtrip atomically using std sys Fs and clean up" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dust")?
+        let path: str = "/dust/config.json"
+
+        let cfg: Config = Config.default()
+        cfg.ui.scale = 4u8
+        cfg.input.keyboard.insert("a", "q")
+        cfg.agent.socket_path = "/tmp/test.sock"
+
+        match save_config(path, cfg) {
+            .Ok(()) => {}
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert std.sys.Fs.exists(path)?
+        let entries = std.sys.Fs.list("/dust")?
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "config.json"
+
+        let loaded: Config = match load_config(path) {
+            .Ok(c) => c
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert loaded.ui.scale == 4u8
+        assert loaded.input.keyboard.get_cloned_str("a") == .Some("q")
+        assert loaded.agent.socket_path == "/tmp/test.sock"
+
+        let second: Config = Config.default()
+        second.ui.scale = 3u8
+        match save_config(path, second) {
+            .Ok(()) => {}
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let entries_after = std.sys.Fs.list("/dust")?
+        assert entries_after.len() == 1u64
+        let loaded_second: Config = match load_config(path) {
+            .Ok(c) => c
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert loaded_second.ui.scale == 3u8
+        assert loaded_second.input.keyboard.get_cloned_str("a") is .None
+
+        std.sys.Fs.remove_tree("/dust")?
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "game override save and load roundtrip keeps unset sections absent" {
+    provide { std.sys.MemFs } {
+        let game: GameOverride = GameOverride.default()
+        game.paths = .Some(PathsOverride { rom_dir: .Some("gameroms"), saves_dir: .None, states_dir: .None, firmware_dir: .None })
+        game.ui = .Some(UiOverride { scale: .Some(3u8), integer_scale: .None, rotation: .Some(180u16), show_fps: .Some(true) })
+        let text: str = encode_game_override(game)
+        assert text.len > 2u64
+        assert parse_game_override(text) is .Ok
+
+        match save_game_override("/game.json", game) {
+            .Ok(()) => {}
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let loaded: GameOverride = match load_game_override("/game.json") {
+            .Ok(g) => g
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert loaded.audio is .None
+        assert loaded.emulation is .None
+        assert loaded.input is .None
+        assert loaded.debug is .None
+        assert loaded.agent is .None
+        match loaded.paths {
+            .Some(p) => assert p.rom_dir == .Some("gameroms"),
+            .None => assert false,
+        }
+        match loaded.ui {
+            .Some(u) => {
+                assert u.scale == .Some(3u8)
+                assert u.rotation == .Some(180u16)
+                assert u.show_fps == .Some(true)
+            }
+            .None => assert false,
+        }
+        std.sys.Fs.remove("/game.json")?
+        assert !std.sys.Fs.exists("/game.json")?
+    }
+}
+
+test "load reports missing files and malformed JSON files" {
+    provide { std.sys.MemFs } {
+        assert load_config("/missing.json") is .Err
+        assert load_game_override("/missing-game.json") is .Err
+
+        std.sys.Fs.write_atomic("/bad.json", "{broken")?
+        let bad = load_config("/bad.json")
+        assert bad is .Err
+        match bad {
+            .Err(message) => assert message.len > 0u64,
+            .Ok(_) => assert false,
+        }
+
+        std.sys.Fs.write_atomic("/bad-game.json", "{\"ui\":")?
+        assert load_game_override("/bad-game.json") is .Err
+        std.sys.Fs.remove("/bad.json")?
+        std.sys.Fs.remove("/bad-game.json")?
+    }
+}

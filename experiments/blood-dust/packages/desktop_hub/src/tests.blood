@@ -1,0 +1,239 @@
+namespace desktop_hub
+
+priv fn sample_recents() -> Vec<RomEntry> {
+    let list: Vec<RomEntry> = []
+    list.push(RomEntry { name: "Chrono Trigger.nds", path: "/roms/chrono.nds", last_played: "2 min ago" })
+    list.push(RomEntry { name: "HeartGold.nds", path: "/roms/hg.nds", last_played: "Yesterday" })
+    list.push(RomEntry { name: "Mario Kart.nds", path: "/roms/mk.nds", last_played: "Last week" })
+    list
+}
+
+priv fn sample_saves() -> Vec<SaveSlot> {
+    let list: Vec<SaveSlot> = []
+    list.push(SaveSlot { index: 0u64, name: "Slot 1", summary: "Route 29 - 12:34", used: true })
+    list.push(SaveSlot { index: 1u64, name: "Slot 2", summary: "Empty", used: false })
+    list.push(SaveSlot { index: 2u64, name: "Slot 3", summary: "Empty", used: false })
+    list
+}
+
+priv fn step_msg(mut s: HubState, move msg: Msg) {
+    let _ = on(mut s, move msg, ui.Cmds.new<Msg>())
+}
+
+priv fn frame_text_buf(w: ui.Scene<Msg>, sh: ui.Window) -> [u8] {
+    if sh.core.fb.text.len() > 0u64 { sh.core.fb.text.view_of() } else { w.slab.v.decl.bytes.view_of() }
+}
+
+priv fn frame_has(w: ui.Scene<Msg>, sh: ui.Window, want: str) -> bool {
+    let buf: [u8] = frame_text_buf(w, sh)
+    for r in sh.core.fb.runs {
+        let lo: u64 = r.byte_off.to_u64()
+        let n: u64 = r.byte_len.to_u64()
+        if lo <= buf.len() && n <= buf.len() - lo {
+            if std.text.from_utf8_lossy(buf[lo..lo + n]) == want {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "hub reducer wraps recent selection and emits launch actions" {
+    let s = HubState { recents: sample_recents() }
+    step_msg(mut s, .Move(-1i64))
+    assert s.selected_recent == 2u64
+    step_msg(mut s, .Move(1i64))
+    assert s.selected_recent == 0u64
+    step_msg(mut s, .Move(1i64))
+    assert s.selected_recent == 1u64
+    step_msg(mut s, .Activate)
+    assert match s.last_hub_action {
+        .Some(.LaunchRom(path)) => path == "/roms/hg.nds",
+        _ => false,
+    }
+
+    step_msg(mut s, .Hub(.LaunchRom("/roms/other.nds")))
+    assert match s.last_hub_action {
+        .Some(.LaunchRom(path)) => path == "/roms/other.nds",
+        _ => false,
+    }
+
+    let empty = HubState {}
+    step_msg(mut empty, .Move(1i64))
+    assert empty.selected_recent == 0u64
+    step_msg(mut empty, .Activate)
+    assert empty.last_hub_action is .None
+}
+
+test "hub reducer navigates screens, toggles settings and quits" {
+    let s = HubState { recents: sample_recents(), saves: sample_saves() }
+    step_msg(mut s, .Hub(.OpenSettings))
+    assert s.screen is .Settings && s.selected_setting == 0u64
+    step_msg(mut s, .Move(1i64))
+    assert s.selected_setting == 1u64
+    step_msg(mut s, .Activate)
+    assert !s.settings.vsync
+    assert match s.last_settings_action {
+        .Some(.ToggleVsync) => true,
+        _ => false,
+    }
+    step_msg(mut s, .Settings(.ToggleTheme))
+    assert !s.settings.dark_theme
+    step_msg(mut s, .Settings(.Back))
+    assert s.screen is .Hub
+    assert s.last_settings_action is .Some(.Back)
+
+    step_msg(mut s, .Hub(.OpenSaves))
+    assert s.screen is .Saves
+    step_msg(mut s, .Saves(.Back))
+    assert s.screen is .Hub
+
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    cmds = on(mut s, .Hub(.Quit), move cmds)
+    assert s.last_hub_action is .Some(.Quit)
+    assert match cmds.pop() {
+        .Some(.Quit) => true,
+        _ => false,
+    }
+}
+
+test "saves reducer selects, saves and loads only used slots" {
+    let s = HubState { screen: .Saves, saves: sample_saves() }
+    step_msg(mut s, .Saves(.Select(1u64)))
+    assert s.selected_save == 1u64
+    assert s.last_saves_action is .Some(.Select(1u64))
+
+    step_msg(mut s, .Saves(.Load(1u64)))
+    assert s.last_saves_action is .None
+
+    step_msg(mut s, .Saves(.Save(1u64)))
+    assert s.saves[1u64].used
+    assert s.saves[1u64].summary == "Saved just now"
+    assert s.last_saves_action is .Some(.Save(1u64))
+
+    step_msg(mut s, .Saves(.Load(1u64)))
+    assert s.last_saves_action is .Some(.Load(1u64))
+
+    step_msg(mut s, .Saves(.Select(9u64)))
+    assert s.selected_save == 1u64
+    assert s.last_saves_action is .None
+
+    step_msg(mut s, .Move(-1i64))
+    assert s.selected_save == 0u64
+    step_msg(mut s, .Activate)
+    assert s.saves[0u64].used
+    assert s.last_saves_action is .Some(.Save(0u64))
+}
+
+test "start hub renders title, recent entries, controls and quads headlessly" {
+    let s = HubState { recents: sample_recents() }
+    let app = HubApp { state: s }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert frame_has(w, sh, "Dust")
+    assert frame_has(w, sh, "Start Hub")
+    assert frame_has(w, sh, "Recent ROMs")
+    assert frame_has(w, sh, "Chrono Trigger.nds")
+    assert frame_has(w, sh, "/roms/chrono.nds")
+    assert frame_has(w, sh, "2 min ago")
+    assert frame_has(w, sh, "Launch")
+    assert frame_has(w, sh, "Saves")
+    assert frame_has(w, sh, "Settings")
+    assert frame_has(w, sh, "Quit")
+    assert sh.core.fb.runs.len() >= 10u64
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+}
+
+test "start hub renders empty state and ignores launch keys without recents" {
+    let s = HubState {}
+    let w = ui.Scene.open<Msg>(128u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "No recent ROMs. Open a ROM to get started.")
+    assert frame_has(w, sh, "Launch")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+    assert w.rect_of(ui.key("root").child("actions").child("launch")) is .Some(_)
+
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert s.last_hub_action is .None
+}
+
+test "hub keyboard selection and button activation drive reducer state" {
+    let s = HubState { recents: sample_recents() }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    w.input_with(mut s, .Key { key: .Down }, draw, on)
+    assert s.selected_recent == 1u64
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert match s.last_hub_action {
+        .Some(.LaunchRom(path)) => path == "/roms/hg.nds",
+        _ => false,
+    }
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("settings") }, draw, on)
+    assert s.screen is .Settings
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Desktop settings")
+    assert frame_has(w, sh, "VSync")
+}
+
+test "settings screen renders labels and values and toggles headlessly" {
+    let s = HubState { screen: .Settings }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Settings")
+    assert frame_has(w, sh, "Display")
+    assert frame_has(w, sh, "Integer scale")
+    assert frame_has(w, sh, "VSync")
+    assert frame_has(w, sh, "Dark")
+    assert frame_has(w, sh, "Audio")
+    assert frame_has(w, sh, "Gamepad")
+    assert frame_has(w, sh, "On")
+    assert frame_has(w, sh, "Back")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("display").child("vsync") }, draw, on)
+    assert !s.settings.vsync
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Off")
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("back") }, draw, on)
+    assert s.screen is .Hub
+}
+
+test "saves screen renders slots, saves an empty slot and loads a used one" {
+    let s = HubState { screen: .Saves, saves: sample_saves(), selected_save: 1u64 }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Savestates")
+    assert frame_has(w, sh, "Slot 1")
+    assert frame_has(w, sh, "Route 29 - 12:34")
+    assert frame_has(w, sh, "Slot 2")
+    assert frame_has(w, sh, "Empty")
+    assert frame_has(w, sh, "Save")
+    assert frame_has(w, sh, "Load")
+    assert frame_has(w, sh, "Back")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("save") }, draw, on)
+    assert s.saves[1u64].used
+    assert s.saves[1u64].summary == "Saved just now"
+    assert s.last_saves_action is .Some(.Save(1u64))
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Saved just now")
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("slots").index(0u64) }, draw, on)
+    assert s.selected_save == 0u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("load") }, draw, on)
+    assert s.last_saves_action is .Some(.Load(0u64))
+}

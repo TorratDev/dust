@@ -67,3 +67,37 @@ tools/verify_desktop_ui.sh --frames 60        # paridad contra dust-blood-bench
 tools/verify_desktop_ui.sh --rom /ruta/rom.nds --frames 30
 tools/verify_desktop_ui.sh --skip-build       # reutiliza target/dust-desktop-ui
 ```
+
+## `bench_desktop_ui.sh`
+
+Benchmark del frontend desktop Blood `packages/desktop_ui` (`dust_desktop_ui.main`,
+binario `target/dust-desktop-ui`) con el paquete oficial Blood `ui`. Ejecuta
+`--headless --bench-frames N` (backend `blood_ui_headless`) o `--bench-frames N`
+con ventana (backend `blood_ui`, requiere `DISPLAY` o `WAYLAND_DISPLAY`; en
+entorno sin display usar `xvfb-run -a`), parsea la línea `DESKTOP_UI_BENCH`
+(`rom`, `backend`, `frames`, `emu_ms_per_frame`, `present_ms_per_frame`,
+`wall_ms_per_frame`, `emu_p50_ns`/`emu_p99_ns`, `present_p50_ns`/`present_p99_ns`,
+`fb_hash`) y emite una tabla Markdown (o `--output json`). Por defecto recorre
+los 5 ROMs homebrew DS, genera los ROMs si faltan y comprueba `fb_hash` contra
+los hashes conocidos de 30 frames (`d441745aa1af2325`, `85b79a202ddf56aa`,
+`9a024109e3df4494`, `4bb1203367c3b2b8`, `bc52c854787b4034`) para los ROMs
+homebrew a 30 frames; con `--rom` o `--frames != 30` marca `skipped` salvo que
+el ROM sea uno de esos homebrew a 30 frames. Autodetecta el compilador Blood
+0.0.26 (`BLOOD_026_BIN` o `/tmp/opencode/bloodtc/...`, si no `blood` del `PATH`)
+y el wrapper/sysroot local `/tmp/opencode/llvm/bin/wgpu-clang` +
+`/tmp/opencode/sysroot` igual que `verify_desktop_ui.sh`; si no existen usa las
+dependencias del sistema (Clang 19, `wgpu-native` v29, Wayland/XCB/FreeType/
+HarfBuzz/Fontconfig). Compila `target/dust-desktop-ui` salvo `--skip-build`.
+
+```bash
+tools/bench_desktop_ui.sh --headless --frames 30 --skip-build
+tools/bench_desktop_ui.sh --frames 30 --runs 3 --skip-build
+tools/bench_desktop_ui.sh --headless --rom target/roms/homebrew_ds_3d.nds --frames 30 --output json
+xvfb-run -a tools/bench_desktop_ui.sh --frames 5 --rom target/roms/homebrew_ds_3d.nds --skip-build
+```
+
+En CI (`.github/workflows/blood-bench.yml`) el paso headless ejecuta
+`tools/bench_desktop_ui.sh --headless --frames 30 --skip-build` y guarda
+`target/desktop-ui-bench-report.md` como artefacto; el smoke con ventana bajo
+`xvfb-run -a` (5 frames, `mesa-vulkan-drivers`/lavapipe) es informativo
+(`continue-on-error`).

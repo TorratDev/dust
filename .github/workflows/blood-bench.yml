@@ -64,7 +64,8 @@ jobs:
             libasound2-dev libsdl2-dev clang clang-19 lld lld-19 \
             libharfbuzz-dev libfreetype-dev libfontconfig-dev libwayland-dev \
             libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libdbus-1-dev libvulkan-dev wayland-protocols
+            libdbus-1-dev libvulkan-dev wayland-protocols \
+            xvfb mesa-vulkan-drivers
 
       - name: Install wgpu-native v29.0.1.1
         run: |
@@ -85,6 +86,7 @@ jobs:
           bash -n experiments/blood-dust/bench.sh
           bash -n experiments/blood-dust/bench_desktop.sh
           bash -n experiments/blood-dust/tools/verify_desktop_ui.sh
+          bash -n experiments/blood-dust/tools/bench_desktop_ui.sh
           python3 -m py_compile \
             experiments/blood-dust/tools/gen_homebrew_roms.py \
             experiments/blood-dust/report.py
@@ -211,6 +213,21 @@ jobs:
             --headless-frames 30 | tee /tmp/desktop_ui_bench.txt
           grep -q 'fb_hash=0xbc52c854787b4034' /tmp/desktop_ui_bench.txt
 
+      - name: Run desktop_ui headless benchmark
+        if: steps.blood.outputs.available == 'true'
+        working-directory: experiments/blood-dust
+        run: |
+          tools/bench_desktop_ui.sh --headless --frames 30 --skip-build \
+            | tee target/desktop-ui-bench-report.md
+
+      - name: Windowed desktop_ui smoke under Xvfb (informational, needs Vulkan)
+        if: steps.blood.outputs.available == 'true'
+        continue-on-error: true
+        working-directory: experiments/blood-dust
+        run: |
+          xvfb-run -a tools/bench_desktop_ui.sh --frames 5 --skip-build \
+            --rom target/roms/homebrew_ds_3d.nds
+
       - name: Build Blood WASM core (`dust_wasm`)
         if: steps.blood.outputs.available == 'true'
         working-directory: experiments/blood-dust
@@ -271,5 +288,6 @@ jobs:
             experiments/blood-dust/target/blood-homebrew-report.md
             experiments/blood-dust/target/blood-rom-report.md
             experiments/blood-dust/target/blood-rom-parity-report.md
+            experiments/blood-dust/target/desktop-ui-bench-report.md
           if-no-files-found: warn
           retention-days: 14

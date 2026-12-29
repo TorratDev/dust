@@ -1,0 +1,550 @@
+namespace desktop_config
+
+// Configuration model for the Dust desktop frontend: global config, per-game overrides,
+// defaults, validation/clamping and origin-tracked resolution.
+
+pub const DEFAULT_SCALE: u8 = 2u8
+pub const SCALE_MIN: u8 = 1u8
+pub const SCALE_MAX: u8 = 4u8
+pub const VOLUME_MIN: u8 = 0u8
+pub const VOLUME_MAX: u8 = 100u8
+pub const BUFFER_MS_MIN: u16 = 8u16
+pub const BUFFER_MS_MAX: u16 = 500u16
+pub const FRAME_LIMIT_MIN_HZ: u32 = 15u32
+pub const FRAME_LIMIT_MAX_HZ: u32 = 240u32
+
+pub const DEFAULT_ROM_DIR: str = "roms"
+pub const DEFAULT_SAVES_DIR: str = "saves"
+pub const DEFAULT_STATES_DIR: str = "states"
+pub const DEFAULT_FIRMWARE_DIR: str = "firmware"
+pub const DEFAULT_AGENT_SOCKET: str = "/tmp/dust-agent.sock"
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Origin {
+    Default,
+    Global,
+    Game,
+}
+
+@derive(std.Json)
+pub struct Config {
+    pub paths: PathsConfig = PathsConfig {}
+    pub ui: UiConfig = UiConfig {}
+    pub audio: AudioConfig = AudioConfig {}
+    pub emulation: EmulationConfig = EmulationConfig {}
+    pub input: InputConfig = InputConfig {}
+    pub debug: DebugConfig = DebugConfig {}
+    pub agent: AgentConfig = AgentConfig {}
+}
+
+@derive(std.Json)
+pub struct PathsConfig {
+    pub rom_dir: str = DEFAULT_ROM_DIR
+    pub saves_dir: str = DEFAULT_SAVES_DIR
+    pub states_dir: str = DEFAULT_STATES_DIR
+    pub firmware_dir: str = DEFAULT_FIRMWARE_DIR
+}
+
+@derive(std.Json, Copy)
+pub struct UiConfig {
+    pub scale: u8 = DEFAULT_SCALE
+    pub integer_scale: bool = true
+    pub rotation: u16 = 0u16
+    pub show_fps: bool = false
+}
+
+@derive(std.Json, Copy)
+pub struct AudioConfig {
+    pub enabled: bool = true
+    pub volume_percent: u8 = VOLUME_MAX
+    pub buffer_ms: u16 = 32u16
+}
+
+@derive(std.Json, Copy)
+pub struct EmulationConfig {
+    pub vsync: bool = true
+    pub frame_limit_hz: u32 = 60u32
+    pub fast_forward: bool = false
+    pub pause_on_focus_loss: bool = true
+}
+
+@derive(std.Json)
+pub struct InputConfig {
+    pub keyboard: std.Map<str, str> = std.Map.new()
+}
+
+@derive(std.Json, Copy)
+pub struct DebugConfig {
+    pub debug_views: bool = false
+}
+
+@derive(std.Json)
+pub struct AgentConfig {
+    pub enabled: bool = false
+    pub socket_path: str = DEFAULT_AGENT_SOCKET
+}
+
+@derive(std.Json)
+pub struct GameOverride {
+    @std.Json(omit_empty: true) pub paths: Option<PathsOverride> = .None
+    @std.Json(omit_empty: true) pub ui: Option<UiOverride> = .None
+    @std.Json(omit_empty: true) pub audio: Option<AudioOverride> = .None
+    @std.Json(omit_empty: true) pub emulation: Option<EmulationOverride> = .None
+    @std.Json(omit_empty: true) pub input: Option<InputOverride> = .None
+    @std.Json(omit_empty: true) pub debug: Option<DebugOverride> = .None
+    @std.Json(omit_empty: true) pub agent: Option<AgentOverride> = .None
+}
+
+@derive(std.Json)
+pub struct PathsOverride {
+    @std.Json(omit_empty: true) pub rom_dir: Option<str> = .None
+    @std.Json(omit_empty: true) pub saves_dir: Option<str> = .None
+    @std.Json(omit_empty: true) pub states_dir: Option<str> = .None
+    @std.Json(omit_empty: true) pub firmware_dir: Option<str> = .None
+}
+
+@derive(std.Json, Copy)
+pub struct UiOverride {
+    @std.Json(omit_empty: true) pub scale: Option<u8> = .None
+    @std.Json(omit_empty: true) pub integer_scale: Option<bool> = .None
+    @std.Json(omit_empty: true) pub rotation: Option<u16> = .None
+    @std.Json(omit_empty: true) pub show_fps: Option<bool> = .None
+}
+
+@derive(std.Json, Copy)
+pub struct AudioOverride {
+    @std.Json(omit_empty: true) pub enabled: Option<bool> = .None
+    @std.Json(omit_empty: true) pub volume_percent: Option<u8> = .None
+    @std.Json(omit_empty: true) pub buffer_ms: Option<u16> = .None
+}
+
+@derive(std.Json, Copy)
+pub struct EmulationOverride {
+    @std.Json(omit_empty: true) pub vsync: Option<bool> = .None
+    @std.Json(omit_empty: true) pub frame_limit_hz: Option<u32> = .None
+    @std.Json(omit_empty: true) pub fast_forward: Option<bool> = .None
+    @std.Json(omit_empty: true) pub pause_on_focus_loss: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct InputOverride {
+    pub keyboard: std.Map<str, str> = std.Map.new()
+}
+
+@derive(std.Json, Copy)
+pub struct DebugOverride {
+    @std.Json(omit_empty: true) pub debug_views: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct AgentOverride {
+    @std.Json(omit_empty: true) pub enabled: Option<bool> = .None
+    @std.Json(omit_empty: true) pub socket_path: Option<str> = .None
+}
+
+@derive(Copy)
+pub struct Setting<T> {
+    pub value: T
+    pub origin: Origin
+}
+
+pub fn Setting.get<T: std.Clone>(s: Setting<T>) -> T {
+    s.value.clone()
+}
+
+pub fn Config.default() -> Config { Config {} }
+
+pub fn GameOverride.default() -> GameOverride { GameOverride {} }
+
+pub fn InputConfig.default_bindings() -> std.Map<str, str> {
+    let m: std.Map<str, str> = std.Map.new()
+    m.insert("a", "z")
+    m.insert("b", "x")
+    m.insert("x", "a")
+    m.insert("y", "s")
+    m.insert("l", "q")
+    m.insert("r", "w")
+    m.insert("start", "Enter")
+    m.insert("select", "Backspace")
+    m.insert("up", "Up")
+    m.insert("down", "Down")
+    m.insert("left", "Left")
+    m.insert("right", "Right")
+    m.insert("fast_forward", "Tab")
+    m.insert("pause", "P")
+    m.insert("quick_save", "F5")
+    m.insert("quick_load", "F9")
+    m
+}
+
+pub fn clamp_scale(v: u8) -> u8 {
+    if v < SCALE_MIN { SCALE_MIN } else if v > SCALE_MAX { SCALE_MAX } else { v }
+}
+
+pub fn clamp_rotation(v: u16) -> u16 {
+    ((v % 360u16) / 90u16) * 90u16
+}
+
+pub fn clamp_volume(v: u8) -> u8 {
+    if v > VOLUME_MAX { VOLUME_MAX } else { v }
+}
+
+pub fn clamp_buffer_ms(v: u16) -> u16 {
+    if v < BUFFER_MS_MIN { BUFFER_MS_MIN } else if v > BUFFER_MS_MAX { BUFFER_MS_MAX } else { v }
+}
+
+pub fn clamp_frame_limit_hz(v: u32) -> u32 {
+    if v < FRAME_LIMIT_MIN_HZ {
+        FRAME_LIMIT_MIN_HZ
+    } else if v > FRAME_LIMIT_MAX_HZ {
+        FRAME_LIMIT_MAX_HZ
+    } else {
+        v
+    }
+}
+
+fn path_or_default(value: str, fallback: str) -> str {
+    let trimmed: str = std.text.trim(value)
+    if trimmed.len == 0u64 { fallback.clone() } else { trimmed }
+}
+
+fn clean_bindings(src: std.Map<str, str>) -> std.Map<str, str> {
+    let out: std.Map<str, str> = std.Map.new()
+    let keys = src.keys_view()
+    let vals = src.values_view()
+    for i in 0u64..keys.len() {
+        let action: str = std.text.trim(keys[i])
+        let key: str = std.text.trim(vals[i])
+        if action.len > 0u64 && key.len > 0u64 {
+            out.insert(action, key)
+        }
+    }
+    out
+}
+
+pub fn Config.validated(c: Config) -> Config {
+    Config {
+        paths: PathsConfig {
+            rom_dir: path_or_default(c.paths.rom_dir, DEFAULT_ROM_DIR)
+            saves_dir: path_or_default(c.paths.saves_dir, DEFAULT_SAVES_DIR)
+            states_dir: path_or_default(c.paths.states_dir, DEFAULT_STATES_DIR)
+            firmware_dir: path_or_default(c.paths.firmware_dir, DEFAULT_FIRMWARE_DIR)
+        }
+        ui: UiConfig {
+            scale: clamp_scale(c.ui.scale)
+            integer_scale: c.ui.integer_scale
+            rotation: clamp_rotation(c.ui.rotation)
+            show_fps: c.ui.show_fps
+        }
+        audio: AudioConfig {
+            enabled: c.audio.enabled
+            volume_percent: clamp_volume(c.audio.volume_percent)
+            buffer_ms: clamp_buffer_ms(c.audio.buffer_ms)
+        }
+        emulation: EmulationConfig {
+            vsync: c.emulation.vsync
+            frame_limit_hz: clamp_frame_limit_hz(c.emulation.frame_limit_hz)
+            fast_forward: c.emulation.fast_forward
+            pause_on_focus_loss: c.emulation.pause_on_focus_loss
+        }
+        input: InputConfig { keyboard: clean_bindings(c.input.keyboard) }
+        debug: DebugConfig { debug_views: c.debug.debug_views }
+        agent: AgentConfig {
+            enabled: c.agent.enabled
+            socket_path: path_or_default(c.agent.socket_path, DEFAULT_AGENT_SOCKET)
+        }
+    }
+}
+
+pub struct ResolvedPaths {
+    pub rom_dir: Setting<str>
+    pub saves_dir: Setting<str>
+    pub states_dir: Setting<str>
+    pub firmware_dir: Setting<str>
+}
+
+@derive(Copy)
+pub struct ResolvedUi {
+    pub scale: Setting<u8>
+    pub integer_scale: Setting<bool>
+    pub rotation: Setting<u16>
+    pub show_fps: Setting<bool>
+}
+
+@derive(Copy)
+pub struct ResolvedAudio {
+    pub enabled: Setting<bool>
+    pub volume_percent: Setting<u8>
+    pub buffer_ms: Setting<u16>
+}
+
+@derive(Copy)
+pub struct ResolvedEmulation {
+    pub vsync: Setting<bool>
+    pub frame_limit_hz: Setting<u32>
+    pub fast_forward: Setting<bool>
+    pub pause_on_focus_loss: Setting<bool>
+}
+
+pub struct ResolvedInput {
+    pub keyboard: std.Map<str, str>
+    pub origins: std.Map<str, Origin>
+}
+
+@derive(Copy)
+pub struct ResolvedDebug {
+    pub debug_views: Setting<bool>
+}
+
+pub struct ResolvedAgent {
+    pub enabled: Setting<bool>
+    pub socket_path: Setting<str>
+}
+
+pub struct ResolvedConfig {
+    pub paths: ResolvedPaths
+    pub ui: ResolvedUi
+    pub audio: ResolvedAudio
+    pub emulation: ResolvedEmulation
+    pub input: ResolvedInput
+    pub debug: ResolvedDebug
+    pub agent: ResolvedAgent
+}
+
+fn resolve_value<T: std.Clone + std.Eq>(default_value: T, global_value: T, game_value: Option<T>) -> Setting<T> {
+    match game_value {
+        .Some(v) => Setting { value: v.clone(), origin: .Game }
+        .None => {
+            if global_value == default_value {
+                Setting { value: default_value.clone(), origin: .Default }
+            } else {
+                Setting { value: global_value.clone(), origin: .Global }
+            }
+        }
+    }
+}
+
+fn resolve_path(default_value: str, global_value: str, game_value: Option<str>) -> Setting<str> {
+    match game_value {
+        .Some(v) => {
+            let trimmed_game: str = std.text.trim(v)
+            if trimmed_game.len > 0u64 {
+                return Setting { value: trimmed_game, origin: .Game }
+            }
+        }
+        .None => {}
+    }
+    let trimmed_global: str = std.text.trim(global_value)
+    if trimmed_global.len == 0u64 || trimmed_global == default_value {
+        return Setting { value: default_value.clone(), origin: .Default }
+    }
+    Setting { value: trimmed_global, origin: .Global }
+}
+
+fn with_value<T>(s: Setting<T>, move value: T) -> Setting<T> {
+    Setting { value: value, origin: s.origin }
+}
+
+fn default_origins() -> std.Map<str, Origin> {
+    let origins: std.Map<str, Origin> = std.Map.new()
+    let defaults: std.Map<str, str> = InputConfig.default_bindings()
+    let keys = defaults.keys_view()
+    for i in 0u64..keys.len() {
+        origins.insert(keys[i].clone(), .Default)
+    }
+    origins
+}
+
+fn overlay_bindings(
+    mut keyboard: std.Map<str, str>,
+    mut origins: std.Map<str, Origin>,
+    overrides: std.Map<str, str>,
+    origin: Origin,
+) {
+    let keys = overrides.keys_view()
+    let vals = overrides.values_view()
+    for i in 0u64..keys.len() {
+        let action: str = std.text.trim(keys[i])
+        let key: str = std.text.trim(vals[i])
+        if action.len > 0u64 && key.len > 0u64 {
+            keyboard.insert(action.clone(), key)
+            origins.insert(action, origin)
+        }
+    }
+}
+
+fn resolve_input(global: InputConfig, game: Option<InputOverride>) -> ResolvedInput {
+    let keyboard: std.Map<str, str> = InputConfig.default_bindings()
+    let origins: std.Map<str, Origin> = default_origins()
+    overlay_bindings(mut keyboard, mut origins, global.keyboard, .Global)
+    match game {
+        .Some(o) => overlay_bindings(mut keyboard, mut origins, o.keyboard, .Game)
+        .None => {}
+    }
+    ResolvedInput { keyboard: keyboard, origins: origins }
+}
+
+pub fn resolve(global: Config, game: GameOverride) -> ResolvedConfig {
+    let gp: PathsOverride = match game.paths.clone() {
+        .Some(o) => o
+        .None => PathsOverride {}
+    }
+    let gui: UiOverride = match game.ui {
+        .Some(o) => o
+        .None => UiOverride {}
+    }
+    let gaudio: AudioOverride = match game.audio {
+        .Some(o) => o
+        .None => AudioOverride {}
+    }
+    let gemu: EmulationOverride = match game.emulation {
+        .Some(o) => o
+        .None => EmulationOverride {}
+    }
+    let gdebug: DebugOverride = match game.debug {
+        .Some(o) => o
+        .None => DebugOverride {}
+    }
+    let gagent: AgentOverride = match game.agent.clone() {
+        .Some(o) => o
+        .None => AgentOverride {}
+    }
+
+    let scale_base = resolve_value<u8>(DEFAULT_SCALE, global.ui.scale, gui.scale)
+    let rotation_base = resolve_value<u16>(0u16, global.ui.rotation, gui.rotation)
+    let volume_base = resolve_value<u8>(VOLUME_MAX, global.audio.volume_percent, gaudio.volume_percent)
+    let buffer_base = resolve_value<u16>(32u16, global.audio.buffer_ms, gaudio.buffer_ms)
+    let limit_base = resolve_value<u32>(60u32, global.emulation.frame_limit_hz, gemu.frame_limit_hz)
+
+    ResolvedConfig {
+        paths: ResolvedPaths {
+            rom_dir: resolve_path(DEFAULT_ROM_DIR, global.paths.rom_dir, gp.rom_dir)
+            saves_dir: resolve_path(DEFAULT_SAVES_DIR, global.paths.saves_dir, gp.saves_dir)
+            states_dir: resolve_path(DEFAULT_STATES_DIR, global.paths.states_dir, gp.states_dir)
+            firmware_dir: resolve_path(DEFAULT_FIRMWARE_DIR, global.paths.firmware_dir, gp.firmware_dir)
+        }
+        ui: ResolvedUi {
+            scale: with_value(scale_base, clamp_scale(scale_base.value))
+            integer_scale: resolve_value<bool>(true, global.ui.integer_scale, gui.integer_scale)
+            rotation: with_value(rotation_base, clamp_rotation(rotation_base.value))
+            show_fps: resolve_value<bool>(false, global.ui.show_fps, gui.show_fps)
+        }
+        audio: ResolvedAudio {
+            enabled: resolve_value<bool>(true, global.audio.enabled, gaudio.enabled)
+            volume_percent: with_value(volume_base, clamp_volume(volume_base.value))
+            buffer_ms: with_value(buffer_base, clamp_buffer_ms(buffer_base.value))
+        }
+        emulation: ResolvedEmulation {
+            vsync: resolve_value<bool>(true, global.emulation.vsync, gemu.vsync)
+            frame_limit_hz: with_value(limit_base, clamp_frame_limit_hz(limit_base.value))
+            fast_forward: resolve_value<bool>(false, global.emulation.fast_forward, gemu.fast_forward)
+            pause_on_focus_loss: resolve_value<bool>(true, global.emulation.pause_on_focus_loss, gemu.pause_on_focus_loss)
+        }
+        input: resolve_input(global.input, game.input)
+        debug: ResolvedDebug {
+            debug_views: resolve_value<bool>(false, global.debug.debug_views, gdebug.debug_views)
+        }
+        agent: ResolvedAgent {
+            enabled: resolve_value<bool>(false, global.agent.enabled, gagent.enabled)
+            socket_path: resolve_path(DEFAULT_AGENT_SOCKET, global.agent.socket_path, gagent.socket_path)
+        }
+    }
+}
+
+// Accessors for the effective desktop-facing values.
+
+pub fn ResolvedConfig.rom_dir(c: ResolvedConfig) -> str { c.paths.rom_dir.get() }
+pub fn ResolvedConfig.saves_dir(c: ResolvedConfig) -> str { c.paths.saves_dir.get() }
+pub fn ResolvedConfig.states_dir(c: ResolvedConfig) -> str { c.paths.states_dir.get() }
+pub fn ResolvedConfig.firmware_dir(c: ResolvedConfig) -> str { c.paths.firmware_dir.get() }
+pub fn ResolvedConfig.ui_scale(c: ResolvedConfig) -> u8 { c.ui.scale.get() }
+pub fn ResolvedConfig.rotation(c: ResolvedConfig) -> u16 { c.ui.rotation.get() }
+pub fn ResolvedConfig.show_fps(c: ResolvedConfig) -> bool { c.ui.show_fps.get() }
+pub fn ResolvedConfig.audio_enabled(c: ResolvedConfig) -> bool { c.audio.enabled.get() }
+pub fn ResolvedConfig.volume_percent(c: ResolvedConfig) -> u8 { c.audio.volume_percent.get() }
+pub fn ResolvedConfig.vsync(c: ResolvedConfig) -> bool { c.emulation.vsync.get() }
+pub fn ResolvedConfig.frame_limit_hz(c: ResolvedConfig) -> u32 { c.emulation.frame_limit_hz.get() }
+pub fn ResolvedConfig.fast_forward(c: ResolvedConfig) -> bool { c.emulation.fast_forward.get() }
+pub fn ResolvedConfig.pause_on_focus_loss(c: ResolvedConfig) -> bool { c.emulation.pause_on_focus_loss.get() }
+pub fn ResolvedConfig.debug_views(c: ResolvedConfig) -> bool { c.debug.debug_views.get() }
+pub fn ResolvedConfig.agent_enabled(c: ResolvedConfig) -> bool { c.agent.enabled.get() }
+pub fn ResolvedConfig.agent_socket_path(c: ResolvedConfig) -> str { c.agent.socket_path.get() }
+
+pub fn ResolvedConfig.key_binding(c: ResolvedConfig, action: str) -> Option<str> {
+    c.input.keyboard.get_cloned_str(action)
+}
+
+pub fn ResolvedConfig.key_binding_origin(c: ResolvedConfig, action: str) -> Option<Origin> {
+    c.input.origins.get_cloned_str(action)
+}
+
+pub fn encode_config(config: Config) -> str {
+    std.json.encode_pretty(config.validated())
+}
+
+pub fn parse_config(text: str) -> Result<Config, str> {
+    let config: Config = try {
+        std.json.decode<Config>(text)?
+    } catch {
+        e => return .Err(e.format())
+    }
+    .Ok(config.validated())
+}
+
+pub fn encode_game_override(game: GameOverride) -> str {
+    std.json.encode_pretty(game)
+}
+
+pub fn parse_game_override(text: str) -> Result<GameOverride, str> {
+    let game: GameOverride = try {
+        std.json.decode<GameOverride>(text)?
+    } catch {
+        e => return .Err(e.format())
+    }
+    .Ok(game)
+}
+
+priv fn read_config_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read config file: ${path}"),
+        std.Malformed { .. } => return .Err("config file is not valid UTF-8: ${path}"),
+    }
+    .Ok(text)
+}
+
+priv fn write_config_text(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, text)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write config file: ${path}"),
+    }
+    .Ok(())
+}
+
+pub fn save_config(path: str, config: Config) -> Result<(), str> needs { std.sys.Fs } {
+    let text: str = encode_config(config)
+    write_config_text(path, text)
+}
+
+pub fn load_config(path: str) -> Result<Config, str> needs { std.sys.Fs } {
+    let text: str = match read_config_text(path) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    parse_config(text)
+}
+
+pub fn save_game_override(path: str, game: GameOverride) -> Result<(), str> needs { std.sys.Fs } {
+    let text: str = encode_game_override(game)
+    write_config_text(path, text)
+}
+
+pub fn load_game_override(path: str) -> Result<GameOverride, str> needs { std.sys.Fs } {
+    let text: str = match read_config_text(path) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    parse_game_override(text)
+}

@@ -1,0 +1,97 @@
+namespace desktop_core
+
+test "triple buffer keeps distinct slots across publish and acquire" {
+    let s: TripleBufferState = TripleBufferState.new()
+    assert s.is_valid()
+    assert s.back == 0u64 && s.front == 1u64 && s.dirty == 2u64
+    assert !s.has_new
+
+    // Worker publishes slot 0: back/dirty swap, front stays with UI.
+    let back0: u64 = s.worker_back()
+    assert back0 == 0u64
+    s.worker_publish()
+    assert s.is_valid()
+    assert s.front == 1u64 && s.dirty == 0u64 && s.back == 2u64
+    assert s.has_new
+
+    // UI acquires the published frame: front takes dirty, old front becomes dirty.
+    let got: Option<u64> = s.ui_acquire()
+    assert got is .Some(0u64)
+    assert s.is_valid()
+    assert s.front == 0u64 && s.dirty == 1u64 && s.back == 2u64
+    assert !s.has_new
+
+    // Acquiring again without a publish returns nothing.
+    assert s.ui_acquire() is .None
+}
+
+test "triple buffer overwrites the middle slot when worker outruns UI" {
+    let s: TripleBufferState = TripleBufferState.new()
+    for _ in 0u64..4u64 {
+        let b: u64 = s.worker_back()
+        let _ = b
+        s.worker_publish()
+        assert s.is_valid()
+    }
+    // UI still owns front=1; dirty holds the newest worker output.
+    assert s.front == 1u64
+    assert s.has_new
+    let got: Option<u64> = s.ui_acquire()
+    assert got is .Some(2u64)
+    assert s.is_valid()
+    assert s.front == 2u64
+    // All three slots are still distinct after the exchange.
+    let b2: u64 = s.worker_back()
+    assert b2 != s.front && b2 != s.dirty
+}
+
+test "framebuffer contiguous layout check matches canvas packing" {
+    let ds: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    assert fb_is_contiguous_rgba(ds)
+    let ctr: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ctr)
+    assert !fb_is_contiguous_rgba(ctr)
+}
+
+test "worker thread fills triple buffer and joins cleanly" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live } {
+            let rom: Vec<u8> = dust_ds.build_synthetic_nds()
+            let core: dust_ds.DsCore = match dust_ds.DsCore.from_bytes(rom.view_of()) {
+                .Ok(c) => c
+                .Err(e) => {
+                    let _ = e
+                    assert false
+                    return
+                }
+            }
+            let buffers: TripleBuffers = TripleBuffers.new(dust_common.FrameBuffer.for_console(.Ds))
+            let ui: TripleShared = buffers.ui
+            let args: WorkerArgs = WorkerArgs {
+                core: core
+                slots: buffers.worker
+                interval_ns: 2_000_000u64
+            }
+            let handle = match std.sys.Thread.spawn(args, { move a => worker_main(move a) }) {
+                .Ok(t) => t
+                .Err(e) => {
+                    close_worker_args(move e.arg)
+                    close_triple_shared(move ui)
+                    assert false
+                    return
+                }
+            }
+            let got: bool = false
+            let deadline: u64 = std.perf.now_ns() + 1_000_000_000u64
+            while !got && std.perf.now_ns() < deadline {
+                if acquire_slot(ui) is .Some(_) {
+                    got = true
+                }
+            }
+            request_stop(ui)
+            let frames: u64 = std.sys.Thread.join(move handle)
+            close_triple_shared(move ui)
+            assert got
+            assert frames > 0u64
+        }
+    }
+}

@@ -200,6 +200,59 @@ pub fn dust_wasm_main_ram(handle: u64, mut out: [u8]) -> i32 {
     }
 }
 
+// Two-phase savestate ABI matching packages/cabi and web/app.js:
+// query with out_buf empty writes the required byte size to out_needed[0] and
+// returns -2; copy into a big enough out_buf returns 0. -1 = bad handle.
+@export("dust_wasm_save_state")
+pub fn dust_wasm_save_state(handle: u64, mut out_buf: [u8], mut out_needed: [u64]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let saved: Vec<u8> = Vec.new()
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => { saved = c.save_state(); .Ds(c) }
+            .Ctr(c) => { saved = c.save_state(); .Ctr(c) }
+            .Nx(c) => { saved = c.save_state(); .Nx(c) }
+        }
+        inst.kind = updated
+        let need: u64 = saved.len()
+        if out_needed.len() > 0u64 {
+            out_needed[0u64] = need
+        }
+        if out_buf.len() < need {
+            return -2i32
+        }
+        for i in 0u64..need {
+            out_buf[i] = saved[i]
+        }
+        0i32
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
+@export("dust_wasm_load_state")
+pub fn dust_wasm_load_state(handle: u64, data: [u8]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let ok: bool = false
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => { ok = c.load_state(data).is_ok(); .Ds(c) }
+            .Ctr(c) => { ok = c.load_state(data).is_ok(); .Ctr(c) }
+            .Nx(c) => { ok = c.load_state(data).is_ok(); .Nx(c) }
+        }
+        inst.kind = updated
+        if ok { 0i32 } else { -1i32 }
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
 @export("ds_wasm_60f")
 pub fn ds_wasm_60f() -> u64 {
     dust_ds.run_ds_e2e_checksum(dust_ds.DS_E2E_FRAMES)

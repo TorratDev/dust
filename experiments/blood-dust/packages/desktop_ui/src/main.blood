@@ -13,6 +13,10 @@ struct Bench {
     ram_hash: u64
     audio_hash: u64
     audio_samples: u64
+    wall_p50: u64
+    wall_p99: u64
+    target_interval_ns: u64
+    on_target_frames: u64
 }
 
 @derive(Copy)
@@ -74,7 +78,9 @@ fn print_bench(backend: str, rom_path: str, b: Bench) needs { std.sys.Stdio } {
     let fb_hex: str = std.text.fmt_hex_u64(b.fb_hash, 16u64)
     let ram_hex: str = std.text.fmt_hex_u64(b.ram_hash, 16u64)
     let audio_hex: str = std.text.fmt_hex_u64(b.audio_hash, 16u64)
-    print_line("DESKTOP_UI_BENCH backend=${backend} rom=${rom_path} frames=${b.frames} emu_ns=${b.emu_ns} present_ns=${b.present_ns} wall_ns=${b.wall_ns} emu_ms_per_frame=${emu_ms_text} present_ms_per_frame=${present_ms_text} wall_ms_per_frame=${wall_ms_text} emu_fps=${fps_text} emu_p50_ns=${b.emu_p50} emu_p99_ns=${b.emu_p99} present_p50_ns=${b.present_p50} present_p99_ns=${b.present_p99} fb_hash=0x${fb_hex} ram_hash=0x${ram_hex} audio_hash=0x${audio_hex} audio_samples=${b.audio_samples}")
+    let cadence_pct: f64 = if b.frames == 0u64 { 0.0 } else { b.on_target_frames.to_f64() * 100.0 / b.frames.to_f64() }
+    let cadence_text: str = std.text.fmt_f64_fixed(cadence_pct, 2u64)
+    print_line("DESKTOP_UI_BENCH backend=${backend} rom=${rom_path} frames=${b.frames} emu_ns=${b.emu_ns} present_ns=${b.present_ns} wall_ns=${b.wall_ns} emu_ms_per_frame=${emu_ms_text} present_ms_per_frame=${present_ms_text} wall_ms_per_frame=${wall_ms_text} emu_fps=${fps_text} emu_p50_ns=${b.emu_p50} emu_p99_ns=${b.emu_p99} present_p50_ns=${b.present_p50} present_p99_ns=${b.present_p99} fb_hash=0x${fb_hex} ram_hash=0x${ram_hex} audio_hash=0x${audio_hex} audio_samples=${b.audio_samples} wall_p50_ns=${b.wall_p50} wall_p99_ns=${b.wall_p99} target_interval_ns=${b.target_interval_ns} on_target_frames=${b.on_target_frames} target_cadence_pct=${cadence_text}")
 }
 
 fn run_headless_bench(
@@ -83,11 +89,13 @@ fn run_headless_bench(
     frames: u64,
 ) -> Bench needs { std.sys.Clock } {
     let emu_samples: Vec<u64> = Vec.with_capacity(frames)
+    let wall_samples: Vec<u64> = Vec.with_capacity(frames)
     let total_emu_ns: u64 = 0u64
     let audio_hash: u64 = dust_common.fnv1a_init()
     let audio_count: u64 = 0u64
     let wall_start: u64 = std.sys.Clock.now()
     for f in 0u64..frames {
+        let frame_start: u64 = std.sys.Clock.now()
         core.set_input(deterministic_input(f))
         let t0: u64 = std.sys.Clock.now()
         let _ = core.run_frame(mut fb)
@@ -97,9 +105,12 @@ fn run_headless_bench(
         let a: [i16] = core.audio_samples()
         audio_count = audio_count + a.len()
         audio_hash = hash_audio(audio_hash, a)
+        wall_samples.push(std.sys.Clock.now() - frame_start)
     }
     let wall_ns: u64 = std.sys.Clock.now() - wall_start
+    let on_target: u64 = count_within(wall_samples.view_of(), FRAME_INTERVAL_NS)
     let (emu_p50, emu_p99) = dust_common.percentiles_ns(mut emu_samples)
+    let (wall_p50, wall_p99) = dust_common.percentiles_ns(mut wall_samples)
     Bench {
         frames: frames
         emu_ns: total_emu_ns
@@ -113,14 +124,35 @@ fn run_headless_bench(
         ram_hash: ram_hash_of(core)
         audio_hash: audio_hash
         audio_samples: audio_count
+        wall_p50: wall_p50
+        wall_p99: wall_p99
+        target_interval_ns: FRAME_INTERVAL_NS
+        on_target_frames: on_target
     }
+}
+
+fn upload_frame(
+    mut sh: ui.Window,
+    image: ui.ImageId,
+    fb: dust_common.FrameBuffer,
+    mut canvas: Vec<u8>,
+) -> ui.ImageId needs { ui.WindowHost, desktop_core.CoreHost } {
+    let host: u64 = sh.host_handle()
+    if !image.is_none() && host != 0u64 && desktop_core.fb_is_contiguous_rgba(fb) {
+        let out: u64 = desktop_core.upload_fb_raw(host, image.raw.to_u64(), fb)
+        if out != 0u64 && out == image.raw.to_u64() {
+            return image
+        }
+    }
+    let (cw, ch) = fb.write_to_rgba_canvas(mut canvas)
+    sh.replace_image(image, canvas.view_of(), cw.to_u64(), ch.to_u64())
 }
 
 fn run_window_bench(
     mut core: dust_ds.DsCore,
     mut fb: dust_common.FrameBuffer,
     frames: u64,
-) -> Result<Bench, str> needs { ui.WindowHost, std.sys.Clock } {
+) -> Result<Bench, str> needs { ui.WindowHost, desktop_core.CoreHost, std.sys.Clock } {
     let sh: ui.Window = ui.Window.open(
         SCREEN_W.to_f32(), SCREEN_H.to_f32(), "Dust DS",
         ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {}
@@ -134,12 +166,14 @@ fn run_window_bench(
     let image: ui.ImageId = ui.ImageId.none()
     let emu_samples: Vec<u64> = Vec.with_capacity(frames)
     let present_samples: Vec<u64> = Vec.with_capacity(frames)
+    let wall_samples: Vec<u64> = Vec.with_capacity(frames)
     let total_emu_ns: u64 = 0u64
     let total_present_ns: u64 = 0u64
     let audio_hash: u64 = dust_common.fnv1a_init()
     let audio_count: u64 = 0u64
     let wall_start: u64 = std.sys.Clock.now()
     for f in 0u64..frames {
+        let frame_start: u64 = std.sys.Clock.now()
         core.set_input(deterministic_input(f))
         let t0: u64 = std.sys.Clock.now()
         let _ = core.run_frame(mut fb)
@@ -151,8 +185,7 @@ fn run_window_bench(
         audio_hash = hash_audio(audio_hash, a)
 
         let p0: u64 = std.sys.Clock.now()
-        let (cw, ch) = fb.write_to_rgba_canvas(mut canvas)
-        image = sh.replace_image(image, canvas.view_of(), cw.to_u64(), ch.to_u64())
+        image = upload_frame(mut sh, image, fb, mut canvas)
         let app: DsView = DsView { image: image }
         let kind: ui.engine.FrameKind = w.step_host(app, mut sh)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -161,10 +194,13 @@ fn run_window_bench(
         let present_dt: u64 = std.sys.Clock.now() - p0
         total_present_ns = total_present_ns + present_dt
         present_samples.push(present_dt)
+        wall_samples.push(std.sys.Clock.now() - frame_start)
     }
     let wall_ns: u64 = std.sys.Clock.now() - wall_start
+    let on_target: u64 = count_within(wall_samples.view_of(), FRAME_INTERVAL_NS)
     let (emu_p50, emu_p99) = dust_common.percentiles_ns(mut emu_samples)
     let (present_p50, present_p99) = dust_common.percentiles_ns(mut present_samples)
+    let (wall_p50, wall_p99) = dust_common.percentiles_ns(mut wall_samples)
     .Ok(Bench {
         frames: frames
         emu_ns: total_emu_ns
@@ -178,14 +214,54 @@ fn run_window_bench(
         ram_hash: ram_hash_of(core)
         audio_hash: audio_hash
         audio_samples: audio_count
+        wall_p50: wall_p50
+        wall_p99: wall_p99
+        target_interval_ns: FRAME_INTERVAL_NS
+        on_target_frames: on_target
     })
 }
 
+fn consume_slot(
+    mut slot: desktop_core.FrameSlot,
+    mut sh: ui.Window,
+    image: ui.ImageId,
+    mut canvas: Vec<u8>,
+    audio_on: bool,
+) -> ui.ImageId needs { ui.WindowHost, desktop_core.CoreHost, desktop_audio.DesktopAudio } {
+    if audio_on {
+        let _ = desktop_audio.queue(slot.audio.view_of())
+    }
+    upload_frame(mut sh, image, slot.fb, mut canvas)
+}
+
+fn consume_slot_at(
+    ui_slots: desktop_core.TripleShared,
+    idx: u64,
+    mut sh: ui.Window,
+    image: ui.ImageId,
+    mut canvas: Vec<u8>,
+    audio_on: bool,
+) -> ui.ImageId needs { ui.WindowHost, desktop_core.CoreHost, desktop_audio.DesktopAudio } {
+    if idx == 0u64 {
+        std.sync.Shared.with_mutex(ui_slots.slot0, { mut slot =>
+            consume_slot(mut slot, mut sh, image, mut canvas, audio_on)
+        })
+    } else if idx == 1u64 {
+        std.sync.Shared.with_mutex(ui_slots.slot1, { mut slot =>
+            consume_slot(mut slot, mut sh, image, mut canvas, audio_on)
+        })
+    } else {
+        std.sync.Shared.with_mutex(ui_slots.slot2, { mut slot =>
+            consume_slot(mut slot, mut sh, image, mut canvas, audio_on)
+        })
+    }
+}
+
 fn run_interactive(
-    mut core: dust_ds.DsCore,
-    mut fb: dust_common.FrameBuffer,
+    move core: dust_ds.DsCore,
+    move fb: dust_common.FrameBuffer,
     config: UiConfig,
-) -> u8 needs { ui.WindowHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs { ui.WindowHost, desktop_core.CoreHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, std.sys.Threads, std.sys.Clock, std.sys.Stdio } {
     let sh: ui.Window = ui.Window.open(
         SCREEN_W.to_f32(), SCREEN_H.to_f32(), "Dust DS",
         ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {}
@@ -197,6 +273,23 @@ fn run_interactive(
     let w: ui.Scene<u32> = ui.Scene.open<u32>(64u64, SCREEN_W.to_f32(), SCREEN_H.to_f32())
     let canvas: Vec<u8> = Vec.with_capacity<u8>(SCREEN_W * SCREEN_H * 4u64)
     let image: ui.ImageId = ui.ImageId.none()
+    let buffers: desktop_core.TripleBuffers = desktop_core.TripleBuffers.new(move fb)
+    let ui_slots: desktop_core.TripleShared = buffers.ui
+    let args: desktop_core.WorkerArgs = desktop_core.WorkerArgs {
+        core: move core
+        slots: buffers.worker
+        interval_ns: FRAME_INTERVAL_NS
+    }
+    let handle = match std.sys.Thread.spawn(args, { move a => desktop_core.worker_main(move a) }) {
+        .Ok(t) => t
+        .Err(e) => {
+            desktop_core.close_worker_args(move e.arg)
+            desktop_core.close_triple_shared(move ui_slots)
+            sh.close()
+            eprintln("error: failed to start emulation worker")
+            return 1u8
+        }
+    }
     let audio_on: bool = false
     if config.audio {
         if desktop_audio.open_default() == 0i32 {
@@ -268,13 +361,11 @@ fn run_interactive(
         }
         let inp0: dust_common.InputState = merge_input(held_buttons, pad)
         let inp: dust_common.InputState = merge_touch(inp0, touch_down, touch_x, touch_y)
-        core.set_input(inp)
-        let _ = core.run_frame(mut fb)
-        if audio_on {
-            let _ = desktop_audio.queue(core.audio_samples())
+        desktop_core.submit_input(ui_slots, inp)
+        let maybe_idx: Option<u64> = desktop_core.acquire_slot(ui_slots)
+        if maybe_idx is .Some(idx) {
+            image = consume_slot_at(ui_slots, idx, mut sh, image, mut canvas, audio_on)
         }
-        let (cw, ch) = fb.write_to_rgba_canvas(mut canvas)
-        image = sh.replace_image(image, canvas.view_of(), cw.to_u64(), ch.to_u64())
         let app: DsView = DsView { image: image }
         let kind: ui.engine.FrameKind = w.step_host(app, mut sh)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -285,6 +376,9 @@ fn run_interactive(
             std.sys.Clock.sleep(std.time.nanos(FRAME_INTERVAL_NS - elapsed))
         }
     }
+    desktop_core.request_stop(ui_slots)
+    let _worker_frames: u64 = std.sys.Thread.join(move handle)
+    desktop_core.close_triple_shared(move ui_slots)
     if pad_on {
         desktop_gamepad.close()
     }
@@ -295,7 +389,7 @@ fn run_interactive(
     0u8
 }
 
-fn run_cli() -> u8 needs { ui.WindowHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, std.sys.Host, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+fn run_cli() -> u8 needs { ui.WindowHost, desktop_core.CoreHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, std.sys.Threads, std.sys.Host, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let args: Vec<str> = std.os.args()
     let config: UiConfig = parse_args(args.view_of())
     if config.error.len() > 0u64 {
@@ -351,15 +445,19 @@ fn run_cli() -> u8 needs { ui.WindowHost, desktop_audio.DesktopAudio, desktop_ga
             }
         }
     }
-    run_interactive(mut core, mut fb, config)
+    run_interactive(move core, move fb, config)
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        provide { ui.WindowHost } {
-            provide { desktop_audio.DesktopAudio } {
-                provide { desktop_gamepad.GamepadHost } {
-                    run_cli()
+        provide { std.sys.Threads.Live } {
+            provide { desktop_core.CoreHost } {
+                provide { ui.WindowHost } {
+                    provide { desktop_audio.DesktopAudio } {
+                        provide { desktop_gamepad.GamepadHost } {
+                            run_cli()
+                        }
+                    }
                 }
             }
         }

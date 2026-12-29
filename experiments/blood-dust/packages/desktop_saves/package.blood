@@ -1,0 +1,9 @@
+Package {
+    name: "desktop_saves"
+    version: "0.1.0"
+    caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "dust_common" }
+        Dep { name: "dust_ds" }
+    ]
+}

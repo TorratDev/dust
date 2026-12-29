@@ -7,6 +7,8 @@ Package {
             "dust_gpu_create",
             "dust_gpu_destroy",
             "dust_gpu_render_fullscreen_quad",
+            "dust_gpu_present_framebuffer",
+            "dust_gpu_render_tiles",
             "dust_gpu_last_error"
         ]
     }

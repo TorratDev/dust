@@ -1,0 +1,264 @@
+namespace desktop_debug
+
+priv fn synthetic_core() -> Result<dust_ds.DsCore, str> {
+    let rom: Vec<u8> = dust_ds.build_synthetic_nds()
+    dust_ds.DsCore.from_bytes(rom.view_of())
+}
+
+test "hex view formats rows ascii and clamps visible range" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let data: [u8] = [
+        0x41u8, 0x42u8, 0x00u8, 0x7Fu8, 0x20u8, 0x7Eu8, 0xFFu8, 0x00u8,
+        0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8,
+        0x44u8, 0x45u8, 0x46u8, 0x47u8
+    ]
+    assert core.write_memory(0x0200_2000u64, data)
+    let lines: Vec<str> = hex_lines(core, 0x0200_2000u64, 20u64, 0u64, 4u64)
+    assert lines.len() == 2u64
+    assert lines[0].starts_with("02002000  ")
+    assert lines[0].contains("41 42 00 7f 20 7e ff 00 31 32 33 34 35 36 37 38")
+    assert lines[0].ends_with("|AB.. ~..12345678|")
+    assert lines[1].starts_with("02002010  ")
+    assert lines[1].contains("44 45 46 47")
+    assert lines[1].ends_with("|DEFG|")
+
+    let last: Vec<str> = hex_lines(core, 0x0200_2000u64, 20u64, 1u64, 99u64)
+    assert last.len() == 1u64
+    assert last[0] == lines[1]
+    assert hex_lines(core, 0x0200_2000u64, 20u64, 2u64, 4u64).len() == 0u64
+    assert hex_lines(core, 0x0200_2000u64, 20u64, 0u64, 0u64).len() == 0u64
+    assert hex_lines(core, 0x0200_2000u64, 0u64, 0u64, 4u64).len() == 0u64
+}
+
+test "hex view reads main ram and clamps final row" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert hex_row_count(0u64) == 0u64
+    assert hex_row_count(1u64) == 1u64
+    assert hex_row_count(16u64) == 1u64
+    assert hex_row_count(17u64) == 2u64
+
+    let lines: Vec<str> = main_ram_hex_lines(core, 0u64, 1u64)
+    assert lines.len() == 1u64
+    assert lines[0].starts_with("02000000  ")
+    assert lines[0].contains("18 00 9f e5")
+
+    let last: Vec<str> = main_ram_hex_lines(core, 262143u64, 4u64)
+    assert last.len() == 1u64
+    assert last[0].starts_with("023ffff0  ")
+    assert main_ram_hex_lines(core, 262144u64, 4u64).len() == 0u64
+}
+
+test "cpu snapshot matches arm9 and arm7 core state" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let _ = core.run_frame(mut fb)
+
+    let a9: CpuSnapshot = cpu_snapshot(core, true)
+    assert a9.is_arm9
+    assert a9.cpsr == core.arm9.cpsr
+    assert a9.pc == core.arm9.regs[15]
+    assert a9.sp == core.arm9.regs[13]
+    assert a9.lr == core.arm9.regs[14]
+    assert a9.halted == core.arm9.halted
+    assert a9.cycles == core.arm9.cycles
+    assert a9.cycles > 0u64
+    assert a9.thumb == ((a9.cpsr & dust_ds.DS_CPSR_T) != 0u32)
+    assert a9.irq_disabled == ((a9.cpsr & dust_ds.DS_CPSR_I) != 0u32)
+    assert a9.mode == (a9.cpsr & 0x1Fu32)
+    for i in 0u64..16u64 {
+        assert a9.regs[i] == core.arm9.regs[i]
+    }
+
+    let a7: CpuSnapshot = cpu_snapshot(core, false)
+    assert !a7.is_arm9
+    assert a7.cpsr == core.arm7.cpsr
+    assert a7.pc == core.arm7.regs[15]
+    assert a7.cycles == core.arm7.cycles
+    assert a7.cycles > 0u64
+    for i in 0u64..16u64 {
+        assert a7.regs[i] == core.arm7.regs[i]
+    }
+}
+
+test "rom info exposes synthetic header and metadata" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let info: RomInfo = rom_info(core)
+    assert info.title == "DUSTTEST"
+    assert info.publisher == "Homebrew"
+    assert info.title_id == 0u64
+    assert info.console == "Nintendo DS"
+    assert info.game_code == "DUST"
+    assert info.maker_code == "00"
+    assert info.version == 3u8
+    assert info.size_bytes == 0x20000u64
+    assert info.size_bytes == core.rom_bytes.len()
+    assert info.arm9_entry == 0x0200_0000u32
+    assert info.arm7_entry == 0x0238_0000u32
+}
+
+test "vram summary reads bg registers tilemap palette and oam" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let before: VramSummary = vram_summary(core, true)
+
+    assert core.write_memory(0x0400_0240u64, [0x81u8])
+    assert core.write_memory(0x0400_0000u64, [0x01u8, 0x11u8, 0x01u8, 0x00u8])
+    assert core.write_memory(0x0400_0008u64, [0x89u8, 0x43u8])
+    assert core.write_memory(0x0600_1800u64, [0x01u8, 0x00u8, 0x02u8, 0x00u8])
+    assert core.write_memory(0x0500_0000u64, [0x1Fu8, 0x00u8, 0x00u8, 0x7Cu8])
+    assert core.write_memory(0x0700_0000u64, [
+        0x10u8, 0x00u8, 0x14u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8
+    ])
+
+    let s: VramSummary = vram_summary(core, true)
+    assert s.engine_a
+    assert s.dispcnt == 0x0001_1101u32
+    assert s.bg_mode == 1u8
+    assert s.obj_enabled
+    assert s.bg_enabled_mask == 1u8
+    assert s.bgs.len() == 4u64
+    let bg0: BgView = s.bgs[0]
+    assert bg0.index == 0u8
+    assert bg0.enabled
+    assert bg0.priority == 1u8
+    assert bg0.char_base == 0x8000u32
+    assert bg0.screen_base == 0x1800u32
+    assert bg0.color_256
+    assert bg0.size == 1u8
+    assert !bg0.overflow
+    assert bg0.tile_count == 2u32
+    assert bg0.map_hash != 0u64
+    assert !s.bgs[1].enabled
+    assert s.bgs[1].tile_count == 0u32
+    assert s.bgs[1].map_hash == 0u64
+    assert s.oam_used == 1u32
+    assert s.palette_hash != before.palette_hash
+    assert s.oam_hash != before.oam_hash
+    assert s.vram_hash != before.vram_hash
+    assert s.vram_nonzero == 2u64
+
+    let again: VramSummary = vram_summary(core, true)
+    assert again.palette_hash == s.palette_hash
+    assert again.oam_hash == s.oam_hash
+    assert again.vram_hash == s.vram_hash
+    assert again.bgs[0].map_hash == bg0.map_hash
+    assert again.bgs[0].tile_count == 2u32
+}
+
+test "vram summary engine b is separate and deterministic" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let a: VramSummary = vram_summary(core, true)
+    let b: VramSummary = vram_summary(core, false)
+    assert !b.engine_a
+    assert b.dispcnt == 0u32
+    assert b.bg_mode == 0u8
+    assert !b.obj_enabled
+    assert b.bg_enabled_mask == 0u8
+    assert b.oam_used == 0u32
+    assert b.vram_hash == a.vram_hash
+    assert b.vram_nonzero == a.vram_nonzero
+
+    assert core.write_memory(0x0500_0400u64, [0xAAu8, 0x55u8])
+    assert core.write_memory(0x0700_0400u64, [0x01u8, 0x00u8])
+    let b2: VramSummary = vram_summary(core, false)
+    assert b2.palette_hash != b.palette_hash
+    assert b2.oam_hash != b.oam_hash
+    assert b2.oam_used == 1u32
+    let a2: VramSummary = vram_summary(core, true)
+    assert a2.palette_hash == a.palette_hash
+    assert a2.oam_hash == a.oam_hash
+}
+
+test "audio summary exposes channels and sample hash" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    dust_ds.ds_mem_write16(mut core.mem, false, 0x0400_0500u32, 0x007Fu16)
+    dust_ds.ds_mem_write32(mut core.mem, false, 0x0400_0400u32, 0xA040_007Fu32)
+    dust_ds.ds_mem_write32(mut core.mem, false, 0x0400_0404u32, 0x0200_0000u32)
+    dust_ds.ds_mem_write16(mut core.mem, false, 0x0400_0408u32, 0x1000u16)
+    dust_ds.ds_mem_write16(mut core.mem, false, 0x0400_040Au32, 0x0000u16)
+    dust_ds.ds_mem_write32(mut core.mem, false, 0x0400_040Cu32, 0x0000_0010u32)
+
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let _ = core.run_frame(mut fb)
+
+    let s: AudioSummary = audio_summary(core)
+    let samples: [i16] = core.audio_samples()
+    assert s.sample_rate == 32768u32
+    assert s.control == 0x7Fu16
+    assert s.master_volume == 128i64
+    assert s.samples == samples.len()
+    assert s.samples > 0u64
+    assert s.frames == samples.len() / 2u64
+    assert s.generated == core.spu.samples_generated
+    let expect_hash: u64 = dust_common.fnv1a_init()
+    for i in 0u64..samples.len() {
+        expect_hash = dust_common.fnv1a_u16(expect_hash, samples[i].to_u16())
+    }
+    assert s.sample_hash == expect_hash
+    let again: AudioSummary = audio_summary(core)
+    assert again.sample_hash == s.sample_hash
+    assert s.channels.len() == 16u64
+    let ch0: AudioChannelView = s.channels[0]
+    assert ch0.index == 0u8
+    assert ch0.active
+    assert ch0.format == 1u8
+    assert ch0.format_name == "PCM16"
+    assert ch0.volume == 128i32
+    assert ch0.pan == 64i32
+    assert ch0.repeat_mode == 0u8
+    assert ch0.src_addr == 0x0200_0000u32
+    assert ch0.timer_reload == 0x1000u32
+    assert s.channels[1].index == 1u8
+    assert !s.channels[1].active
+    assert s.channels[15].index == 15u8
+}
+
+test "disasm decodes data processing and register shifts" {
+    assert disassemble_arm(0xE3A0_0018u32, 0u32) == "mov r0, #0x18"
+    assert disassemble_arm(0xE281_1001u32, 0u32) == "add r1, r1, #0x1"
+    assert disassemble_arm(0xE350_0005u32, 0u32) == "cmp r0, #0x5"
+    assert disassemble_arm(0xE252_2001u32, 0u32) == "subs r2, r2, #0x1"
+    assert disassemble_arm(0x0281_1001u32, 0u32) == "addeq r1, r1, #0x1"
+    assert disassemble_arm(0xE080_4181u32, 0u32) == "add r4, r0, r1, lsl #3"
+    assert disassemble_arm(0xE1A0_6086u32, 0u32) == "mov r6, r6, lsl #1"
+}
+
+test "disasm decodes branches bx and bl" {
+    assert disassemble_arm(0xEA00_0002u32, 0x0200_0000u32) == "b 0x02000010"
+    assert disassemble_arm(0xEAFF_FFFEu32, 0x0200_0288u32) == "b 0x02000288"
+    assert disassemble_arm(0xEB00_0010u32, 0x0200_0000u32) == "bl 0x02000048"
+    assert disassemble_arm(0xE12F_FF1Eu32, 0u32) == "bx lr"
+    assert disassemble_arm(0x112F_FF1Eu32, 0u32) == "bxne lr"
+    assert disassemble_arm(0xE12F_FF30u32, 0u32) == "blx r0"
+}
+
+test "disasm decodes ldr str addressing and unknown words" {
+    assert disassemble_arm(0xE59F_0018u32, 0u32) == "ldr r0, [pc, #0x18]"
+    assert disassemble_arm(0xE580_1000u32, 0u32) == "str r1, [r0]"
+    assert disassemble_arm(0xE58A_8100u32, 0u32) == "str r8, [r10, #0x100]"
+    assert disassemble_arm(0xE79A_7009u32, 0u32) == "ldr r7, [r10, r9]"
+    assert disassemble_arm(0xE4A0_1004u32, 0u32) == "str r1, [r0], #0x4"
+    assert disassemble_arm(0xE5D0_0000u32, 0u32) == "ldrb r0, [r0]"
+    assert disassemble_arm(0xE51F_0010u32, 0u32) == "ldr r0, [pc, #-0x10]"
+    assert disassemble_arm(0xEF00_0000u32, 0u32) == ".word 0xef000000"
+}

@@ -7,6 +7,7 @@ Package {
         Dep { name: "dust_ds" }
         Dep { name: "desktop_audio", allow_ffi: true }
         Dep { name: "desktop_gamepad", allow_ffi: true }
+        Dep { name: "desktop_core", caps: [.Clock], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.tokens", source: .Blood }
     ]

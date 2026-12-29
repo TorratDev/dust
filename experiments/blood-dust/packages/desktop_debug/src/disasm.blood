@@ -1,0 +1,229 @@
+namespace desktop_debug
+
+// Minimal ARM (ARMv4T/v5TE subset) disassembler for debug views:
+// branches, BX/BLX, LDR/STR, and basic data processing.
+
+priv fn cond_suffix(cond: u32) -> str {
+    match cond {
+        0u32 => "eq"
+        1u32 => "ne"
+        2u32 => "cs"
+        3u32 => "cc"
+        4u32 => "mi"
+        5u32 => "pl"
+        6u32 => "vs"
+        7u32 => "vc"
+        8u32 => "hi"
+        9u32 => "ls"
+        10u32 => "ge"
+        11u32 => "lt"
+        12u32 => "gt"
+        13u32 => "le"
+        14u32 => ""
+        _ => "nv"
+    }
+}
+
+priv fn reg_name(r: u32) -> str {
+    match r {
+        0u32 => "r0"
+        1u32 => "r1"
+        2u32 => "r2"
+        3u32 => "r3"
+        4u32 => "r4"
+        5u32 => "r5"
+        6u32 => "r6"
+        7u32 => "r7"
+        8u32 => "r8"
+        9u32 => "r9"
+        10u32 => "r10"
+        11u32 => "r11"
+        12u32 => "r12"
+        13u32 => "sp"
+        14u32 => "lr"
+        _ => "pc"
+    }
+}
+
+priv fn hex_u32(v: u32) -> str {
+    std.text.fmt_hex_u64(v.to_u64(), 1u64)
+}
+
+priv fn hex_addr(v: u32) -> str {
+    std.text.fmt_hex_u64(v.to_u64(), 8u64)
+}
+
+priv fn shift_name(t: u32) -> str {
+    match t & 3u32 {
+        0u32 => "lsl"
+        1u32 => "lsr"
+        2u32 => "asr"
+        _ => "ror"
+    }
+}
+
+@overflow(wrap)
+priv fn ror32(v: u32, amt: u32) -> u32 {
+    let s: u32 = amt & 31u32
+    if s == 0u32 {
+        return v
+    }
+    (v >> s) | (v << (32u32 - s))
+}
+
+priv fn immediate_operand(word: u32) -> u32 {
+    let imm: u32 = word & 0xFFu32
+    let rot: u32 = ((word >> 8u32) & 0xFu32) * 2u32
+    ror32(imm, rot)
+}
+
+priv fn operand2(word: u32) -> str {
+    if (word & (1u32 << 25u32)) != 0u32 {
+        return "#0x${hex_u32(immediate_operand(word))}"
+    }
+    let rm: u32 = word & 0xFu32
+    let by_reg: bool = (word & (1u32 << 4u32)) != 0u32
+    let st: u32 = (word >> 5u32) & 3u32
+    if by_reg {
+        let rs: u32 = (word >> 8u32) & 0xFu32
+        return "${reg_name(rm)}, ${shift_name(st)} ${reg_name(rs)}"
+    }
+    let sa: u32 = (word >> 7u32) & 0x1Fu32
+    if sa == 0u32 && st == 0u32 {
+        return reg_name(rm)
+    }
+    "${reg_name(rm)}, ${shift_name(st)} #${sa}"
+}
+
+@overflow(wrap)
+priv fn branch_target(word: u32, pc: u32) -> u32 {
+    let raw: u32 = word & 0x00FF_FFFFu32
+    let off: i64 = if (raw & 0x0080_0000u32) != 0u32 {
+        raw.to_i64() - 0x0100_0000i64
+    } else {
+        raw.to_i64()
+    }
+    let target: i64 = pc.to_i64() + 8i64 + off * 4i64
+    (target & 0xFFFF_FFFFi64).to_u32()
+}
+
+priv fn dp_opcode_name(op: u32) -> str {
+    match op {
+        0u32 => "and"
+        1u32 => "eor"
+        2u32 => "sub"
+        3u32 => "rsb"
+        4u32 => "add"
+        5u32 => "adc"
+        6u32 => "sbc"
+        7u32 => "rsc"
+        8u32 => "tst"
+        9u32 => "teq"
+        10u32 => "cmp"
+        11u32 => "cmn"
+        12u32 => "orr"
+        13u32 => "mov"
+        14u32 => "bic"
+        _ => "mvn"
+    }
+}
+
+priv fn offset_register(word: u32, negative: bool) -> str {
+    let rm: u32 = word & 0xFu32
+    let by_reg: bool = (word & (1u32 << 4u32)) != 0u32
+    let st: u32 = (word >> 5u32) & 3u32
+    let sign: str = if negative { "-" } else { "" }
+    let base: str = "${sign}${reg_name(rm)}"
+    if by_reg {
+        let rs: u32 = (word >> 8u32) & 0xFu32
+        return "${base}, ${shift_name(st)} ${reg_name(rs)}"
+    }
+    let sa: u32 = (word >> 7u32) & 0x1Fu32
+    if sa != 0u32 || st != 0u32 {
+        return "${base}, ${shift_name(st)} #${sa}"
+    }
+    base
+}
+
+priv fn disasm_single_transfer(word: u32, cond: str) -> str {
+    let load: bool = (word & (1u32 << 20u32)) != 0u32
+    let byte: bool = (word & (1u32 << 22u32)) != 0u32
+    let add: bool = (word & (1u32 << 23u32)) != 0u32
+    let pre: bool = (word & (1u32 << 24u32)) != 0u32
+    let writeback: bool = (word & (1u32 << 21u32)) != 0u32
+    let rn: u32 = (word >> 16u32) & 0xFu32
+    let rd: u32 = (word >> 12u32) & 0xFu32
+    let base: str = if load { "ldr" } else { "str" }
+    let b_suffix: str = if byte { "b" } else { "" }
+    let name: str = "${base}${cond}${b_suffix}"
+
+    let by_imm: bool = (word & (1u32 << 25u32)) == 0u32
+    let imm: u32 = word & 0xFFFu32
+    let offset_text: str = ""
+    if by_imm {
+        if imm != 0u32 {
+            if add {
+                offset_text = "#0x${hex_u32(imm)}"
+            } else {
+                offset_text = "#-0x${hex_u32(imm)}"
+            }
+        }
+    } else {
+        offset_text = offset_register(word, !add)
+    }
+
+    if pre {
+        if offset_text.len() == 0u64 {
+            let bang: str = if writeback { "!" } else { "" }
+            return "${name} ${reg_name(rd)}, [${reg_name(rn)}]${bang}"
+        }
+        let bang: str = if writeback { "!" } else { "" }
+        return "${name} ${reg_name(rd)}, [${reg_name(rn)}, ${offset_text}]${bang}"
+    }
+    if offset_text.len() == 0u64 {
+        return "${name} ${reg_name(rd)}, [${reg_name(rn)}]"
+    }
+    "${name} ${reg_name(rd)}, [${reg_name(rn)}], ${offset_text}"
+}
+
+priv fn disasm_data_processing(word: u32, cond: str) -> str {
+    let op: u32 = (word >> 21u32) & 0xFu32
+    let set_flags: bool = (word & (1u32 << 20u32)) != 0u32
+    let rn: u32 = (word >> 16u32) & 0xFu32
+    let rd: u32 = (word >> 12u32) & 0xFu32
+    let is_compare: bool = op >= 8u32 && op <= 11u32
+    let s_suffix: str = if set_flags && !is_compare { "s" } else { "" }
+    let name: str = "${dp_opcode_name(op)}${cond}${s_suffix}"
+    let op2: str = operand2(word)
+    if is_compare {
+        return "${name} ${reg_name(rn)}, ${op2}"
+    }
+    if op == 13u32 || op == 14u32 {
+        return "${name} ${reg_name(rd)}, ${op2}"
+    }
+    "${name} ${reg_name(rd)}, ${reg_name(rn)}, ${op2}"
+}
+
+pub fn disassemble_arm(word: u32, pc: u32) -> str {
+    let cond: u32 = (word >> 28u32) & 0xFu32
+    let cs: str = cond_suffix(cond)
+
+    if (word & 0x0FFF_FFF0u32) == 0x012F_FF10u32 {
+        return "bx${cs} ${reg_name(word & 0xFu32)}"
+    }
+    if (word & 0x0FFF_FFF0u32) == 0x012F_FF30u32 {
+        return "blx${cs} ${reg_name(word & 0xFu32)}"
+    }
+    if (word & 0x0E00_0000u32) == 0x0A00_0000u32 {
+        let link: bool = (word & (1u32 << 24u32)) != 0u32
+        let op: str = if link { "bl" } else { "b" }
+        return "${op}${cs} 0x${hex_addr(branch_target(word, pc))}"
+    }
+    if (word & 0x0C00_0000u32) == 0x0400_0000u32 {
+        return disasm_single_transfer(word, cs)
+    }
+    if (word & 0x0C00_0000u32) == 0x0000_0000u32 {
+        return disasm_data_processing(word, cs)
+    }
+    ".word 0x${hex_addr(word)}"
+}

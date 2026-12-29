@@ -5,7 +5,8 @@ namespace dust_desktop_control
 
 pub const MAX_ROM_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 pub const MAX_MEMORY_READ_BYTES: u64 = 1024u64 * 1024u64
-pub const PROTOCOL_VERSION: str = "0.1.0"
+pub const MAX_STATE_BYTES: u64 = 544u64 * 1024u64 * 1024u64
+pub const PROTOCOL_VERSION: str = "0.2.0"
 
 pub fn encode_ppm(img: FrameImage) -> Vec<u8> {
     let header: str = "P6\n${img.width} ${img.height}\n255\n"
@@ -35,6 +36,158 @@ pub fn status_json(st: SessionStatus) -> str {
 
 fn hex_u64(v: u64) -> str {
     std.text.fmt_hex_u64(v, 16u64)
+}
+
+fn button_mask(name: str) -> u32 {
+    if name == "A" { dust_common.BTN_A }
+    else if name == "B" { dust_common.BTN_B }
+    else if name == "X" { dust_common.BTN_X }
+    else if name == "Y" { dust_common.BTN_Y }
+    else if name == "L" { dust_common.BTN_L }
+    else if name == "R" { dust_common.BTN_R }
+    else if name == "ZL" { dust_common.BTN_ZL }
+    else if name == "ZR" { dust_common.BTN_ZR }
+    else if name == "UP" { dust_common.BTN_UP }
+    else if name == "DOWN" { dust_common.BTN_DOWN }
+    else if name == "LEFT" { dust_common.BTN_LEFT }
+    else if name == "RIGHT" { dust_common.BTN_RIGHT }
+    else if name == "START" { dust_common.BTN_START }
+    else if name == "SELECT" { dust_common.BTN_SELECT }
+    else if name == "L3" { dust_common.BTN_L3 }
+    else if name == "R3" { dust_common.BTN_R3 }
+    else if name == "HOME" { dust_common.BTN_HOME }
+    else if name == "CAPTURE" { dust_common.BTN_CAPTURE }
+    else if name == "DEBUG" { dust_common.BTN_DEBUG }
+    else { 0u32 }
+}
+
+fn parse_buttons(params: std.json.Value, id: str) -> Result<u32, RpcError> {
+    match json_get(params, "buttons") {
+        .None => .Ok(0u32)
+        .Some(v) => match v {
+            std.json.Value.List { items } => {
+                let mask: u32 = 0u32
+                for i in 0u64..items.len() {
+                    let name: str = match items[i].as_str() {
+                        .Some(s) => s
+                        .None => return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"buttons\" entries must be strings"))
+                    }
+                    let bit: u32 = button_mask(name)
+                    if bit == 0u32 {
+                        return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: unknown button \"${name}\""))
+                    }
+                    mask = mask | bit
+                }
+                .Ok(mask)
+            }
+            _ => match v.as_u64() {
+                .Some(n) => {
+                    if n > 0xFFFF_FFFFu64 {
+                        return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"buttons\" bitmask exceeds u32"))
+                    }
+                    .Ok(n.to_u32())
+                }
+                .None => .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"buttons\" must be a u32 bitmask or string array"))
+            }
+        }
+    }
+}
+
+fn input_axis(params: std.json.Value, key: str, id: str) -> Result<i16, RpcError> {
+    match json_get(params, key) {
+        .None => .Ok(0i16)
+        .Some(v) => match v.as_i64() {
+            .Some(n) => {
+                if n < -32768i64 || n > 32767i64 {
+                    return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"${key}\" must be in -32768..32767"))
+                }
+                .Ok(n.to_i16())
+            }
+            .None => .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"${key}\" must be an integer"))
+        }
+    }
+}
+
+fn input_touch_coord(params: std.json.Value, key: str, id: str) -> Result<u16, RpcError> {
+    match json_get(params, key) {
+        .None => .Ok(0u16)
+        .Some(v) => match v.as_u64() {
+            .Some(n) => {
+                if n > 65535u64 {
+                    return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"${key}\" must be in 0..65535"))
+                }
+                .Ok(n.to_u16())
+            }
+            .None => .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"${key}\" must be an integer"))
+        }
+    }
+}
+
+fn parse_input(params: std.json.Value, id: str) -> Result<dust_common.InputState, RpcError> {
+    let input: dust_common.InputState = dust_common.InputState.default()
+    input.buttons = match parse_buttons(params, id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    input.lx = match input_axis(params, "lx", id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    input.ly = match input_axis(params, "ly", id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    input.rx = match input_axis(params, "rx", id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    input.ry = match input_axis(params, "ry", id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    match json_get(params, "touch_down") {
+        .None => {}
+        .Some(v) => match v.as_bool() {
+            .Some(b) => {
+                input.touch_down = if b { 1u8 } else { 0u8 }
+            }
+            .None => return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"touch_down\" must be a boolean"))
+        }
+    }
+    input.touch_x = match input_touch_coord(params, "touch_x", id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    input.touch_y = match input_touch_coord(params, "touch_y", id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(input)
+}
+
+fn hash_audio_samples(samples: [i16]) -> u64 {
+    let h: u64 = dust_common.fnv1a_init()
+    for i in 0u64..samples.len() {
+        h = dust_common.fnv1a_u16(h, samples[i].to_u16())
+    }
+    h
+}
+
+fn samples_json(samples: [i16]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + samples.len() * 8u64)
+    out.push_str("[")
+    for i in 0u64..samples.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        out.push_i64(samples[i].to_i64())
+    }
+    out.push_str("]")
+    std.bytes.to_str(out.view_of()) ?? "[]"
+}
+
+fn state_hash_hex(data: [u8]) -> str {
+    hex_u64(dust_common.fnv1a_bytes(dust_common.fnv1a_init(), data))
 }
 
 fn check_params(params: std.json.Value, id: str) -> Result<(), RpcError> {
@@ -98,6 +251,124 @@ pub fn dispatch_call<T: Session>(
             .Ok(st) => return .Ok(status_json(st))
             .Err(msg) => return .Err(rpc_error(id, RPC_SERVER_ERROR, msg))
         }
+    }
+    if method == "reset" {
+        match dust_desktop_control.Session.reset(mut session) {
+            .Ok(st) => return .Ok(status_json(st))
+            .Err(msg) => return .Err(rpc_error(id, RPC_SERVER_ERROR, msg))
+        }
+    }
+    if method == "set_input" {
+        let input: dust_common.InputState = match parse_input(params, id) {
+            .Ok(i) => i
+            .Err(e) => return .Err(e)
+        }
+        match dust_desktop_control.Session.set_input(mut session, input) {
+            .Ok(st) => return .Ok(status_json(st))
+            .Err(msg) => return .Err(rpc_error(id, RPC_SERVER_ERROR, msg))
+        }
+    }
+    if method == "save_state" {
+        let state: Vec<u8> = match dust_desktop_control.Session.save_state(mut session) {
+            .Ok(data) => data
+            .Err(msg) => return .Err(rpc_error(id, RPC_SERVER_ERROR, msg))
+        }
+        let hash: str = state_hash_hex(state.view_of())
+        match json_get(params, "path") {
+            .Some(v) => {
+                let path: str = match v.as_str() {
+                    .Some(p) => p
+                    .None => return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"path\" must be a non-empty string"))
+                }
+                if path.len() == 0u64 {
+                    return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"path\" must be a non-empty string"))
+                }
+                try {
+                    std.sys.Fs.write_atomic(path, state.view_of())?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        return .Err(rpc_error(id, RPC_SERVER_ERROR, "failed to write state: ${path}"))
+                    }
+                }
+                return .Ok("{\"path\":${jstr(path)},\"bytes\":${state.len()},\"hash\":${jstr(hash)}}")
+            }
+            .None => {
+                let b64: str = std.enc.base64_str(state.view_of(), .Standard)
+                return .Ok("{\"bytes\":${state.len()},\"hash\":${jstr(hash)},\"base64\":${jstr(b64)}}")
+            }
+        }
+    }
+    if method == "load_state" {
+        let data: Vec<u8> = match json_get(params, "path") {
+            .Some(v) => {
+                let path: str = match v.as_str() {
+                    .Some(p) => p
+                    .None => return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"path\" must be a non-empty string"))
+                }
+                if path.len() == 0u64 {
+                    return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"path\" must be a non-empty string"))
+                }
+                let file: std.bytes.Bytes = try {
+                    std.sys.Fs.read_regular_bounded(path, MAX_STATE_BYTES)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        return .Err(rpc_error(id, RPC_SERVER_ERROR, "failed to read state: ${path}"))
+                    }
+                }
+                let out: Vec<u8> = Vec.with_capacity(file.len())
+                out.push_bytes(file.view_of())
+                out
+            }
+            .None => match json_get(params, "base64") {
+                .Some(v) => {
+                    let raw: str = match v.as_str() {
+                        .Some(s) => s
+                        .None => return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"base64\" must be a string"))
+                    }
+                    if raw.len() == 0u64 {
+                        return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"base64\" must be non-empty"))
+                    }
+                    let max_b64: u64 = ((MAX_STATE_BYTES + 2u64) / 3u64) * 4u64
+                    if raw.len() > max_b64 {
+                        return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"base64\" exceeds ${MAX_STATE_BYTES} decoded bytes"))
+                    }
+                    let encoded: Vec<u8> = std.bytes.of_str(raw)
+                    try {
+                        std.enc.base64_decode_vec(encoded.view_of(), .Standard)?
+                    } catch {
+                        std.Malformed { .. } => {
+                            return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: invalid base64 data"))
+                        }
+                    }
+                }
+                .None => {
+                    return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: expected \"path\" or \"base64\""))
+                }
+            }
+        }
+        match dust_desktop_control.Session.load_state(mut session, data.view_of()) {
+            .Ok(st) => return .Ok(status_json(st))
+            .Err(msg) => return .Err(rpc_error(id, RPC_SERVER_ERROR, msg))
+        }
+    }
+    if method == "audio_hash" {
+        let samples: Vec<i16> = match dust_desktop_control.Session.audio_samples(mut session) {
+            .Ok(s) => s
+            .Err(msg) => return .Err(rpc_error(id, RPC_SERVER_ERROR, msg))
+        }
+        let hash: u64 = hash_audio_samples(samples.view_of())
+        return .Ok("{\"hash\":${jstr(hex_u64(hash))},\"samples\":${samples.len()}}")
+    }
+    if method == "audio_samples" {
+        let samples: Vec<i16> = match dust_desktop_control.Session.audio_samples(mut session) {
+            .Ok(s) => s
+            .Err(msg) => return .Err(rpc_error(id, RPC_SERVER_ERROR, msg))
+        }
+        return .Ok("{\"count\":${samples.len()},\"samples\":${samples_json(samples.view_of())}}")
+    }
+    if method == "fb_hash" {
+        let st: SessionStatus = dust_desktop_control.Session.status(session)
+        return .Ok("{\"hash\":${jstr(hex_u64(st.fb_hash))},\"width\":${st.width},\"height\":${st.height}}")
     }
     if method == "screenshot" {
         let path: str = match require_str(params, "path", id) {

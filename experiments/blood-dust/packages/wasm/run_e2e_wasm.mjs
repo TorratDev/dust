@@ -67,21 +67,101 @@ if (
     dv.setUint32(romPtr + 0x200, 0xeafffffe, true);
     dv.setUint32(romPtr + 0x280, 0xeafffffe, true);
 
+    if (
+      typeof exports.dust_wasm_save_state !== "function" ||
+      typeof exports.dust_wasm_load_state !== "function"
+    ) {
+      console.error("missing wasm exports: dust_wasm_save_state / dust_wasm_load_state");
+      process.exit(1);
+    }
+
     const handle = exports.dust_wasm_create(0, romPtr, romSize);
     if (handle === 0n) {
       console.error("dust_wasm_create returned null handle");
       process.exit(1);
     }
+
+    // Savestate ABI: size query, too-small buffer, invalid bytes, round-trip.
+    const neededPtr = exports.blood_alloc(8, 8) >>> 0;
+    const stateQuery = exports.dust_wasm_save_state(handle, 0, 0, neededPtr, 1);
+    const needed = Number(new DataView(exports.memory.buffer).getBigUint64(neededPtr, true));
+    if (stateQuery !== -2 || needed <= 0) {
+      console.error(`save_state query failed: rc=${stateQuery} needed=${needed}`);
+      process.exit(1);
+    }
+    const statePtr = exports.blood_alloc(needed, 16) >>> 0;
+    if (statePtr === 0) {
+      console.error(`save_state buffer allocation failed: need=${needed}`);
+      process.exit(1);
+    }
+    const stateSmall = exports.dust_wasm_save_state(handle, statePtr, needed - 1, neededPtr, 1);
+    const neededAfterSmall = Number(new DataView(exports.memory.buffer).getBigUint64(neededPtr, true));
+    if (stateSmall !== -2 || neededAfterSmall !== needed) {
+      console.error(`save_state small buffer failed: rc=${stateSmall} needed=${neededAfterSmall}`);
+      process.exit(1);
+    }
+    const stateSave = exports.dust_wasm_save_state(handle, statePtr, needed, neededPtr, 1);
+    if (stateSave !== 0) {
+      console.error(`save_state copy failed: rc=${stateSave}`);
+      process.exit(1);
+    }
+    const savedBytes = new Uint8Array(exports.memory.buffer, statePtr, needed).slice();
+
+    for (let f = 0; f < 3; f++) {
+      exports.dust_wasm_set_input(handle, 1, 0, 0, 0, 0, 0, 0, 0);
+      const rc = exports.dust_wasm_run_frame(handle, fbPtr, fbPixels, 0, 0);
+      if (rc < 0) {
+        console.error(`run_frame failed during savestate setup: rc=${rc} frame=${f}`);
+        process.exit(1);
+      }
+    }
+
+    const badPtr = exports.blood_alloc(4, 16) >>> 0;
+    new Uint8Array(exports.memory.buffer).set([0x42, 0x41, 0x44, 0x21], badPtr);
+    const loadBad = exports.dust_wasm_load_state(handle, badPtr, 4);
+    const badHandleSave = exports.dust_wasm_save_state(0n, statePtr, needed, neededPtr, 1);
+    const badHandleLoad = exports.dust_wasm_load_state(0n, badPtr, 4);
+    if (loadBad >= 0 || badHandleSave !== -1 || badHandleLoad !== -1) {
+      console.error(
+        `savestate error cases failed: invalid=${loadBad} badSave=${badHandleSave} badLoad=${badHandleLoad}`
+      );
+      process.exit(1);
+    }
+
+    new Uint8Array(exports.memory.buffer).set(savedBytes, statePtr);
+    const stateLoad = exports.dust_wasm_load_state(handle, statePtr, needed);
+    const stateResave = exports.dust_wasm_save_state(handle, statePtr, needed, neededPtr, 1);
+    const resavedBytes = new Uint8Array(exports.memory.buffer, statePtr, needed);
+    let roundtripEqual = stateLoad === 0 && stateResave === 0 && resavedBytes.length === savedBytes.length;
+    for (let i = 0; roundtripEqual && i < savedBytes.length; i++) {
+      if (resavedBytes[i] !== savedBytes[i]) roundtripEqual = false;
+    }
+    if (!roundtripEqual) {
+      console.error(`savestate roundtrip mismatch: load=${stateLoad} resave=${stateResave}`);
+      process.exit(1);
+    }
+
     const rcIn = exports.dust_wasm_set_input(handle, 1, 0, 0, 0, 0, 0, 0, 0);
     const rcRun = exports.dust_wasm_run_frame(handle, fbPtr, fbPixels, 0, 0);
     const rcRst = exports.dust_wasm_reset(handle);
     const rcDel = exports.dust_wasm_destroy(handle);
-    if (rcIn !== 0 || rcRun < 0 || rcRst !== 0 || rcDel !== 0) {
-      console.error(`handle lifecycle failed: in=${rcIn} run=${rcRun} rst=${rcRst} del=${rcDel}`);
+    const staleHandleSave = exports.dust_wasm_save_state(handle, statePtr, needed, neededPtr, 1);
+    const staleHandleLoad = exports.dust_wasm_load_state(handle, statePtr, needed);
+    if (
+      rcIn !== 0 || rcRun < 0 || rcRst !== 0 || rcDel !== 0 ||
+      staleHandleSave !== -1 || staleHandleLoad !== -1
+    ) {
+      console.error(
+        `handle lifecycle failed: in=${rcIn} run=${rcRun} rst=${rcRst} del=${rcDel} staleSave=${staleHandleSave} staleLoad=${staleHandleLoad}`
+      );
       process.exit(1);
     }
+    exports.blood_free(statePtr, needed);
+    exports.blood_free(neededPtr, 8);
+    exports.blood_free(badPtr, 4);
     exports.blood_free(fbPtr, fbPixels * 4);
     exports.blood_free(romPtr, romSize);
-    console.log("WASM_LIFECYCLE ok=1");
+    console.log(`WASM_LIFECYCLE ok=1 state_bytes=${needed}`);
+    console.log("WASM_SAVESTATE ok=1 roundtrip=1 errors=1");
   }
 }

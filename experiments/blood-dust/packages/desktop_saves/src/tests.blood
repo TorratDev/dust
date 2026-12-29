@@ -1,0 +1,433 @@
+namespace desktop_saves
+
+priv fn test_state_bytes() -> Vec<u8> {
+    let state: Vec<u8> = Vec.with_capacity(12u64)
+    state.push_bytes([68u8, 83u8, 83u8, 86u8, 8u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8])
+    state
+}
+
+priv fn test_meta(slot_id: u32, name: str) -> SaveMetadata {
+    SaveMetadata {
+        slot_id: slot_id
+        name: name.clone()
+        frame: 42u64
+        timestamp: 1_700_000_000u64
+        rom_hash: 0x1122_3344_5566_7788u64
+        title: "DUSTTEST"
+        state_len: 12u64
+        fb_hash: 0xAABB_CCDD_EEFF_0011u64
+    }
+}
+
+priv fn test_dummy_meta() -> SaveMetadata {
+    SaveMetadata {
+        slot_id: 0u32
+        name: ""
+        frame: 0u64
+        timestamp: 0u64
+        rom_hash: 0u64
+        title: ""
+        state_len: 0u64
+        fb_hash: 0u64
+    }
+}
+
+priv fn test_copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn expect_unit(r: Result<(), str>) {
+    match r {
+        .Ok(()) => {}
+        .Err(_) => { assert false }
+    }
+}
+
+priv fn expect_bytes(r: Result<Vec<u8>, str>) -> Vec<u8> {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(_) => { assert false; Vec.with_capacity<u8>(0u64) }
+    }
+}
+
+priv fn expect_meta(r: Result<SaveMetadata, str>) -> SaveMetadata {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(_) => { assert false; test_dummy_meta() }
+    }
+}
+
+priv fn expect_metas(r: Result<Vec<SaveMetadata>, str>) -> Vec<SaveMetadata> {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(_) => { assert false; Vec.with_capacity<SaveMetadata>(0u64) }
+    }
+}
+
+priv fn expect_env(r: Result<SaveEnvelope, str>) -> SaveEnvelope {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(_) => {
+            assert false
+            SaveEnvelope { meta: test_dummy_meta(), state: test_state_bytes() }
+        }
+    }
+}
+
+priv fn test_input() -> dust_common.InputState {
+    dust_common.InputState {
+        buttons: dust_common.BTN_A | dust_common.BTN_RIGHT
+        lx: 0i16
+        ly: 0i16
+        rx: 0i16
+        ry: 0i16
+        touch_down: 0u8
+        touch_x: 0u16
+        touch_y: 0u16
+    }
+}
+
+priv fn test_core() -> Result<dust_ds.DsCore, str> {
+    let rom: Vec<u8> = dust_ds.build_synthetic_nds()
+    dust_ds.DsCore.from_bytes(rom.view_of())
+}
+
+test "slot envelope roundtrips metadata and state bytes" {
+    let expected: Vec<u8> = test_state_bytes()
+    let env: SaveEnvelope = SaveEnvelope { meta: test_meta(3u32, "My Slot"), state: expected }
+    let encoded: Vec<u8> = match serialize_envelope(env) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    // Little-endian magic "DSLS".
+    assert encoded[0u64] == 68u8
+    assert encoded[1u64] == 83u8
+    assert encoded[2u64] == 76u8
+    assert encoded[3u64] == 83u8
+    assert encoded.len() > 72u64
+
+    let decoded: SaveEnvelope = expect_env(parse_envelope(encoded.view_of()))
+    assert decoded.meta.slot_id == 3u32
+    assert decoded.meta.name == "My Slot"
+    assert decoded.meta.frame == 42u64
+    assert decoded.meta.timestamp == 1_700_000_000u64
+    assert decoded.meta.rom_hash == 0x1122_3344_5566_7788u64
+    assert decoded.meta.title == "DUSTTEST"
+    assert decoded.meta.state_len == 12u64
+    assert decoded.meta.fb_hash == 0xAABB_CCDD_EEFF_0011u64
+    assert decoded.state.len() == 12u64
+    assert state_hash(decoded.state.view_of()) == state_hash(test_state_bytes().view_of())
+}
+
+test "slot envelope rejects bad magic version truncation trailing and bad UTF-8" {
+    let env: SaveEnvelope = SaveEnvelope { meta: test_meta(3u32, "My Slot"), state: test_state_bytes() }
+    let encoded: Vec<u8> = match serialize_envelope(env) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+
+    let bad_magic: Vec<u8> = test_copy_bytes(encoded.view_of())
+    bad_magic[0u64] = 0u8
+    assert parse_envelope(bad_magic.view_of()).is_err()
+
+    let bad_version: Vec<u8> = test_copy_bytes(encoded.view_of())
+    bad_version[4u64] = 2u8
+    assert parse_envelope(bad_version.view_of()).is_err()
+
+    let bad_id: Vec<u8> = test_copy_bytes(encoded.view_of())
+    bad_id[8u64] = 0xFFu8
+    bad_id[9u64] = 0xFFu8
+    assert parse_envelope(bad_id.view_of()).is_err()
+
+    let bad_utf8: Vec<u8> = test_copy_bytes(encoded.view_of())
+    bad_utf8[16u64] = 0xFFu8
+    assert parse_envelope(bad_utf8.view_of()).is_err()
+
+    assert parse_envelope(encoded.view_of()[0u64..0u64]).is_err()
+    assert parse_envelope(encoded.view_of()[0u64..8u64]).is_err()
+    assert parse_envelope(encoded.view_of()[0u64..24u64]).is_err()
+    assert parse_envelope(encoded.view_of()[0u64..encoded.len() - 1u64]).is_err()
+
+    let trailing: Vec<u8> = test_copy_bytes(encoded.view_of())
+    trailing.push_byte(0xAAu8)
+    assert parse_envelope(trailing.view_of()).is_err()
+}
+
+test "slot envelope serialization validates metadata and state length" {
+    let base: SaveMetadata = test_meta(1u32, "slot")
+
+    let bad_id: SaveMetadata = test_meta(MAX_SLOT_ID + 1u32, "slot")
+    assert serialize_envelope(SaveEnvelope { meta: bad_id, state: test_state_bytes() }).is_err()
+
+    let bad_len: SaveMetadata = SaveMetadata {
+        slot_id: 1u32
+        name: "slot"
+        frame: 0u64
+        timestamp: 0u64
+        rom_hash: 0u64
+        title: "DUSTTEST"
+        state_len: 13u64
+        fb_hash: 0u64
+    }
+    assert serialize_envelope(SaveEnvelope { meta: bad_len, state: test_state_bytes() }).is_err()
+
+    let empty_state: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let empty_meta: SaveMetadata = SaveMetadata {
+        slot_id: 1u32
+        name: "slot"
+        frame: 0u64
+        timestamp: 0u64
+        rom_hash: 0u64
+        title: "DUSTTEST"
+        state_len: 0u64
+        fb_hash: 0u64
+    }
+    assert serialize_envelope(SaveEnvelope { meta: empty_meta, state: empty_state }).is_err()
+
+    let long_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_NAME_BYTES + 1u64)
+    for _ in 0u64..MAX_NAME_BYTES + 1u64 {
+        long_buf.push_byte(65u8)
+    }
+    let long_name: str = long_buf.to_str() ?? ""
+    assert long_name.len() > MAX_NAME_BYTES
+    let long_meta: SaveMetadata = test_meta(1u32, long_name)
+    assert serialize_envelope(SaveEnvelope { meta: long_meta, state: test_state_bytes() }).is_err()
+
+    let ok_env: SaveEnvelope = SaveEnvelope { meta: base, state: test_state_bytes() }
+    assert serialize_envelope(ok_env).is_ok()
+}
+
+test "quick and numbered slot helpers use stable ids names and paths" {
+    assert QUICK_SLOT_ID == 0u32
+    assert is_quick_slot(QUICK_SLOT_ID)
+    assert !is_quick_slot(1u32)
+    assert is_numbered_slot(1u32)
+    assert is_numbered_slot(9u32)
+    assert !is_numbered_slot(0u32)
+    assert !is_numbered_slot(10u32)
+    assert valid_slot_id(0u32)
+    assert valid_slot_id(MAX_SLOT_ID)
+    assert !valid_slot_id(MAX_SLOT_ID + 1u32)
+    assert default_slot_name(0u32) == "quicksave"
+    assert default_slot_name(4u32) == "slot-4"
+    assert slot_file_name(0u32) == "quicksave.slot"
+    assert slot_file_name(12u32) == "slot-12.slot"
+    let p: str = quick_slot_path("/saves")
+    assert p.ends_with("quicksave.slot")
+    assert p == slot_path("/saves", 0u32)
+}
+
+test "slot files save list delete and rename in a temp directory" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("desktop-saves")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = std.test.TempDir.path(t)
+        let dir: str = std.path.join(root, "saves")
+
+        let empty: Vec<SaveMetadata> = expect_metas(list_slots(dir))
+        assert empty.len() == 0u64
+
+        expect_unit(save_slot(dir, SaveEnvelope {
+            meta: test_meta(QUICK_SLOT_ID, "quicksave")
+            state: test_state_bytes()
+        }))
+        expect_unit(save_slot(dir, SaveEnvelope {
+            meta: test_meta(1u32, "slot-1")
+            state: test_state_bytes()
+        }))
+        let alt_state: Vec<u8> = test_state_bytes()
+        alt_state[5u64] = 0xABu8
+        let alt_hash: u64 = state_hash(alt_state.view_of())
+        expect_unit(save_slot(dir, SaveEnvelope {
+            meta: test_meta(10u32, "Before Boss")
+            state: alt_state
+        }))
+
+        let listed: Vec<SaveMetadata> = expect_metas(list_slots(dir))
+        assert listed.len() == 3u64
+        let found_quick: bool = false
+        let found_one: bool = false
+        let found_named: bool = false
+        for i in 0u64..listed.len() {
+            if listed[i].slot_id == QUICK_SLOT_ID {
+                found_quick = true
+                assert listed[i].name == "quicksave"
+                assert listed[i].fb_hash == 0xAABB_CCDD_EEFF_0011u64
+            } else if listed[i].slot_id == 1u32 {
+                found_one = true
+                assert listed[i].name == "slot-1"
+            } else if listed[i].slot_id == 10u32 {
+                found_named = true
+                assert listed[i].name == "Before Boss"
+                assert listed[i].state_len == 12u64
+            }
+        }
+        assert found_quick && found_one && found_named
+
+        let loaded_named: SaveEnvelope = expect_env(load_slot(dir, 10u32))
+        assert loaded_named.meta.name == "Before Boss"
+        assert state_hash(loaded_named.state.view_of()) == alt_hash
+
+        expect_unit(delete_slot(dir, 1u32))
+        assert load_slot(dir, 1u32).is_err()
+        assert delete_slot(dir, 1u32).is_err()
+        let listed2: Vec<SaveMetadata> = expect_metas(list_slots(dir))
+        assert listed2.len() == 2u64
+
+        let renamed: SaveMetadata = expect_meta(rename_slot(dir, 10u32, "After Boss"))
+        assert renamed.slot_id == 10u32
+        assert renamed.name == "After Boss"
+        assert renamed.state_len == 12u64
+        let loaded_renamed: SaveEnvelope = expect_env(load_slot(dir, 10u32))
+        assert loaded_renamed.meta.name == "After Boss"
+        assert state_hash(loaded_renamed.state.view_of()) == alt_hash
+        assert rename_slot(dir, 10u32, "   ").is_ok()
+    }
+}
+
+test "quick slot save publishes core metadata framebuffer hash and overwrite" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("desktop-quick")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = std.test.TempDir.path(t)
+        let dir: str = std.path.join(root, "saves")
+
+        let core: dust_ds.DsCore = match test_core() {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+        let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+        core.set_input(test_input())
+        for _ in 0u64..2u64 {
+            let _ = core.run_frame(mut fb)
+        }
+        let ts: u64 = 123_456_789u64
+        let meta: SaveMetadata = expect_meta(save_quick(dir, core, fb, ts))
+        assert meta.slot_id == QUICK_SLOT_ID
+        assert meta.name == QUICK_SLOT_NAME
+        assert meta.frame == core.frame_count
+        assert meta.frame == 2u64
+        assert meta.timestamp == ts
+        assert meta.title == core.metadata.title
+        assert meta.title == "DUSTTEST"
+        assert meta.state_len > 4_000_000u64
+        assert meta.rom_hash == rom_hash(core)
+        assert meta.fb_hash == framebuffer_hash(fb)
+        assert std.sys.Fs.exists(quick_slot_path(dir))?
+
+        let env: SaveEnvelope = expect_env(load_quick(dir))
+        assert env.meta.slot_id == QUICK_SLOT_ID
+        assert env.meta.name == QUICK_SLOT_NAME
+        assert env.meta.timestamp == ts
+        assert env.meta.state_len == env.state.len()
+        assert env.meta.state_len == meta.state_len
+        // Inner payload is the DSSV v8 state.
+        assert env.state[0u64] == 68u8
+        assert env.state[1u64] == 83u8
+        assert env.state[2u64] == 83u8
+        assert env.state[3u64] == 86u8
+        assert env.state[4u64] == 8u8
+        let saved_hash: u64 = state_hash(env.state.view_of())
+
+        let meta2: SaveMetadata = expect_meta(save_quick(dir, core, fb, ts + 1u64))
+        assert meta2.timestamp == ts + 1u64
+        let env2: SaveEnvelope = expect_env(load_quick(dir))
+        assert env2.meta.timestamp == ts + 1u64
+        assert state_hash(env2.state.view_of()) == saved_hash
+    }
+}
+
+test "core savestate slot restores framebuffer ram and audio hashes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("desktop-core-state")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = std.test.TempDir.path(t)
+        let dir: str = std.path.join(root, "saves")
+
+        let core: dust_ds.DsCore = match test_core() {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+        let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+        core.set_input(test_input())
+        for _ in 0u64..3u64 {
+            let _ = core.run_frame(mut fb)
+        }
+        let meta: SaveMetadata = expect_meta(save_core_slot(dir, 2u32, "checkpoint", core, fb, 42u64))
+        assert meta.frame == 3u64
+        assert meta.fb_hash == framebuffer_hash(fb)
+        assert meta.state_len > 4_000_000u64
+
+        let env: SaveEnvelope = expect_env(load_slot(dir, 2u32))
+        assert env.meta.slot_id == 2u32
+        assert env.meta.name == "checkpoint"
+        assert env.meta.frame == 3u64
+        assert env.meta.timestamp == 42u64
+        assert env.meta.rom_hash == rom_hash(core)
+        assert env.state.len() == meta.state_len
+
+        // Load into a core dirtied by an extra frame.
+        let core2: dust_ds.DsCore = match test_core() {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+        let fb_dirty: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+        core2.set_input(test_input())
+        let _ = core2.run_frame(mut fb_dirty)
+        assert core2.frame_count == 1u64
+        let loaded: Result<(), str> = core2.load_state(env.state.view_of())
+        assert loaded.is_ok()
+        assert core2.frame_count == core.frame_count
+        assert ram_hash(core2) == ram_hash(core)
+        assert audio_hash(core2) == audio_hash(core)
+        let resaved: Vec<u8> = core2.save_state()
+        assert state_hash(resaved.view_of()) == state_hash(env.state.view_of())
+
+        // Continued execution after restore must stay identical.
+        core.set_input(test_input())
+        core2.set_input(test_input())
+        let fb_a: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+        let fb_b: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+        let _ = core.run_frame(mut fb_a)
+        let _ = core2.run_frame(mut fb_b)
+        assert framebuffer_hash(fb_a) == framebuffer_hash(fb_b)
+        assert ram_hash(core) == ram_hash(core2)
+        assert audio_hash(core) == audio_hash(core2)
+    }
+}
+
+test "battery save helper copies loads and rejects missing or wrong-size ram" {
+    let core: dust_ds.DsCore = match test_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert battery_size(core) == 0u64
+    assert battery_save_bytes(core).is_err()
+
+    let data: Vec<u8> = Vec.filled(0x2000u64, 0xFFu8)
+    data[0u64] = 0x11u8
+    data[0x123u64] = 0x5Au8
+    assert battery_load_bytes(mut core, data.view_of()).is_err()
+
+    let empty: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    assert dust_ds.ds_cart_set_backup(
+        mut core.mem.cart, dust_ds.DS_CART_BACKUP_FRAM8K, empty.view_of(), false
+    )
+    assert battery_size(core) == 0x2000u64
+    assert battery_load_bytes(mut core, test_state_bytes().view_of()).is_err()
+    expect_unit(battery_load_bytes(mut core, data.view_of()))
+    let saved: Vec<u8> = expect_bytes(battery_save_bytes(core))
+    assert saved.len() == 0x2000u64
+    assert state_hash(saved.view_of()) == state_hash(data.view_of())
+    assert !dust_ds.ds_cart_backup_dirty(core.mem.cart)
+
+    assert dust_ds.ds_cart_backup_write(mut core.mem.cart, 0x123u64, 0x77u8)
+    assert dust_ds.ds_cart_backup_dirty(core.mem.cart)
+    battery_mark_saved(mut core)
+    assert !dust_ds.ds_cart_backup_dirty(core.mem.cart)
+    let saved2: Vec<u8> = expect_bytes(battery_save_bytes(core))
+    assert saved2[0x123u64] == 0x77u8
+    assert saved2[0u64] == 0x11u8
+}

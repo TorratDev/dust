@@ -10,6 +10,8 @@ Package {
             "dust_wasm_run_frame",
             "dust_wasm_reset",
             "dust_wasm_main_ram",
+            "dust_wasm_save_state",
+            "dust_wasm_load_state",
             "ds_wasm_60f",
             "ctr_wasm_60f",
             "nx_wasm_60f"

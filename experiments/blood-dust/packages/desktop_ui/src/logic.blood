@@ -18,6 +18,16 @@ pub struct UiConfig {
     pub error: str = ""
 }
 
+pub fn count_within(samples: [u64], limit_ns: u64) -> u64 {
+    let n: u64 = 0u64
+    for s in samples {
+        if s <= limit_ns {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
 pub fn parse_u64_strict(s: str) -> Option<u64> {
     if s.len() == 0u64 {
         return .None

@@ -1,6 +1,137 @@
 namespace dust_desktop_control
 
-// Minimal stdio host: one JSON-RPC 2.0 request per line on stdin, one response per line on stdout.
+// Headless host: JSON-RPC 2.0 line-framed over stdio by default, or an AF_UNIX
+// stream socket when --socket <path> / DUST_CONTROL_SOCKET is configured.
+
+pub struct ServerConfig {
+    pub socket_path: str = ""
+    pub use_socket: bool = false
+    pub help: bool = false
+    pub error: str = ""
+}
+
+fn set_config_error(mut cfg: ServerConfig, msg: str) {
+    if cfg.error.len() == 0u64 {
+        cfg.error = msg.clone()
+    }
+}
+
+pub fn parse_server_args(args: [str], env_socket: Option<str>) -> ServerConfig {
+    let cfg: ServerConfig = ServerConfig {
+        socket_path: ""
+        use_socket: false
+        help: false
+        error: ""
+    }
+    match env_socket {
+        .Some(path) => {
+            if path.len() > 0u64 {
+                cfg.socket_path = path.clone()
+                cfg.use_socket = true
+            }
+        }
+        .None => {}
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--socket" {
+            if i + 1u64 >= args.len() {
+                set_config_error(mut cfg, "error: missing value after --socket")
+            } else {
+                i = i + 1u64
+                let path: str = args[i].clone()
+                if path.len() == 0u64 {
+                    set_config_error(mut cfg, "error: empty --socket value")
+                } else {
+                    cfg.socket_path = path
+                    cfg.use_socket = true
+                }
+            }
+        } else if arg.starts_with("--socket=") {
+            let path: str = arg[9u64..arg.len()].clone()
+            if path.len() == 0u64 {
+                set_config_error(mut cfg, "error: empty --socket value")
+            } else {
+                cfg.socket_path = path
+                cfg.use_socket = true
+            }
+        } else if arg == "--help" || arg == "-h" {
+            cfg.help = true
+        } else if arg.starts_with("-") {
+            set_config_error(mut cfg, "error: unknown argument: ${arg}")
+        } else {
+            set_config_error(mut cfg, "error: unexpected argument: ${arg}")
+        }
+        i = i + 1u64
+    }
+    cfg
+}
+
+pub fn usage_text() -> str {
+    "usage: dust_desktop_control [--socket <path>]\n  default: JSON-RPC 2.0 over stdio\n  --socket <path> or DUST_CONTROL_SOCKET=<path>: AF_UNIX line-framed server"
+}
+
+pub struct LineFramer {
+    pub buf: std.bytes.Bytes
+    pub pos: u64
+}
+
+pub fn LineFramer.new() -> LineFramer {
+    LineFramer {
+        buf: std.bytes.Bytes.with_capacity(4096u64)
+        pos: 0u64
+    }
+}
+
+pub fn LineFramer.push(mut f: LineFramer, data: [u8]) {
+    if data.len() > 0u64 {
+        f.buf.push_bytes(data)
+    }
+}
+
+pub fn LineFramer.pop(mut f: LineFramer) -> Option<str> {
+    let view: [u8] = f.buf.view_of()
+    match find_newline(view, f.pos) {
+        .None => {
+            if f.pos > 65536u64 && f.pos < f.buf.len() {
+                let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(f.buf.len() - f.pos)
+                rest.push_bytes(view[f.pos..f.buf.len()])
+                f.buf = rest
+                f.pos = 0u64
+            }
+            .None
+        }
+        .Some(nl) => {
+            let end: u64 = if nl > f.pos && view[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+            let line: str = decode_line(view[f.pos..end])
+            f.pos = nl + 1u64
+            if f.pos >= f.buf.len() {
+                f.buf.clear()
+                f.pos = 0u64
+            } else if f.pos > 65536u64 {
+                let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(f.buf.len() - f.pos)
+                rest.push_bytes(view[f.pos..f.buf.len()])
+                f.buf = rest
+                f.pos = 0u64
+            }
+            .Some(line)
+        }
+    }
+}
+
+pub fn LineFramer.take_final(mut f: LineFramer) -> Option<str> {
+    if f.pos >= f.buf.len() {
+        f.buf.clear()
+        f.pos = 0u64
+        return .None
+    }
+    let view: [u8] = f.buf.view_of()
+    let line: str = decode_line(view[f.pos..f.buf.len()])
+    f.buf.clear()
+    f.pos = 0u64
+    .Some(line)
+}
 
 fn find_newline(data: [u8], from: u64) -> Option<u64> {
     for i in from..data.len() {
@@ -25,54 +156,131 @@ fn decode_line(raw: [u8]) -> str {
     try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "{" }
 }
 
+fn write_socket_line(client_fd: i32, s: str) -> bool needs { UdsHost } {
+    let bytes: Vec<u8> = std.bytes.of_str("${s}\n")
+    uds_write(client_fd, bytes.view_of()) == bytes.len().to_i64()
+}
+
 pub fn run_stdio<T: Session>(mut session: T) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-    let pos: u64 = 0u64
-    while true {
-        if find_newline(buf.view_of(), pos) is .Some(nl) {
-            let end: u64 = if nl > pos && buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
-            let line: str = decode_line(buf.view_of()[pos..end])
+    let framer: LineFramer = LineFramer.new()
+    while Session.is_running(session) {
+        while framer.pop() is .Some(line) {
             let reply: Option<str> = handle_line(mut session, line)
             if reply is .Some(out) {
                 let _ = write_line(out)
             }
-            pos = nl + 1u64
-            if pos >= buf.len() {
-                buf.clear()
-                pos = 0u64
-            } else if pos > 65536u64 {
-                let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(buf.len() - pos)
-                rest.push_bytes(buf.view_of()[pos..buf.len()])
-                buf = rest
-                pos = 0u64
+            if !Session.is_running(session) {
+                break
             }
-            if !dust_desktop_control.Session.is_running(session) {
-                return 0u8
-            }
-        } else {
-            let got: u64 = try {
-                std.sys.Stdio.read_in(mut buf)?
-            } catch {
-                std.sys.IoError { .. } => 0u64
-            }
-            if got == 0u64 {
-                if pos < buf.len() {
-                    let line: str = decode_line(buf.view_of()[pos..buf.len()])
-                    let reply: Option<str> = handle_line(mut session, line)
-                    if reply is .Some(out) {
-                        let _ = write_line(out)
-                    }
+        }
+        if !Session.is_running(session) {
+            break
+        }
+        let got: u64 = try {
+            std.sys.Stdio.read_in(mut framer.buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got == 0u64 {
+            if framer.take_final() is .Some(line) {
+                let reply: Option<str> = handle_line(mut session, line)
+                if reply is .Some(out) {
+                    let _ = write_line(out)
                 }
-                return 0u8
+            }
+            return 0u8
+        }
+        while framer.pop() is .Some(line) {
+            let reply: Option<str> = handle_line(mut session, line)
+            if reply is .Some(out) {
+                let _ = write_line(out)
+            }
+            if !Session.is_running(session) {
+                break
             }
         }
     }
     0u8
 }
 
+fn serve_socket_client<T: Session>(mut session: T, client_fd: i32) needs { UdsHost, std.sys.Fs } {
+    let framer: LineFramer = LineFramer.new()
+    let scratch: Vec<u8> = Vec.filled(4096u64, 0u8)
+    while Session.is_running(session) {
+        let n: i64 = uds_read(client_fd, mut scratch.slice_mut(0u64, 4096u64))
+        if n <= 0i64 {
+            break
+        }
+        framer.push(scratch.view_of()[0u64..n.to_u64()])
+        while framer.pop() is .Some(line) {
+            let reply: Option<str> = handle_line(mut session, line)
+            if reply is .Some(out) {
+                let _ = write_socket_line(client_fd, out)
+            }
+            if !Session.is_running(session) {
+                break
+            }
+        }
+    }
+    if Session.is_running(session) {
+        if framer.take_final() is .Some(line) {
+            let reply: Option<str> = handle_line(mut session, line)
+            if reply is .Some(out) {
+                let _ = write_socket_line(client_fd, out)
+            }
+        }
+    }
+}
+
+pub fn run_socket<T: Session>(mut session: T, path: str) -> u8 needs { UdsHost, std.sys.Stdio, std.sys.Fs } {
+    let listen_fd: i32 = uds_listen(path)
+    if listen_fd < 0i32 {
+        std.sys.Stdio.eprintln("error: failed to listen on socket ${path} (code ${listen_fd})")
+        return 1u8
+    }
+    let failed: bool = false
+    while Session.is_running(session) {
+        let client_fd: i32 = uds_accept(listen_fd)
+        if client_fd < 0i32 {
+            std.sys.Stdio.eprintln("error: socket accept failed (code ${client_fd})")
+            failed = true
+            break
+        }
+        serve_socket_client(mut session, client_fd)
+        uds_close(client_fd)
+    }
+    uds_close(listen_fd)
+    uds_cleanup()
+    if failed { 1u8 } else { 0u8 }
+}
+
+fn run_cli() -> u8 needs { UdsHost, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let env_socket: Option<str> = std.sys.Env.var("DUST_CONTROL_SOCKET")
+    let cfg: ServerConfig = parse_server_args(args.view_of(), env_socket)
+    if cfg.error.len() > 0u64 {
+        std.sys.Stdio.eprintln(cfg.error)
+        return 1u8
+    }
+    if cfg.help {
+        let _ = write_line(usage_text())
+        return 0u8
+    }
+    let session: DustSession = DustSession.new()
+    if cfg.use_socket {
+        return run_socket(mut session, cfg.socket_path)
+    }
+    run_stdio(mut session)
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let session: DustSession = DustSession.new()
-        run_stdio(mut session)
+    provide { std.sys.SystemFs } {
+        provide { std.sys.SystemStdio } {
+            provide { std.sys.SystemEnv } {
+                provide { UdsHost } {
+                    run_cli()
+                }
+            }
+        }
     }
 }

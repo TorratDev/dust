@@ -234,7 +234,18 @@ pub fn dust_core_reset(handle: u64) -> i32 {
         let k: AnyCore = move inst.core
         let ok: bool = false
         let updated: AnyCore = match move k {
-            .Ds(c) => { ok = c.reset().is_ok(); .Ds(c) }
+            .Ds(c) => {
+                let saved_kind: u8 = c.mem.cart.backup_kind
+                let saved_ir: bool = c.mem.cart.backup_has_ir
+                let saved_backup: Vec<u8> = dust_ds.ds_cart_backup_copy(c.mem.cart)
+                ok = c.reset().is_ok()
+                if ok && saved_kind != 0u8 {
+                    let _ = dust_ds.ds_cart_set_backup(
+                        mut c.mem.cart, saved_kind, saved_backup.view_of(), saved_ir
+                    )
+                }
+                .Ds(c)
+            }
             .Ctr(c) => { ok = c.reset().is_ok(); .Ctr(c) }
             .Nx(c) => { ok = c.reset().is_ok(); .Nx(c) }
         }
@@ -324,6 +335,221 @@ pub fn dust_core_write_memory(handle: u64, addr: u64, src: [u8]) -> i32 {
         }
         inst.core = updated
         if ok { 0i32 } else { -1i32 }
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+// ---- Battery backup (DS cartridge EEPROM/FRAM/FLASH) ----
+// Backup kinds match dust_ds.DS_CART_BACKUP_*:
+// 0 none, 1 EEPROM4K(0x200), 2 FRAM8K(0x2000), 3 FRAM64K(0x10000),
+// 4 FRAM128K(0x20000), 5 FLASH256K(0x40000), 6 FLASH512K(0x80000),
+// 7 FLASH1M(0x100000).
+// Return conventions: 0 success, -1 invalid handle, -2 unsupported core / bad
+// kind / buffer too small / size mismatch.
+
+@export("dust_core_set_backup")
+pub fn dust_core_set_backup(handle: u64, kind: u32) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    if kind > 7u32 { return -2i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let code: i32 = -2i32
+        let updated: AnyCore = match move k {
+            .Ds(c) => {
+                let has_ir: bool = c.mem.cart.backup_has_ir
+                let empty: Vec<u8> = Vec.with_capacity<u8>(0u64)
+                if dust_ds.ds_cart_set_backup(mut c.mem.cart, kind.to_u8(), empty.view_of(), has_ir) {
+                    code = 0i32
+                }
+                .Ds(c)
+            }
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.core = updated
+        code
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+@export("dust_core_backup_kind")
+pub fn dust_core_backup_kind(handle: u64) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let code: i32 = -1i32
+        let updated: AnyCore = match move k {
+            .Ds(c) => {
+                code = c.mem.cart.backup_kind.to_i32()
+                .Ds(c)
+            }
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.core = updated
+        code
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+@export("dust_core_battery_size")
+pub fn dust_core_battery_size(handle: u64) -> u64 {
+    if handle == 0u64 { return 0u64 }
+    let res: Option<u64> = std.hot.try_with_box_mut<CoreInstance, u64>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let size: u64 = 0u64
+        let updated: AnyCore = match move k {
+            .Ds(c) => {
+                size = dust_ds.ds_cart_backup_len(c.mem.cart)
+                .Ds(c)
+            }
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.core = updated
+        size
+    }
+    match res { .Some(v) => v, .None => 0u64 }
+}
+
+@export("dust_core_battery_read")
+pub fn dust_core_battery_read(handle: u64, mut out_buf: [u8]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let code: i32 = -2i32
+        let updated: AnyCore = match move k {
+            .Ds(c) => {
+                let n: u64 = dust_ds.ds_cart_backup_len(c.mem.cart)
+                if out_buf.len() < n {
+                    code = -2i32
+                } else {
+                    let src: [u8] = dust_ds.ds_cart_backup_view(c.mem.cart)
+                    for i in 0u64..n {
+                        out_buf[i] = src[i]
+                    }
+                    code = 0i32
+                }
+                .Ds(c)
+            }
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.core = updated
+        code
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+@export("dust_core_battery_write")
+pub fn dust_core_battery_write(handle: u64, data: [u8]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let code: i32 = -2i32
+        let updated: AnyCore = match move k {
+            .Ds(c) => {
+                let n: u64 = dust_ds.ds_cart_backup_len(c.mem.cart)
+                if data.len() == n {
+                    for i in 0u64..n {
+                        let _ = dust_ds.ds_cart_backup_write(mut c.mem.cart, i, data[i])
+                    }
+                    code = 0i32
+                }
+                .Ds(c)
+            }
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.core = updated
+        code
+    }
+    match res { .Some(v) => v, .None => -1i32 }
+}
+
+// ---- Audio helpers (interleaved stereo i16) ----
+
+@export("dust_core_audio_sample_rate")
+pub fn dust_core_audio_sample_rate(handle: u64) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let res: Option<u32> = std.hot.try_with_box_mut<CoreInstance, u32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let rate: u32 = 0u32
+        let updated: AnyCore = match move k {
+            .Ds(c) => { rate = c.audio.sample_rate; .Ds(c) }
+            .Ctr(c) => { rate = c.audio.sample_rate; .Ctr(c) }
+            .Nx(c) => { rate = c.audio.sample_rate; .Nx(c) }
+        }
+        inst.core = updated
+        rate
+    }
+    match res { .Some(v) => v, .None => 0u32 }
+}
+
+@export("dust_core_audio_channels")
+pub fn dust_core_audio_channels(handle: u64) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let res: Option<u32> = std.hot.try_with_box_mut<CoreInstance, u32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let updated: AnyCore = match move k {
+            .Ds(c) => .Ds(c)
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.core = updated
+        2u32
+    }
+    match res { .Some(v) => v, .None => 0u32 }
+}
+
+@export("dust_core_audio_sample_count")
+pub fn dust_core_audio_sample_count(handle: u64) -> u64 {
+    if handle == 0u64 { return 0u64 }
+    let res: Option<u64> = std.hot.try_with_box_mut<CoreInstance, u64>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let count: u64 = 0u64
+        let updated: AnyCore = match move k {
+            .Ds(c) => { count = c.audio.samples.len(); .Ds(c) }
+            .Ctr(c) => { count = c.audio.samples.len(); .Ctr(c) }
+            .Nx(c) => { count = c.audio.samples.len(); .Nx(c) }
+        }
+        inst.core = updated
+        count
+    }
+    match res { .Some(v) => v, .None => 0u64 }
+}
+
+@export("dust_core_read_audio")
+pub fn dust_core_read_audio(handle: u64, mut out_buf: [i16]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<CoreInstance, i32>(handle) { mut inst =>
+        let k: AnyCore = move inst.core
+        let copied: i32 = 0i32
+        let updated: AnyCore = match move k {
+            .Ds(c) => {
+                let s: [i16] = c.audio_samples()
+                let n: u64 = if out_buf.len() < s.len() { out_buf.len() } else { s.len() }
+                for i in 0u64..n { out_buf[i] = s[i] }
+                copied = n.to_i32()
+                .Ds(c)
+            }
+            .Ctr(c) => {
+                let s: [i16] = c.audio_samples()
+                let n: u64 = if out_buf.len() < s.len() { out_buf.len() } else { s.len() }
+                for i in 0u64..n { out_buf[i] = s[i] }
+                copied = n.to_i32()
+                .Ctr(c)
+            }
+            .Nx(c) => {
+                let s: [i16] = c.audio_samples()
+                let n: u64 = if out_buf.len() < s.len() { out_buf.len() } else { s.len() }
+                for i in 0u64..n { out_buf[i] = s[i] }
+                copied = n.to_i32()
+                .Nx(c)
+            }
+        }
+        inst.core = updated
+        copied
     }
     match res { .Some(v) => v, .None => -1i32 }
 }

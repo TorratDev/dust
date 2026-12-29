@@ -279,24 +279,28 @@ Plan completo, matriz de paridad con `frontend/desktop` y riesgos:
   Bucle principal en Blood: CLI (`--rom`, `--headless`, `--headless-frames N`, `--bench-frames N`,
   `--no-audio`, `--no-gamepad`), `DsCore` en proceso, input determinista para bench,
   `DESKTOP_UI_BENCH backend=blood_ui|blood_ui_headless`, merge interactivo teclado + gamepad `evdev`
-  + táctil, audio ALSA vía `desktop_audio`, título con FPS y pacing 16.715 ms; 10 tests (flags
-  CLI/audio/gamepad, input determinista, `merge_input`, `merge_touch`, mapeo de teclas, mapeo táctil
-  y headless oficial `ui.Window.headless(ui.tokens.Theme.Dark)` + `w.step_host` verificando
-  `sh.core.fb.images.len()==1`); bucle aún monohilo (sin hilo de emulación ni triple buffer).
-  `desktop_audio` (ALSA S16 estéreo 32.768 kHz, ring 4096 + DRC + sleep; 4 tests Blood + humo C con
+  + táctil, audio ALSA vía `desktop_audio`, título con FPS y pacing 16.715 ms; 11 tests. El bucle
+  interactivo usa **hilo de emulación + triple buffer** (`desktop_core`, 4 tests con hilo real);
+  bench/headless siguen deterministas y monohilo. `DESKTOP_UI_BENCH` añade `wall_p50_ns`,
+  `wall_p99_ns`, `target_interval_ns`, `on_target_frames`, `target_cadence_pct`. `desktop_audio` (ALSA S16 estéreo 32.768 kHz, ring 4096 + DRC + sleep; 4 tests Blood + humo C con
   PCM nulo OK) y `desktop_gamepad` (`evdev`/hotplug, ejes/botones/triggers/hat; 6 tests Blood +
-  self-test C OK; sin gamepad físico probado) sin cambios de integración; `desktop_control`
-  (JSON-RPC 2.0 por stdio, `Session`/`DustSession`: `status`/`load_rom`/`run_frames`/`screenshot`
-  PPM/`memory_read`/`quit`; 6 tests; sin UDS aún), `desktop_gpu` (spike F3 C11 + `wgpu-native` v29
-  headless quad RGBA8/BGRA8 + readback OK; wrappers Blood compilan; no enlazado en `desktop_ui`; sin
-  surface de ventana) y `desktop_web` (estado/input del shell en Blood puro, 3 tests; plan F4 en
-  `docs/blood-desktop-web-android.md`).
-- **Verificado:** Blood **0.0.26** `blood check` OK, `blood test` **239/239 PASS**;
+  self-test C OK; sin gamepad físico probado) sin cambios de integración. Nuevos paquetes:
+  `desktop_core` (triple buffer + worker + raw upload, 4 tests); `desktop_control` (JSON-RPC 2.0 por
+  stdio y UDS `--socket`/`DUST_CONTROL_SOCKET`, métodos `reset`/`set_input`/`save_state`/`load_state`/
+  `audio_hash`/`audio_samples`/`fb_hash`, 11 tests + smoke Python); `desktop_config` (config global/por
+  juego, JSON, overrides, atómico; 10 tests); `desktop_saves` (slots, envelope `DSLS` v1, DSSV v8,
+  batería; 8 tests); `desktop_hub` (Start Hub/Settings/Saves con `ui` oficial, tests headless;
+  8 tests); `desktop_debug` (hexdump, CPU/ROM/VRAM/audio, desensamblador ARM básico; 10 tests);
+  `desktop_gpu` (presentación 256×384 con escala/letterbox/rotación + tiles texturizados con blending
+  y readback; test C OK; wrappers Blood compilan); `desktop_web` (3 tests) y WASM
+  `dust_wasm_save_state`/`load_state` con E2E de savestate en los 5 ROMs; C ABI con batería DS y
+  helpers de audio por core (`test_cabi` DS/3DS/Switch OK).
+- **Verificado:** Blood **0.0.26** `blood check` OK, `blood test` **285/285 PASS**;
   `tools/verify_desktop_ui.sh` **PASS 5/5** hashes homebrew; `tools/verify_all.sh --frames 30` OK
-  (paridad 5/5 homebrew, WASM E2E, shell E2E). Bench con ventana en `homebrew_ds_3d.nds` 30f:
-  `backend=blood_ui emu_ms_per_frame=3.058 present_ms_per_frame=2.449 wall_ms_per_frame=5.512
-  fb_hash=0xbc52c854787b4034`; bench headless en `homebrew_ds.nds` 30f ≈2.82 ms/frame emu,
-  `fb_hash=0xd441745aa1af2325`. El host Linux oficial de Blood `ui` requiere Clang 19+ (C23
+  (paridad 5/5 homebrew, WASM E2E + savestate, shell E2E). Bench con ventana en `homebrew_ds_3d.nds`
+  30f: `backend=blood_ui emu_ms_per_frame=2.987 present_ms_per_frame=2.035 wall_ms_per_frame=5.027
+  fb_hash=0xbc52c854787b4034 on_target_frames=29 target_cadence_pct=96.67`; bench headless en
+  `homebrew_ds.nds` 30f ≈2.82 ms/frame emu, `fb_hash=0xd441745aa1af2325`. El host Linux oficial de Blood `ui` requiere Clang 19+ (C23
   `#embed` en `pkg/ui/linux/shaders_wgsl.h`; Clang 18 falla), `wgpu-native` v29 y paquetes dev Linux
   Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig (y dbus/vulkan). La máquina local no tenía esos
   paquetes ni Clang 19, así que se verificó con un Clang 19 + sysroot+wrapper local en
@@ -307,15 +311,23 @@ Plan completo, matriz de paridad con `frontend/desktop` y riesgos:
   `BLOOD_026_BIN`, si no `blood` del `PATH`. Audio/gamepad interactivos no probados en hardware real.
   CI define `BLOOD_CC: clang-19`, instala `libasound2-dev libsdl2-dev clang clang-19 lld lld-19
   libharfbuzz-dev libfreetype-dev libfontconfig-dev libwayland-dev libxcb1-dev libxcb-randr0-dev
-  libxkbcommon-dev libxkbcommon-x11-dev libdbus-1-dev libvulkan-dev wayland-protocols`, descarga
-  `wgpu-native` v29.0.1.1 en `/usr/local` (`include/lib` + `ldconfig`), valida `bash -n
-  tools/verify_desktop_ui.sh` y añade el paso condicional `Build Blood desktop_ui frontend and
+  libxkbcommon-dev libxkbcommon-x11-dev libdbus-1-dev libvulkan-dev wayland-protocols xvfb
+  mesa-vulkan-drivers`, descarga `wgpu-native` v29.0.1.1 en `/usr/local` (`include/lib` +
+  `ldconfig`), valida `bash -n tools/verify_desktop_ui.sh` y `bash -n
+  tools/bench_desktop_ui.sh`, y añade el paso condicional `Build Blood desktop_ui frontend and
   headless smoke` (`dust_desktop_ui.main` release, `homebrew_ds_3d.nds --headless-frames 30`, grep
-  `fb_hash=0xbc52c854787b4034`); sin pasos de Switchblade.
-- **Pendiente F0a:** hilo de emulación + triple buffer, p99 a 59.8261 Hz, verificación de 0
-  asignaciones/recreaciones por frame (nota: `sh.replace_image` probablemente recrea la textura de
-  imagen cada frame; objetivo concreto de optimización hasta que upstream Blood Linux exponga
-  texturas externas), soak de audio <30 ms / 0 underruns 15–30 min, input-to-photon vs SDL2.
+  `fb_hash=0xbc52c854787b4034`), seguido de `tools/bench_desktop_ui.sh --headless --frames 30
+  --skip-build` (tabla Markdown + check de hashes, artefacto `target/desktop-ui-bench-report.md`)
+  y un smoke con ventana bajo `xvfb-run -a` (`--frames 5`, `continue-on-error`, requiere
+  Vulkan/lavapipe); sin pasos de Switchblade.
+- **Benchmark desktop_ui:** `tools/bench_desktop_ui.sh` (`--headless`, `--rom`, `--frames`,
+  `--runs`, `--skip-build`, `--output markdown|json`) parsea `DESKTOP_UI_BENCH` y emite tabla con
+  `emu`/`present`/`wall` ms/f, p50/p99 y `fb_hash`; 5 ROMs homebrew a 30 frames comprueban los
+  hashes conocidos (`0xd441745aa1af2325`..`0xbc52c854787b4034`).
+- **Pendiente F0a/F0b:** p99 sostenido a 59.8261 Hz, verificación de 0 asignaciones/recreaciones por
+  frame (hasta que upstream Blood Linux exponga texturas externas), soak de audio <30 ms / 0 underruns
+  15–30 min, input-to-photon vs SDL2, y cablear config/saves/hub/debug/control dentro de la app
+  `desktop_ui` + diálogos nativos.
 - **Fases/gates:** F0b base producto Linux (Start Hub, config, saves/savestates, debug views); F1
   paridad DS + hosts macOS/Windows + bring-up 3DS/Switch; F2 control headless (UDS/MCP); F3 GPU
   `wgpu-native` (pixel-diff DS 2D/3D, SSIM + ≥90% FPS); F4 Android/WASM; F5 retirada de Rust

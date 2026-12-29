@@ -3,6 +3,24 @@ namespace dust_desktop_gpu
 pub const PIXEL_RGBA8: i32 = 0i32
 pub const PIXEL_BGRA8: i32 = 1i32
 
+pub const ROTATION_0: u32 = 0u32
+pub const ROTATION_90: u32 = 1u32
+pub const ROTATION_180: u32 = 2u32
+pub const ROTATION_270: u32 = 3u32
+
+// Flat tile descriptor matching dust_gpu_tile in dust_gpu.h.
+@repr(C) @derive(Copy)
+pub struct Tile {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub sx: u32 = 0u32
+    pub sy: u32 = 0u32
+    pub sw: u32 = 0u32
+    pub sh: u32 = 0u32
+}
+
 // Thin Blood hand-off to the C wgpu-native spike. The host owns the opaque
 // u64 handle; 0 means context creation failed.
 extern service DustGpu {
@@ -19,6 +37,32 @@ extern service DustGpu {
         dst_height: u32,
         dst_format: i32,
     ) -> i32 = "dust_gpu_render_fullscreen_quad"
+    fn dust_gpu_present_framebuffer(
+        gpu: u64,
+        src_pixels: [u8],
+        src_width: u32,
+        src_height: u32,
+        src_format: i32,
+        rotation: u32,
+        scale: u32,
+        mut dst_pixels: [u8],
+        dst_width: u32,
+        dst_height: u32,
+        dst_format: i32,
+    ) -> i32 = "dust_gpu_present_framebuffer"
+    fn dust_gpu_render_tiles(
+        gpu: u64,
+        tile_pixels: [u8],
+        tile_width: u32,
+        tile_height: u32,
+        tile_format: i32,
+        tiles: [Tile],
+        clear_rgba: u32,
+        mut dst_pixels: [u8],
+        dst_width: u32,
+        dst_height: u32,
+        dst_format: i32,
+    ) -> i32 = "dust_gpu_render_tiles"
     fn dust_gpu_last_error(gpu: u64) -> std.ffi.CStr = "dust_gpu_last_error"
 }
 
@@ -44,6 +88,44 @@ pub fn render_fullscreen_quad(
     DustGpu.dust_gpu_render_fullscreen_quad(
         gpu, src, src_width, src_height, src_format,
         mut dst, dst_width, dst_height, dst_format,
+    )
+}
+
+pub fn present_framebuffer(
+    gpu: u64,
+    src: [u8],
+    src_width: u32,
+    src_height: u32,
+    src_format: i32,
+    rotation: u32,
+    scale: u32,
+    mut dst: [u8],
+    dst_width: u32,
+    dst_height: u32,
+    dst_format: i32,
+) -> i32 needs { DustGpu } {
+    DustGpu.dust_gpu_present_framebuffer(
+        gpu, src, src_width, src_height, src_format, rotation, scale,
+        mut dst, dst_width, dst_height, dst_format,
+    )
+}
+
+pub fn render_tiles(
+    gpu: u64,
+    tile_pixels: [u8],
+    tile_width: u32,
+    tile_height: u32,
+    tile_format: i32,
+    tiles: [Tile],
+    clear_rgba: u32,
+    mut dst: [u8],
+    dst_width: u32,
+    dst_height: u32,
+    dst_format: i32,
+) -> i32 needs { DustGpu } {
+    DustGpu.dust_gpu_render_tiles(
+        gpu, tile_pixels, tile_width, tile_height, tile_format,
+        tiles, clear_rgba, mut dst, dst_width, dst_height, dst_format,
     )
 }
 

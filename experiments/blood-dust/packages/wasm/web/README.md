@@ -61,7 +61,7 @@ python3 tools/gen_homebrew_roms.py target/roms   # or point DUST_ROMS_DIR at exi
 node packages/wasm/run_e2e_wasm_rom.mjs target/dust_blood.wasm
 ```
 
-`run_e2e_wasm_rom.mjs` runs 30 input-driven frames per ROM (all 5 homebrew ROMs, 2D + 3D) and checks `fb_hash`, `audio_hash`, `audio_samples` (silent DS audio) and `ram_hash` through the `dust_wasm_main_ram(handle, out)` export (`ram_checked=1`; prints `RAM_CHECK skipped=1` if the export is absent). It then boots `app.js` in a Node VM with DOM/WebGL stubs on `homebrew_ds_bg4.nds` and checks that the 256×384 texture contains non-uniform pixels.
+`run_e2e_wasm_rom.mjs` runs 30 input-driven frames per ROM (all 5 homebrew ROMs, 2D + 3D) and checks `fb_hash`, `audio_hash`, `audio_samples` (silent DS audio) and `ram_hash` through the `dust_wasm_main_ram(handle, out)` export (`ram_checked=1`; prints `RAM_CHECK skipped=1` if the export is absent). Per ROM it also saves state at frame 30, advances 8 frames, perturbs the core, loads the saved state, replays the same 8 frames and checks framebuffer/main-RAM/audio/state bytes match (`SAVESTATE_E2E ... ok=1`). `run_e2e_wasm.mjs` checks the savestate ABI's size query, too-small-buffer `-2`, invalid-state/bad-handle errors and full round-trip. It then boots `app.js` in a Node VM with DOM/WebGL stubs on `homebrew_ds_bg4.nds` and checks that the 256×384 texture contains non-uniform pixels.
 
 Other useful commands (from `experiments/blood-dust`):
 
@@ -83,7 +83,7 @@ Known parity hashes (30 frames, Blood native = Rust; the WASM E2E covers all fiv
 | `homebrew_ds_affine.nds` | `0x4bb1203367c3b2b8` | `0x4e50d1cf4d6697af` | `0x5ed6b8c6a1c4c415` | 32822 |
 | `homebrew_ds_3d.nds` | `0xbc52c854787b4034` | `0x79a86007adf5db9d` | `0x5ed6b8c6a1c4c415` | 32822 |
 
-Final rebuilt bundle: `packages/wasm/web/dust_blood.wasm` = `target/dust_blood.wasm`, **407,022 B** (`397.5 KiB`), sha256 `b73caace958606c91ac0f1a7bb1a0abe8ae805fd41776f7f91e9e20d7cf180fe`; E2E result `E2E_OK roms=5 ram_checked=1 shell=1`.
+Savestate-enabled build (`--opt 3 --lto full`): `target/dust_blood.wasm`, **968,576 B**, sha256 `79f6b8011a43b96dced0615594a415ccbada4a8232bfd4f76f385f06112d9622`; E2E result `E2E_OK roms=5 frames=30 ram_checked=1 savestate_checked=1 shell=1`. Copy to `packages/wasm/web/dust_blood.wasm` with the command under Serve Locally to refresh the static shell bundle.
 
 The `homebrew_ds_bg4/obj/affine` ROMs exercise the 2D renderer (4bpp BG tiles, OBJ sprites, affine BG2/BG3), `homebrew_ds_3d.nds` exercises the 3D GX geometry + software rasterizer (textured 4bpp quad rebuilt with `SWAP_BUFFERS` each frame over a BG1 fallback; `rust-bench` wires the real `dust-soft-3d` renderer), while `homebrew_ds.nds` covers the base ALU/DMA/VRAM/audio path. Real-ROM parity is 5/5 (`MATCH` across `fb_hash`, `ram_hash`, `audio_hash`, `audio_samples`, `console`, `name`, `frames`, `state_hash`); the real `ref660.nds` ROM also matches **frame by frame at frames 1..1218 with 0 frames differing** in `fb`, RAM, audio and `samples` (former transient windows 37–43, 602–618 and 1119–1134 and checkpoint 1041 now match; fixes: DMA HBlank/VBlank bus-cycle charging and service advancement, ARM9 DIV/SQRT busy delays 36/68/26, plus DMA 16-bit readback/write and audio restart edge `audio_restart_mask`). Frames beyond 1218 are not claimed as covered by this verification. Final native ROM benchmark (`taskset -c 0,2 ./bench.sh --rom-homebrew --rom-frames 30 --runs 5`, interleaved median, release `--opt 3 --lto full` / `target-cpu=x86-64-v3`, 2026-12-27, desktop load average ≈1.94): 2D **4.421 ms/f Blood vs 1.801 ms/f Rust** (**0.41x** geomean; per-ROM 0.38–0.46x), 3D **4.073 vs 3.348 ms/f** (**0.82x**), all 5 ROMs **0.47x** geomean; `ref660.nds` **120f 19.594 vs 5.758 ms/f (0.29x)** and **1200f 9.750 vs 3.889 ms/f (0.40x)**. See `experiments/blood-dust/README.md` for the parity and `ref660.nds` tables.
 
@@ -98,7 +98,7 @@ python3 -m http.server 8080 --directory experiments/blood-dust/packages/wasm/web
 
 Then open `http://localhost:8080` in a browser. No `Cross-Origin-Opener-Policy` or `Cross-Origin-Embedder-Policy` headers are needed.
 
-> **Note on Save/Load State:** `app.js` feature-detects `dust_wasm_save_state` and `dust_wasm_load_state` using the same two-phase size-query ABI as `packages/cabi` (`dust_core_save_state` / `dust_core_load_state`). The current `packages/wasm/src/lib.blood` exports core creation, input, frame execution, reset, destroy, and the 60-frame self-tests, so those two buttons stay disabled with an explanatory tooltip until the WASM package exports savestate symbols.
+> **Note on Save/Load State:** `dust_blood.wasm` exports `dust_wasm_save_state(handle, out_ptr, out_len, needed_ptr, needed_len)` and `dust_wasm_load_state(handle, data_ptr, data_len)` using the same two-phase ABI as `packages/cabi`: saving with an empty/small buffer writes the required byte size as `u64` to `needed_ptr` and returns `-2`; saving into a sufficiently large buffer returns `0`; loading returns `0` on success (transactional validation rejects invalid magic/version/truncation); bad/stale handles return `-1`. `app.js` feature-detects these exports, so the Save State / Load State buttons are enabled for DS, 3DS and Switch cores.
 
 ## Keyboard Controls
 

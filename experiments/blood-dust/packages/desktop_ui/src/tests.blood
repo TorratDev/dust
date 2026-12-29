@@ -144,6 +144,13 @@ test "desktop ui touch maps only the lower DS screen" {
     assert touch_from_point(-1i32, 200i32 * 16i32) is .None
 }
 
+test "desktop ui cadence counter respects target interval" {
+    let samples: [u64; 4] = [10_000_000u64, 16_715_000u64, 16_715_001u64, 25_000_000u64]
+    assert count_within(samples, FRAME_INTERVAL_NS) == 2u64
+    let none: [u64; 1] = [1u64]
+    assert count_within(none, 0u64) == 0u64
+}
+
 test "desktop ui official view encodes the DS screen image headlessly" {
     provide { ui.WindowHost } {
         let app: DsView = DsView { image: ui.ImageId { raw: 1u32 } }

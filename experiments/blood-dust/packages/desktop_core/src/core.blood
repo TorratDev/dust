@@ -1,0 +1,218 @@
+namespace desktop_core
+
+// Direct upload of packed RGBA8 u32 framebuffer pixels through the official UI host ABI.
+// The Linux host takes a raw `const uint8_t *`, and FrameBuffer stores 0xAABBGGRR words
+// whose little-endian bytes are already R,G,B,A, so no conversion copy is needed when the
+// framebuffer layout matches the contiguous canvas.
+pub extern service CoreHost {
+    fn raw_image(host: u64, id: u64, @ptr rgba: [u32], len: u64, w: u64, h: u64) -> u64 = "blood_ui_image"
+}
+
+pub fn fb_is_contiguous_rgba(fb: dust_common.FrameBuffer) -> bool {
+    let (cw, ch) = fb.layout.canvas_size()
+    let total: u64 = cw.to_u64() * ch.to_u64()
+    if fb.pixels.len() != total {
+        return false
+    }
+    if fb.layout.top_w != cw {
+        return false
+    }
+    fb.layout.screen_count < 2u32 || fb.layout.bottom_w == cw
+}
+
+// Call only after ui.Window.replace_image allocated/registered `image`. Reusing the id
+// directly skips the UI package's fade-exit ghost invalidation bookkeeping, which is safe
+// here because the DS screen view keeps the same image mounted for the window's lifetime.
+// Non-contiguous layouts (pillarboxed multi-screen) still use write_to_rgba_canvas.
+pub fn upload_fb_raw(host: u64, image: u64, fb: dust_common.FrameBuffer) -> u64 needs { CoreHost } {
+    if host == 0u64 || image == 0u64 || !fb_is_contiguous_rgba(fb) {
+        return 0u64
+    }
+    let (cw, ch) = fb.layout.canvas_size()
+    CoreHost.raw_image(
+        host,
+        image,
+        fb.pixels.view_of(),
+        fb.pixels.len() * 4u64,
+        cw.to_u64(),
+        ch.to_u64()
+    )
+}
+
+// Three-slot ownership state machine (classic triple buffer). All three indices stay a
+// permutation of 0,1,2; the worker owns `back`, the UI owns `front`, and `dirty` is the
+// exchange slot. Publishing swaps `back` with `dirty`; acquiring swaps `front` with `dirty`.
+@derive(Copy)
+pub struct TripleBufferState {
+    pub back: u64
+    pub front: u64
+    pub dirty: u64
+    pub has_new: bool
+}
+
+pub fn TripleBufferState.new() -> TripleBufferState {
+    TripleBufferState { back: 0u64, front: 1u64, dirty: 2u64, has_new: false }
+}
+
+pub fn TripleBufferState.worker_back(s: TripleBufferState) -> u64 {
+    s.back
+}
+
+pub fn TripleBufferState.worker_publish(mut s: TripleBufferState) {
+    let old_dirty: u64 = s.dirty
+    s.dirty = s.back
+    s.back = old_dirty
+    s.has_new = true
+}
+
+pub fn TripleBufferState.ui_acquire(mut s: TripleBufferState) -> Option<u64> {
+    if !s.has_new {
+        return .None
+    }
+    let old_dirty: u64 = s.dirty
+    s.dirty = s.front
+    s.front = old_dirty
+    s.has_new = false
+    .Some(s.front)
+}
+
+pub fn TripleBufferState.is_valid(s: TripleBufferState) -> bool {
+    s.back != s.front && s.back != s.dirty && s.front != s.dirty
+        && s.back < 3u64 && s.front < 3u64 && s.dirty < 3u64
+}
+
+pub struct FrameSlot {
+    pub fb: dust_common.FrameBuffer
+    pub audio: Vec<i16>
+    pub seq: u64
+}
+
+@derive(Copy)
+pub struct ControlState {
+    pub indices: TripleBufferState
+    pub stop: bool
+    pub input: dust_common.InputState
+}
+
+pub struct TripleShared {
+    pub slot0: std.sync.Shared<std.sync.Mutex<FrameSlot>>
+    pub slot1: std.sync.Shared<std.sync.Mutex<FrameSlot>>
+    pub slot2: std.sync.Shared<std.sync.Mutex<FrameSlot>>
+    pub ctrl: std.sync.Shared<std.sync.Mutex<ControlState>>
+}
+
+pub struct TripleBuffers {
+    pub ui: TripleShared
+    pub worker: TripleShared
+}
+
+fn new_slot(move fb: dust_common.FrameBuffer) -> FrameSlot {
+    FrameSlot { fb: fb, audio: Vec.new<i16>(), seq: 0u64 }
+}
+
+pub fn TripleBuffers.new(move fb: dust_common.FrameBuffer) -> TripleBuffers {
+    let u0 = std.sync.Shared.new_mutex(new_slot(move fb))
+    let w0 = std.sync.Shared.share(u0)
+    let u1 = std.sync.Shared.new_mutex(new_slot(dust_common.FrameBuffer.for_console(.Ds)))
+    let w1 = std.sync.Shared.share(u1)
+    let u2 = std.sync.Shared.new_mutex(new_slot(dust_common.FrameBuffer.for_console(.Ds)))
+    let w2 = std.sync.Shared.share(u2)
+    let uctrl = std.sync.Shared.new_mutex(ControlState {
+        indices: TripleBufferState.new()
+        stop: false
+        input: dust_common.InputState.default()
+    })
+    let wctrl = std.sync.Shared.share(uctrl)
+    TripleBuffers {
+        ui: TripleShared { slot0: u0, slot1: u1, slot2: u2, ctrl: uctrl }
+        worker: TripleShared { slot0: w0, slot1: w1, slot2: w2, ctrl: wctrl }
+    }
+}
+
+pub fn close_triple_shared(move t: TripleShared) {
+    std.sync.Shared.release_mutex(move t.slot0)
+    std.sync.Shared.release_mutex(move t.slot1)
+    std.sync.Shared.release_mutex(move t.slot2)
+    std.sync.Shared.release_mutex(move t.ctrl)
+}
+
+pub struct WorkerArgs {
+    pub core: dust_ds.DsCore
+    pub slots: TripleShared
+    pub interval_ns: u64
+}
+
+pub fn close_worker_args(move a: WorkerArgs) {
+    close_triple_shared(move a.slots)
+}
+
+pub fn submit_input(ui: TripleShared, input: dust_common.InputState) {
+    std.sync.Shared.with_mutex(ui.ctrl, { mut c =>
+        c.input = input
+    })
+}
+
+pub fn request_stop(ui: TripleShared) {
+    std.sync.Shared.with_mutex(ui.ctrl, { mut c =>
+        c.stop = true
+    })
+}
+
+pub fn acquire_slot(ui: TripleShared) -> Option<u64> {
+    std.sync.Shared.with_mutex(ui.ctrl, { mut c => c.indices.ui_acquire() })
+}
+
+fn fill_slot(mut core: dust_ds.DsCore, mut slot: FrameSlot, input: dust_common.InputState, seq: u64) {
+    core.set_input(input)
+    let _ = core.run_frame(mut slot.fb)
+    slot.audio.clear()
+    let samples: [i16] = core.audio_samples()
+    for i in 0u64..samples.len() {
+        slot.audio.push(samples[i])
+    }
+    slot.seq = seq
+}
+
+fn fill_slot_at(slots: TripleShared, idx: u64, mut core: dust_ds.DsCore, input: dust_common.InputState, seq: u64) {
+    if idx == 0u64 {
+        std.sync.Shared.with_mutex(slots.slot0, { mut slot => fill_slot(mut core, mut slot, input, seq) })
+    } else if idx == 1u64 {
+        std.sync.Shared.with_mutex(slots.slot1, { mut slot => fill_slot(mut core, mut slot, input, seq) })
+    } else {
+        std.sync.Shared.with_mutex(slots.slot2, { mut slot => fill_slot(mut core, mut slot, input, seq) })
+    }
+}
+
+pub fn worker_main(move args: WorkerArgs) -> u64 needs { std.sys.Clock } {
+    let core: dust_ds.DsCore = args.core
+    let slots: TripleShared = args.slots
+    let interval_ns: u64 = args.interval_ns
+    let done: bool = false
+    let frames: u64 = 0u64
+    let seq: u64 = 0u64
+    let next_tick: u64 = std.sys.Clock.now()
+    while !done {
+        let stop: bool = std.sync.Shared.with_mutex(slots.ctrl, { c => c.stop })
+        if stop {
+            done = true
+        } else {
+            let inp: dust_common.InputState = std.sync.Shared.with_mutex(slots.ctrl, { c => c.input })
+            let back: u64 = std.sync.Shared.with_mutex(slots.ctrl, { c => c.indices.worker_back() })
+            seq = seq + 1u64
+            fill_slot_at(slots, back, mut core, inp, seq)
+            std.sync.Shared.with_mutex(slots.ctrl, { mut c => c.indices.worker_publish() })
+            frames = frames + 1u64
+            if interval_ns > 0u64 {
+                next_tick = next_tick + interval_ns
+                let now: u64 = std.sys.Clock.now()
+                if now < next_tick {
+                    std.sys.Clock.sleep(std.time.nanos(next_tick - now))
+                } else if now - next_tick > interval_ns {
+                    next_tick = now
+                }
+            }
+        }
+    }
+    close_triple_shared(move slots)
+    frames
+}
