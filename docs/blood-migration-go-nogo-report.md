@@ -1,21 +1,24 @@
 # Informe Go / No-Go: Migración experimental Blood (`0.0.23`) vs Rust (`1.100.0`) en `TorratDev/dust`
 
-Este informe consolida los resultados medidos en las Fases 0–4 del experimento comparativo **Blood vs Rust** sobre los tres emuladores de `TorratDev/dust` (**Nintendo DS**, **Nintendo 3DS** y **Nintendo Switch**), además de los targets **Web/WASM**, **RL/Agent** (`dust-agent`), **C11 ABI** (`libdust_blood_core.so`), **desktop** (`wgpu`) y **Android**.
+Este informe consolida los resultados medidos en las Fases 0–5 y la medición final del núcleo DS del experimento comparativo **Blood vs Rust** sobre los tres emuladores de `TorratDev/dust` (**Nintendo DS**, **Nintendo 3DS** y **Nintendo Switch**), además de los targets **Web/WASM**, **RL/Agent** (`dust-agent`), **C11 ABI** (`libdust_blood_core.so`), **desktop** (`wgpu`) y **Android**.
 
 Todos los números incluidos provienen de ejecuciones reales medidas en este entorno con puerta obligatoria de paridad **FNV-1a al 100%** entre Blood y Rust. No se ha modificado `cores/switch/src/cpu/jit/mod.rs` ni se ha añadido Blood como dependencia requerida de los crates Rust por defecto (`Cargo.lock` y `frontend/android/rust/Cargo.lock` permanecen intactos).
+
+> **Vigencia:** las secciones §2–§9 recogen las mediciones históricas de las Fases 1–5. El **estado final vigente** de paridad y rendimiento del núcleo DS (5 ROMs homebrew 2D+3D, ROM real `ref660.nds`, tests y cobertura) está en **§10**.
 
 ---
 
 ## 1. Resumen ejecutivo
 
-- **Paridad:** 100% de coincidencia FNV-1a en las **13 pruebas `tier=micro`**, las **3 pruebas `tier=e2e`**, las **3 pruebas `--rom`** (`.nds`, `.3dsx`, `.nro`) y **`ds_wasm_60f`** nativo vs WASM.
-- **Scorecard micro (media geométrica Blood / Rust):**
-  - **DS:** **`1.23x`** (`tier=e2e`: **`0.06x`** por despacho naive del bus en fetch de instrucciones).
+- **Paridad:** 100% de coincidencia FNV-1a en las **13 pruebas `tier=micro`**, las **3 pruebas `tier=e2e`**, los **5 ROMs DS homebrew** (4 2D + 3D, `--rom-homebrew`), el ROM real **`ref660.nds` frame a frame en frames 1..1218 (0 frames con diferencia)**, los ROMs sintéticos `.nds`/`.3dsx`/`.nro` del harness y **`ds_wasm_60f`** nativo vs WASM.
+- **Scorecard micro (Fase 1, histórico; media geométrica Blood / Rust):**
+  - **DS:** **`1.23x`** (`tier=e2e` Fase 1: **`0.06x`**; estado final DS en §10).
   - **3DS:** **`1.62x`** (`tier=e2e`: **`0.94x`**).
   - **Switch:** **`2.51x`** (`tier=e2e`: **`2.71x`**).
-- **WASM (`dust_blood.wasm`):** **`168,687 B` raw (`164.7 KiB`) / `66,656 B` gzip-9 (`65.1 KiB`)**, **0 imports** y sin necesidad de cabeceras COOP/COEP; ejecuta los 3 núcleos headless en Node 22/V8.
-- **RL multi-sesión (`rss_compare`, 8 sesiones `2ds+3ctr+3nx` × 30 frames):** Blood `cdylib` (`libdust_blood_core.so`) reduce la memoria residente de **`158,140 KiB` (`154.4 MiB`)** a **`70,136 KiB` (`68.5 MiB`)** (**`-55.6%` / `2.25x` menos RAM**) y baja el tiempo wall-clock de **`192.34 ms`** a **`129.39 ms`** (**`1.49x` más rápido**).
-- **Veredicto global:** **HÍBRIDO**. Blood `0.0.23` aporta ventajas claras en **WASM**, **RL/Agent headless**, **tamaño de binario/RSS** y **compilación de bloques / núcleos HLE+intérprete** (Switch/3DS), pero **no** sustituye hoy al ecosistema Rust en **frontends** (`wgpu`, `winit`, `cpal`, `tonic`, `ndk`), en ejecución JIT máxima (`0.62x` vs Cranelift) ni en DS E2E sin rehacer el fast-path del bus.
+- **WASM (`dust_blood.wasm`, Fase 5):** **`193,104 B` raw (`188.6 KiB`) / `75,984 B` gzip-9 (`74.2 KiB`)**, **0 imports** y sin necesidad de cabeceras COOP/COEP; ejecuta los 3 núcleos headless en Node 22/V8.
+- **RL multi-sesión (`rss_compare`, 8 sesiones `2ds+3ctr+3nx` × 30 frames, Fase 5):** Blood `cdylib` (`libdust_blood_core.so`) reduce la memoria residente de **`158,152 KiB`** a **`69,868 KiB` (`68.2 MiB`)** (**`-55.8%` / `2.26x` menos RAM**) y baja el tiempo wall-clock de **`138.71 ms`** a **`83.88 ms`** (**`1.65x` más rápido**).
+- **DS final (ver §10):** **208 tests** (208/208 PASS), paridad **5/5 ROMs homebrew (2D + 3D)** y **`ref660.nds` frame a frame en frames 1..1218 con 0 frames con diferencia** en `fb`/`ram`/`audio`/`samples` (incluidas las ventanas antes transitorias 37–43, 602–618 y 1119–1134, y el checkpoint 1041); rendimiento ROM final medido (2026-12-27, `taskset -c 0,2`, rondas intercaladas): 2D **4.421 ms/f** Blood vs Rust **1.801 ms/f** (**0.41x** geomean; 0.38–0.46x por ROM), 3D **4.073** vs **3.348 ms/f** (**0.82x**), 5 ROMs **0.47x** geomean, y `ref660.nds` **120f 19.594 vs 5.758 ms/f (0.29x)**, **1200f 9.750 vs 3.889 ms/f (0.40x)**. Bundle WASM final: `dust_blood.wasm` **417,214 B** (`407.4 KiB`), sha256 `1474c2d7…` (`E2E_OK roms=5 ram_checked=1 shell=1`).
+- **Veredicto global:** **HÍBRIDO**. Blood `0.0.23`/local aporta ventajas claras en **WASM**, **RL/Agent headless**, **tamaño de binario/RSS** y **compilación de bloques / núcleos HLE+intérprete** (Switch/3DS), pero **no** sustituye hoy al ecosistema Rust en **frontends** (`wgpu`, `winit`, `cpal`, `tonic`, `ndk`), en ejecución JIT máxima (`0.62x` vs Cranelift) ni en rendimiento de ROMs DS frente a Rust.
 
 ---
 
@@ -163,7 +166,7 @@ Todos los números incluidos provienen de ejecuciones reales medidas en este ent
 | **RL / `dust-agent` headless** | **GO / HÍBRIDO** | En 8 sesiones concurrentes (`2ds+3ctr+3nx`, 30f), `libdust_blood_core.so` reduce RSS un **`55.6%`** (`70,136 KiB` vs `158,140 KiB`) y acelera `wall_ms` **`1.49x`** (`129.39 ms` vs `192.34 ms`). Ideal para granjas paralelas de RL manteniendo la API en Rust. |
 | **Switch (`dust_nx`)** | **HÍBRIDO (GO en núcleo HLE/intérprete/compile)** | Micro geomean **`2.51x`**, E2E **`2.71x`** (`1,723.8 FPS` vs `636.9 FPS`), compilación **`406.18x`** más rápida; conservar `maxwell-gpu`/Cranelift (tras corregir el leak upstream) donde se exija ejecución JIT pico (`0.62x`). |
 | **3DS (`dust_ctr`)** | **HÍBRIDO / CONDICIONAL** | Micro geomean **`1.62x`** (incluyendo shader/TEV `1.86x` y DSP `1.59x`), E2E **`0.94x`** (`695.5` vs `737.2 FPS`); el JIT de referencia en Rust sigue siendo **`1,687.5 FPS`**. |
-| **DS (`dust_ds`)** | **NO-GO hoy (HÍBRIDO futuro)** | Aunque `ds_arm9_interp` logra **`2.67x`** (geomean micro `1.23x`), el E2E actual cae a **`0.06x`** (`29.13` vs `508.3 FPS`; `346.2 ms` vs `20.9 ms` en `test.nds`). Reevaluar solo tras añadir tabla de páginas/TLB y fast-path de bus + JIT. |
+| **DS (`dust_ds`)** | **HÍBRIDO (GO parcial en WASM/RL)** | Paridad final 5/5 ROMs homebrew (2D+3D) y `ref660.nds` frame a frame en frames 1..1218 con 0 diferencias (incluidas ventanas 37–43, 602–618, 1119–1134 y checkpoint 1041); 208/208 tests; rendimiento ROM final (2026-12-27): 2D **4.421 vs 1.801 ms/f** (**0.41x** geomean), 3D **4.073 vs 3.348 ms/f** (**0.82x**), 5 ROMs **0.47x** geomean y `ref660.nds` 1200f **9.750 vs 3.889 ms/f** (**0.40x**) (§10). Blood acelera WASM/RL y mantiene el núcleo headless completo, pero Rust sigue delante en ROMs DS. |
 | **Frontends / `wgpu` / `agent-grpc` / Android** | **NO-GO** | Sin ecosistema equivalente a `wgpu`, `winit`, `cpal`, `tonic` o `ndk` en Blood `0.0.23`, además de cross-compilación Android pendiente y restricción de no llamar `dlclose`. Mantener en Rust usando el stream `"DGPU"` v1 para replay sin readback. |
 
 ---
@@ -176,10 +179,11 @@ Todos los números incluidos provienen de ejecuciones reales medidas en este ent
 - **PR #64** (mergeado en `main`): Fase 2 — núcleos Blood `nx` y `ctr`, paridad 600f y CLI `--suite`/`--rom`.
 - **PR #65** (mergeado en `main`): Fase 3 — núcleo `dust_ds` completo headless y bundle `dust_blood.wasm` zero-import.
 - **PR #66** (mergeado en `main`): Fase 4 — librería C11 `packages/cabi`, puente `blood-core` en `emu-api`, hooks opcionales en `desktop`/`agent`/`agent-grpc`/`android`, `rss_compare.rs` y este informe.
+- **PR #68** (mergeado en `main`): Fase 5 — fastmem DS Blood, fix del leak de JIT Switch, desktop/web híbrido, CI homebrew y ABI Windows.
 
 ---
 
-## 9. Fase 5 — Optimizaciones e integración híbrida
+## 9. Fase 5 — Optimizaciones e integración híbrida (instantánea histórica; ver §10 para el estado final)
 
 Se ejecutaron cinco frentes paralelos tras mergear las Fases 0–4 en `main`:
 
@@ -219,7 +223,73 @@ Se ejecutaron cinco frentes paralelos tras mergear las Fases 0–4 en `main`:
 
 - **Web / WASM:** **GO** — `ds_wasm_60f` sube a **`105.8 FPS`** (antes `16.4 FPS`), `ctr_wasm_60f` `244.7 FPS`, `nx_wasm_60f` `566.5 FPS`, todo en **`74.2 KiB` gzip-9**, **0 imports** y sin COOP/COEP.
 - **RL / `dust-agent` headless:** **GO** — **`1.65x` más rápido** y **`-55.8%` RSS** (`68.2 MiB` vs `154.4 MiB`) en 8 sesiones concurrentes.
-- **DS (`dust_ds`):** pasa de **NO-GO** a **HÍBRIDO / GO en WASM y RL** (`210.9 FPS` nativo, `1.49x` sobre Rust DS JIT, `105.8 FPS` WASM). Rust sigue `2.67x` delante frente al intérprete DS optimizado (`562.8 FPS`) y en `homebrew_ds.nds` (`0.17x`).
+- **DS (`dust_ds`):** ver **§10** para la medición vigente (paridad 5/5 homebrew + `ref660.nds` frame a frame en frames 1..1218 con 0 diferencias, 208/208 tests, rendimiento ROM final: 2D 4.421 vs 1.801 ms/f [0.41x geomean], 3D 4.073 vs 3.348 ms/f [0.82x], 5 ROMs 0.47x geomean y `ref660.nds` 1200f 9.750 vs 3.889 ms/f [0.40x]); la cifra `0.17x` de `homebrew_ds.nds` de esta instantánea quedó superada por las optimizaciones posteriores.
 - **Switch (`dust_nx`) y 3DS (`dust_ctr`):** **HÍBRIDO** — Blood domina micro (`2.56x` / `1.74x`), compilación (`446.27x`), y E2E Switch vs interp (`2.96x`), mientras Cranelift ya sin leak sube a `1,008.9 FPS` (Switch) y `1,684.7 FPS` (3DS) en ejecución JIT.
 - **Frontends / `wgpu` / `agent-grpc` / Android:** **NO-GO** para reescritura total, pero integración híbrida lista vía `--features blood-core` en Linux/Windows (`LoadLibraryW`) y script `build_blood_android.sh` (`android-arm64` `--emit cdylib`, `minSdk 28`).
+
+---
+
+## 10. Estado final del núcleo DS Blood (medición final)
+
+- **Fases 1–5 completadas** y mergeadas en `main` (PRs #62, #64, #65, #66 y #68). `workspace.blood` mantiene el pin `0.0.23`; la medición final se compiló con la CLI local `blood 0.0.25` usando `BLOOD_TOOLCHAIN=local` (misma regla que `tools/verify_all.sh` y `bench.sh`), con `caps: []` en los núcleos.
+- **Tests:** **208 tests** (208/208 PASS en la última pasada completa de `BLOOD_NO_VERDICT_CACHE=1 blood test`, con `blood check` OK; `packages/ds`: CPU/MPU/TCM, VRAM/WRAM, GPU2D, GPU3D, audio/SPU, BIOS HLE, cartucho, SPI/firmware, savestates, timings y core, más los tests de boundary de audio, readback/escritura 16-bit de DMA, audio restart transitorio, DMA temporizado y DIV/SQRT busy/deadlines añadidos en los últimos hitos).
+- **Módulos y cobertura DS** (`experiments/blood-dust/packages/ds/src/`): `memory.blood`/`wram.blood` (VRAMCNT A–I, WRAMCNT, I/O, DMA, timers, IRQ, IPC, Div/Sqrt); `gpu2d.blood` (BG0–3 texto/afín/extendido/grande, OBJ normal/afín/bitmap, ventanas, blend/brightness, captura y composición 3D, con optimizaciones por rondas); `gpu3d*.blood` (`gpu3d.blood`, `gpu3d_io/matrix/geom/raster.blood`: FIFO/registros GX, matrices, geometría/iluminación/clipping, rasterizado con profundidad, texturas 0–7, fog/toon/edge marking/rear-plane y fast paths); `audio.blood`/`spu.blood` (mezclador DSP real de 16 canales PCM8/PCM16/ADPCM/PSG, captura y `step_cycles` a 32.768 kHz); `arm_cpu.blood`/`arm9_interp.blood` (ARM946E-S ARMv5TE y ARM7TDMI ARMv4T, Thumb, CP15/MPU/TCM, abortos, HLE, fastmem/caché/fast paths ARM/Thumb); `timings.blood` (timings reales de bus/fetch/datos/DMA/TCM/CP15 de ARM9 y ARM7); `core.blood` (planificador por eventos a nivel de instrucción para VBlank/HBlank, audio, SPI/cartucho y DMA); `bios_hle.blood` (SWIs/IRQ HLE, descompresión y fast paths); `cartridge.blood` (Slot-1/ROMCTRL/AUXSPI, KEY1/KEY2, backups EEPROM/FRAM/FLASH); `spi_firmware.blood` (SPI, firmware flash, PMIC, TSC/touch, RTC, AUDIO_WIFI_POWER); `savestate.blood` (formato versionado `DSSV` v8, añade `div_due`/`sqrt_due` para los deadlines de DIV/SQRT busy; v7 deja de cargar; de todos los subsistemas, también expuesto en C-ABI; el bundle WASM aún no exporta `dust_wasm_save_state`/`dust_wasm_load_state`).
+- **Paridad real 5/5 ROMs homebrew DS** (`./bench.sh --rom-homebrew --rom-frames 30 --runs 5`, `tools/compare_roms.py --require-all` y `tools/verify_all.sh`): `MATCH` exacto en `fb_hash`, `ram_hash`, `audio_hash`, `audio_samples`, `console`, `name`, `frames` y `state_hash` para los 5 ROMs (4 2D + 3D) a 30 frames; el ROM 3D se compara contra el `dust-soft-3d` real de `rust-bench`. El E2E WASM (`run_e2e_wasm_rom.mjs`) cubre los 5 ROMs e incluye `dust_wasm_main_ram`. Además, `ref660.nds` tiene paridad exacta Blood vs Rust frame a frame en frames 1..1218 (0 frames con diferencia en `fb`, `ram`, `audio` y `samples`, incluidas las antiguas ventanas transitorias 37–43, 602–618 y 1119–1134, y el checkpoint 1041); no se reclama cobertura de frames posteriores a 1218.
+- **WASM final:** `target/dust_blood.wasm` = `packages/wasm/web/dust_blood.wasm`, **417,214 B** (`407.4 KiB`), sha256 `1474c2d70d7ba6854f79a3a1f5687c0a0118ce9add900f8c4c79248875ea89a6`, 0 imports; `run_e2e_wasm_rom.mjs` → `E2E_OK roms=5 ram_checked=1 shell=1`.
+- **Estado de medición:** **final** (2026-12-27) con el binario Blood actual (`target/dust-blood-bench`, `--release --opt 3 --lto full`, `BLOOD_CPU=x86-64-v3`, sha256 `911fff8b…`) y Rust release (`rust-bench/target/release/dust-rust-bench`, `RUSTFLAGS="-C target-cpu=x86-64-v3"`, sha256 `108398db…`), tras los fixes de DMA temporizado, DIV/SQRT busy, planificador optimizado y `arm_cpu`/`timings` optimizados (mejora `ref660.nds` -28..-33%).
+- **Método de medición final (homebrew y `ref660.nds`)**: `taskset -c 0,2` (hilos de un mismo núcleo físico, 4 vCPU totales), rondas intercaladas Blood/Rust y mediana (5 rondas en homebrew y `ref660` 120f; 3 rondas en `ref660` 1200f); Blood `BLOOD_CPU=x86-64-v3 blood build dust_bench_cli.main --release --opt 3 --lto full`; Rust `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release`. Entorno: Intel Core i5-6200U @ 2.30 GHz (2 núcleos físicos / 4 hilos), 7.6 GiB RAM, Linux Mint 22.3 (kernel 7.0.0-56-generic), `blood 0.0.25` local, `rustc 1.99.1`, `clang/lld 18.1.3`, `node v22.23.2`. **Carga:** escritorio activo durante la medición (load average ≈1.94: opencode/Xorg/brave); las rondas intercaladas compensan la carga.
+
+### 10.1 Rendimiento ROMs DS homebrew (final; `30 frames`, 5 rondas intercaladas)
+
+| ROM | Frames | Blood ms/frame | Rust ms/frame | Blood FPS | Rust FPS | Blood/Rust | Paridad |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `homebrew_ds.nds` | 30 | 4.267 | 1.966 | 234.38 | 508.70 | **0.46x** | PASS |
+| `homebrew_ds_bg4.nds` | 30 | 4.447 | 1.741 | 224.86 | 574.22 | **0.39x** | PASS |
+| `homebrew_ds_obj.nds` | 30 | 4.386 | 1.663 | 228.01 | 601.17 | **0.38x** | PASS |
+| `homebrew_ds_affine.nds` | 30 | 4.583 | 1.835 | 218.18 | 544.93 | **0.40x** | PASS |
+| `homebrew_ds_3d.nds` | 30 | 4.073 | 3.348 | 245.52 | 298.71 | **0.82x** | PASS |
+| **2D (4 ROMs, media/geomean)** | 30 | **4.421** | **1.801** | **226.21** | **555.17** | **0.41x** | PASS |
+| **Total / geomean (5 ROMs)** | 150 | 21.756 (suma) | 10.553 (suma) | 229.82 | 473.80 | **0.47x** | PASS |
+
+Medición final tras los fixes de DMA temporizado, DIV/SQRT busy, planificador optimizado y `arm_cpu`/`timings` optimizados; la línea base histórica inicial (4 ROMs 2D, `--runs 1`, antes de las optimizaciones) era ≈0.14x y el snapshot provisional anterior (2D ≈0.55–0.65x, 3D ≈0.91x) quedó sustituido por esta tabla. Las tablas de §3 y §9.1 son instantáneas históricas.
+
+### 10.2 ROM real `ref660.nds` (POKE DUNGEON / APHP)
+
+Paridad Blood vs Rust con `python3 tools/compare_roms.py --require-all --frames <N> /ruta/ref660.nds`: **paridad exacta frame a frame en frames 1..1218, 0 frames con diferencia** en `fb`, `ram`, `audio` y `samples` (incluidas las antiguas ventanas transitorias 37–43, 602–618 y 1119–1134, y el checkpoint 1041). Los fixes clave fueron el DMA HBlank/VBlank (ahora cobra ciclos de bus y avanza servicios), el bit busy de DIV/SQRT en ARM9 (delays 36/68/26), el readback/escritura 16-bit de DMA y el flanco stop/start de audio entre samples (`audio_restart_mask`). No se reclama cobertura de frames posteriores a 1218 en esta verificación.
+
+| Frames | `fb_hash` | `ram_hash` | `audio_hash` | `audio_samples` | `state_hash` |
+|---:|---|---|---|---:|---|
+| 1200 | `0x649bc2506503483f` | `0x0a93260846fa9afe` | `0x382df330d2c984ba` | 1312944 | `0x21351dfda97b5cc9` |
+| 1218 | `0xa34368612471701d` | `0xa95cedfbf9de1c4c` | `0x6b5371c37fc98826` | 1332638 | `0x0d88dee32a211b5b` |
+
+Rendimiento final medido con `taskset -c 0,2 ./bench.sh --rom-only --rom /home/torrat/rescue-re/baselines/660/ref660.nds --rom-frames N --runs R` (mismo build release y entorno que §10.1; 5 rondas intercaladas para 120f y 3 rondas para 1200f, mediana):
+
+| Frames | Runs | Blood ms/frame | Rust ms/frame | Blood FPS | Rust FPS | Blood/Rust | Paridad |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 120 | 5 | 19.594 | 5.758 | 51.04 | 173.68 | **0.29x** | PASS |
+| 1200 | 3 | 9.750 | 3.889 | 102.57 | 257.17 | **0.40x** | PASS |
+
+La media de 120 frames incluía el arranque/boot de `ref660.nds`; a 1200 frames el coste se amortiza (Blood 9.750 ms/f, ~19% mejor que el snapshot provisional ~12.1 ms/f; Rust queda ~2.5x más rápido). Carga: escritorio activo (load average ≈1.94), rondas intercaladas.
+
+### 10.3 ROM comercial cifrado `pokemon-heartfelt-gold.nds` (KEY1, sin BIOS externa)
+
+Soporte inicial de ROM comercial cifrado con tabla KEY1 estándar integrada (`cart_key1_seed.blood`), descifrado/validación del secure area, padding lógico a potencia de 2 y DMA DsSlot. En el núcleo se añadieron la IRQ del GX FIFO (`IF9` bit 21, con bloqueo de ack mientras la condición de nivel sigue activa) y el `SWAP_BUFFERS` diferido a VBlank (antes el swap era incondicional al final de cada frame, descartando frames 3D vacíos en la intro de HeartGold).
+
+Verificado con el volcado cifrado original y Rust sobre el mismo ROM descifrado/padded:
+
+| Frames | Blood `fb_hash` = Rust | `audio_hash` = Rust | Main RAM |
+|---:|---|---|---|
+| 500 | `0x356213b998b63e55` | `0x5d51dd8cd74edf13` | 14 bytes distintos |
+| 600 | `0x44b146c475bf9dbb` | `0x3c507c440c4c9167` | 14 bytes distintos |
+| 650 | `0x2bf6287733bc7f3f` | `0x187090e68048790b` | 14 bytes distintos |
+| 700 | `0xba661f9afbde2325` | `0x9a3af08a6662a489` | 5 bytes distintos |
+| 758 | `0xba8db57305eb81c5` | `0xbab7878a699e5494` | 5 bytes distintos (`0x021d4400`, `0x021e17c8..cb`) |
+
+La intro 2D/3D (logo Heartfelt Gold y escena Ho-Oh) se renderiza igual que Rust en el shell web WASM. No se reclama aún paridad total de Main RAM ni barrido completo frame a frame de ROMs comerciales.
+
+### 10.4 Balance final y limitaciones
+
+- **Estado de paridad:** 208 tests (208/208 PASS), 5/5 ROMs homebrew DS (2D + 3D) y `ref660.nds` real con paridad exacta frame a frame en frames 1..1218 (0 frames con diferencia en `fb`, `ram`, `audio` y `samples`, incluidas las antiguas ventanas transitorias 37–43, 602–618 y 1119–1134 y el checkpoint 1041; fixes de DMA HBlank/VBlank, DIV/SQRT busy ARM9 con delays 36/68/26 y audio restart `audio_restart_mask`). No se reclama cobertura de frames posteriores a 1218.
+- **Rendimiento:** Rust sigue siendo más rápido en ROMs DS (final: 2.4–2.6× en 2D homebrew, 1.2× en 3D, 2.5× en `ref660.nds` 1200f), aunque Blood ha reducido la brecha 2D desde ≈0.14x y mantiene su ventaja en WASM/RL y tamaño de binario. Medición final del 2026-12-27 con binarios release actuales; la mejora `ref660.nds` fue -28..-33% frente al snapshot previo.
+- **Limitaciones conocidas:** ROMs comerciales con secure area cifrada tienen soporte inicial validado visual/audio en `pokemon-heartfelt-gold.nds` (paridad RAM total y barrido completo frame a frame pendientes), `0x04100010` solo *peek* en `read32` inmutable, selección automática de backups por header pendiente, display mode 3 y fuente B de display FIFO de captura sin implementar, y edge cases de MPU/CP15/timing fino.
 

@@ -1,0 +1,707 @@
+namespace dust_ds
+
+// Deterministic tests for SPI/firmware/PMIC/TSC/RTC/AUDIO_WIFI_POWER.
+
+@overflow(wrap)
+priv fn sf_test_set_spi_ctrl(mut s: DsSpi, v: u16) {
+    ds_spi_write8(mut s, DS_SPI_REG_CTRL_LO, (v & 0xFFu16).to_u8())
+    ds_spi_write8(mut s, DS_SPI_REG_CTRL_HI, ((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn sf_test_spi_xfer(mut s: DsSpi, _hold: bool, value: u8) -> u8 {
+    ds_spi_write_data(mut s, value)
+    ds_spi_read_data(s)
+}
+
+// RTC bit-bang helpers operating through ds_rtc_read8/write8 on 0x138/0x139.
+@overflow(wrap)
+priv fn sf_test_rtc_set_control(mut r: DsRtc, v: u16) {
+    ds_rtc_write8(mut r, DS_RTC_REG_CTRL_LO, (v & 0xFFu16).to_u8())
+    ds_rtc_write8(mut r, DS_RTC_REG_CTRL_HI, ((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+@overflow(wrap)
+priv fn sf_test_rtc_send_byte(mut r: DsRtc, value: u8, data_write: bool) {
+    let bit: u64 = 0u64
+    while bit < 8u64 {
+        let d: u16 = ((value >> bit.to_u8()) & 1u8).to_u16()
+        let base: u16 = if data_write { 0x0070u16 } else { 0x0060u16 }
+        // CS/CLK high, set data bit (writing mode)
+        let ctrl_hi: u16 = base | 0x0004u16 | 0x0002u16 | d
+        sf_test_rtc_set_control(mut r, ctrl_hi)
+        // Falling clock captures data bit.
+        sf_test_rtc_set_control(mut r, base | 0x0004u16 | d)
+        bit = bit + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn sf_test_rtc_recv_byte(mut r: DsRtc) -> u8 {
+    let base: u16 = 0x0060u16
+    let out: u8 = 0u8
+    let bit: u64 = 0u64
+    while bit < 8u64 {
+        // Clock high (edge not acting)
+        sf_test_rtc_set_control(mut r, base | 0x0004u16 | 0x0002u16)
+        // Falling edge shifts out one bit into control bit0.
+        sf_test_rtc_set_control(mut r, base | 0x0004u16)
+        let b: u8 = ds_rtc_read8(r, DS_RTC_REG_CTRL_LO) & 1u8
+        out = out | (b << bit.to_u8())
+        bit = bit + 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn sf_test_rtc_begin(mut r: DsRtc) {
+    // Deselect first (CS low, CLK high), then select with CLK high on next write.
+    sf_test_rtc_set_control(mut r, 0x0070u16)
+    sf_test_rtc_set_control(mut r, 0x0070u16 | 0x0004u16 | 0x0002u16)
+}
+
+@overflow(wrap)
+priv fn sf_test_rtc_end(mut r: DsRtc) {
+    sf_test_rtc_set_control(mut r, 0x0070u16 | 0x0002u16)
+}
+
+@overflow(wrap)
+priv fn sf_test_rtc_write(mut r: DsRtc, cmd: u8, bytes: [u8]) {
+    sf_test_rtc_begin(mut r)
+    sf_test_rtc_send_byte(mut r, cmd, true)
+    for i in 0u64..bytes.len() {
+        sf_test_rtc_send_byte(mut r, bytes[i], true)
+    }
+    sf_test_rtc_end(mut r)
+}
+
+@overflow(wrap)
+priv fn sf_test_rtc_read(mut r: DsRtc, cmd: u8, n: u64) -> Vec<u8> {
+    sf_test_rtc_begin(mut r)
+    sf_test_rtc_send_byte(mut r, cmd, true)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    // Switch data direction to read while CS remains asserted.
+    sf_test_rtc_set_control(mut r, 0x0060u16 | 0x0004u16 | 0x0002u16)
+    for _ in 0u64..n {
+        out.push_byte(sf_test_rtc_recv_byte(mut r))
+    }
+    sf_test_rtc_end(mut r)
+    out
+}
+
+test "ds spi firmware default header id and user settings" {
+    let s: DsSpi = ds_spi_new()
+    assert s.firmware.contents.len() == 0x4_0000u64
+    assert s.firmware.id[0u64] == 0x20u8
+    assert s.firmware.id[1u64] == 0x40u8
+    assert s.firmware.id[2u64] == 0x12u8
+    assert s.firmware.contents[0x08u64] == 0x4Du8
+    assert s.firmware.contents[0x09u64] == 0x41u8
+    assert s.firmware.contents[0x0Au64] == 0x43u8
+    assert s.firmware.contents[0x0Bu64] == 0x68u8
+    assert s.firmware.contents[0x1Du64] == 0xFFu8
+    assert s.firmware.contents[0x26u64] == 0x5Du8
+    assert s.firmware.contents[0x27u64] == 0x4Fu8
+
+    let off: u64 = ds_firmware_newest_user_settings_offset(s.firmware.contents.view_of())
+    assert off == 0x3_FF00u64
+    // "Dust" in the newest copy at +0x06
+    assert s.firmware.contents[off + 0x06u64] == 0x44u8
+    assert s.firmware.contents[off + 0x07u64] == 0x00u8
+    assert s.firmware.contents[off + 0x08u64] == 0x75u8
+    assert s.firmware.contents[off + 0x0Au64] == 0x73u8
+    assert s.firmware.contents[off + 0x0Cu64] == 0x74u8
+    // count_1 == 2 and stored user-settings CRC matches our CRC16
+    assert s.firmware.contents[off + 0x70u64] == 2u8
+    let crc: u16 = ds_fw_crc16_range(s.firmware.contents.view_of(), off, 0x70u64)
+    let stored: u16 = s.firmware.contents[off + 0x72u64].to_u16()
+        | (s.firmware.contents[off + 0x73u64].to_u16() << 8u16)
+    assert crc == stored
+
+    // Lite and DSi models.
+    let sl: DsSpi = ds_spi_new_model(DS_MODEL_LITE)
+    assert sl.firmware.contents[0x1Du64] == 0x20u8
+    assert sl.firmware.id[1u64] == 0x50u8
+    assert sl.power.is_ds_lite
+    let sd: DsSpi = ds_spi_new_model(DS_MODEL_DSI)
+    assert sd.firmware.contents.len() == 0x2_0000u64
+    assert sd.firmware.id[2u64] == 0x11u8
+    assert sd.firmware.contents[0x1Du64] == 0x63u8
+}
+
+test "ds spi firmware read status and id sequences" {
+    let s: DsSpi = ds_spi_new()
+    // Enable, device=firmware (1), hold off.
+    sf_test_set_spi_ctrl(mut s, 0x8100u16)
+    assert ds_spi_read8(s, DS_SPI_REG_CTRL_LO) == 0x00u8
+    assert ds_spi_read8(s, DS_SPI_REG_CTRL_HI) == 0x81u8
+
+    // Read at 0x000008: command 0x03 + 3 address bytes with hold set.
+    sf_test_set_spi_ctrl(mut s, 0x8900u16)
+    let r0: u8 = sf_test_spi_xfer(mut s, true, 0x03u8)
+    assert r0 == 0xFFu8
+    let _ = sf_test_spi_xfer(mut s, true, 0x00u8)
+    let _ = sf_test_spi_xfer(mut s, true, 0x00u8)
+    let _ = sf_test_spi_xfer(mut s, true, 0x08u8)
+    let d0: u8 = sf_test_spi_xfer(mut s, true, 0x00u8)
+    assert d0 == 0x4Du8
+    let s2: DsSpi = ds_spi_new()
+    sf_test_set_spi_ctrl(mut s2, 0x8900u16)
+    let _ = sf_test_spi_xfer(mut s2, true, 0x03u8)
+    let _ = sf_test_spi_xfer(mut s2, true, 0x00u8)
+    let _ = sf_test_spi_xfer(mut s2, true, 0x00u8)
+    let _ = sf_test_spi_xfer(mut s2, true, 0x08u8)
+    let a: u8 = sf_test_spi_xfer(mut s2, true, 0x00u8)
+    let b: u8 = sf_test_spi_xfer(mut s2, true, 0x00u8)
+    sf_test_set_spi_ctrl(mut s2, 0x8100u16)
+    let c: u8 = sf_test_spi_xfer(mut s2, true, 0x00u8)
+    assert a == 0x4Du8
+    assert b == 0x41u8
+    assert c == 0x43u8
+
+    // RDID 0x9F streams 20-byte id then repeats id[19].
+    let s3: DsSpi = ds_spi_new()
+    sf_test_set_spi_ctrl(mut s3, 0x8900u16)
+    let r: u8 = sf_test_spi_xfer(mut s3, true, 0x9Fu8)
+    assert r == 0xFFu8
+    assert sf_test_spi_xfer(mut s3, true, 0x00u8) == 0x20u8
+    assert sf_test_spi_xfer(mut s3, true, 0x00u8) == 0x40u8
+    assert sf_test_spi_xfer(mut s3, true, 0x00u8) == 0x12u8
+    for _ in 0u64..17u64 {
+        assert sf_test_spi_xfer(mut s3, true, 0x00u8) == 0u8
+    }
+    assert sf_test_spi_xfer(mut s3, false, 0x00u8) == 0u8
+
+    // Write enable + read status.
+    let s4: DsSpi = ds_spi_new()
+    sf_test_set_spi_ctrl(mut s4, 0x8100u16)
+    assert sf_test_spi_xfer(mut s4, false, 0x06u8) == 0xFFu8
+    assert s4.firmware.status == 0x02u8
+    sf_test_set_spi_ctrl(mut s4, 0x8900u16)
+    let r5: u8 = sf_test_spi_xfer(mut s4, true, 0x05u8)
+    assert r5 == 0xFFu8
+    sf_test_set_spi_ctrl(mut s4, 0x8100u16)
+    assert sf_test_spi_xfer(mut s4, true, 0x00u8) == 0x02u8
+
+    // Disabling SPI clears device hold state and masks SPICNT.
+    sf_test_set_spi_ctrl(mut s4, 0xFFFFu16)
+    assert (s4.control & 0x8000u16) != 0u16
+    assert (s4.control & 0x0800u16) != 0u16
+    sf_test_set_spi_ctrl(mut s4, 0x0000u16)
+    assert s4.control == 0u16
+    assert !s4.firmware_hold && !s4.power_hold && !s4.touchscreen_hold
+    // Writing data while disabled does nothing.
+    sf_test_set_spi_ctrl(mut s4, 0x0000u16)
+    ds_spi_write_date_noop(mut s4)
+}
+
+@overflow(wrap)
+priv fn ds_spi_write_date_noop(mut s: DsSpi) {
+    s.data_out = 0xAAu8
+    ds_spi_write_data(mut s, 0x00u8)
+    assert s.data_out == 0xAAu8
+
+    // AUXSPI alias range 0x1A0..0x1A3 drives the same controller state.
+    let s5: DsSpi = ds_spi_new()
+    ds_spi_write8(mut s5, DS_SPI_REG_AUX_CTRL_LO, 0x00u8)
+    ds_spi_write8(mut s5, DS_SPI_REG_AUX_CTRL_HI, 0x81u8)
+    assert ds_spi_read8(s5, DS_SPI_REG_AUX_CTRL_LO) == 0x00u8
+    assert ds_spi_read8(s5, DS_SPI_REG_AUX_CTRL_HI) == 0x81u8
+    // Read firmware byte at offset 8 using AUX alias.
+    sf_test_set_spi_ctrl(mut s5, 0x8900u16)
+    let _ = sf_test_spi_xfer(mut s5, true, 0x03u8)
+    let _ = sf_test_spi_xfer(mut s5, true, 0x00u8)
+    let _ = sf_test_spi_xfer(mut s5, true, 0x00u8)
+    let _ = sf_test_spi_xfer(mut s5, true, 0x08u8)
+    sf_test_set_spi_ctrl(mut s5, 0x8100u16)
+    let d: u8 = sf_test_spi_xfer(mut s5, true, 0x00u8)
+    assert d == 0x4Du8
+}
+
+test "ds spi pmic power management and tsc basic responses" {
+    let s: DsSpi = ds_spi_new()
+    sf_test_set_spi_ctrl(mut s, 0x8800u16) // device 0 = PMIC, hold across bytes
+    // Write register 0 (Control) = 0x03 (amp enabled + muted).
+    let r0: u8 = sf_test_spi_xfer(mut s, true, 0x00u8)
+    assert r0 == 0u8
+    sf_test_set_spi_ctrl(mut s, 0x8000u16)
+    let r1: u8 = sf_test_spi_xfer(mut s, true, 0x03u8)
+    assert r1 == 0u8
+    assert s.power.control == 0x03u8
+    assert s.power.sound_level == DS_POWER_SOUND_MUTED
+    assert s.power.power_led_state == DS_POWER_LED_NORMAL
+
+    // Read register 0 back (0x80 = read | reg 0).
+    sf_test_set_spi_ctrl(mut s, 0x8800u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x80u8)
+    sf_test_set_spi_ctrl(mut s, 0x8000u16)
+    assert sf_test_spi_xfer(mut s, true, 0x00u8) == 0x03u8
+
+    // Battery low register 1 read.
+    s.power.battery_low = true
+    sf_test_set_spi_ctrl(mut s, 0x8800u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x81u8)
+    sf_test_set_spi_ctrl(mut s, 0x8000u16)
+    assert sf_test_spi_xfer(mut s, true, 0x00u8) == 1u8
+
+    // Mic amp enable (reg 2) and gain control (reg 3).
+    sf_test_set_spi_ctrl(mut s, 0x8800u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x02u8)
+    sf_test_set_spi_ctrl(mut s, 0x8000u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x01u8)
+    assert s.power.mic_amplifier_enabled
+    assert s.power.mic_amplifier_gain == 20u8
+    sf_test_set_spi_ctrl(mut s, 0x8800u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x83u8)
+    sf_test_set_spi_ctrl(mut s, 0x8000u16)
+    assert sf_test_spi_xfer(mut s, true, 0x00u8) == 0u8
+    sf_test_set_spi_ctrl(mut s, 0x8800u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x03u8)
+    sf_test_set_spi_ctrl(mut s, 0x8000u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x02u8)
+    assert s.power.mic_amplifier_gain_control == 2u8
+    assert s.power.mic_amplifier_gain == 80u8
+
+    // LED blink + shutdown bit.
+    sf_test_set_spi_ctrl(mut s, 0x8800u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x00u8)
+    sf_test_set_spi_ctrl(mut s, 0x8000u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x10u8)
+    assert s.power.power_led_state == DS_POWER_LED_BLINKING
+    assert !s.power.shutdown_requested
+    sf_test_set_spi_ctrl(mut s, 0x8800u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x00u8)
+    sf_test_set_spi_ctrl(mut s, 0x8000u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x40u8)
+    assert s.power.shutdown_requested
+
+    // DS Lite PMIC masks control to 0x7D and exposes backlight register 4.
+    let sl: DsSpi = ds_spi_new_model(DS_MODEL_LITE)
+    sf_test_set_spi_ctrl(mut sl, 0x8800u16)
+    let _ = sf_test_spi_xfer(mut sl, true, 0x00u8)
+    sf_test_set_spi_ctrl(mut sl, 0x8000u16)
+    let _ = sf_test_spi_xfer(mut sl, true, 0xFFu8)
+    assert sl.power.control == 0x7Du8
+    sf_test_set_spi_ctrl(mut sl, 0x8800u16)
+    let _ = sf_test_spi_xfer(mut sl, true, 0x04u8)
+    sf_test_set_spi_ctrl(mut sl, 0x8000u16)
+    let _ = sf_test_spi_xfer(mut sl, true, 0x03u8)
+    assert (sl.power.ds_lite_backlight_control & 0x07u8) == 0x03u8
+    sf_test_set_spi_ctrl(mut sl, 0x8800u16)
+    let _ = sf_test_spi_xfer(mut sl, true, 0x84u8)
+    sf_test_set_spi_ctrl(mut sl, 0x8000u16)
+    let bl: u8 = sf_test_spi_xfer(mut sl, true, 0x00u8)
+    assert (bl & 0x03u8) == 0x03u8
+
+    // Device 2 (TSC): channel 5 returns x_pos << 3 over two bytes.
+    let st: DsSpi = ds_spi_new()
+    st.tsc.x_pos = 0x123u16
+    st.tsc.y_pos = 0x456u16
+    sf_test_set_spi_ctrl(mut st, 0x8A00u16) // device 2, hold
+    let _ = sf_test_spi_xfer(mut st, true, 0xD0u8) // start, channel 5, 12-bit
+    let hi: u8 = sf_test_spi_xfer(mut st, true, 0x00u8)
+    sf_test_set_spi_ctrl(mut st, 0x8200u16)
+    let lo: u8 = sf_test_spi_xfer(mut st, true, 0x00u8)
+    let val: u16 = ((hi.to_u16() << 8u16) | lo.to_u16()) >> 3u16
+    assert val == 0x123u16
+
+    // AUDIO_WIFI_POWER_CONTROL at 0x304 (mask 0x03).
+    let sa: DsSpi = ds_spi_new()
+    ds_spi_write8(mut sa, DS_AUDIO_WIFI_POWER_REG, 0xFFu8)
+    assert ds_spi_read8(sa, DS_AUDIO_WIFI_POWER_REG) == 0x03u8
+    ds_spi_write8(mut sa, DS_AUDIO_WIFI_POWER_REG, 0x01u8)
+    assert ds_spi_read8(sa, DS_AUDIO_WIFI_POWER_REG) == 0x01u8
+}
+
+test "ds rtc bit-bang default date time and configurable clock" {
+    let r: DsRtc = ds_rtc_new()
+    assert r.control == 0u16
+    let dt: DsRtcDateTime = ds_rtc_get_date_time(r)
+    assert dt.year == 22u8
+    assert dt.month == 1u8
+    assert dt.day == 26u8
+    assert dt.days_from_sunday == 3u8
+    assert dt.hour == 9u8
+    assert dt.minute == 27u8
+    assert dt.second == 45u8
+
+    // Read DATE_TIME: command 0xA6 (read, reg=2, low nibble 6) plus 7 bytes.
+    let d: Vec<u8> = sf_test_rtc_read(mut r, 0xA6u8, 7u64)
+    assert d[0u64] == 0x22u8
+    assert d[1u64] == 0x01u8
+    assert d[2u64] == 0x26u8
+    assert d[3u64] == 0x03u8
+    assert d[4u64] == 0x09u8
+    assert d[5u64] == 0x27u8
+    assert d[6u64] == 0x45u8
+
+    // Enable 24-hour mode in STATUS1 (write reg0: 0x06, data 0x02).
+    let st: Vec<u8> = Vec.with_capacity(1u64)
+    st.push_byte(0x02u8)
+    sf_test_rtc_write(mut r, 0x06u8, st.view_of())
+    // A new transfer flushes date/time writes; read status1 (0x86).
+    let s1: Vec<u8> = sf_test_rtc_read(mut r, 0x86u8, 1u64)
+    assert (s1[0u64] & 0x02u8) == 0x02u8
+    // Reading STATUS1 cleared powered_on/flag bits, keep 24h bit.
+    assert (r.status1 & 0x02u8) == 0x02u8
+
+    // Configure deterministic custom time/date, write via TIME register (0x66, 3 bytes).
+    let custom: DsRtcDateTime = DsRtcDateTime {
+        year: 25u8,
+        month: 12u8,
+        day: 27u8,
+        days_from_sunday: 6u8,
+        hour: 15u8,
+        minute: 30u8,
+        second: 5u8,
+    }
+    ds_rtc_set_date_time(mut r, custom)
+    let d2: Vec<u8> = sf_test_rtc_read(mut r, 0xA6u8, 7u64)
+    assert d2[0u64] == 0x25u8
+    assert d2[1u64] == 0x12u8
+    assert d2[2u64] == 0x27u8
+    assert d2[3u64] == 6u8
+    assert d2[4u64] == 0x55u8 // 24h mode: PM bit from hour>=12, BCD 15
+    assert d2[5u64] == 0x30u8
+    assert d2[6u64] == 0x05u8
+
+    // Write TIME bytes 10:20:30 through RTC protocol, then flush on next transfer.
+    let tbytes: Vec<u8> = Vec.with_capacity(3u64)
+    tbytes.push_byte(0x10u8)
+    tbytes.push_byte(0x20u8)
+    tbytes.push_byte(0x30u8)
+    sf_test_rtc_write(mut r, 0x66u8, tbytes.view_of())
+    let t: Vec<u8> = sf_test_rtc_read(mut r, 0xE6u8, 3u64)
+    assert t[0u64] == 0x10u8
+    assert t[1u64] == 0x20u8
+    assert t[2u64] == 0x30u8
+    let got: DsRtcDateTime = ds_rtc_get_date_time(r)
+    assert got.hour == 10u8
+    assert got.minute == 20u8
+    assert got.second == 30u8
+    assert got.year == 25u8
+    assert got.day == 27u8
+
+    // FREE register write/read (internal reg 7: write 0x76, read 0xF6).
+    let fv: Vec<u8> = Vec.with_capacity(1u64)
+    fv.push_byte(0xABu8)
+    sf_test_rtc_write(mut r, 0x76u8, fv.view_of())
+    let fr: Vec<u8> = sf_test_rtc_read(mut r, 0xF6u8, 1u64)
+    assert fr[0u64] == 0xABu8
+    assert r.free_reg == 0xABu8
+
+    // STATUS1 reset bit clears status2/int/free.
+    let rst: Vec<u8> = Vec.with_capacity(1u64)
+    rst.push_byte(0x03u8) // reset + 24h mode
+    sf_test_rtc_write(mut r, 0x06u8, rst.view_of())
+    let _ = sf_test_rtc_read(mut r, 0x86u8, 1u64)
+    assert r.status2 == 0u8
+    assert r.free_reg == 0u8
+    assert r.int1[0u64] == 0u8
+    assert r.int1[1u64] == 0u8
+    assert r.int1[2u64] == 0u8
+
+    // 12-hour mode latches PM bit and hour-12.
+    let h12: Vec<u8> = Vec.with_capacity(1u64)
+    h12.push_byte(0x00u8)
+    sf_test_rtc_write(mut r, 0x06u8, h12.view_of())
+    let t15: DsRtcDateTime = ds_rtc_get_date_time(r)
+    t15.hour = 15u8
+    ds_rtc_set_date_time(mut r, t15)
+    let d12: Vec<u8> = sf_test_rtc_read(mut r, 0xA6u8, 7u64)
+    assert d12[4u64] == 0x43u8
+
+    // Control register readback through 0x138/0x139.
+    let rc: DsRtc = ds_rtc_new_with(true, false)
+    assert (rc.status1 & 0x80u8) != 0u8
+    ds_rtc_write8(mut rc, DS_RTC_REG_CTRL_LO, 0x76u8)
+    ds_rtc_write8(mut rc, DS_RTC_REG_CTRL_HI, 0x01u8)
+    assert ds_rtc_read8(rc, DS_RTC_REG_CTRL_LO) == 0x76u8
+    assert ds_rtc_read8(rc, DS_RTC_REG_CTRL_HI) == 0x01u8
+    assert ds_rtc_read16(rc, DS_RTC_REG_CTRL_LO) == 0x0176u16
+
+    // Power low flag helper.
+    ds_rtc_set_power_low(mut rc, true)
+    assert (rc.status1 & 0x40u8) == 0x40u8
+}
+
+// –––––––––––––––––––––––– Firmware flash write/erase tests ––––––––––––––––––––––––
+
+@overflow(wrap)
+priv fn sf_test_flash_wren(mut s: DsSpi) {
+    sf_test_set_spi_ctrl(mut s, 0x8100u16)
+    let _ = sf_test_spi_xfer(mut s, false, 0x06u8)
+}
+
+@overflow(wrap)
+priv fn sf_test_flash_rdsr(mut s: DsSpi) -> u8 {
+    sf_test_set_spi_ctrl(mut s, 0x8900u16)
+    let _ = sf_test_spi_xfer(mut s, true, 0x05u8)
+    sf_test_set_spi_ctrl(mut s, 0x8100u16)
+    sf_test_spi_xfer(mut s, false, 0x00u8)
+}
+
+// Sends command + 3 address bytes (+ payload) using SPI hold. If payload is empty,
+// the last address byte ends the transfer (erase trigger); otherwise the last data
+// byte ends it (program trigger).
+@overflow(wrap)
+priv fn sf_test_flash_send(mut s: DsSpi, cmd: u8, addr: u32, data: [u8]) {
+    let dlen: u64 = data.len()
+    sf_test_set_spi_ctrl(mut s, 0x8900u16)
+    let _ = sf_test_spi_xfer(mut s, true, cmd)
+    let _ = sf_test_spi_xfer(mut s, true, ((addr >> 16u32) & 0xFFu32).to_u8())
+    let _ = sf_test_spi_xfer(mut s, true, ((addr >> 8u32) & 0xFFu32).to_u8())
+    if dlen == 0u64 {
+        sf_test_set_spi_ctrl(mut s, 0x8100u16)
+        let _ = sf_test_spi_xfer(mut s, false, (addr & 0xFFu32).to_u8())
+    } else {
+        let _ = sf_test_spi_xfer(mut s, true, (addr & 0xFFu32).to_u8())
+        for i in 0u64..dlen {
+            if i + 1u64 == dlen {
+                sf_test_set_spi_ctrl(mut s, 0x8100u16)
+            }
+            let _ = sf_test_spi_xfer(mut s, i + 1u64 == dlen, data[i])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn sf_test_flash_read(mut s: DsSpi, cmd: u8, addr: u32, n: u64) -> Vec<u8> {
+    sf_test_set_spi_ctrl(mut s, 0x8900u16)
+    let _ = sf_test_spi_xfer(mut s, true, cmd)
+    let _ = sf_test_spi_xfer(mut s, true, ((addr >> 16u32) & 0xFFu32).to_u8())
+    let _ = sf_test_spi_xfer(mut s, true, ((addr >> 8u32) & 0xFFu32).to_u8())
+    let _ = sf_test_spi_xfer(mut s, true, (addr & 0xFFu32).to_u8())
+    if cmd == 0x0Bu8 {
+        let _ = sf_test_spi_xfer(mut s, true, 0x00u8)
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if i + 1u64 == n {
+            sf_test_set_spi_ctrl(mut s, 0x8100u16)
+        }
+        out.push_byte(sf_test_spi_xfer(mut s, true, 0x00u8))
+    }
+    out
+}
+
+test "ds spi firmware wren program busy status and persistence" {
+    let s: DsSpi = ds_spi_new()
+    assert s.firmware.contents[0x0800u64] == 0x00u8
+    let no_data: Vec<u8> = Vec.with_capacity(0u64)
+
+    // Erase without WEL is ignored.
+    sf_test_flash_send(mut s, 0x20u8, 0x0000u32, no_data.view_of())
+    assert !ds_flash_busy(s.firmware)
+    assert s.firmware.contents[0x08u64] == 0x4Du8
+    assert sf_test_flash_rdsr(mut s) == 0x00u8
+
+    // WREN -> 4 KiB subsector erase (0x20), aligned to 4 KiB.
+    sf_test_flash_wren(mut s)
+    assert sf_test_flash_rdsr(mut s) == 0x02u8
+    sf_test_flash_send(mut s, 0x20u8, 0x0123u32, no_data.view_of())
+    assert ds_flash_busy(s.firmware)
+    assert s.firmware.busy_cycles == DS_FLASH_BUSY_ERASE_4K
+    assert ds_flash_status(s.firmware) == 0x03u8
+    assert sf_test_flash_rdsr(mut s) == 0x03u8 // WIP + WEL
+    // Not yet applied; header data still present.
+    assert s.firmware.contents[0x08u64] == 0x4Du8
+    ds_spi_step_cycles(mut s, DS_FLASH_BUSY_ERASE_4K - 1u32)
+    assert ds_flash_busy(s.firmware)
+    ds_spi_step_cycles(mut s, 1u32)
+    assert !ds_flash_busy(s.firmware)
+    assert s.firmware.contents[0x08u64] == 0xFFu8
+    assert s.firmware.status == 0x00u8 // WEL auto-cleared
+    assert sf_test_flash_rdsr(mut s) == 0x00u8
+    assert s.firmware.dirty
+
+    // WREN + page program (0x02) with AND semantics on the page.
+    let p1: Vec<u8> = Vec.with_capacity(3u64)
+    p1.push_byte(0x12u8)
+    p1.push_byte(0x34u8)
+    p1.push_byte(0x56u8)
+    sf_test_flash_wren(mut s)
+    sf_test_flash_send(mut s, 0x02u8, 0x0800u32, p1.view_of())
+    assert ds_flash_busy(s.firmware)
+    assert sf_test_flash_rdsr(mut s) == 0x03u8
+    // Writes while busy are ignored (WREN does not set WEL again).
+    sf_test_flash_wren(mut s)
+    s.firmware.contents[0x0900u64] = 0x5Au8 // marker outside erased page
+    assert s.firmware.contents[0x0800u64] == 0xFFu8 // deferred until busy done
+    ds_flash_step_cycles(mut s.firmware, DS_FLASH_BUSY_PROGRAM - 1u32)
+    assert ds_flash_busy(s.firmware)
+    ds_flash_step_cycles(mut s.firmware, 1u32)
+    assert !ds_flash_busy(s.firmware)
+    assert s.firmware.contents[0x0800u64] == 0x12u8
+    assert s.firmware.contents[0x0801u64] == 0x34u8
+    assert s.firmware.contents[0x0802u64] == 0x56u8
+
+    // Persistence through normal READ (0x03) and FAST_READ (0x0B), 2-byte read.
+    let rb: Vec<u8> = sf_test_flash_read(mut s, 0x03u8, 0x0800u32, 2u64)
+    assert rb[0u64] == 0x12u8
+    assert rb[1u64] == 0x34u8
+    let rf: Vec<u8> = sf_test_flash_read(mut s, 0x0Bu8, 0x0800u32, 3u64)
+    assert rf[0u64] == 0x12u8
+    assert rf[1u64] == 0x34u8
+    assert rf[2u64] == 0x56u8
+
+    // Program ANDs into existing bits: 0x12 & 0x0F = 0x02.
+    let p2: Vec<u8> = Vec.with_capacity(1u64)
+    p2.push_byte(0x0Fu8)
+    sf_test_flash_wren(mut s)
+    sf_test_flash_send(mut s, 0x02u8, 0x0800u32, p2.view_of())
+    ds_spi_step_cycles(mut s, DS_FLASH_BUSY_PROGRAM)
+    assert s.firmware.contents[0x0800u64] == 0x02u8
+
+    // 0x0A write overwrites the previous value (0x34 -> 0xAA).
+    let p3: Vec<u8> = Vec.with_capacity(1u64)
+    p3.push_byte(0xAAu8)
+    sf_test_flash_wren(mut s)
+    sf_test_flash_send(mut s, 0x0Au8, 0x0801u32, p3.view_of())
+    ds_spi_step_cycles(mut s, DS_FLASH_BUSY_PROGRAM)
+    assert s.firmware.contents[0x0801u64] == 0xAAu8
+    assert s.firmware.contents[0x0802u64] == 0x56u8
+
+    // Page erase (0xDB, 256 B aligned) clears only that page.
+    assert s.firmware.contents[0x0802u64] == 0x56u8
+    s.firmware.contents[0x0900u64] = 0x5Au8
+    sf_test_flash_wren(mut s)
+    sf_test_flash_send(mut s, 0xDBu8, 0x08F0u32, no_data.view_of())
+    assert s.firmware.busy_cycles == DS_FLASH_BUSY_ERASE_PAGE
+    ds_spi_step_cycles(mut s, DS_FLASH_BUSY_ERASE_PAGE)
+    assert s.firmware.contents[0x0800u64] == 0xFFu8
+    assert s.firmware.contents[0x0900u64] == 0x5Au8
+}
+
+test "ds spi firmware sector and chip erase" {
+    let s: DsSpi = ds_spi_new()
+    let no_data: Vec<u8> = Vec.with_capacity(0u64)
+    assert s.firmware.contents[0x00u64] == 0x00u8
+    assert s.firmware.contents[0x08u64] == 0x4Du8
+
+    // 64 KiB sector erase (0xD8), aligned to 0x1_0000.
+    s.firmware.contents[0x1_2000u64] = 0x5Au8
+    s.firmware.contents[0x2_0000u64] = 0x33u8
+    sf_test_flash_wren(mut s)
+    sf_test_flash_send(mut s, 0xD8u8, 0x1_2345u32, no_data.view_of())
+    assert s.firmware.busy_cycles == DS_FLASH_BUSY_ERASE_64K
+    assert sf_test_flash_rdsr(mut s) == 0x03u8
+    ds_spi_step_cycles(mut s, DS_FLASH_BUSY_ERASE_64K - 1u32)
+    assert ds_flash_busy(s.firmware)
+    ds_spi_step_cycles(mut s, 1u32)
+    assert !ds_flash_busy(s.firmware)
+    assert s.firmware.contents[0x1_2000u64] == 0xFFu8
+    assert s.firmware.contents[0x08u64] == 0x4Du8 // other sectors untouched
+    assert s.firmware.contents[0x2_0000u64] == 0x33u8
+
+    // Chip erase (0xC7) requires WEL.
+    sf_test_flash_send(mut s, 0xC7u8, 0x0000u32, no_data.view_of())
+    assert !ds_flash_busy(s.firmware)
+    assert s.firmware.contents[0x08u64] == 0x4Du8
+    assert s.firmware.contents[0x2_0000u64] == 0x33u8
+
+    sf_test_flash_wren(mut s)
+    sf_test_flash_send(mut s, 0xC7u8, 0x0000u32, no_data.view_of())
+    assert s.firmware.busy_cycles == DS_FLASH_BUSY_ERASE_CHIP
+    assert sf_test_flash_rdsr(mut s) == 0x03u8
+    // Data remains until busy completes.
+    assert s.firmware.contents[0x08u64] == 0x4Du8
+    ds_flash_step_cycles(mut s.firmware, DS_FLASH_BUSY_ERASE_CHIP)
+    assert !ds_flash_busy(s.firmware)
+    assert s.firmware.contents[0x08u64] == 0xFFu8
+    assert s.firmware.contents[0x2_0000u64] == 0xFFu8
+    assert s.firmware.contents[0x3_FF00u64] == 0xFFu8
+    assert s.firmware.contents[0x3_FFFFu64] == 0xFFu8
+    assert sf_test_flash_rdsr(mut s) == 0x00u8
+}
+
+test "ds spi cycle timed transfers busy baud irq and sync compatibility" {
+    // Default is synchronous: write completes immediately, including IRQ latch.
+    let s0: DsSpi = ds_spi_new()
+    assert !s0.cycle_timing
+    sf_test_set_spi_ctrl(mut s0, 0x8100u16)
+    ds_spi_write_data(mut s0, 0x06u8)
+    assert (s0.control & 0x0080u16) == 0u16
+    assert s0.transfer_cycles == 0u32
+    assert s0.firmware.status == 0x02u8
+    assert !s0.irq_pending
+    sf_test_set_spi_ctrl(mut s0, 0xC100u16) // enable + IRQ enabled + firmware
+    ds_spi_write_data(mut s0, 0x04u8)
+    assert s0.firmware.status == 0x00u8
+    assert s0.irq_pending
+    assert ds_spi_take_irq(mut s0)
+    assert !ds_spi_take_irq(mut s0)
+
+    // Cycle timing: busy stays set until transfer_cycles elapses.
+    let s: DsSpi = ds_spi_new()
+    ds_spi_set_cycle_timing(mut s, true)
+    assert s.cycle_timing
+    sf_test_set_spi_ctrl(mut s, 0x8100u16) // baud 0, IRQ disabled
+    ds_spi_write_data(mut s, 0x06u8)
+    assert (s.control & 0x0080u16) != 0u16
+    assert s.transfer_cycles == 64u32
+    assert s.data_out == 0xFFu8
+    assert s.firmware.status == 0x02u8
+    // Writes while busy are ignored (0x04 would otherwise clear WEL).
+    ds_spi_write_data(mut s, 0x04u8)
+    assert (s.control & 0x0080u16) != 0u16
+    assert s.transfer_cycles == 64u32
+    assert s.firmware.status == 0x02u8
+    ds_spi_step_cycles(mut s, 63u32)
+    assert (s.control & 0x0080u16) != 0u16
+    assert s.transfer_cycles == 1u32
+    assert !s.irq_pending
+    ds_spi_step_cycles(mut s, 1u32)
+    assert (s.control & 0x0080u16) == 0u16
+    assert s.transfer_cycles == 0u32
+    assert !s.irq_pending
+    ds_spi_write_data(mut s, 0x04u8)
+    assert s.firmware.status == 0x00u8
+    ds_spi_step_cycles(mut s, 64u32)
+    assert (s.control & 0x0080u16) == 0u16
+
+    // IRQ latches only on completion when enabled in SPICNT.
+    sf_test_set_spi_ctrl(mut s, 0xC100u16) // enable + IRQ enabled + firmware
+    ds_spi_write_data(mut s, 0x06u8)
+    assert (s.control & 0x0080u16) != 0u16
+    assert s.transfer_cycles == 64u32
+    assert !s.irq_pending
+    ds_spi_step_cycles(mut s, 63u32)
+    assert !s.irq_pending
+    ds_spi_step_cycles(mut s, 1u32)
+    assert (s.control & 0x0080u16) == 0u16
+    assert s.irq_pending
+    assert ds_spi_take_irq(mut s)
+    assert !ds_spi_take_irq(mut s)
+
+    // Baud rates 0..3: 8 bits at (8 << baud) cycles per bit = 64 << baud.
+    let sb: DsSpi = ds_spi_new()
+    ds_spi_set_cycle_timing(mut sb, true)
+    let baud: u64 = 0u64
+    while baud < 4u64 {
+        let expected: u32 = 64u32 << baud.to_u32()
+        sf_test_set_spi_ctrl(mut sb, 0x8100u16 | baud.to_u16())
+        ds_spi_write_data(mut sb, 0x06u8)
+        assert (sb.control & 0x0080u16) != 0u16
+        assert sb.transfer_cycles == expected
+        ds_spi_step_cycles(mut sb, expected - 1u32)
+        assert (sb.control & 0x0080u16) != 0u16
+        assert sb.transfer_cycles == 1u32
+        ds_spi_step_cycles(mut sb, 1u32)
+        assert (sb.control & 0x0080u16) == 0u16
+        assert sb.transfer_cycles == 0u32
+        baud = baud + 1u64
+    }
+
+    // Direct data-ready helper clears busy and latches IRQ once.
+    let sh: DsSpi = ds_spi_new()
+    ds_spi_set_cycle_timing(mut sh, true)
+    sf_test_set_spi_ctrl(mut sh, 0xC100u16)
+    ds_spi_write_data(mut sh, 0x06u8)
+    assert (sh.control & 0x0080u16) != 0u16
+    assert sh.transfer_cycles == 64u32
+    assert ds_spi_handle_data_ready(mut sh)
+    assert (sh.control & 0x0080u16) == 0u16
+    assert sh.transfer_cycles == 0u32
+    assert ds_spi_take_irq(mut sh)
+    assert !ds_spi_take_irq(mut sh)
+}

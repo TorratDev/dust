@@ -106,17 +106,31 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let res = match console {
-            emu_api::ConsoleKind::Ctr => ctr_bench::run_ctr_rom_bench(rom_path, args.frames),
-            emu_api::ConsoleKind::Nx => nx_bench::run_nx_rom_bench(rom_path, args.frames),
-            emu_api::ConsoleKind::Ds => ds_bench::run_ds_rom_bench(rom_path, args.frames),
-        };
-        match res {
-            Ok(r) => common::print_bench_with_tier(&r, "rom"),
-            Err(err) => {
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            }
+        match console {
+            emu_api::ConsoleKind::Ds => match ds_bench::run_ds_rom_bench(rom_path, args.frames) {
+                Ok(r) => {
+                    common::print_bench_with_tier(&r.bench, "rom");
+                    r.print_rom_result();
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            },
+            emu_api::ConsoleKind::Ctr => match ctr_bench::run_ctr_rom_bench(rom_path, args.frames) {
+                Ok(r) => common::print_bench_with_tier(&r, "rom"),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            },
+            emu_api::ConsoleKind::Nx => match nx_bench::run_nx_rom_bench(rom_path, args.frames) {
+                Ok(r) => common::print_bench_with_tier(&r, "rom"),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            },
         }
         return;
     }

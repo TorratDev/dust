@@ -16,6 +16,7 @@ panic = "abort"
 dust-core = { path = "../../../core", features = ["jit"] }
 dust-soft-2d = { path = "../../../render/soft-2d" }
 dust-soft-2d-base = { path = "../../../render/soft-2d/base" }
+dust-soft-3d = { path = "../../../render/soft-3d" }
 dust-3ds = { path = "../../../cores/3ds" }
 pica200-wgpu = { path = "../../../render/pica200-wgpu" }
 dust-switch = { path = "../../../cores/switch" }

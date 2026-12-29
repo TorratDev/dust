@@ -1,40 +1,222 @@
 namespace dust_ds
 
-// DS 16-channel SPU wrapper around the Phase 1 AudioMixer kernel + 2 capture stubs.
+// DS 16-channel SPU: real dust-core-compatible DSP mixer (`DsAudio`) plus the
+// Phase 1 benchmark kernel (`AudioMixer`) kept for existing micro-benchmarks.
 // Zero-unsafe, caps: [] pure Blood.
 
 pub const DS_SAMPLE_RATE: u32 = 32_768u32
+pub const DS_SAMPLES_PER_FRAME: u64 = 546u64
 
 pub struct DsSpu {
     pub mixer: AudioMixer
+    pub audio: DsAudio
     pub enabled: bool
     pub cap0_cnt: u8
     pub cap1_cnt: u8
     pub samples_generated: u64
+    pub cycle_accum: u64
 }
 
 pub fn ds_spu_new() -> DsSpu {
     DsSpu {
         mixer: audio_new(),
+        audio: ds_audio_new(),
         enabled: true,
         cap0_cnt: 0u8,
         cap1_cnt: 0u8,
         samples_generated: 0u64,
+        cycle_accum: 0u64,
     }
 }
 
+// Legacy memory-less variant: emits one silent stereo frame chunk (546*2 i16).
 pub fn DsSpu.step_frame(mut s: DsSpu, mut out: dust_common.AudioBuffer) {
     out.clear()
     if !s.enabled {
         return
     }
-    let count: u64 = 546u64 // ~32768 / 60
+    let count: u64 = DS_SAMPLES_PER_FRAME // ~32768 / 60
+    out.samples.reserve(count * 2u64)
     for _ in 0u64..count {
-        let idx: u64 = out.samples.len()
-        if idx + 2u64 <= out.samples.len() {
-            out.samples[idx] = 0i16
-            out.samples[idx + 1u64] = 0i16
-        }
+        out.push_stereo(0i16, 0i16)
     }
     s.samples_generated = s.samples_generated + count
+}
+
+// Real mixer step for a span of ARM7 cycles: one stereo sample is generated
+// every 1024 cycles (same schedule as dust-core), carrying the remainder into
+// the next call. Reads SOUNDxCNT/TMR/SAD/loop registers from DsMem (ARM7 IO
+// bank, ARM9 IO fallback), fetches PCM8/PCM16/ADPCM samples from ARM7 memory,
+// mixes all 16 channels and capture units, and replaces `out` with the mixed
+// stereo i16 frames (10-bit core samples 0..=0x3FF cast to i16).
+// Capture units may write into DsMem, hence `mut m`.
+pub fn DsSpu.step_cycles(mut s: DsSpu, mut m: DsMem, cycles: u64, mut out: dust_common.AudioBuffer) {
+    out.clear()
+    if !s.enabled {
+        return
+    }
+    let total: u64 = s.cycle_accum + cycles
+    let samples: u64 = total >> 10u64
+    s.cycle_accum = total & 1023u64
+    s.audio.step_samples(mut m, samples, mut out)
+    s.samples_generated = s.samples_generated + samples
+}
+
+// Compatibility wrapper: fixed 546-sample frame step.
+pub fn DsSpu.step_frame_mem(mut s: DsSpu, mut m: DsMem, mut out: dust_common.AudioBuffer) {
+    s.step_cycles(mut m, DS_SAMPLES_PER_FRAME * DS_CYCLES_PER_SAMPLE, mut out)
+}
+
+test "ds spu step_cycles carries fractional sample cycles" {
+    let m: DsMem = ds_mem_new()
+    let spu: DsSpu = ds_spu_new()
+    let out: dust_common.AudioBuffer = dust_common.AudioBuffer.new(DS_SAMPLE_RATE)
+    spu.step_cycles(mut m, 1500u64, mut out)
+    assert out.frame_count() == 1u64
+    spu.step_cycles(mut m, 2000u64, mut out)
+    assert out.frame_count() == 2u64
+    assert spu.samples_generated == 3u64
+    assert spu.audio.clock == 3u64 * DS_CYCLES_PER_SAMPLE
+}
+
+test "ds spu step_frame_mem stays silent with master disable" {
+    let m: DsMem = ds_mem_new()
+    let spu: DsSpu = ds_spu_new()
+    let out: dust_common.AudioBuffer = dust_common.AudioBuffer.new(DS_SAMPLE_RATE)
+    spu.step_frame_mem(mut m, mut out)
+    assert out.frame_count() == 546u64
+    assert out.len() == 1092u64
+    for i in 0u64..out.samples.len() {
+        assert out.samples[i] == 0i16
+    }
+}
+
+test "ds spu step_frame_mem psg wave and pcm8 loop rates" {
+    // PSG wave on channel 8, duty 0, one sample per mixer sample.
+    let m: DsMem = ds_mem_new()
+    ds_mem_write16(mut m, false, 0x04000500u32, 0x807Fu16) // master enable + volume 127
+    let ch8_base: u32 = 0x04000480u32
+    ds_mem_write16(mut m, false, ch8_base + 8u32, 0xFE00u16)
+    ds_mem_write32(mut m, false, ch8_base, 0xE840037Fu32) // fmt=PSG, loop, pan 64, vol 127, running
+    let spu8: DsSpu = ds_spu_new()
+    let out8: dust_common.AudioBuffer = dust_common.AudioBuffer.new(DS_SAMPLE_RATE)
+    spu8.step_frame_mem(mut m, mut out8)
+    assert out8.len() == 1092u64
+    assert out8.samples[0u64] == 0x200i16
+    assert out8.samples[1u64] == 0x200i16
+    assert out8.samples[2u64] == 496i16 // sample 0 = -0x7FFF -> bias - 16
+    assert out8.samples[16u64] == 527i16 // sample 7 = +0x7FFF -> bias + 15
+    assert out8.samples[17u64] == 527i16
+
+    // PCM8 loop on channel 0 with samples [64, -64, 127, -128].
+    let m2: DsMem = ds_mem_new()
+    ds_mem_write16(mut m2, false, 0x04000500u32, 0x807Fu16)
+    ds_mem_write8(mut m2, false, 0x02000000u32, 0x40u8)
+    ds_mem_write8(mut m2, false, 0x02000001u32, 0xC0u8)
+    ds_mem_write8(mut m2, false, 0x02000002u32, 0x7Fu8)
+    ds_mem_write8(mut m2, false, 0x02000003u32, 0x80u8)
+    let ch0_base: u32 = 0x04000400u32
+    ds_mem_write32(mut m2, false, ch0_base + 4u32, 0x02000000u32)
+    ds_mem_write16(mut m2, false, ch0_base + 8u32, 0xFE00u16)
+    ds_mem_write16(mut m2, false, ch0_base + 10u32, 0u16)
+    ds_mem_write32(mut m2, false, ch0_base + 12u32, 16u32) // loop_len=16 bytes? total=(0+16)*4
+    ds_mem_write32(mut m2, false, ch0_base, 0x8840037Fu32) // fmt=PCM8, loop, pan 64, vol 127, running
+    let spu0: DsSpu = ds_spu_new()
+    let out0: dust_common.AudioBuffer = dust_common.AudioBuffer.new(DS_SAMPLE_RATE)
+    spu0.step_frame_mem(mut m2, mut out0)
+    assert out0.len() == 1092u64
+    assert out0.samples[6u64] == 0x208i16 // frame 3: +64 -> 520
+    assert out0.samples[7u64] == 0x208i16
+    assert out0.samples[8u64] == 0x1F8i16 // frame 4: -64 -> 504
+    assert out0.samples[9u64] == 0x1F8i16
+}
+
+test "ds spu capture unit writes pcm16 to main ram" {
+    let m: DsMem = ds_mem_new()
+    ds_mem_write16(mut m, false, 0x04000500u32, 0x807Fu16)
+    ds_mem_write8(mut m, false, 0x02000000u32, 0x40u8)
+    ds_mem_write8(mut m, false, 0x02000001u32, 0xC0u8)
+    ds_mem_write8(mut m, false, 0x02000002u32, 0x7Fu8)
+    ds_mem_write8(mut m, false, 0x02000003u32, 0x80u8)
+    let ch0_base: u32 = 0x04000400u32
+    ds_mem_write32(mut m, false, ch0_base + 4u32, 0x02000000u32)
+    ds_mem_write16(mut m, false, ch0_base + 8u32, 0xFE00u16)
+    ds_mem_write16(mut m, false, ch0_base + 10u32, 0u16)
+    ds_mem_write32(mut m, false, ch0_base + 12u32, 16u32)
+    ds_mem_write32(mut m, false, ch0_base, 0x8840037Fu32)
+    // Capture 0 timer comes from channel 1 timer reload.
+    ds_mem_write16(mut m, false, 0x04000418u32, 0xFE00u16)
+    ds_mem_write32(mut m, false, 0x04000510u32, 0x02001000u32) // dst
+    ds_mem_write16(mut m, false, 0x04000514u32, 4u16) // 4 words = 16 bytes
+    ds_mem_write8(mut m, false, 0x04000508u32, 0x86u8) // capture channel0, one-shot, running
+    let spu: DsSpu = ds_spu_new()
+    let out: dust_common.AudioBuffer = dust_common.AudioBuffer.new(DS_SAMPLE_RATE)
+    spu.step_frame_mem(mut m, mut out)
+    assert out.len() == 1092u64
+    // First flush after 8 mixer samples: words (0,0), (0, 1024), (-1024, 2032), ...
+    assert ds_mem_read32(m, false, 0x02001000u32) == 0u32
+    assert ds_mem_read32(m, false, 0x02001004u32) == 0x0400_0000u32
+    assert ds_mem_read32(m, false, 0x02001008u32) == 0x07F0_FC00u32
+}
+
+test "ds spu mixes all 16 channels and both captures bit exact" {
+    let m: DsMem = ds_mem_new()
+    for i in 0u64..8192u64 {
+        let ch: u64 = i / 512u64
+        let k: u64 = i % 512u64
+        m.main_ram[i] = (((k * 37u64 + ch * 73u64 + (k >> 3u64) * 19u64) ^ 0x5Au64) & 0xFFu64).to_u8()
+    }
+    for ch in 0u64..16u64 {
+        let base: u64 = 0x400u64 + ch * 16u64
+        let fmt: u32 = if ch < 3u64 { 0u32 } else if ch < 5u64 { 1u32 } else if ch < 8u64 { 2u32 } else { 3u32 }
+        let vol: u32 = if ch == 0u64 { 127u32 } else { 70u32 + (ch.to_u32() * 3u32) }
+        let pan: u32 = if ch == 15u64 { 127u32 } else { ch.to_u32() * 8u32 }
+        let ctrl: u32 = 0x8000_0000u32 | (fmt << 29u32) | (1u32 << 27u32) | (pan << 16u32) | vol
+        let src: u32 = 0x0200_0000u32 + (ch * 512u64).to_u32()
+        let loop_start: u32 = if fmt == 1u32 { 2u32 } else if fmt == 2u32 { 8u32 } else { 4u32 }
+        let loop_len: u32 = if fmt == 1u32 { 512u32 } else { 256u32 }
+        for b in 0u64..4u64 { m.io7[base + b] = ((ctrl >> (b * 8u64).to_u32()) & 0xFFu32).to_u8() }
+        for b in 0u64..4u64 { m.io7[base + 4u64 + b] = ((src >> (b * 8u64).to_u32()) & 0xFFu32).to_u8() }
+        let timer: u32 = 0xFC00u32 + ch.to_u32() * 0x0028u32
+        m.io7[base + 8u64] = (timer & 0xFFu32).to_u8()
+        m.io7[base + 9u64] = ((timer >> 8u32) & 0xFFu32).to_u8()
+        m.io7[base + 10u64] = (loop_start & 0xFFu32).to_u8()
+        m.io7[base + 11u64] = ((loop_start >> 8u32) & 0xFFu32).to_u8()
+        m.io7[base + 12u64] = (loop_len & 0xFFu32).to_u8()
+        m.io7[base + 13u64] = ((loop_len >> 8u32) & 0xFFu32).to_u8()
+        m.io7[base + 14u64] = ((loop_len >> 16u32) & 0xFFu32).to_u8()
+    }
+    m.io7[0x500u64] = 0x7Fu8
+    m.io7[0x501u64] = 0x80u8
+    m.io7[0x504u64] = 0x00u8
+    m.io7[0x505u64] = 0x02u8
+    m.io7[0x508u64] = 0x86u8
+    m.io7[0x510u64] = 0x00u8
+    m.io7[0x511u64] = 0x00u8
+    m.io7[0x512u64] = 0x01u8
+    m.io7[0x513u64] = 0x02u8
+    m.io7[0x514u64] = 0x04u8
+    m.io7[0x515u64] = 0x00u8
+    m.io7[0x509u64] = 0x83u8
+    m.io7[0x518u64] = 0x00u8
+    m.io7[0x519u64] = 0x00u8
+    m.io7[0x51Au64] = 0x20u8
+    m.io7[0x51Bu64] = 0x02u8
+    m.io7[0x51Cu64] = 0x04u8
+    m.io7[0x51Du64] = 0x00u8
+
+    let spu: DsSpu = ds_spu_new()
+    let out: dust_common.AudioBuffer = dust_common.AudioBuffer.new(DS_SAMPLE_RATE)
+    let h: u64 = dust_common.fnv1a_init()
+    let total: u64 = 0u64
+    for _f in 0u64..3u64 {
+        spu.step_frame_mem(mut m, mut out)
+        let samples: [i16] = out.samples.view_of()
+        total = total + samples.len()
+        for i in 0u64..samples.len() {
+            h = dust_common.fnv1a_u16(h, samples[i].to_u16())
+        }
+    }
+    assert total == 3276u64
+    assert h == 6666386396099456503u64
 }

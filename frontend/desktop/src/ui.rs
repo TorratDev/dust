@@ -231,6 +231,10 @@ pub struct UiState {
     agent: Option<AgentState>,
     /// Agents take screenshots from the soft 2D renderer's framebuffer.
     force_soft_renderer: bool,
+
+    bench_frames: Option<u64>,
+    bench_start: Option<std::time::Instant>,
+    bench_rom: String,
 }
 
 fn save_global_config(config: &Config) {
@@ -368,6 +372,7 @@ impl AgentState {
 /// `[--agent-port N] [--agent-host ADDR] [--agent-control agent|human|shared] [ROM]`.
 struct Args {
     rom_path: Option<std::ffi::OsString>,
+    bench_frames: Option<u64>,
     /// Starts the agent server at this port (overriding the configured start on launch).
     #[cfg(feature = "agent-server")]
     agent_port: Option<u16>,
@@ -384,6 +389,7 @@ impl Args {
     fn parse() -> Self {
         let mut args = Args {
             rom_path: None,
+            bench_frames: None,
             #[cfg(feature = "agent-server")]
             agent_port: None,
             #[cfg(feature = "agent-server")]
@@ -393,6 +399,26 @@ impl Args {
         };
         let mut iter = env::args_os().skip(1);
         while let Some(arg) = iter.next() {
+            if arg == "--bench-frames" {
+                let value = iter.next();
+                match value
+                    .as_deref()
+                    .and_then(|v| v.to_str())
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    Some(n) if n > 0 => args.bench_frames = Some(n),
+                    _ => eprintln!("Ignoring invalid --bench-frames value"),
+                }
+                continue;
+            }
+            if let Some(value) = arg.to_str().and_then(|arg| arg.strip_prefix("--bench-frames="))
+            {
+                match value.parse::<u64>() {
+                    Ok(n) if n > 0 => args.bench_frames = Some(n),
+                    _ => eprintln!("Ignoring invalid --bench-frames value {value:?}"),
+                }
+                continue;
+            }
             #[cfg(feature = "agent-server")]
             {
                 let (name, inline_value) = match arg.to_str().and_then(|arg| arg.split_once('=')) {
@@ -1056,6 +1082,7 @@ impl UiState {
 
             framerate_ratio_limit,
             paused_framerate_limit: config!(config.config, paused_framerate_limit),
+            bench_uncapped: self.bench_frames.is_some(),
 
             sync_to_audio,
             audio_muted,
@@ -1331,6 +1358,19 @@ pub fn main() {
 
     let args = Args::parse();
 
+    if args.bench_frames.is_some() {
+        crate::utils::BENCH_MODE.store(true, Ordering::Relaxed);
+        set_config!(config.config, pause_on_launch, false);
+        set_config!(config.config, framerate_ratio_limit, (false, 1.0));
+        set_config!(config.config, sync_to_audio, false);
+        set_config!(
+            config.config,
+            renderer_2d_kind,
+            Renderer2dKind::SoftLockstepScanlines
+        );
+        set_config!(config.config, renderer_3d_kind, Renderer3dKind::Soft);
+    }
+
     // `--agent-port` starts the server whatever the configuration says; the other options
     // override the configured address and control mode.
     #[cfg(feature = "agent-server")]
@@ -1359,6 +1399,7 @@ pub fn main() {
         window::AdapterSelection::Auto(wgpu::PowerPreference::HighPerformance),
         config.config.window_size,
         window::SrgbMode::None,
+        args.bench_frames.map(|_| wgpu::PresentMode::Immediate),
         #[cfg(target_os = "macos")]
         config!(config.config, title_bar_mode).system_title_bar_is_transparent(),
     ));
@@ -1432,6 +1473,15 @@ pub fn main() {
                 force_soft_renderer: false,
                 #[cfg(feature = "agent-server")]
                 agent,
+
+                bench_frames: args.bench_frames,
+                bench_start: None,
+                bench_rom: args
+                    .rom_path
+                    .as_ref()
+                    .and_then(|path| path.to_str())
+                    .unwrap_or("")
+                    .to_owned(),
             };
 
             #[cfg(feature = "discord-presence")]
@@ -1828,6 +1878,35 @@ pub fn main() {
                 }
 
                 state.title_menu_bar.update_fps(frame.fps);
+
+                if let Some(limit) = state.bench_frames {
+                    if state.emu.is_some() {
+                        let now = std::time::Instant::now();
+                        let start = *state.bench_start.get_or_insert(now);
+                        if frame.presented >= limit {
+                            let elapsed = now.duration_since(start);
+                            let wall_ns = elapsed.as_nanos().max(1) as u64;
+                            let mut hash = 0xcbf29ce484222325u64;
+                            for &px in &frame.fb.pixels {
+                                for b in px.to_le_bytes() {
+                                    hash ^= b as u64;
+                                    hash = hash.wrapping_mul(0x100000001b3);
+                                }
+                            }
+                            println!(
+                                "DESKTOP_BENCH backend=rust_desktop rom={} frames={} wall_ns={} wall_ms_per_frame={:.3} wall_fps={:.2} fb_hash=0x{:016x}",
+                                state.bench_rom,
+                                limit,
+                                wall_ns,
+                                wall_ns as f64 / 1_000_000.0 / limit as f64,
+                                limit as f64 * 1_000_000_000.0 / wall_ns as f64,
+                                hash
+                            );
+                            let _ = io::Write::flush(&mut io::stdout());
+                            std::process::exit(0);
+                        }
+                    }
+                }
             }
 
             // Draw menu bar

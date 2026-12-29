@@ -64,12 +64,20 @@
     }
     .telemetry span strong { color: #dce4f5; font-weight: 600; }
     canvas {
+      display: block;
       border: 1px solid #2b3245;
       border-radius: 10px;
       image-rendering: pixelated;
       background: #000;
-      max-width: 95vw;
+      width: auto;
+      height: auto;
+      max-width: min(95vw, 100%);
       max-height: 70vh;
+      object-fit: contain;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
     }
     #status {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -113,12 +121,16 @@
     <span>Frames: <strong id="frameCount">0</strong></span>
     <span>FPS: <strong id="fpsCounter">0.0</strong></span>
     <span>Renderer: <strong id="rendererLabel">—</strong></span>
+    <span>FB: <strong id="fbLabel">—</strong></span>
+    <span>Audio: <strong id="audioLabel">—</strong></span>
+    <span>FB hash: <strong id="frameHash">—</strong></span>
   </div>
 
   <canvas id="screen" width="256" height="384"></canvas>
   <div id="status">Loading dust_blood.wasm...</div>
   <div class="keys">
-    Keys: Arrows = D-Pad &middot; Z = A &middot; X = B &middot; A = X &middot; S = Y &middot; Q = L &middot; W = R &middot; Enter = Start &middot; Right Shift = Select
+    Keys: Arrows = D-Pad &middot; Z = A &middot; X = B &middot; A = X &middot; S = Y &middot; Q = L &middot; W = R &middot; Enter = Start &middot; Right Shift = Select<br />
+    Mouse / touch: bottom screen (DS) = touchscreen
   </div>
 
   <script type="module" src="./app.js"></script>

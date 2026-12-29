@@ -53,6 +53,81 @@ fn is_nx_rom(path: str) -> bool {
         || path.ends_with(".xci") || path.ends_with(".XCI")
 }
 
+fn run_ds_rom_probe(rom_bytes: [u8], frames: u64) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let core: dust_ds.DsCore = match dust_ds.DsCore.from_bytes(rom_bytes) {
+        .Ok(c) => c
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e}")
+            return 1u8
+        }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let samples_ns: Vec<u64> = Vec.with_capacity(frames)
+    let all_audio: Vec<i16> = Vec.new<i16>()
+    let t_total_0: u64 = std.sys.Clock.now()
+    for f in 0u64..frames {
+        let inp: dust_common.InputState = dust_common.InputState.default()
+        inp.buttons = match f % 8u64 {
+            0u64 => dust_common.BTN_A
+            1u64 => dust_common.BTN_B
+            2u64 => dust_common.BTN_SELECT
+            3u64 => dust_common.BTN_START
+            4u64 => dust_common.BTN_RIGHT
+            5u64 => dust_common.BTN_LEFT
+            6u64 => dust_common.BTN_UP
+            _ => dust_common.BTN_DOWN
+        }
+        core.set_input(inp)
+        let t0: u64 = std.sys.Clock.now()
+        let _ = core.run_frame(mut fb)
+        let t1: u64 = std.sys.Clock.now()
+        samples_ns.push(t1 - t0)
+        let frame_audio: [i16] = core.audio_samples()
+        for i in 0u64..frame_audio.len() {
+            all_audio.push(frame_audio[i])
+        }
+    }
+    let total_ns: u64 = std.sys.Clock.now() - t_total_0
+
+    let fb_hash: u64 = dust_common.fnv1a_init()
+    for i in 0u64..fb.pixels.len() {
+        fb_hash = dust_common.fnv1a_u32(fb_hash, fb.pixels[i])
+    }
+    let ram_hash: u64 = dust_common.fnv1a_bytes(dust_common.fnv1a_init(), core.mem.main_ram.view_of())
+    let audio_hash: u64 = dust_common.fnv1a_init()
+    for i in 0u64..all_audio.len() {
+        audio_hash = dust_common.fnv1a_u16(audio_hash, all_audio[i].to_u16())
+    }
+    let audio_samples: u64 = all_audio.len()
+    let state_hash: u64 = dust_common.fnv1a_u64(dust_common.fnv1a_init(), core.frame_count)
+
+    let (p50, p99) = dust_common.percentiles_ns(mut samples_ns)
+    let chk: u64 = dust_ds.ds_e2e_checksum(fb, core.mem)
+    print_bench_tier("rom", dust_common.BenchResult {
+        console: "ds",
+        name: "ds_rom",
+        unit: "fps",
+        ns: total_ns,
+        ops: frames,
+        p50_ns: p50,
+        p99_ns: p99,
+        checksum: chk,
+    }, 0u64)
+
+    let ms: f64 = total_ns.to_f64() / 1_000_000.0f64
+    let ms_per_frame: f64 = ms / frames.to_f64()
+    let fps: f64 = if total_ns == 0u64 { 0.0f64 } else { frames.to_f64() * 1_000_000_000.0f64 / total_ns.to_f64() }
+    let ms_text: str = std.text.fmt_f64_fixed(ms, 3u64)
+    let ms_per_frame_text: str = std.text.fmt_f64_fixed(ms_per_frame, 3u64)
+    let fps_text: str = std.text.fmt_f64_fixed(fps, 2u64)
+    let fb_hex: str = std.text.fmt_hex_u64(fb_hash, 16u64)
+    let ram_hex: str = std.text.fmt_hex_u64(ram_hash, 16u64)
+    let audio_hex: str = std.text.fmt_hex_u64(audio_hash, 16u64)
+    let state_hex: str = std.text.fmt_hex_u64(state_hash, 16u64)
+    print_line("ROM_RESULT console=ds name=ds_rom frames=${frames} ms=${ms_text} ms_per_frame=${ms_per_frame_text} fps=${fps_text} fb_hash=0x${fb_hex} ram_hash=0x${ram_hex} audio_hash=0x${audio_hex} audio_samples=${audio_samples} state_hash=0x${state_hex}")
+    0u8
+}
+
 fn parse_u64_strict(s: str) -> Option<u64> {
     if s.len() == 0u64 {
         return .None
@@ -173,9 +248,10 @@ fn run_cli() -> u8 needs {
                 return 1u8
             }
         }
-        let res: Result<dust_common.BenchResult, str> = if is_ds_rom(rom_path) {
-            dust_ds.run_ds_rom(rom_bytes.view_of(), frames)
-        } else if is_ctr_rom(rom_path) {
+        if is_ds_rom(rom_path) {
+            return run_ds_rom_probe(rom_bytes.view_of(), frames)
+        }
+        let res: Result<dust_common.BenchResult, str> = if is_ctr_rom(rom_path) {
             dust_ctr.run_ctr_rom(rom_bytes.view_of(), frames)
         } else if is_nx_rom(rom_path) {
             dust_nx.run_nx_rom(rom_bytes.view_of(), frames)

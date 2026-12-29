@@ -9,6 +9,7 @@ Package {
             "dust_wasm_set_input",
             "dust_wasm_run_frame",
             "dust_wasm_reset",
+            "dust_wasm_main_ram",
             "ds_wasm_60f",
             "ctr_wasm_60f",
             "nx_wasm_60f"

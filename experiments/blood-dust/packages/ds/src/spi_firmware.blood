@@ -1,0 +1,1326 @@
+namespace dust_ds
+
+// Nintendo DS SPI bus (SPICNT/SPIDATA at 0x040001C0, AUXSPI alias at 0x040001A0),
+// firmware flash, PMIC/PMIC-like power management, basic TSC responses, RTC
+// bit-bang interface (0x04000138) and AUDIO_WIFI_POWER_CONTROL (0x04000304).
+// Zero-unsafe, caps: [] pure Blood.
+
+pub const DS_MODEL_DS: u8 = 0u8
+pub const DS_MODEL_LITE: u8 = 1u8
+pub const DS_MODEL_IQUE: u8 = 2u8
+pub const DS_MODEL_IQUE_LITE: u8 = 3u8
+pub const DS_MODEL_DSI: u8 = 4u8
+
+pub const DS_SPI_REG_AUX_CTRL_LO: u32 = 0x1A0u32
+pub const DS_SPI_REG_AUX_CTRL_HI: u32 = 0x1A1u32
+pub const DS_SPI_REG_AUX_DATA: u32 = 0x1A2u32
+pub const DS_SPI_REG_CTRL_LO: u32 = 0x1C0u32
+pub const DS_SPI_REG_CTRL_HI: u32 = 0x1C1u32
+pub const DS_SPI_REG_DATA: u32 = 0x1C2u32
+pub const DS_RTC_REG_CTRL_LO: u32 = 0x138u32
+pub const DS_RTC_REG_CTRL_HI: u32 = 0x139u32
+pub const DS_AUDIO_WIFI_POWER_REG: u32 = 0x304u32
+
+pub const DS_SPI_DEV_POWER: u16 = 0u16
+pub const DS_SPI_DEV_FIRMWARE: u16 = 1u16
+pub const DS_SPI_DEV_TOUCHSCREEN: u16 = 2u16
+
+pub const DS_POWER_SOUND_MUTED: u8 = 0u8
+pub const DS_POWER_SOUND_LOW: u8 = 1u8
+pub const DS_POWER_SOUND_NORMAL: u8 = 2u8
+
+pub const DS_POWER_LED_NORMAL: u8 = 0u8
+pub const DS_POWER_LED_BLINKING: u8 = 1u8
+pub const DS_POWER_LED_BLINKING_FAST: u8 = 2u8
+
+const DS_FW_CRC16_VALUES: [u16; 8] = [
+    0xC0C1u16, 0xC181u16, 0xC301u16, 0xC601u16,
+    0xCC01u16, 0xD801u16, 0xF001u16, 0xA001u16,
+]
+
+@overflow(wrap)
+pub fn ds_fw_crc16_range(data: [u8], off: u64, len: u64) -> u16 {
+    let result: u32 = 0xFFFFu32
+    for i in 0u64..len {
+        result = result ^ data[off + i].to_u32()
+        for j in 0u64..8u64 {
+            let carry: bool = (result & 1u32) != 0u32
+            result = result >> 1u32
+            if carry {
+                let tbl: u32 = DS_FW_CRC16_VALUES[j].to_u32()
+                let sh: u32 = (j.to_u32() ^ 7u32)
+                result = result ^ (tbl << sh)
+            }
+        }
+    }
+    result.to_u16()
+}
+
+@overflow(wrap)
+pub fn ds_fw_crc16(data: [u8]) -> u16 {
+    ds_fw_crc16_range(data, 0u64, data.len())
+}
+
+@overflow(wrap)
+priv fn ds_fw_crc16_init_range(init: u16, data: [u8], off: u64, len: u64) -> u16 {
+    let result: u32 = init.to_u32()
+    for i in 0u64..len {
+        result = result ^ data[off + i].to_u32()
+        for j in 0u64..8u64 {
+            let carry: bool = (result & 1u32) != 0u32
+            result = result >> 1u32
+            if carry {
+                let tbl: u32 = DS_FW_CRC16_VALUES[j].to_u32()
+                let sh: u32 = (j.to_u32() ^ 7u32)
+                result = result ^ (tbl << sh)
+            }
+        }
+    }
+    result.to_u16()
+}
+
+@overflow(wrap)
+priv fn ds_fw_w16(mut fw: Vec<u8>, off: u64, v: u16) {
+    fw[off] = (v & 0xFFu16).to_u8()
+    fw[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+@overflow(wrap)
+priv fn ds_fw_w32(mut fw: Vec<u8>, off: u64, v: u32) {
+    fw[off] = (v & 0xFFu32).to_u8()
+    fw[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    fw[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    fw[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+pub fn ds_firmware_id_for_model(model: u8) -> [u8; 20] {
+    let id: [u8; 20] = [0u8; 20]
+    if model == DS_MODEL_DS {
+        id[0u64] = 0x20u8
+        id[1u64] = 0x40u8
+        id[2u64] = 0x12u8
+    } else if model == DS_MODEL_LITE {
+        id[0u64] = 0x20u8
+        id[1u64] = 0x50u8
+        id[2u64] = 0x12u8
+    } else if model == DS_MODEL_DSI {
+        id[0u64] = 0x20u8
+        id[1u64] = 0x40u8
+        id[2u64] = 0x11u8
+    } else {
+        id[0u64] = 0x20u8
+        id[1u64] = 0x80u8
+        id[2u64] = 0x13u8
+    }
+    id
+}
+
+@overflow(wrap)
+pub fn ds_firmware_default(model: u8) -> Vec<u8> {
+    let len: u64 = if model == DS_MODEL_DSI { 0x2_0000u64 }
+        else if model == DS_MODEL_IQUE || model == DS_MODEL_IQUE_LITE { 0x8_0000u64 }
+        else { 0x4_0000u64 }
+    let fw: Vec<u8> = Vec.filled(len, 0u8)
+
+    ds_fw_w16(mut fw, 0x04u64, 0xDB00u16)
+    ds_fw_w16(mut fw, 0x06u64, 0x0F1Fu16)
+    fw[0x08u64] = 0x4Du8
+    fw[0x09u64] = 0x41u8
+    fw[0x0Au64] = 0x43u8
+    fw[0x0Bu64] = 0x68u8
+    ds_fw_w16(mut fw, 0x14u64, ((len >> 17u64) << 12u64).to_u16())
+    fw[0x18u64] = 0u8
+    fw[0x19u64] = 0u8
+    fw[0x1Au64] = 1u8
+    fw[0x1Bu64] = 1u8
+    fw[0x1Cu64] = 6u8
+    if model == DS_MODEL_DS {
+        fw[0x1Du64] = 0xFFu8
+    } else if model == DS_MODEL_LITE {
+        fw[0x1Du64] = 0x20u8
+    } else if model == DS_MODEL_IQUE {
+        fw[0x1Du64] = 0x57u8
+    } else if model == DS_MODEL_IQUE_LITE {
+        fw[0x1Du64] = 0x43u8
+    } else {
+        fw[0x1Du64] = 0x63u8
+    }
+    ds_fw_w16(mut fw, 0x1Eu64, 0xFFFFu16)
+    ds_fw_w16(mut fw, 0x20u64, ((len - 0x200u64) >> 3u64).to_u16())
+    ds_fw_w16(mut fw, 0x22u64, 0x0B51u16)
+    ds_fw_w16(mut fw, 0x24u64, 0x0DB3u16)
+    ds_fw_w16(mut fw, 0x26u64, 0x4F5Du16)
+    ds_fw_w16(mut fw, 0x28u64, 0xFFFFu16)
+
+    for copy in 0u64..2u64 {
+        let base: u64 = if copy == 0u64 { len - 0x200u64 } else { len - 0x100u64 }
+        ds_fw_w16(mut fw, base + 0x00u64, 5u16)
+        fw[base + 0x02u64] = (1u64 - copy).to_u8()
+        fw[base + 0x03u64] = 1u8
+        fw[base + 0x04u64] = 1u8
+        fw[base + 0x06u64] = 0x44u8
+        fw[base + 0x08u64] = 0x75u8
+        fw[base + 0x0Au64] = 0x73u8
+        fw[base + 0x0Cu64] = 0x74u8
+        ds_fw_w16(mut fw, base + 0x1Au64, 4u16)
+        ds_fw_w16(mut fw, base + 0x1Cu64, 0x20u16)
+        ds_fw_w16(mut fw, base + 0x50u64, 1u16)
+        fw[base + 0x52u64] = 6u8
+        fw[base + 0x53u64] = 55u8
+        fw[base + 0x56u64] = 0u8
+        fw[base + 0x57u64] = 0u8
+        ds_fw_w16(mut fw, base + 0x58u64, 0x0000u16)
+        ds_fw_w16(mut fw, base + 0x5Au64, 0x0000u16)
+        ds_fw_w16(mut fw, base + 0x5Cu64, 0x0000u16)
+        ds_fw_w16(mut fw, base + 0x5Eu64, 0x0FF0u16)
+        ds_fw_w16(mut fw, base + 0x60u64, 0x0BF0u16)
+        ds_fw_w16(mut fw, base + 0x62u64, 0xBFFFu16)
+        if model == DS_MODEL_DS || model == DS_MODEL_IQUE {
+            ds_fw_w16(mut fw, base + 0x64u64, 0xFC01u16)
+        } else {
+            ds_fw_w16(mut fw, base + 0x64u64, 0xFC11u16)
+        }
+        fw[base + 0x66u64] = 6u8
+        fw[base + 0x67u64] = 0x7Fu8
+        ds_fw_w32(mut fw, base + 0x68u64, 0x0C44_DE1Cu32)
+        ds_fw_w32(mut fw, base + 0x6Cu64, 0u32)
+        ds_fw_w16(mut fw, base + 0x70u64, (1u64 + copy).to_u16())
+        let crc: u16 = ds_fw_crc16_init_range(0xFFFFu16, fw.view_of(), base, 0x70u64)
+        ds_fw_w16(mut fw, base + 0x72u64, crc)
+
+        let ique_regions: bool = model == DS_MODEL_IQUE || model == DS_MODEL_IQUE_LITE || model == DS_MODEL_DSI
+        if ique_regions {
+            fw[base + 0x74u64] = 1u8
+            fw[base + 0x75u64] = 1u8
+            if model == DS_MODEL_IQUE {
+                fw[base + 0x76u64] = 0x7Eu8
+            } else if model == DS_MODEL_IQUE_LITE {
+                fw[base + 0x76u64] = 0x42u8
+            } else {
+                fw[base + 0x76u64] = 0x3Eu8
+            }
+            let fill: u8 = if model == DS_MODEL_DSI { 0x00u8 } else { 0xFFu8 }
+            for j in 0x78u64..0xFEu64 {
+                fw[base + j] = fill
+            }
+            let crc2: u16 = ds_fw_crc16_init_range(0xFFFFu16, fw.view_of(), base + 0x74u64, 0x8Au64)
+            ds_fw_w16(mut fw, base + 0xFEu64, crc2)
+        } else {
+            for j in 0x74u64..0x100u64 {
+                fw[base + j] = 0xFFu8
+            }
+        }
+    }
+    fw
+}
+
+@overflow(wrap)
+pub fn ds_firmware_newest_user_settings_offset(fw: [u8]) -> u64 {
+    let user_settings_offset: u64 = (fw[0x20u64].to_u16() | (fw[0x21u64].to_u16() << 8u16)).to_u64() << 3u64
+    let count_0: u16 = fw[user_settings_offset + 0x70u64].to_u16()
+        | (fw[user_settings_offset + 0x71u64].to_u16() << 8u16)
+    let count_1: u16 = fw[user_settings_offset + 0x170u64].to_u16()
+        | (fw[user_settings_offset + 0x171u64].to_u16() << 8u16)
+    if count_1 == ((count_0 + 1u16) & 0x7Fu16) {
+        user_settings_offset + 0x100u64
+    } else {
+        user_settings_offset
+    }
+}
+
+// –––––––––––––––––––––––––––– Firmware flash device ––––––––––––––––––––––––––––
+
+// Busy timings (in SPI/ARM7 cycles) for deferred flash write/erase operations.
+// Tunable by callers via ds_flash_step_cycles / ds_spi_step_cycles.
+pub const DS_FLASH_BUSY_PROGRAM: u32 = 256u32
+pub const DS_FLASH_BUSY_ERASE_PAGE: u32 = 256u32
+pub const DS_FLASH_BUSY_ERASE_4K: u32 = 512u32
+pub const DS_FLASH_BUSY_ERASE_64K: u32 = 1024u32
+pub const DS_FLASH_BUSY_ERASE_CHIP: u32 = 4096u32
+
+pub struct DsFlash {
+    pub contents: Vec<u8>
+    pub len_mask: u32
+    pub id: [u8; 20]
+    pub status: u8
+    pub powered_down: bool
+    pub cur_command: u8
+    pub cur_command_pos: u8
+    pub cur_addr: u32
+    // Write buffer (256-byte page) and deferred write/erase state.
+    pub write_buffer: [u8; 256]
+    pub write_buffer_end: u8
+    pub write_buffer_len: u16
+    pub busy_cycles: u32
+    pub pending_cmd: u8
+    pub pending_addr: u32
+    pub dirty: bool
+}
+
+pub fn ds_flash_new(contents: [u8], id: [u8]) -> DsFlash {
+    let len: u64 = contents.len()
+    let buf: Vec<u8> = Vec.filled(len, 0xFFu8)
+    for i in 0u64..len {
+        buf[i] = contents[i]
+    }
+    let mask: u32 = if len > 0u64 { (len - 1u64).to_u32() } else { 0u32 }
+    let idv: [u8; 20] = [0u8; 20]
+    let idn: u64 = if id.len() < 20u64 { id.len() } else { 20u64 }
+    for i in 0u64..idn {
+        idv[i] = id[i]
+    }
+    DsFlash {
+        contents: buf,
+        len_mask: mask,
+        id: idv,
+        status: 0u8,
+        powered_down: false,
+        cur_command: 0u8,
+        cur_command_pos: 0u8,
+        cur_addr: 0u32,
+        write_buffer: [0u8; 256],
+        write_buffer_end: 0u8,
+        write_buffer_len: 0u16,
+        busy_cycles: 0u32,
+        pending_cmd: 0u8,
+        pending_addr: 0u32,
+        dirty: false,
+    }
+}
+
+pub fn ds_flash_new_default(model: u8) -> DsFlash {
+    let fw: Vec<u8> = ds_firmware_default(model)
+    let id: [u8; 20] = ds_firmware_id_for_model(model)
+    ds_flash_new(fw.view_of(), id)
+}
+
+pub fn ds_flash_busy(f: DsFlash) -> bool {
+    f.busy_cycles != 0u32
+}
+
+// Status register as read by RDSR (0x05): bit0 = WIP, bit1 = WEL.
+pub fn ds_flash_status(f: DsFlash) -> u8 {
+    if f.busy_cycles != 0u32 {
+        f.status | 0x01u8
+    } else {
+        f.status
+    }
+}
+
+@overflow(wrap)
+priv fn ds_flash_start_busy(mut f: DsFlash, cmd: u8, cycles: u32) {
+    f.pending_cmd = cmd
+    f.busy_cycles = cycles
+}
+
+@overflow(wrap)
+priv fn ds_flash_apply_pending(mut f: DsFlash) {
+    let cmd: u8 = f.pending_cmd
+    let len: u64 = f.contents.len()
+    if cmd == 0x02u8 || cmd == 0x0Au8 {
+        let page_base: u32 = f.pending_addr & 0xFFFF_FF00u32
+        let wlen: u64 = f.write_buffer_len.to_u64()
+        let start: u8 = f.write_buffer_end.wrapping_sub(f.write_buffer_len.to_u8())
+        let addr: u32 = page_base | (f.pending_addr.to_u8() + start).to_u32()
+        for j in 0u64..wlen {
+            let idx: u8 = start + j.to_u8()
+            let val: u8 = f.write_buffer[idx.to_u64()]
+            let off: u64 = addr.to_u64()
+            if off < len {
+                if cmd == 0x02u8 {
+                    f.contents[off] = f.contents[off] & val
+                } else {
+                    f.contents[off] = val
+                }
+            }
+            addr = page_base | (addr.to_u8() + 1u8).to_u32()
+        }
+        f.dirty = true
+    } else if cmd == 0xDBu8 || cmd == 0x20u8 || cmd == 0xD8u8 || cmd == 0xC7u8 {
+        let start: u64 = 0u64
+        let end: u64 = len
+        if cmd == 0xDBu8 {
+            start = (f.pending_addr & 0xFFFF_FF00u32).to_u64()
+            end = start + 0x100u64
+        } else if cmd == 0x20u8 {
+            start = (f.pending_addr & 0xFFFF_F000u32).to_u64()
+            end = start + 0x1000u64
+        } else if cmd == 0xD8u8 {
+            start = (f.pending_addr & 0xFFFF_0000u32).to_u64()
+            end = start + 0x1_0000u64
+        }
+        if start > len { start = len }
+        if end > len { end = len }
+        for i in start..end {
+            f.contents[i] = 0xFFu8
+        }
+        f.dirty = true
+    }
+    f.pending_cmd = 0u8
+    f.status = f.status & 0xFDu8 // WEL auto-clears after program/erase
+}
+
+// Advance flash operation timing by `cycles` cycles. Completes any pending write/erase
+// when the counter reaches zero.
+@overflow(wrap)
+pub fn ds_flash_step_cycles(mut f: DsFlash, cycles: u32) {
+    if f.busy_cycles == 0u32 || cycles == 0u32 {
+        return
+    }
+    if cycles >= f.busy_cycles {
+        f.busy_cycles = 0u32
+        ds_flash_apply_pending(mut f)
+    } else {
+        f.busy_cycles = f.busy_cycles - cycles
+    }
+}
+
+@overflow(wrap)
+priv fn ds_flash_program_handle(mut f: DsFlash, value: u8, last: bool, cmd: u8) -> u8 {
+    if (f.status & 0x02u8) == 0u8 {
+        return 0xFFu8
+    }
+    if f.cur_command_pos == 0u8 {
+        f.cur_addr = 0u32
+        f.write_buffer_end = 0u8
+        f.write_buffer_len = 0u16
+        f.cur_command_pos = 1u8
+        return 0xFFu8
+    }
+    if f.cur_command_pos <= 3u8 {
+        f.cur_addr = ((f.cur_addr << 8u8) | value.to_u32()) & f.len_mask
+        f.cur_command_pos = f.cur_command_pos + 1u8
+        return 0xFFu8
+    }
+    f.write_buffer[f.write_buffer_end.to_u64()] = value
+    f.write_buffer_end = f.write_buffer_end + 1u8
+    if f.write_buffer_len < 256u16 {
+        f.write_buffer_len = f.write_buffer_len + 1u16
+    }
+    if last {
+        f.pending_addr = f.cur_addr
+        ds_flash_start_busy(mut f, cmd, DS_FLASH_BUSY_PROGRAM)
+    }
+    0xFFu8
+}
+
+@overflow(wrap)
+priv fn ds_flash_erase_handle(
+    mut f: DsFlash,
+    value: u8,
+    last: bool,
+    cmd: u8,
+    keep_mask: u32,
+    cycles: u32,
+) -> u8 {
+    if (f.status & 0x02u8) == 0u8 {
+        return 0xFFu8
+    }
+    if f.cur_command_pos == 0u8 {
+        f.cur_addr = 0u32
+        f.cur_command_pos = 1u8
+        return 0xFFu8
+    }
+    if f.cur_command_pos <= 3u8 {
+        f.cur_addr = ((f.cur_addr << 8u8) | value.to_u32()) & f.len_mask
+        f.cur_command_pos = f.cur_command_pos + 1u8
+        if f.cur_command_pos == 4u8 && last {
+            f.pending_addr = f.cur_addr & keep_mask
+            ds_flash_start_busy(mut f, cmd, cycles)
+        }
+        return 0xFFu8
+    }
+    if last {
+        f.pending_addr = f.cur_addr & keep_mask
+        ds_flash_start_busy(mut f, cmd, cycles)
+    }
+    0xFFu8
+}
+
+@overflow(wrap)
+pub fn ds_flash_handle_byte(mut f: DsFlash, value: u8, first: bool, last: bool) -> u8 {
+    if first {
+        f.cur_command = value
+        f.cur_command_pos = 0u8
+    }
+    if f.powered_down {
+        if f.cur_command == 0xABu8 {
+            f.powered_down = false
+        }
+        return 0xFFu8
+    }
+    // While busy, only RDSR (0x05) responds; all other commands are ignored.
+    if f.busy_cycles != 0u32 {
+        if f.cur_command == 0x05u8 {
+            if f.cur_command_pos == 0u8 {
+                f.cur_command_pos = 1u8
+                return 0xFFu8
+            }
+            return f.status | 0x01u8
+        }
+        return 0xFFu8
+    }
+    match f.cur_command {
+        0x06u8 => {
+            f.status = f.status | 0x02u8
+            0xFFu8
+        }
+        0x04u8 => {
+            f.status = f.status & 0xFDu8
+            0xFFu8
+        }
+        0x9Fu8 => {
+            if f.cur_command_pos == 0u8 {
+                f.cur_command_pos = 1u8
+                0xFFu8
+            } else if f.cur_command_pos <= 20u8 {
+                let result: u8 = f.id[(f.cur_command_pos - 1u8).to_u64()]
+                f.cur_command_pos = f.cur_command_pos + 1u8
+                result
+            } else {
+                f.id[19u64]
+            }
+        }
+        0x05u8 => {
+            if f.cur_command_pos == 0u8 {
+                f.cur_command_pos = 1u8
+                0xFFu8
+            } else {
+                f.status
+            }
+        }
+        0x03u8 => {
+            if f.cur_command_pos == 0u8 {
+                f.cur_addr = 0u32
+                f.cur_command_pos = 1u8
+                0xFFu8
+            } else if f.cur_command_pos <= 3u8 {
+                f.cur_addr = ((f.cur_addr << 8u8) | value.to_u32()) & f.len_mask
+                f.cur_command_pos = f.cur_command_pos + 1u8
+                0xFFu8
+            } else {
+                let result: u8 = f.contents[f.cur_addr.to_u64()]
+                f.cur_addr = f.cur_addr.wrapping_add(1u32) & f.len_mask
+                result
+            }
+        }
+        0x0Bu8 => {
+            if f.cur_command_pos == 0u8 {
+                f.cur_addr = 0u32
+                f.cur_command_pos = 1u8
+                0xFFu8
+            } else if f.cur_command_pos <= 3u8 {
+                f.cur_addr = ((f.cur_addr << 8u8) | value.to_u32()) & f.len_mask
+                f.cur_command_pos = f.cur_command_pos + 1u8
+                0xFFu8
+            } else if f.cur_command_pos == 4u8 {
+                f.cur_command_pos = 5u8
+                0xFFu8
+            } else {
+                let result: u8 = f.contents[f.cur_addr.to_u64()]
+                f.cur_addr = f.cur_addr.wrapping_add(1u32) & f.len_mask
+                result
+            }
+        }
+        0x02u8 => ds_flash_program_handle(mut f, value, last, 0x02u8),
+        0x0Au8 => ds_flash_program_handle(mut f, value, last, 0x0Au8),
+        // Page (256 B) erase.
+        0xDBu8 => ds_flash_erase_handle(
+            mut f, value, last, 0xDBu8, 0xFFFF_FF00u32, DS_FLASH_BUSY_ERASE_PAGE,
+        ),
+        // 4 KiB subsector erase (GBATEK: ST M25PE40 0x20).
+        0x20u8 => ds_flash_erase_handle(
+            mut f, value, last, 0x20u8, 0xFFFF_F000u32, DS_FLASH_BUSY_ERASE_4K,
+        ),
+        // 64 KiB sector erase.
+        0xD8u8 => ds_flash_erase_handle(
+            mut f, value, last, 0xD8u8, 0xFFFF_0000u32, DS_FLASH_BUSY_ERASE_64K,
+        ),
+        // Entire chip erase (triggered on the transfer's last byte, like Rust).
+        0xC7u8 => {
+            if (f.status & 0x02u8) != 0u8 && last {
+                f.pending_addr = 0u32
+                ds_flash_start_busy(mut f, 0xC7u8, DS_FLASH_BUSY_ERASE_CHIP)
+            }
+            0xFFu8
+        }
+        0xB9u8 => {
+            f.powered_down = true
+            0xFFu8
+        }
+        _ => 0xFFu8,
+    }
+}
+
+// –––––––––––––––––––––––––––– PMIC / power management ––––––––––––––––––––––––––––
+
+pub struct DsPower {
+    pub is_ds_lite: bool
+    pub reg_mask: u8
+    pub cur_reg_index: u8
+    pub control: u8
+    pub sound_level: u8
+    pub power_led_state: u8
+    pub battery_low: bool
+    pub mic_amplifier_enabled: bool
+    pub mic_amplifier_gain_control: u8
+    pub mic_amplifier_gain: u8
+    pub ds_lite_backlight_control: u8
+    pub ds_lite_backlight_level: u8
+    pub shutdown_requested: bool
+}
+
+pub fn ds_power_new(is_ds_lite: bool) -> DsPower {
+    DsPower {
+        is_ds_lite,
+        reg_mask: if is_ds_lite { 7u8 } else { 3u8 },
+        cur_reg_index: 0u8,
+        control: 0u8,
+        sound_level: if is_ds_lite { DS_POWER_SOUND_MUTED } else { DS_POWER_SOUND_LOW },
+        power_led_state: DS_POWER_LED_NORMAL,
+        battery_low: false,
+        mic_amplifier_enabled: false,
+        mic_amplifier_gain_control: 0u8,
+        mic_amplifier_gain: 0u8,
+        ds_lite_backlight_control: 0x40u8,
+        ds_lite_backlight_level: 0u8,
+        shutdown_requested: false,
+    }
+}
+
+@overflow(wrap)
+pub fn ds_power_write_control(mut p: DsPower, value: u8) {
+    if p.is_ds_lite {
+        p.control = value & 0x7Du8
+        p.sound_level = if (p.control & 0x01u8) != 0u8 { DS_POWER_SOUND_NORMAL } else { DS_POWER_SOUND_MUTED }
+    } else {
+        p.control = value & 0x7Fu8
+        if (p.control & 0x01u8) != 0u8 {
+            if (p.control & 0x02u8) != 0u8 {
+                p.sound_level = DS_POWER_SOUND_MUTED
+            } else {
+                p.sound_level = DS_POWER_SOUND_NORMAL
+            }
+        } else {
+            p.sound_level = DS_POWER_SOUND_LOW
+        }
+    }
+    if (p.control & 0x10u8) != 0u8 {
+        if (p.control & 0x20u8) != 0u8 {
+            p.power_led_state = DS_POWER_LED_BLINKING_FAST
+        } else {
+            p.power_led_state = DS_POWER_LED_BLINKING
+        }
+    } else {
+        p.power_led_state = DS_POWER_LED_NORMAL
+    }
+    if (value & 0x40u8) != 0u8 {
+        p.shutdown_requested = true
+    }
+}
+
+@overflow(wrap)
+priv fn ds_power_update_backlight(mut p: DsPower) {
+    if (p.ds_lite_backlight_control & 0x08u8) != 0u8 && (p.ds_lite_backlight_control & 0x04u8) != 0u8 {
+        p.ds_lite_backlight_level = 3u8
+    } else {
+        match p.ds_lite_backlight_control & 0x03u8 {
+            0u8 => { p.ds_lite_backlight_level = 0u8 }
+            1u8 => { p.ds_lite_backlight_level = 1u8 }
+            2u8 => { p.ds_lite_backlight_level = 2u8 }
+            _ => { p.ds_lite_backlight_level = 3u8 }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn ds_power_handle_byte(mut p: DsPower, value: u8, is_first: bool) -> u8 {
+    if is_first {
+        p.cur_reg_index = value
+        return 0u8
+    }
+    let idx: u8 = p.cur_reg_index & p.reg_mask
+    if (p.cur_reg_index & 0x80u8) != 0u8 {
+        if idx == 0u8 { return p.control }
+        if idx == 1u8 { return if p.battery_low { 1u8 } else { 0u8 } }
+        if idx == 2u8 { return if p.mic_amplifier_enabled { 1u8 } else { 0u8 } }
+        if idx == 3u8 { return p.mic_amplifier_gain_control }
+        (p.ds_lite_backlight_control & 0xFCu8) | p.ds_lite_backlight_level
+    } else {
+        if idx == 0u8 {
+            ds_power_write_control(mut p, value)
+        } else if idx == 2u8 {
+            p.mic_amplifier_enabled = (value & 1u8) != 0u8
+            p.mic_amplifier_gain = if p.mic_amplifier_enabled {
+                (20u16 << (p.mic_amplifier_gain_control & 3u8).to_u16()).to_u8()
+            } else {
+                0u8
+            }
+        } else if idx == 3u8 {
+            p.mic_amplifier_gain_control = value & 3u8
+            if p.mic_amplifier_enabled {
+                p.mic_amplifier_gain = (20u16 << p.mic_amplifier_gain_control.to_u16()).to_u8()
+            }
+        } else if idx >= 4u8 {
+            p.ds_lite_backlight_control = (p.ds_lite_backlight_control & 0xF8u8) | (value & 7u8)
+            ds_power_update_backlight(mut p)
+        }
+        0u8
+    }
+}
+
+// –––––––––––––––––––––––––––– Touchscreen (basic) ––––––––––––––––––––––––––––
+
+pub struct DsTsc {
+    pub is_ds_lite: bool
+    pub x_pos: u16
+    pub y_pos: u16
+    pub pen_down: bool
+    pub pos: u8
+    pub cur_control_byte: u8
+    pub data_out: u16
+}
+
+pub fn ds_tsc_new(is_ds_lite: bool) -> DsTsc {
+    DsTsc {
+        is_ds_lite,
+        x_pos: 0u16,
+        y_pos: 0u16,
+        pen_down: false,
+        pos: 0u8,
+        cur_control_byte: 0u8,
+        data_out: 0u16,
+    }
+}
+
+@overflow(wrap)
+pub fn ds_tsc_handle_byte(mut t: DsTsc, value: u8, is_first: bool) -> u8 {
+    if is_first {
+        t.pos = 0u8
+    }
+    if t.pos == 0u8 {
+        let start: bool = (value & 0x80u8) != 0u8
+        if start {
+            t.pos = 1u8
+            t.cur_control_byte = value
+            let ch: u8 = (value >> 4u8) & 7u8
+            let result: u16 = 0xFFFu16
+            if ch == 1u8 { result = t.y_pos & 0xFFFu16 }
+            else if ch == 5u8 { result = t.x_pos & 0xFFFu16 }
+            else if ch == 6u8 { result = 0x800u16 }
+            if (value & 0x04u8) != 0u8 {
+                result = result & 0xFFF0u16
+            }
+            t.data_out = result << 3u8
+        }
+        0u8
+    } else {
+        let result: u8 = (t.data_out >> 8u8).to_u8()
+        t.data_out = t.data_out << 8u8
+        if t.pos == 2u8 {
+            if (value & 0x80u8) != 0u8 {
+                t.pos = 1u8
+                t.cur_control_byte = value
+                let ch: u8 = (value >> 4u8) & 7u8
+                let r2: u16 = 0xFFFu16
+                if ch == 1u8 { r2 = t.y_pos & 0xFFFu16 }
+                else if ch == 5u8 { r2 = t.x_pos & 0xFFFu16 }
+                else if ch == 6u8 { r2 = 0x800u16 }
+                if (value & 0x04u8) != 0u8 {
+                    r2 = r2 & 0xFFF0u16
+                }
+                t.data_out = r2 << 3u8
+            }
+        } else {
+            t.pos = 2u8
+        }
+        result
+    }
+}
+
+// –––––––––––––––––––––––––––– SPI controller ––––––––––––––––––––––––––––
+
+pub struct DsSpi {
+    pub control: u16
+    pub data_out: u8
+    pub firmware_hold: bool
+    pub power_hold: bool
+    pub touchscreen_hold: bool
+    pub irq_pending: bool
+    pub audio_wifi_power: u8
+    // When false (default) SPIDATA transfers complete synchronously for compatibility.
+    // Enable via ds_spi_set_cycle_timing so ds_spi_step_cycles finishes pending transfers.
+    pub cycle_timing: bool
+    pub transfer_cycles: u32
+    pub firmware: DsFlash
+    pub power: DsPower
+    pub tsc: DsTsc
+}
+
+pub fn ds_spi_new() -> DsSpi {
+    ds_spi_new_model(DS_MODEL_DS)
+}
+
+pub fn ds_spi_new_model(model: u8) -> DsSpi {
+    let is_lite: bool = model == DS_MODEL_LITE
+    DsSpi {
+        control: 0u16,
+        data_out: 0u8,
+        firmware_hold: false,
+        power_hold: false,
+        touchscreen_hold: false,
+        irq_pending: false,
+        audio_wifi_power: 0u8,
+        cycle_timing: false,
+        transfer_cycles: 0u32,
+        firmware: ds_flash_new_default(model),
+        power: ds_power_new(is_lite),
+        tsc: ds_tsc_new(is_lite),
+    }
+}
+
+pub fn ds_spi_new_with_firmware(contents: [u8], id: [u8], model: u8) -> DsSpi {
+    let s: DsSpi = ds_spi_new_model(model)
+    s.firmware = ds_flash_new(contents, id)
+    s
+}
+
+@overflow(wrap)
+pub fn ds_spi_write_control(mut s: DsSpi, value: u16) {
+    let was_enabled: bool = (s.control & 0x8000u16) != 0u16
+    let now_enabled: bool = (value & 0x8000u16) != 0u16
+    if !now_enabled && was_enabled {
+        s.firmware_hold = false
+        s.power_hold = false
+        s.touchscreen_hold = false
+    }
+    s.control = (s.control & 0x0080u16) | (value & 0xCF03u16)
+}
+
+@overflow(wrap)
+pub fn ds_spi_control(s: DsSpi) -> u16 {
+    s.control
+}
+
+pub fn ds_spi_read_data(s: DsSpi) -> u8 {
+    s.data_out
+}
+
+@overflow(wrap)
+pub fn ds_spi_set_cycle_timing(mut s: DsSpi, enabled: bool) {
+    s.cycle_timing = enabled
+}
+
+@overflow(wrap)
+priv fn ds_spi_finish_transfer(mut s: DsSpi) {
+    let busy: bool = (s.control & 0x0080u16) != 0u16
+    s.control = s.control & ~0x0080u16
+    if busy && (s.control & 0x4000u16) != 0u16 {
+        s.irq_pending = true
+    }
+}
+
+@overflow(wrap)
+pub fn ds_spi_write_data(mut s: DsSpi, value: u8) {
+    if (s.control & 0x0080u16) != 0u16 || (s.control & 0x8000u16) == 0u16 {
+        return
+    }
+    s.control = s.control | 0x0080u16
+    let device: u16 = (s.control >> 8u16) & 3u16
+    let hold: bool = (s.control & 0x0800u16) != 0u16
+    if device == DS_SPI_DEV_POWER {
+        let is_first: bool = !s.power_hold
+        s.power_hold = hold
+        s.data_out = ds_power_handle_byte(mut s.power, value, is_first)
+    } else if device == DS_SPI_DEV_FIRMWARE {
+        let is_first: bool = !s.firmware_hold
+        s.firmware_hold = hold
+        let is_last: bool = !s.firmware_hold
+        s.data_out = ds_flash_handle_byte(mut s.firmware, value, is_first, is_last)
+    } else if device == DS_SPI_DEV_TOUCHSCREEN {
+        let is_first: bool = !s.touchscreen_hold
+        s.touchscreen_hold = hold
+        s.data_out = ds_tsc_handle_byte(mut s.tsc, value, is_first)
+    } else {
+        s.data_out = 0u8
+    }
+    if s.cycle_timing {
+        // 8 bits at (8 << baud_rate) cycles per bit, matching Rust.
+        s.transfer_cycles = 64u32 << (s.control & 3u16).to_u32()
+    } else {
+        s.transfer_cycles = 0u32
+        ds_spi_finish_transfer(mut s)
+    }
+}
+
+// Advance time-driven peripheral state (SPI transfer busy/IRQ and firmware flash
+// busy/WIP timing) by `cycles` SPI/ARM7 cycles. Integrate into the per-cycle
+// scheduler in DsMem and enable ds_spi_set_cycle_timing for real SPI duration.
+@overflow(wrap)
+pub fn ds_spi_step_cycles(mut s: DsSpi, cycles: u32) {
+    if s.firmware.busy_cycles != 0u32 {
+        ds_flash_step_cycles(mut s.firmware, cycles)
+    }
+    if s.transfer_cycles != 0u32 && cycles != 0u32 {
+        if cycles >= s.transfer_cycles {
+            s.transfer_cycles = 0u32
+            ds_spi_finish_transfer(mut s)
+        } else {
+            s.transfer_cycles = s.transfer_cycles - cycles
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn ds_spi_handle_data_ready(mut s: DsSpi) -> bool {
+    s.transfer_cycles = 0u32
+    ds_spi_finish_transfer(mut s)
+    s.irq_pending
+}
+
+@overflow(wrap)
+pub fn ds_spi_take_irq(mut s: DsSpi) -> bool {
+    let pending: bool = s.irq_pending
+    s.irq_pending = false
+    pending
+}
+
+@overflow(wrap)
+pub fn ds_spi_read8(s: DsSpi, reg: u32) -> u8 {
+    if reg == DS_SPI_REG_CTRL_LO || reg == DS_SPI_REG_AUX_CTRL_LO {
+        return (s.control & 0xFFu16).to_u8()
+    }
+    if reg == DS_SPI_REG_CTRL_HI || reg == DS_SPI_REG_AUX_CTRL_HI {
+        return ((s.control >> 8u16) & 0xFFu16).to_u8()
+    }
+    if reg == DS_SPI_REG_DATA || reg == DS_SPI_REG_AUX_DATA {
+        return s.data_out
+    }
+    if reg == DS_SPI_REG_DATA + 1u32 || reg == DS_SPI_REG_AUX_DATA + 1u32 {
+        return 0u8
+    }
+    if reg == DS_AUDIO_WIFI_POWER_REG {
+        return s.audio_wifi_power
+    }
+    if reg == DS_AUDIO_WIFI_POWER_REG + 1u32 {
+        return 0u8
+    }
+    0u8
+}
+
+@overflow(wrap)
+pub fn ds_spi_write8(mut s: DsSpi, reg: u32, val: u8) {
+    if reg == DS_SPI_REG_CTRL_LO || reg == DS_SPI_REG_AUX_CTRL_LO {
+        ds_spi_write_control(mut s, (s.control & 0xFF00u16) | val.to_u16())
+    } else if reg == DS_SPI_REG_CTRL_HI || reg == DS_SPI_REG_AUX_CTRL_HI {
+        ds_spi_write_control(mut s, (s.control & 0x00FFu16) | (val.to_u16() << 8u16))
+    } else if reg == DS_SPI_REG_DATA || reg == DS_SPI_REG_AUX_DATA {
+        ds_spi_write_data(mut s, val)
+    } else if reg == DS_AUDIO_WIFI_POWER_REG {
+        s.audio_wifi_power = val & 3u8
+    }
+}
+
+@overflow(wrap)
+pub fn ds_spi_read16(s: DsSpi, reg: u32) -> u16 {
+    ds_spi_read8(s, reg).to_u16() | (ds_spi_read8(s, reg + 1u32).to_u16() << 8u16)
+}
+
+@overflow(wrap)
+pub fn ds_spi_write16(mut s: DsSpi, reg: u32, val: u16) {
+    if reg == DS_SPI_REG_CTRL_LO || reg == DS_SPI_REG_AUX_CTRL_LO {
+        ds_spi_write_control(mut s, val)
+    } else if reg == DS_SPI_REG_DATA || reg == DS_SPI_REG_AUX_DATA {
+        ds_spi_write_data(mut s, val.to_u8())
+    } else {
+        ds_spi_write8(mut s, reg, val.to_u8())
+        ds_spi_write8(mut s, reg + 1u32, (val >> 8u16).to_u8())
+    }
+}
+
+// –––––––––––––––––––––––––––– RTC (bit-banged 0x04000138) ––––––––––––––––––––––––––––
+
+@derive(Copy)
+pub struct DsRtcDateTime {
+    pub year: u8
+    pub month: u8
+    pub day: u8
+    pub days_from_sunday: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+}
+
+pub struct DsRtc {
+    pub latched_date_time: [u8; 7]
+    pub date_written: bool
+    pub time_written: bool
+    pub last_date_time_write_index: u8
+    pub control: u16
+    pub data: u8
+    pub data_pos: u8
+    pub data_bit: u8
+    pub cur_reg: u8
+    pub reading: bool
+    pub status1: u8
+    pub status2: u8
+    pub int1: [u8; 3]
+    pub int2: [u8; 3]
+    pub clock_adjust: u8
+    pub free_reg: u8
+    pub date_year: u8
+    pub date_month: u8
+    pub date_day: u8
+    pub date_dow: u8
+    pub time_hour: u8
+    pub time_minute: u8
+    pub time_second: u8
+}
+
+pub fn ds_rtc_new() -> DsRtc {
+    ds_rtc_new_with(false, true)
+}
+
+pub fn ds_rtc_new_with(first_launch: bool, dummy_clock: bool) -> DsRtc {
+    let r: DsRtc = DsRtc {
+        latched_date_time: [0u8; 7],
+        date_written: false,
+        time_written: false,
+        last_date_time_write_index: 0u8,
+        control: 0u16,
+        data: 0u8,
+        data_pos: 0u8,
+        data_bit: 0u8,
+        cur_reg: 0u8,
+        reading: false,
+        status1: if first_launch { 0x80u8 } else { 0u8 },
+        status2: 0x01u8,
+        int1: [0u8, 0u8, 1u8],
+        int2: [0u8, 0u8, 0u8],
+        clock_adjust: 0u8,
+        free_reg: 0u8,
+        date_year: 0u8,
+        date_month: 0u8,
+        date_day: 0u8,
+        date_dow: 0u8,
+        time_hour: 0u8,
+        time_minute: 0u8,
+        time_second: 0u8,
+    }
+    if dummy_clock {
+        r.date_year = 22u8
+        r.date_month = 1u8
+        r.date_day = 26u8
+        r.date_dow = 3u8
+        r.time_hour = 9u8
+        r.time_minute = 27u8
+        r.time_second = 45u8
+    }
+    r
+}
+
+@overflow(wrap)
+pub fn ds_rtc_get_date_time(r: DsRtc) -> DsRtcDateTime {
+    DsRtcDateTime {
+        year: r.date_year,
+        month: r.date_month,
+        day: r.date_day,
+        days_from_sunday: r.date_dow,
+        hour: r.time_hour,
+        minute: r.time_minute,
+        second: r.time_second,
+    }
+}
+
+@overflow(wrap)
+pub fn ds_rtc_set_date_time(mut r: DsRtc, dt: DsRtcDateTime) {
+    r.date_year = dt.year
+    r.date_month = dt.month
+    r.date_day = dt.day
+    r.date_dow = dt.days_from_sunday
+    r.time_hour = dt.hour
+    r.time_minute = dt.minute
+    r.time_second = dt.second
+}
+
+@overflow(wrap)
+pub fn ds_rtc_set_power_low(mut r: DsRtc, value: bool) {
+    r.status1 = r.status1 | (if value { 0x40u8 } else { 0u8 })
+}
+
+@overflow(wrap)
+priv fn rtc_from_bcd(value: u8) -> u8 {
+    (value >> 4u8) * 10u8 + (value & 0x0Fu8)
+}
+
+@overflow(wrap)
+priv fn rtc_to_bcd(value: u8) -> u8 {
+    ((value / 10u8) << 4u8) | (value % 10u8)
+}
+
+@overflow(wrap)
+pub fn ds_rtc_write_status1(mut r: DsRtc, value: u8) {
+    r.status1 = (r.status1 & 0xF0u8) | (value & 0x0Eu8)
+    if (value & 0x01u8) != 0u8 {
+        r.status1 = r.status1 & 0x0Eu8
+        r.status2 = 0u8
+        r.int1 = [0u8; 3]
+        r.int2 = [0u8; 3]
+        r.clock_adjust = 0u8
+        r.free_reg = 0u8
+    }
+}
+
+@overflow(wrap)
+priv fn rtc_latch_date(mut r: DsRtc, year: u8, month: u8, day: u8, dow: u8) {
+    r.latched_date_time[0u64] = rtc_to_bcd(year)
+    r.latched_date_time[1u64] = rtc_to_bcd(month)
+    r.latched_date_time[2u64] = rtc_to_bcd(day)
+    r.latched_date_time[3u64] = dow
+}
+
+@overflow(wrap)
+priv fn rtc_latch_time(mut r: DsRtc, hour: u8, minute: u8, second: u8) {
+    let is24: bool = (r.status1 & 0x02u8) != 0u8
+    let hr: u8 = if is24 || hour < 12u8 { hour } else { hour - 12u8 }
+    r.latched_date_time[4u64] = ((if hour >= 12u8 { 1u8 } else { 0u8 }) << 6u8) | rtc_to_bcd(hr)
+    r.latched_date_time[5u64] = rtc_to_bcd(minute)
+    r.latched_date_time[6u64] = rtc_to_bcd(second)
+}
+
+@overflow(wrap)
+priv fn rtc_flush_date_time_changes(mut r: DsRtc) {
+    if r.time_written {
+        r.time_written = false
+        if r.last_date_time_write_index >= 4u8 {
+            let hour: u8 = rtc_from_bcd(r.latched_date_time[4u64] & 0x3Fu8)
+            if (r.status1 & 0x02u8) == 0u8 {
+                hour = hour + 12u8 * (r.latched_date_time[4u64] >> 6u8 & 1u8)
+            }
+            r.time_hour = hour
+        }
+        if r.last_date_time_write_index >= 5u8 {
+            r.time_minute = rtc_from_bcd(r.latched_date_time[5u64] & 0x7Fu8)
+        }
+        if r.last_date_time_write_index >= 6u8 {
+            r.time_second = rtc_from_bcd(r.latched_date_time[6u64] & 0x7Fu8)
+        }
+        if r.date_written {
+            r.date_written = false
+            r.date_year = rtc_from_bcd(r.latched_date_time[0u64])
+            if r.last_date_time_write_index >= 1u8 {
+                r.date_month = rtc_from_bcd(r.latched_date_time[1u64] & 0x1Fu8)
+            }
+            if r.last_date_time_write_index >= 2u8 {
+                r.date_day = rtc_from_bcd(r.latched_date_time[2u64] & 0x3Fu8)
+            }
+            if r.last_date_time_write_index >= 3u8 {
+                r.date_dow = rtc_from_bcd(r.latched_date_time[3u64] & 7u8)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn rtc_read_byte(mut r: DsRtc) -> u8 {
+    if r.data_pos == 0u8 {
+        return 0u8
+    }
+    if r.cur_reg == 0u8 {
+        if r.data_pos == 1u8 {
+            let value: u8 = r.status1
+            r.status1 = r.status1 & 0x4Fu8
+            return value
+        }
+    } else if r.cur_reg == 4u8 {
+        if r.data_pos == 1u8 {
+            return r.status2
+        }
+    } else if r.cur_reg == 2u8 {
+        if r.data_pos <= 7u8 {
+            if r.data_pos == 1u8 {
+                rtc_latch_date(mut r, r.date_year, r.date_month, r.date_day, r.date_dow)
+                rtc_latch_time(mut r, r.time_hour, r.time_minute, r.time_second)
+            }
+            return r.latched_date_time[(r.data_pos - 1u8).to_u64()]
+        }
+    } else if r.cur_reg == 6u8 {
+        if r.data_pos <= 3u8 {
+            if r.data_pos == 1u8 {
+                rtc_latch_time(mut r, r.time_hour, r.time_minute, r.time_second)
+            }
+            return r.latched_date_time[(r.data_pos + 3u8).to_u64()]
+        }
+    } else if r.cur_reg == 1u8 {
+        if (r.status2 & 0x0Fu8) == 4u8 && r.data_pos <= 3u8 {
+            return r.int1[(r.data_pos - 1u8).to_u64()]
+        } else if r.data_pos == 1u8 {
+            return r.int1[2u64]
+        }
+    } else if r.cur_reg == 5u8 {
+        if r.data_pos <= 3u8 {
+            return r.int2[(r.data_pos - 1u8).to_u64()]
+        }
+    } else if r.cur_reg == 3u8 {
+        if r.data_pos == 1u8 {
+            return r.clock_adjust
+        }
+    } else if r.cur_reg == 7u8 {
+        if r.data_pos == 1u8 {
+            return r.free_reg
+        }
+    }
+    0u8
+}
+
+@overflow(wrap)
+priv fn rtc_write_byte(mut r: DsRtc, value: u8) {
+    if r.data_pos == 0u8 {
+        if (value & 0x0Fu8) == 0x06u8 {
+            r.reading = (value & 0x80u8) != 0u8
+            r.cur_reg = (value >> 4u8) & 7u8
+        } else {
+            r.reading = (value & 0x01u8) != 0u8
+            let map: [u8; 8] = [0u8, 4u8, 2u8, 6u8, 1u8, 5u8, 3u8, 7u8]
+            r.cur_reg = map[((value >> 1u8) & 7u8).to_u64()]
+        }
+        return
+    }
+    if r.cur_reg == 0u8 {
+        if r.data_pos == 1u8 {
+            ds_rtc_write_status1(mut r, value)
+        }
+    } else if r.cur_reg == 4u8 {
+        if r.data_pos == 1u8 {
+            r.status2 = value
+        }
+    } else if r.cur_reg == 2u8 {
+        r.date_written = true
+        r.time_written = true
+        if r.data_pos <= 7u8 {
+            r.last_date_time_write_index = r.data_pos - 1u8
+            r.latched_date_time[(r.data_pos - 1u8).to_u64()] = value
+        }
+    } else if r.cur_reg == 6u8 {
+        r.time_written = true
+        if r.data_pos <= 3u8 {
+            r.last_date_time_write_index = r.data_pos + 3u8
+            r.latched_date_time[(r.data_pos + 3u8).to_u64()] = value
+        }
+    } else if r.cur_reg == 1u8 {
+        if (r.status2 & 0x0Fu8) == 4u8 {
+            if r.data_pos == 1u8 {
+                r.int1[0u64] = value & 0x87u8
+            } else if r.data_pos == 2u8 {
+                r.int1[1u64] = value
+            } else if r.data_pos == 3u8 {
+                r.int1[2u64] = value
+            }
+        } else if r.data_pos == 1u8 {
+            r.int1[2u64] = value
+        }
+    } else if r.cur_reg == 5u8 {
+        if r.data_pos <= 3u8 {
+            if r.data_pos == 1u8 {
+                r.int2[0u64] = value & 0x87u8
+            } else if r.data_pos == 2u8 {
+                r.int2[1u64] = value
+            } else if r.data_pos == 3u8 {
+                r.int2[2u64] = value
+            }
+        }
+    } else if r.cur_reg == 3u8 {
+        if r.data_pos == 1u8 {
+            r.clock_adjust = value
+        }
+    } else if r.cur_reg == 7u8 {
+        if r.data_pos == 1u8 {
+            r.free_reg = value
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn ds_rtc_write_control(mut r: DsRtc, value: u16) {
+    let old_ctrl: u16 = r.control
+    let cs: bool = (value & 0x0004u16) != 0u16
+    let clock: bool = (value & 0x0002u16) != 0u16
+    let data_bit: u8 = (value & 0x0001u16).to_u8()
+    let data_write: bool = (value & 0x0010u16) != 0u16
+    let old_cs: bool = (old_ctrl & 0x0004u16) != 0u16
+    let old_clock: bool = (old_ctrl & 0x0002u16) != 0u16
+    if cs {
+        let is_first: bool = !old_cs && cs
+        let clock_falling_edge: bool = old_clock && !clock
+        if is_first {
+            r.data = 0u8
+            r.data_pos = 0u8
+            rtc_flush_date_time_changes(mut r)
+            r.data_bit = 0u8
+        } else if clock_falling_edge {
+            if data_write {
+                r.data = r.data | (data_bit << r.data_bit)
+                r.data_bit = r.data_bit + 1u8
+                if r.data_bit >= 8u8 {
+                    r.data_bit = 0u8
+                    rtc_write_byte(mut r, r.data)
+                    r.data = 0u8
+                    if r.data_pos < 255u8 {
+                        r.data_pos = r.data_pos + 1u8
+                    }
+                }
+            } else {
+                if r.data_bit == 0u8 {
+                    r.data = rtc_read_byte(mut r)
+                    if r.data_pos < 255u8 {
+                        r.data_pos = r.data_pos + 1u8
+                    }
+                }
+                let newbit: u16 = (r.data >> r.data_bit).to_u16() & 1u16
+                r.control = (r.control & ~1u16) | newbit
+                r.data_bit = (r.data_bit + 1u8) & 7u8
+            }
+        }
+    }
+    if data_write {
+        r.control = value
+    } else {
+        r.control = (r.control & 0x0001u16) | (value & 0xFFFEu16)
+    }
+}
+
+@overflow(wrap)
+pub fn ds_rtc_read8(r: DsRtc, reg: u32) -> u8 {
+    if reg == DS_RTC_REG_CTRL_LO {
+        return (r.control & 0xFFu16).to_u8()
+    }
+    if reg == DS_RTC_REG_CTRL_HI {
+        return ((r.control >> 8u16) & 0xFFu16).to_u8()
+    }
+    0u8
+}
+
+@overflow(wrap)
+pub fn ds_rtc_write8(mut r: DsRtc, reg: u32, val: u8) {
+    if reg == DS_RTC_REG_CTRL_LO {
+        ds_rtc_write_control(mut r, (r.control & 0xFF00u16) | val.to_u16())
+    } else if reg == DS_RTC_REG_CTRL_HI {
+        ds_rtc_write_control(mut r, (r.control & 0x00FFu16) | (val.to_u16() << 8u16))
+    }
+}
+
+@overflow(wrap)
+pub fn ds_rtc_read16(r: DsRtc, reg: u32) -> u16 {
+    ds_rtc_read8(r, reg).to_u16() | (ds_rtc_read8(r, reg + 1u32).to_u16() << 8u16)
+}
+
+@overflow(wrap)
+pub fn ds_rtc_write16(mut r: DsRtc, reg: u32, val: u16) {
+    if reg == DS_RTC_REG_CTRL_LO {
+        ds_rtc_write_control(mut r, val)
+    } else {
+        ds_rtc_write8(mut r, reg, val.to_u8())
+        ds_rtc_write8(mut r, reg + 1u32, (val >> 8u16).to_u8())
+    }
+}

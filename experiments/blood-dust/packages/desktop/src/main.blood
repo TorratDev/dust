@@ -1,0 +1,244 @@
+namespace dust_desktop
+
+const FRAME_INTERVAL_NS: u64 = 16_715_000u64
+
+fn print_line(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("${s}\n")?
+    } catch {
+        err => std.sys.Stdio.eprintln("write failed: ${err}")
+    }
+}
+
+fn eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${s}")
+}
+
+fn make_input(buttons: u32, touch_down: bool, tx: u16, ty: u16) -> dust_common.InputState {
+    let inp: dust_common.InputState = dust_common.InputState.default()
+    inp.buttons = buttons
+    if touch_down {
+        inp.touch_down = 1u8
+        inp.touch_x = tx
+        inp.touch_y = ty
+    }
+    inp
+}
+
+fn update_title(title_name: str, fps: f64, ms: f64) needs { SdlHost } {
+    let fps_text: str = std.text.fmt_f64_fixed(fps, 2u64)
+    let ms_text: str = std.text.fmt_f64_fixed(ms, 2u64)
+    let title: str = "Dust Blood | ${title_name} | ${fps_text} FPS | ${ms_text} ms/f"
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u64 = if title.len() > 255u64 { 255u64 } else { title.len() }
+    for i in 0u64..n {
+        buf[i] = title.byte(i)
+    }
+    sdl_set_title(buf, n)
+}
+
+fn run_bench(
+    mut core: dust_ds.DsCore,
+    mut fb: dust_common.FrameBuffer,
+    config: DesktopConfig,
+    canvas_w: u32,
+    canvas_h: u32,
+    vsync_eff: bool,
+) -> u8 needs { SdlHost, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let frames: u64 = config.bench_frames
+    let emu_samples: Vec<u64> = Vec.with_capacity(frames)
+    let present_samples: Vec<u64> = Vec.with_capacity(frames)
+    let total_emu_ns: u64 = 0u64
+    let total_present_ns: u64 = 0u64
+    let audio_hash: u64 = dust_common.fnv1a_init()
+    let audio_count: u64 = 0u64
+    let wall_start: u64 = std.sys.Clock.now()
+    for f in 0u64..frames {
+        let inp: dust_common.InputState = make_input(deterministic_button(f), false, 0u16, 0u16)
+        core.set_input(inp)
+        let t0: u64 = std.sys.Clock.now()
+        let _ = core.run_frame(mut fb)
+        let t1: u64 = std.sys.Clock.now()
+        let emu_ns: u64 = t1 - t0
+        total_emu_ns = total_emu_ns + emu_ns
+        emu_samples.push(emu_ns)
+
+        let a: [i16] = core.audio_samples()
+        audio_count = audio_count + a.len()
+        for i in 0u64..a.len() {
+            audio_hash = dust_common.fnv1a_u16(audio_hash, a[i].to_u16())
+        }
+
+        let p0: u64 = std.sys.Clock.now()
+        let pixels: [u32] = fb.pixels.view_of()
+        sdl_present(pixels, canvas_w, canvas_h)
+        let p1: u64 = std.sys.Clock.now()
+        let present_ns: u64 = p1 - p0
+        total_present_ns = total_present_ns + present_ns
+        present_samples.push(present_ns)
+    }
+    let wall_ns: u64 = std.sys.Clock.now() - wall_start
+    sdl_close()
+
+    let fb_hash: u64 = dust_common.fnv1a_init()
+    for i in 0u64..fb.pixels.len() {
+        fb_hash = dust_common.fnv1a_u32(fb_hash, fb.pixels[i])
+    }
+    let ram_hash: u64 = dust_common.fnv1a_bytes(dust_common.fnv1a_init(), core.mem.main_ram.view_of())
+    let (emu_p50, emu_p99) = dust_common.percentiles_ns(mut emu_samples)
+    let (present_p50, present_p99) = dust_common.percentiles_ns(mut present_samples)
+    let emu_ms: f64 = total_emu_ns.to_f64() / 1_000_000.0f64 / frames.to_f64()
+    let present_ms: f64 = total_present_ns.to_f64() / 1_000_000.0f64 / frames.to_f64()
+    let wall_ms: f64 = wall_ns.to_f64() / 1_000_000.0f64 / frames.to_f64()
+    let emu_fps: f64 = if total_emu_ns == 0u64 { 0.0f64 } else { frames.to_f64() * 1_000_000_000.0f64 / total_emu_ns.to_f64() }
+    let emu_ms_text: str = std.text.fmt_f64_fixed(emu_ms, 3u64)
+    let present_ms_text: str = std.text.fmt_f64_fixed(present_ms, 3u64)
+    let wall_ms_text: str = std.text.fmt_f64_fixed(wall_ms, 3u64)
+    let fps_text: str = std.text.fmt_f64_fixed(emu_fps, 2u64)
+    let fb_hex: str = std.text.fmt_hex_u64(fb_hash, 16u64)
+    let ram_hex: str = std.text.fmt_hex_u64(ram_hash, 16u64)
+    let audio_hex: str = std.text.fmt_hex_u64(audio_hash, 16u64)
+    print_line("DESKTOP_BENCH backend=blood_sdl rom=${config.rom_path} frames=${frames} emu_ns=${total_emu_ns} present_ns=${total_present_ns} wall_ns=${wall_ns} emu_ms_per_frame=${emu_ms_text} present_ms_per_frame=${present_ms_text} wall_ms_per_frame=${wall_ms_text} emu_fps=${fps_text} emu_p50_ns=${emu_p50} emu_p99_ns=${emu_p99} present_p50_ns=${present_p50} present_p99_ns=${present_p99} fb_hash=0x${fb_hex} ram_hash=0x${ram_hex} audio_hash=0x${audio_hex} audio_samples=${audio_count} vsync=${if vsync_eff {1u64} else {0u64}}")
+    0u8
+}
+
+fn run_interactive(
+    mut core: dust_ds.DsCore,
+    mut fb: dust_common.FrameBuffer,
+    config: DesktopConfig,
+    canvas_w: u32,
+    canvas_h: u32,
+    vsync_eff_in: bool,
+) -> u8 needs { SdlHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let vsync_eff: bool = vsync_eff_in
+    let title_name: str = core.metadata.title.clone()
+    let state_path: str = "${config.rom_path}.state"
+    let title_start: u64 = std.sys.Clock.now()
+    let title_frames: u64 = 0u64
+    let running: bool = true
+    while running {
+        let frame_start: u64 = std.sys.Clock.now()
+        let sdl: SdlInput = sdl_poll()
+        if sdl.quit {
+            break
+        }
+        if sdl.reset {
+            let _ = core.reset()
+            print_line("reset")
+        }
+        if sdl.toggle_vsync {
+            sdl_toggle_vsync()
+            vsync_eff = !vsync_eff
+        }
+        if sdl.save {
+            let saved: Vec<u8> = core.save_state()
+            try {
+                std.sys.Fs.write_atomic(state_path.clone(), saved.view_of())?
+                print_line("saved state: ${state_path}")
+            } catch {
+                err => eprintln("error: failed to save state ${state_path}: ${err}")
+            }
+        }
+        if sdl.load {
+            let loaded: Vec<u8> = try {
+                std.sys.Fs.read(state_path.clone())?
+            } catch {
+                err => Vec.new<u8>()
+            }
+            if loaded.len() > 0u64 {
+                match core.load_state(loaded.view_of()) {
+                    .Ok(()) => print_line("loaded state: ${state_path}")
+                    .Err(e) => eprintln("error: failed to load state ${state_path}: ${e}")
+                }
+            } else {
+                eprintln("error: no state file ${state_path}")
+            }
+        }
+
+        let inp: dust_common.InputState = make_input(
+            sdl.buttons, sdl.touch_down, sdl.touch_x, sdl.touch_y
+        )
+        core.set_input(inp)
+        let _ = core.run_frame(mut fb)
+        if config.audio && sdl_audio_queued() < 32768i32 {
+            let a: [i16] = core.audio_samples()
+            let _ = sdl_audio_queue(a)
+        }
+        let pixels: [u32] = fb.pixels.view_of()
+        sdl_present(pixels, canvas_w, canvas_h)
+
+        title_frames = title_frames + 1u64
+        let now: u64 = std.sys.Clock.now()
+        let title_elapsed: u64 = now - title_start
+        if title_elapsed >= 500_000_000u64 {
+            let fps: f64 = title_frames.to_f64() * 1_000_000_000.0f64 / title_elapsed.to_f64()
+            let ms: f64 = title_elapsed.to_f64() / 1_000_000.0f64 / title_frames.to_f64()
+            update_title(title_name, fps, ms)
+            title_start = now
+            title_frames = 0u64
+        }
+        if !vsync_eff && !sdl.fast_forward {
+            let elapsed: u64 = now - frame_start
+            if elapsed < FRAME_INTERVAL_NS {
+                std.sys.Clock.sleep(std.time.nanos(FRAME_INTERVAL_NS - elapsed))
+            }
+        }
+    }
+    sdl_close()
+    0u8
+}
+
+fn run_cli() -> u8 needs { SdlHost, std.sys.Host, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let config: DesktopConfig = parse_args(args.view_of())
+    if config.error.len() > 0u64 {
+        eprintln(config.error.clone())
+        return 1u8
+    }
+    if config.help {
+        print_line(usage_text())
+        return 0u8
+    }
+    if !config.has_rom {
+        eprintln("error: missing ROM path")
+        print_line(usage_text())
+        return 1u8
+    }
+    let rom_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(config.rom_path.clone(), 512u64 * 1024u64 * 1024u64)?
+    } catch {
+        err => {
+            eprintln("error: failed to read ROM ${config.rom_path}: ${err}")
+            return 1u8
+        }
+    }
+    let core: dust_ds.DsCore = match dust_ds.DsCore.from_bytes(rom_bytes.view_of()) {
+        .Ok(c) => c
+        .Err(e) => {
+            eprintln("error: ${e}")
+            return 1u8
+        }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let (canvas_w, canvas_h) = fb.layout.canvas_size()
+    let bench_mode: bool = config.bench_frames > 0u64
+    let vsync_eff: bool = config.vsync && !bench_mode
+    let audio_eff: bool = config.audio && !bench_mode
+    let rc: i32 = sdl_open(canvas_w, canvas_h, config.scale, vsync_eff, audio_eff)
+    if rc != 0i32 {
+        eprintln("error: failed to open SDL2 window/renderer (code ${rc})")
+        return 1u8
+    }
+    if bench_mode {
+        return run_bench(mut core, mut fb, config, canvas_w, canvas_h, vsync_eff)
+    }
+    run_interactive(mut core, mut fb, config, canvas_w, canvas_h, vsync_eff)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { SdlHost } {
+            run_cli()
+        }
+    }
+}

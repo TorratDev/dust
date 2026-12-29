@@ -141,6 +141,7 @@ pub fn dust_core_run_frame(handle: u64, mut fb_out: [u32], mut audio_out: [i16])
                     let s: [i16] = c.audio_samples()
                     let n: u64 = if audio_out.len() < s.len() { audio_out.len() } else { s.len() }
                     for i in 0u64..n { audio_out[i] = s[i] }
+                    for i in n..audio_out.len() { audio_out[i] = 0i16 }
                 }
                 inst.cached_gpu.clear()
                 .Ds(c)
@@ -151,6 +152,7 @@ pub fn dust_core_run_frame(handle: u64, mut fb_out: [u32], mut audio_out: [i16])
                     let s: [i16] = c.audio_samples()
                     let n: u64 = if audio_out.len() < s.len() { audio_out.len() } else { s.len() }
                     for i in 0u64..n { audio_out[i] = s[i] }
+                    for i in n..audio_out.len() { audio_out[i] = 0i16 }
                 }
                 let gf: view dust_common.GpuCmdFrame = c.gpu_frame()
                 inst.cached_gpu.clear()
@@ -163,6 +165,7 @@ pub fn dust_core_run_frame(handle: u64, mut fb_out: [u32], mut audio_out: [i16])
                     let s: [i16] = c.audio_samples()
                     let n: u64 = if audio_out.len() < s.len() { audio_out.len() } else { s.len() }
                     for i in 0u64..n { audio_out[i] = s[i] }
+                    for i in n..audio_out.len() { audio_out[i] = 0i16 }
                 }
                 let gf: view dust_common.GpuCmdFrame = c.gpu_frame()
                 inst.cached_gpu.clear()

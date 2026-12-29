@@ -1,0 +1,847 @@
+namespace dust_ds
+
+// Synthetic commercial-style direct-boot NDS regression tests.
+// Each ROM is a real 128 KiB .nds image with valid header CRC-16, ARM9+ARM7
+// binaries placed at their direct-boot load addresses, and code that drives
+// IPCSYNC, IPC FIFO + IRQ17/18, the 0x04100010 ROM data port, high-vector HLE
+// (SWI/IRQ/CP15) and real Engine A 2D BG drawing without external BIOS/ROMs.
+
+const RBT_ARM9_BASE: u32 = 0x0200_0000u32
+const RBT_ARM7_BASE: u32 = 0x0238_0000u32
+// Handler code lives at section byte offset 0x400, literals at 0x800.
+const RBT_HANDLER_WORD: u32 = 256u32
+const RBT_LIT_WORD: u32 = 512u32
+
+const RBT_COND_EQ: u32 = 0u32
+const RBT_COND_NE: u32 = 1u32
+const RBT_COND_LT: u32 = 11u32
+const RBT_COND_GE: u32 = 10u32
+const RBT_COND_AL: u32 = 14u32
+
+priv struct RbtRom {
+    pub rom: Vec<u8>
+    pub a9_idle: u32
+    pub a7_idle: u32
+}
+
+@overflow(wrap)
+priv fn rbt_emit(mut code: Vec<u32>, w: u32) -> u32 {
+    let at: u32 = code.len().to_u32()
+    code.push(w)
+    at
+}
+
+@overflow(wrap)
+priv fn rbt_b_word(cond: u32, from: u32, target: u32) -> u32 {
+    let diff: i32 = target.to_i32() - from.to_i32() - 2i32
+    let imm: u32 = (diff & 0x00FF_FFFFi32).to_u32()
+    (cond << 28u32) | 0x0A00_0000u32 | imm
+}
+
+@overflow(wrap)
+priv fn rbt_b(mut code: Vec<u32>, cond: u32, target: u32) {
+    let from: u32 = code.len().to_u32()
+    let _ = rbt_emit(mut code, rbt_b_word(cond, from, target))
+}
+
+@overflow(wrap)
+priv fn rbt_idle(mut code: Vec<u32>) -> u32 {
+    let at: u32 = code.len().to_u32()
+    let _ = rbt_emit(mut code, rbt_b_word(RBT_COND_AL, at, at))
+    at
+}
+
+@overflow(wrap)
+priv fn rbt_pad_to(mut code: Vec<u32>, words: u32) {
+    while code.len() < words.to_u64() {
+        code.push(0xE1A0_0000u32) // nop
+    }
+}
+
+@overflow(wrap)
+priv fn rbt_lit(mut lits: Vec<u32>, value: u32) -> u32 {
+    let slot: u32 = lits.len().to_u32()
+    lits.push(value)
+    slot
+}
+
+@overflow(wrap)
+priv fn rbt_ldr_lit(mut code: Vec<u32>, rd: u32, slot: u32) {
+    let from: u32 = code.len().to_u32()
+    let target: u32 = RBT_LIT_WORD + slot
+    let off: u32 = (target - from - 2u32) * 4u32
+    assert off <= 0xFFFu32
+    let _ = rbt_emit(mut code, 0xE59F_0000u32 | (rd << 12u32) | (off & 0xFFFu32))
+}
+
+@overflow(wrap)
+priv fn rbt_load(mut code: Vec<u32>, rd: u32, mut lits: Vec<u32>, value: u32) {
+    let slot: u32 = rbt_lit(mut lits, value)
+    rbt_ldr_lit(mut code, rd, slot)
+}
+
+// ---- Minimal ARMv4/v5 instruction encoders (condition AL unless noted) ----
+
+priv fn rbt_mov(rd: u32, imm: u32) -> u32 {
+    0xE3A0_0000u32 | (rd << 12u32) | (imm & 0xFFu32)
+}
+
+priv fn rbt_mov_cond(cond: u32, rd: u32, imm: u32) -> u32 {
+    (cond << 28u32) | 0x03A0_0000u32 | (rd << 12u32) | (imm & 0xFFu32)
+}
+
+priv fn rbt_add(rd: u32, rn: u32, imm: u32) -> u32 {
+    0xE280_0000u32 | (rn << 16u32) | (rd << 12u32) | (imm & 0xFFu32)
+}
+
+priv fn rbt_subs(rd: u32, rn: u32, imm: u32) -> u32 {
+    0xE250_0000u32 | (rn << 16u32) | (rd << 12u32) | (imm & 0xFFu32)
+}
+
+priv fn rbt_cmp(rn: u32, imm: u32) -> u32 {
+    0xE350_0000u32 | (rn << 16u32) | (imm & 0xFFu32)
+}
+
+priv fn rbt_cmp_reg(rn: u32, rm: u32) -> u32 {
+    0xE150_0000u32 | (rn << 16u32) | rm
+}
+
+priv fn rbt_tst_reg(rn: u32, rm: u32) -> u32 {
+    0xE110_0000u32 | (rn << 16u32) | rm
+}
+
+priv fn rbt_orr(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xE180_0000u32 | (rn << 16u32) | (rd << 12u32) | rm
+}
+
+priv fn rbt_eor(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xE020_0000u32 | (rn << 16u32) | (rd << 12u32) | rm
+}
+
+priv fn rbt_ldr(rd: u32, rn: u32, off: u32) -> u32 {
+    0xE590_0000u32 | (rn << 16u32) | (rd << 12u32) | (off & 0xFFFu32)
+}
+
+priv fn rbt_str(rd: u32, rn: u32, off: u32) -> u32 {
+    0xE580_0000u32 | (rn << 16u32) | (rd << 12u32) | (off & 0xFFFu32)
+}
+
+priv fn rbt_strb(rd: u32, rn: u32, off: u32) -> u32 {
+    0xE5C0_0000u32 | (rn << 16u32) | (rd << 12u32) | (off & 0xFFFu32)
+}
+
+priv fn rbt_ldrh(rd: u32, rn: u32, off: u32) -> u32 {
+    assert off <= 0xFFu32
+    0xE1D0_00B0u32 | (rn << 16u32) | (rd << 12u32)
+        | ((off & 0xF0u32) << 4u32) | (off & 0xFu32)
+}
+
+priv fn rbt_strh(rd: u32, rn: u32, off: u32) -> u32 {
+    assert off <= 0xFFu32
+    0xE1C0_00B0u32 | (rn << 16u32) | (rd << 12u32)
+        | ((off & 0xF0u32) << 4u32) | (off & 0xFu32)
+}
+
+priv fn rbt_swi(num: u32) -> u32 {
+    0xEF00_0000u32 | ((num & 0xFFu32) << 16u32)
+}
+
+priv fn rbt_mrc(rd: u32, cn: u32, cm: u32, op2: u32) -> u32 {
+    0xEE10_0F10u32 | (rd << 12u32) | (cn << 16u32) | cm | (op2 << 5u32)
+}
+
+priv fn rbt_mcr(rd: u32, cn: u32, cm: u32, op2: u32) -> u32 {
+    0xEE00_0F10u32 | (rd << 12u32) | (cn << 16u32) | cm | (op2 << 5u32)
+}
+
+priv fn rbt_bx_lr() -> u32 {
+    0xE12F_FF1Eu32
+}
+
+// ---- ROM image packing ----
+
+@overflow(wrap)
+priv fn rbt_pack(
+    title: str,
+    arm9_base: u32,
+    mut code9: Vec<u32>,
+    lits9: Vec<u32>,
+    a9_idle: u32,
+    arm7_base: u32,
+    mut code7: Vec<u32>,
+    lits7: Vec<u32>,
+    a7_idle: u32,
+) -> RbtRom {
+    rbt_pad_to(mut code9, RBT_LIT_WORD)
+    for i in 0u64..lits9.len() {
+        code9.push(lits9[i])
+    }
+    rbt_pad_to(mut code7, RBT_LIT_WORD)
+    for i in 0u64..lits7.len() {
+        code7.push(lits7[i])
+    }
+    let rom_size: u64 = 0x2_0000u64
+    let arm9_off: u64 = 0x200u64
+    let arm7_off: u64 = 0x2000u64
+    let out: Vec<u8> = Vec.filled(rom_size, 0u8)
+    for i in 0u64..title.len() {
+        out[i] = title.byte(i)
+    }
+    out[0x0Cu64] = 66u8; out[0x0Du64] = 82u8
+    out[0x0Eu64] = 79u8; out[0x0Fu64] = 77u8 // "BROM"
+    out[0x10u64] = 48u8; out[0x11u64] = 48u8 // "00"
+    out[0x1Eu64] = 3u8
+    let d: [u8] = out.slice_mut(0u64, rom_size)
+    ds_set_u32_le(mut d, 0x20u64, arm9_off.to_u32())
+    ds_set_u32_le(mut d, 0x24u64, arm9_base)
+    ds_set_u32_le(mut d, 0x28u64, arm9_base)
+    ds_set_u32_le(mut d, 0x2Cu64, (code9.len() * 4u64).to_u32())
+    ds_set_u32_le(mut d, 0x30u64, arm7_off.to_u32())
+    ds_set_u32_le(mut d, 0x34u64, arm7_base)
+    ds_set_u32_le(mut d, 0x38u64, arm7_base)
+    ds_set_u32_le(mut d, 0x3Cu64, (code7.len() * 4u64).to_u32())
+    ds_set_u32_le(mut d, 0x80u64, (arm7_off + code7.len() * 4u64).to_u32())
+    ds_set_u32_le(mut d, 0x84u64, 0x4000u32)
+    for i in 0u64..code9.len() {
+        ds_set_u32_le(mut d, arm9_off + i * 4u64, code9[i])
+    }
+    for i in 0u64..code7.len() {
+        ds_set_u32_le(mut d, arm7_off + i * 4u64, code7[i])
+    }
+    // Known data word at ROM offset 0x8000 for KEY2 B7 reads.
+    ds_set_u32_le(mut d, 0x8000u64, 0xCAFE_BABEu32)
+    let crc: u16 = ds_header_crc16(d)
+    ds_set_u16_le(mut d, 0x15Eu64, crc)
+    RbtRom {
+        rom: out
+        a9_idle: a9_idle
+        a7_idle: a7_idle
+    }
+}
+
+@overflow(wrap)
+priv fn rbt_expect_crc(rom: Vec<u8>) -> bool {
+    let stored: u16 = rom[0x15Eu64].to_u16() | (rom[0x15Fu64].to_u16() << 8u16)
+    stored == ds_header_crc16(rom.view_of())
+}
+
+@overflow(wrap)
+priv fn rbt_run_until(
+    mut core: DsCore,
+    mut fb: dust_common.FrameBuffer,
+    marker9_addr: u32,
+    marker7_addr: u32,
+    max_frames: u64,
+) -> u64 {
+    let frames: u64 = 0u64
+    while frames < max_frames {
+        let _ = core.run_frame(mut fb)
+        frames = frames + 1u64
+        let m9: u32 = ds_mem_read32(core.mem, true, marker9_addr)
+        let m7: u32 = ds_mem_read32(core.mem, false, marker7_addr)
+        if m9 != 0u32 && m7 != 0u32 {
+            break
+        }
+    }
+    frames
+}
+
+// ---- ROM 1: IPCSYNC handshake + FIFO polling + HLE SWI/WaitByLoop +
+// high-vector HLE reads + Engine A mode-0 BG stripe drawing. ----
+@overflow(wrap)
+priv fn rbt_build_ipc_2d_rom() -> RbtRom {
+    let code9: Vec<u32> = Vec.with_capacity<u32>(160u64)
+    let lits9: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    // Reserve literal slots 0..3 as a CpuSet source block copied in RAM.
+    let data_addr: u32 = RBT_ARM9_BASE + RBT_LIT_WORD * 4u32
+    let _ = rbt_lit(mut lits9, 0x1122_3344u32)
+    let _ = rbt_lit(mut lits9, 0x5566_7788u32)
+    let _ = rbt_lit(mut lits9, 0x99AA_BBCCu32)
+    let _ = rbt_lit(mut lits9, 0xDDEE_FF00u32)
+
+    // Handshake: announce ARR9=5 (IPCSYNC 0x0500) and wait for 0x050A.
+    rbt_load(mut code9, 10u32, mut lits9, 0x0400_0000u32)
+    rbt_load(mut code9, 9u32, mut lits9, 0x0400_0180u32)
+    rbt_load(mut code9, 1u32, mut lits9, 0x0000_0500u32)
+    let _ = rbt_emit(mut code9, rbt_strh(1u32, 9u32, 0u32))
+    let sync_wait: u32 = code9.len().to_u32()
+    let _ = rbt_emit(mut code9, rbt_ldrh(2u32, 9u32, 0u32))
+    rbt_load(mut code9, 3u32, mut lits9, 0x0000_050Au32)
+    let _ = rbt_emit(mut code9, rbt_cmp_reg(2u32, 3u32))
+    rbt_b(mut code9, RBT_COND_NE, sync_wait)
+    rbt_load(mut code9, 11u32, mut lits9, 0x0200_1000u32)
+    let _ = rbt_emit(mut code9, rbt_str(2u32, 11u32, 0x00u32))
+    rbt_load(mut code9, 8u32, mut lits9, 0x0410_0000u32)
+    rbt_load(mut code9, 6u32, mut lits9, 0x0400_01A0u32)
+
+    // Enable FIFO, send 0x33334444 to ARM7.
+    rbt_load(mut code9, 0u32, mut lits9, 0x0000_8404u32)
+    let _ = rbt_emit(mut code9, rbt_strh(0u32, 9u32, 4u32))
+    rbt_load(mut code9, 4u32, mut lits9, 0x3333_4444u32)
+    let _ = rbt_emit(mut code9, rbt_str(4u32, 10u32, 0x188u32))
+
+    // Poll receive FIFO not-empty (IPCFIFOCNT bit8 == 0), pop 0x11112222.
+    let recv_wait: u32 = code9.len().to_u32()
+    let _ = rbt_emit(mut code9, rbt_ldrh(0u32, 9u32, 4u32))
+    rbt_load(mut code9, 1u32, mut lits9, 0x0000_0100u32)
+    let _ = rbt_emit(mut code9, rbt_tst_reg(0u32, 1u32))
+    rbt_b(mut code9, RBT_COND_NE, recv_wait)
+    let _ = rbt_emit(mut code9, rbt_ldr(2u32, 8u32, 0x00u32))
+    let _ = rbt_emit(mut code9, rbt_str(2u32, 11u32, 0x04u32))
+    let _ = rbt_emit(mut code9, rbt_eor(3u32, 2u32, 4u32))
+    let _ = rbt_emit(mut code9, rbt_str(3u32, 11u32, 0x08u32))
+
+    // HLE SWI Sqrt(144) == 12.
+    let _ = rbt_emit(mut code9, rbt_mov(0u32, 0x90u32))
+    let _ = rbt_emit(mut code9, rbt_swi(0x0Du32))
+    let _ = rbt_emit(mut code9, rbt_str(0u32, 11u32, 0x0Cu32))
+
+    // HLE SWI CpuSet 32-bit copy of the 4 reserved words to 0x02001100.
+    rbt_load(mut code9, 0u32, mut lits9, data_addr)
+    rbt_load(mut code9, 1u32, mut lits9, 0x0200_1100u32)
+    rbt_load(mut code9, 2u32, mut lits9, 0x0400_0004u32)
+    let _ = rbt_emit(mut code9, rbt_swi(0x0Bu32))
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 11u32, 0x18u32))
+
+    // High-vector HLE stub read through the CPU bus + CP15 high-vector set.
+    rbt_load(mut code9, 0u32, mut lits9, 0xFFFF_0018u32)
+    let _ = rbt_emit(mut code9, rbt_ldr(1u32, 0u32, 0x00u32))
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 11u32, 0x10u32))
+    let _ = rbt_emit(mut code9, rbt_mrc(1u32, 0u32, 0u32, 0u32))
+    let _ = rbt_emit(mut code9, rbt_mrc(1u32, 1u32, 0u32, 0u32))
+    rbt_load(mut code9, 2u32, mut lits9, 0x0000_2000u32)
+    let _ = rbt_emit(mut code9, rbt_orr(1u32, 1u32, 2u32))
+    let _ = rbt_emit(mut code9, rbt_mcr(1u32, 1u32, 0u32, 0u32))
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 11u32, 0x14u32))
+
+    // Engine A 2D: VRAM bank A -> A BG, palette, tile0 green / tile1 blue,
+    // 32x32 BG0 map with left 16 columns tile0 and right tile1, DISPCNT mode0.
+    rbt_load(mut code9, 0u32, mut lits9, 0x0400_0240u32)
+    let _ = rbt_emit(mut code9, rbt_mov(1u32, 0x81u32))
+    let _ = rbt_emit(mut code9, rbt_strb(1u32, 0u32, 0x00u32))
+    rbt_load(mut code9, 4u32, mut lits9, 0x0500_0000u32)
+    rbt_load(mut code9, 1u32, mut lits9, 0x0000_001Fu32)
+    let _ = rbt_emit(mut code9, rbt_strh(1u32, 4u32, 0u32))
+    rbt_load(mut code9, 1u32, mut lits9, 0x0000_03E0u32)
+    let _ = rbt_emit(mut code9, rbt_strh(1u32, 4u32, 2u32))
+    rbt_load(mut code9, 1u32, mut lits9, 0x0000_7C00u32)
+    let _ = rbt_emit(mut code9, rbt_strh(1u32, 4u32, 4u32))
+    rbt_load(mut code9, 0u32, mut lits9, 0x0600_0000u32)
+    rbt_load(mut code9, 1u32, mut lits9, 0x1111_1111u32)
+    let _ = rbt_emit(mut code9, rbt_mov(2u32, 8u32))
+    let tile0_loop: u32 = code9.len().to_u32()
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 0u32, 0x00u32))
+    let _ = rbt_emit(mut code9, rbt_add(0u32, 0u32, 4u32))
+    let _ = rbt_emit(mut code9, rbt_subs(2u32, 2u32, 1u32))
+    rbt_b(mut code9, RBT_COND_NE, tile0_loop)
+    rbt_load(mut code9, 1u32, mut lits9, 0x2222_2222u32)
+    let _ = rbt_emit(mut code9, rbt_mov(2u32, 8u32))
+    let tile1_loop: u32 = code9.len().to_u32()
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 0u32, 0x00u32))
+    let _ = rbt_emit(mut code9, rbt_add(0u32, 0u32, 4u32))
+    let _ = rbt_emit(mut code9, rbt_subs(2u32, 2u32, 1u32))
+    rbt_b(mut code9, RBT_COND_NE, tile1_loop)
+    rbt_load(mut code9, 0u32, mut lits9, 0x0600_0800u32)
+    let _ = rbt_emit(mut code9, rbt_mov(4u32, 0u32)) // row
+    let row_loop: u32 = code9.len().to_u32()
+    let _ = rbt_emit(mut code9, rbt_mov(2u32, 0u32)) // col
+    let col_loop: u32 = code9.len().to_u32()
+    let _ = rbt_emit(mut code9, rbt_cmp(2u32, 16u32))
+    let _ = rbt_emit(mut code9, rbt_mov_cond(RBT_COND_LT, 3u32, 0u32))
+    let _ = rbt_emit(mut code9, rbt_mov_cond(RBT_COND_GE, 3u32, 1u32))
+    let _ = rbt_emit(mut code9, rbt_strh(3u32, 0u32, 0u32))
+    let _ = rbt_emit(mut code9, rbt_add(0u32, 0u32, 2u32))
+    let _ = rbt_emit(mut code9, rbt_add(2u32, 2u32, 1u32))
+    let _ = rbt_emit(mut code9, rbt_cmp(2u32, 32u32))
+    rbt_b(mut code9, RBT_COND_LT, col_loop)
+    let _ = rbt_emit(mut code9, rbt_add(4u32, 4u32, 1u32))
+    let _ = rbt_emit(mut code9, rbt_cmp(4u32, 32u32))
+    rbt_b(mut code9, RBT_COND_LT, row_loop)
+    rbt_load(mut code9, 0u32, mut lits9, 0x0400_0008u32)
+    rbt_load(mut code9, 1u32, mut lits9, 0x0000_0100u32)
+    let _ = rbt_emit(mut code9, rbt_strh(1u32, 0u32, 0x00u32))
+    rbt_load(mut code9, 0u32, mut lits9, 0x0400_0000u32)
+    rbt_load(mut code9, 1u32, mut lits9, 0x0001_0100u32)
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 0u32, 0x00u32))
+
+    // Completion marker and idle loop.
+    rbt_load(mut code9, 0u32, mut lits9, 0x600D_CAFEu32)
+    let _ = rbt_emit(mut code9, rbt_str(0u32, 11u32, 0xFCu32))
+    let a9_idle: u32 = rbt_idle(mut code9)
+
+    let code7: Vec<u32> = Vec.with_capacity<u32>(160u64)
+    let lits7: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    rbt_load(mut code7, 10u32, mut lits7, 0x0400_0000u32)
+    rbt_load(mut code7, 9u32, mut lits7, 0x0400_0180u32)
+    rbt_load(mut code7, 11u32, mut lits7, 0x0200_1200u32)
+    rbt_load(mut code7, 1u32, mut lits7, 0x0000_0A00u32)
+    let _ = rbt_emit(mut code7, rbt_strh(1u32, 9u32, 0u32))
+    let sync7_wait: u32 = code7.len().to_u32()
+    let _ = rbt_emit(mut code7, rbt_ldrh(2u32, 9u32, 0u32))
+    rbt_load(mut code7, 3u32, mut lits7, 0x0000_0A05u32)
+    let _ = rbt_emit(mut code7, rbt_cmp_reg(2u32, 3u32))
+    rbt_b(mut code7, RBT_COND_NE, sync7_wait)
+    let _ = rbt_emit(mut code7, rbt_str(2u32, 11u32, 0x00u32))
+    // WaitByLoop 200 iterations (HLE SWI 0x03).
+    let _ = rbt_emit(mut code7, rbt_mov(0u32, 0xC8u32))
+    let _ = rbt_emit(mut code7, rbt_swi(0x03u32))
+    let _ = rbt_emit(mut code7, rbt_str(0u32, 11u32, 0x10u32))
+    // Enable FIFO, send 0x11112222, receive 0x33334444 by polling.
+    rbt_load(mut code7, 0u32, mut lits7, 0x0000_8404u32)
+    let _ = rbt_emit(mut code7, rbt_strh(0u32, 9u32, 4u32))
+    rbt_load(mut code7, 4u32, mut lits7, 0x1111_2222u32)
+    let _ = rbt_emit(mut code7, rbt_str(4u32, 10u32, 0x188u32))
+    rbt_load(mut code7, 8u32, mut lits7, 0x0410_0000u32)
+    let recv7_wait: u32 = code7.len().to_u32()
+    let _ = rbt_emit(mut code7, rbt_ldrh(0u32, 9u32, 4u32))
+    rbt_load(mut code7, 1u32, mut lits7, 0x0000_0100u32)
+    let _ = rbt_emit(mut code7, rbt_tst_reg(0u32, 1u32))
+    rbt_b(mut code7, RBT_COND_NE, recv7_wait)
+    let _ = rbt_emit(mut code7, rbt_ldr(2u32, 8u32, 0x00u32))
+    let _ = rbt_emit(mut code7, rbt_str(2u32, 11u32, 0x04u32))
+    let _ = rbt_emit(mut code7, rbt_eor(3u32, 2u32, 4u32))
+    let _ = rbt_emit(mut code7, rbt_str(3u32, 11u32, 0x08u32))
+    // VBlankIntrWait HLE (SWI 0x05): enable DISPSTAT7 VBlank IRQ and wait.
+    rbt_load(mut code7, 0u32, mut lits7, 0x0400_0004u32)
+    let _ = rbt_emit(mut code7, rbt_mov(1u32, 8u32))
+    let _ = rbt_emit(mut code7, rbt_strh(1u32, 0u32, 0x00u32))
+    let _ = rbt_emit(mut code7, rbt_swi(0x05u32))
+    rbt_load(mut code7, 0u32, mut lits7, 0x5642_4C4Bu32)
+    let _ = rbt_emit(mut code7, rbt_str(0u32, 11u32, 0x0Cu32))
+    rbt_load(mut code7, 0u32, mut lits7, 0xA7A7_A7A7u32)
+    let _ = rbt_emit(mut code7, rbt_str(0u32, 11u32, 0xFCu32))
+    let a7_idle: u32 = rbt_idle(mut code7)
+
+    rbt_pack(
+        "ROMIPC",
+        RBT_ARM9_BASE, mut code9, lits9, RBT_ARM9_BASE + a9_idle * 4u32,
+        RBT_ARM7_BASE, mut code7, lits7, RBT_ARM7_BASE + a7_idle * 4u32,
+    )
+}
+
+// ---- ROM 2: ROM data port 0x04100010 consumption and busy/ready transition
+// for KEY2 B7 ROM reads and B8 chip-ID reads. ----
+@overflow(wrap)
+priv fn rbt_build_cart_rom() -> RbtRom {
+    let code9: Vec<u32> = Vec.with_capacity<u32>(120u64)
+    let lits9: Vec<u32> = Vec.with_capacity<u32>(40u64)
+
+    rbt_load(mut code9, 10u32, mut lits9, 0x0400_0000u32)
+    rbt_load(mut code9, 9u32, mut lits9, 0x0400_0180u32)
+    rbt_load(mut code9, 11u32, mut lits9, 0x0200_1000u32)
+    rbt_load(mut code9, 8u32, mut lits9, 0x0410_0000u32)
+    rbt_load(mut code9, 6u32, mut lits9, 0x0400_01A0u32)
+
+    // Transfer 1: KEY2 B7 read at address 0 (remapped to ROM 0x8000), shift=7.
+    rbt_load(mut code9, 0u32, mut lits9, 0x0000_8000u32)
+    let _ = rbt_emit(mut code9, rbt_strh(0u32, 6u32, 0u32))
+    rbt_load(mut code9, 1u32, mut lits9, 0x0000_00B7u32)
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 10u32, 0x1A8u32))
+    let _ = rbt_emit(mut code9, rbt_mov(1u32, 0u32))
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 10u32, 0x1ACu32))
+    rbt_load(mut code9, 1u32, mut lits9, 0x8700_0000u32)
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 10u32, 0x1A4u32))
+    // Cycle timing: right after start ROMCTRL is busy and not ready.
+    let _ = rbt_emit(mut code9, rbt_ldr(2u32, 10u32, 0x1A4u32))
+    let _ = rbt_emit(mut code9, rbt_str(2u32, 11u32, 0x20u32))
+    // Poll ROMCTRL ready (bit23) before consuming the data port.
+    rbt_load(mut code9, 3u32, mut lits9, 0x0080_0000u32)
+    let poll1: u32 = code9.len().to_u32()
+    let _ = rbt_emit(mut code9, rbt_ldr(2u32, 10u32, 0x1A4u32))
+    let _ = rbt_emit(mut code9, rbt_tst_reg(2u32, 3u32))
+    rbt_b(mut code9, RBT_COND_EQ, poll1)
+    let _ = rbt_emit(mut code9, rbt_str(2u32, 11u32, 0x24u32))
+    let _ = rbt_emit(mut code9, rbt_ldr(3u32, 8u32, 0x10u32))
+    let _ = rbt_emit(mut code9, rbt_str(3u32, 11u32, 0x28u32))
+    let _ = rbt_emit(mut code9, rbt_ldr(2u32, 10u32, 0x1A4u32))
+    let _ = rbt_emit(mut code9, rbt_str(2u32, 11u32, 0x2Cu32))
+
+    // Transfer 2: KEY2 B8 chip ID with AUXSPICNT transfer IRQ enabled.
+    rbt_load(mut code9, 1u32, mut lits9, 0x0000_00B8u32)
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 10u32, 0x1A8u32))
+    let _ = rbt_emit(mut code9, rbt_mov(1u32, 0u32))
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 10u32, 0x1ACu32))
+    rbt_load(mut code9, 1u32, mut lits9, 0x0000_C000u32)
+    let _ = rbt_emit(mut code9, rbt_strh(1u32, 6u32, 0u32))
+    rbt_load(mut code9, 1u32, mut lits9, 0x8700_0000u32)
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 10u32, 0x1A4u32))
+    let _ = rbt_emit(mut code9, rbt_ldr(2u32, 10u32, 0x1A4u32))
+    let _ = rbt_emit(mut code9, rbt_str(2u32, 11u32, 0x30u32))
+    rbt_load(mut code9, 3u32, mut lits9, 0x0080_0000u32)
+    let poll2: u32 = code9.len().to_u32()
+    let _ = rbt_emit(mut code9, rbt_ldr(2u32, 10u32, 0x1A4u32))
+    let _ = rbt_emit(mut code9, rbt_tst_reg(2u32, 3u32))
+    rbt_b(mut code9, RBT_COND_EQ, poll2)
+    let _ = rbt_emit(mut code9, rbt_str(2u32, 11u32, 0x34u32))
+    let _ = rbt_emit(mut code9, rbt_ldr(3u32, 8u32, 0x10u32))
+    let _ = rbt_emit(mut code9, rbt_str(3u32, 11u32, 0x38u32))
+    let _ = rbt_emit(mut code9, rbt_ldr(2u32, 10u32, 0x1A4u32))
+    let _ = rbt_emit(mut code9, rbt_str(2u32, 11u32, 0x3Cu32))
+
+    // Completion marker and idle loop.
+    rbt_load(mut code9, 0u32, mut lits9, 0x600D_CAFEu32)
+    let _ = rbt_emit(mut code9, rbt_str(0u32, 11u32, 0xFCu32))
+    let a9_idle: u32 = rbt_idle(mut code9)
+
+    let code7: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    let lits7: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    let a7_idle: u32 = rbt_idle(mut code7)
+    rbt_pack(
+        "ROMCART",
+        RBT_ARM9_BASE, mut code9, lits9, RBT_ARM9_BASE + a9_idle * 4u32,
+        RBT_ARM7_BASE, mut code7, lits7, RBT_ARM7_BASE + a7_idle * 4u32,
+    )
+}
+
+// ---- ROM 3: IPC FIFO IRQ18 (receiver) + IRQ17 (sender empty) on both CPUs
+// with ARM9 high-vector HLE IRQ entry/return (0xFFFF0204) and ARM7 HLE IRQ
+// entry/return (0x00000204). ----
+@overflow(wrap)
+priv fn rbt_build_ipc_irq_rom() -> RbtRom {
+    let code9: Vec<u32> = Vec.with_capacity<u32>(120u64)
+    let lits9: Vec<u32> = Vec.with_capacity<u32>(48u64)
+    rbt_load(mut code9, 10u32, mut lits9, 0x0400_0000u32)
+    rbt_load(mut code9, 9u32, mut lits9, 0x0400_0180u32)
+    rbt_load(mut code9, 11u32, mut lits9, 0x0200_1000u32)
+
+    // Phase 1 IPCSYNC handshake.
+    rbt_load(mut code9, 1u32, mut lits9, 0x0000_0500u32)
+    let _ = rbt_emit(mut code9, rbt_strh(1u32, 9u32, 0u32))
+    let sync9_wait: u32 = code9.len().to_u32()
+    let _ = rbt_emit(mut code9, rbt_ldrh(2u32, 9u32, 0u32))
+    rbt_load(mut code9, 3u32, mut lits9, 0x0000_050Au32)
+    let _ = rbt_emit(mut code9, rbt_cmp_reg(2u32, 3u32))
+    rbt_b(mut code9, RBT_COND_NE, sync9_wait)
+
+    // Install handler at DTCM top-4 via CpuSet HLE (slow write path; the
+    // ARM9 fast store helper currently routes seg 0x03 to WRAM before DTCM).
+    rbt_load(mut code9, 0u32, mut lits9, 0x0200_1050u32)
+    rbt_load(mut code9, 1u32, mut lits9, RBT_ARM9_BASE + RBT_HANDLER_WORD * 4u32)
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 0u32, 0x00u32))
+    rbt_load(mut code9, 0u32, mut lits9, 0x0200_1050u32)
+    rbt_load(mut code9, 1u32, mut lits9, 0x0300_3FFCu32)
+    rbt_load(mut code9, 2u32, mut lits9, 0x0400_0001u32)
+    let _ = rbt_emit(mut code9, rbt_swi(0x0Bu32))
+    // Clear stale flags and unmask IF17, then enable the FIFO. Writing
+    // IPCFIFOCNT with send-empty IRQ enabled while the send FIFO is empty
+    // raises IF17 once now; ARM7 draining the sent word raises IF17 again.
+    rbt_load(mut code9, 0u32, mut lits9, 0x0400_0214u32)
+    rbt_load(mut code9, 1u32, mut lits9, 0x0006_0000u32)
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 0u32, 0x00u32))
+    rbt_load(mut code9, 0u32, mut lits9, 0x0400_0210u32)
+    rbt_load(mut code9, 1u32, mut lits9, 0x0002_0000u32)
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 0u32, 0x00u32))
+    rbt_load(mut code9, 0u32, mut lits9, 0x0400_0208u32)
+    let _ = rbt_emit(mut code9, rbt_mov(1u32, 1u32))
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 0u32, 0x00u32))
+    rbt_load(mut code9, 0u32, mut lits9, 0x0000_8404u32)
+    let _ = rbt_emit(mut code9, rbt_strh(0u32, 9u32, 4u32))
+
+    // Phase 2 IPCSYNC after ARM7 FIFO IRQ enable.
+    rbt_load(mut code9, 1u32, mut lits9, 0x0000_0600u32)
+    let _ = rbt_emit(mut code9, rbt_strh(1u32, 9u32, 0u32))
+    let sync9b_wait: u32 = code9.len().to_u32()
+    let _ = rbt_emit(mut code9, rbt_ldrh(2u32, 9u32, 0u32))
+    rbt_load(mut code9, 3u32, mut lits9, 0x0000_060Bu32)
+    let _ = rbt_emit(mut code9, rbt_cmp_reg(2u32, 3u32))
+    rbt_b(mut code9, RBT_COND_NE, sync9b_wait)
+
+    // Send 0x0000A1A1 to ARM7 -> IF7 bit18; after ARM7 pops it -> IF9 bit17.
+    rbt_load(mut code9, 0u32, mut lits9, 0x0000_A1A1u32)
+    let _ = rbt_emit(mut code9, rbt_str(0u32, 10u32, 0x188u32))
+
+    rbt_load(mut code9, 4u32, mut lits9, 0x0200_1010u32)
+    let irq9_wait: u32 = code9.len().to_u32()
+    let _ = rbt_emit(mut code9, rbt_ldr(0u32, 4u32, 0x00u32))
+    let _ = rbt_emit(mut code9, rbt_cmp(0u32, 0u32))
+    rbt_b(mut code9, RBT_COND_EQ, irq9_wait)
+    rbt_load(mut code9, 0u32, mut lits9, 0x600D_CAFEu32)
+    let _ = rbt_emit(mut code9, rbt_str(0u32, 11u32, 0xFCu32))
+    let a9_idle: u32 = rbt_idle(mut code9)
+
+    // ARM9 handler: bump IRQ count and clear IF9 bit17.
+    rbt_pad_to(mut code9, RBT_HANDLER_WORD)
+    rbt_load(mut code9, 0u32, mut lits9, 0x0200_1010u32)
+    let _ = rbt_emit(mut code9, rbt_ldr(1u32, 0u32, 0x00u32))
+    let _ = rbt_emit(mut code9, rbt_add(1u32, 1u32, 1u32))
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 0u32, 0x00u32))
+    rbt_load(mut code9, 0u32, mut lits9, 0x0400_0214u32)
+    rbt_load(mut code9, 1u32, mut lits9, 0x0002_0000u32)
+    let _ = rbt_emit(mut code9, rbt_str(1u32, 0u32, 0x00u32))
+    let _ = rbt_emit(mut code9, rbt_bx_lr())
+
+    let code7: Vec<u32> = Vec.with_capacity<u32>(120u64)
+    let lits7: Vec<u32> = Vec.with_capacity<u32>(48u64)
+    rbt_load(mut code7, 10u32, mut lits7, 0x0400_0000u32)
+    rbt_load(mut code7, 9u32, mut lits7, 0x0400_0180u32)
+    rbt_load(mut code7, 11u32, mut lits7, 0x0200_1200u32)
+
+    // Phase 1 sync.
+    rbt_load(mut code7, 1u32, mut lits7, 0x0000_0A00u32)
+    let _ = rbt_emit(mut code7, rbt_strh(1u32, 9u32, 0u32))
+    let sync7_wait: u32 = code7.len().to_u32()
+    let _ = rbt_emit(mut code7, rbt_ldrh(2u32, 9u32, 0u32))
+    rbt_load(mut code7, 3u32, mut lits7, 0x0000_0A05u32)
+    let _ = rbt_emit(mut code7, rbt_cmp_reg(2u32, 3u32))
+    rbt_b(mut code7, RBT_COND_NE, sync7_wait)
+
+    // Install handler at 0x02380400, unmask IF18, enable FIFO.
+    rbt_load(mut code7, 0u32, mut lits7, 0x0380_FFFCu32)
+    rbt_load(mut code7, 1u32, mut lits7, RBT_ARM7_BASE + RBT_HANDLER_WORD * 4u32)
+    let _ = rbt_emit(mut code7, rbt_str(1u32, 0u32, 0x00u32))
+    rbt_load(mut code7, 0u32, mut lits7, 0x0000_8404u32)
+    let _ = rbt_emit(mut code7, rbt_strh(0u32, 9u32, 4u32))
+    rbt_load(mut code7, 0u32, mut lits7, 0x0400_0214u32)
+    rbt_load(mut code7, 1u32, mut lits7, 0x0006_0000u32)
+    let _ = rbt_emit(mut code7, rbt_str(1u32, 0u32, 0x00u32))
+    rbt_load(mut code7, 0u32, mut lits7, 0x0400_0210u32)
+    rbt_load(mut code7, 1u32, mut lits7, 0x0004_0000u32)
+    let _ = rbt_emit(mut code7, rbt_str(1u32, 0u32, 0x00u32))
+    rbt_load(mut code7, 0u32, mut lits7, 0x0400_0208u32)
+    let _ = rbt_emit(mut code7, rbt_mov(1u32, 1u32))
+    let _ = rbt_emit(mut code7, rbt_str(1u32, 0u32, 0x00u32))
+
+    // Phase 2: wait until ARM9 has observed phase 1 and announced 0x0600,
+    // then write 0x0B00 so ARM9 sees 0x060B.
+    let sync7b_wait: u32 = code7.len().to_u32()
+    let _ = rbt_emit(mut code7, rbt_ldrh(2u32, 9u32, 0u32))
+    rbt_load(mut code7, 3u32, mut lits7, 0x0000_0A06u32)
+    let _ = rbt_emit(mut code7, rbt_cmp_reg(2u32, 3u32))
+    rbt_b(mut code7, RBT_COND_NE, sync7b_wait)
+    rbt_load(mut code7, 1u32, mut lits7, 0x0000_0B00u32)
+    let _ = rbt_emit(mut code7, rbt_strh(1u32, 9u32, 0u32))
+    rbt_load(mut code7, 0u32, mut lits7, 0xA7A7_A7A7u32)
+    let _ = rbt_emit(mut code7, rbt_str(0u32, 11u32, 0xFCu32))
+    let a7_idle: u32 = rbt_idle(mut code7)
+
+    // ARM7 handler at 0x02380400: pop ARM9 word, store it, bump count,
+    // clear IF7 bit18, return via HLE ret stub 0x00000204.
+    rbt_pad_to(mut code7, RBT_HANDLER_WORD)
+    rbt_load(mut code7, 0u32, mut lits7, 0x0410_0000u32)
+    let _ = rbt_emit(mut code7, rbt_ldr(1u32, 0u32, 0x00u32))
+    rbt_load(mut code7, 2u32, mut lits7, 0x0200_1210u32)
+    let _ = rbt_emit(mut code7, rbt_str(1u32, 2u32, 0x00u32))
+    rbt_load(mut code7, 2u32, mut lits7, 0x0200_1214u32)
+    let _ = rbt_emit(mut code7, rbt_ldr(3u32, 2u32, 0x00u32))
+    let _ = rbt_emit(mut code7, rbt_add(3u32, 3u32, 1u32))
+    let _ = rbt_emit(mut code7, rbt_str(3u32, 2u32, 0x00u32))
+    rbt_load(mut code7, 0u32, mut lits7, 0x0400_0214u32)
+    rbt_load(mut code7, 1u32, mut lits7, 0x0004_0000u32)
+    let _ = rbt_emit(mut code7, rbt_str(1u32, 0u32, 0x00u32))
+    let _ = rbt_emit(mut code7, rbt_bx_lr())
+
+    rbt_pack(
+        "ROMIRQ",
+        RBT_ARM9_BASE, mut code9, lits9, RBT_ARM9_BASE + a9_idle * 4u32,
+        RBT_ARM7_BASE, mut code7, lits7, RBT_ARM7_BASE + a7_idle * 4u32,
+    )
+}
+
+@overflow(wrap)
+priv fn rbt_fb_hash(fb: dust_common.FrameBuffer) -> u64 {
+    let h: u64 = dust_common.fnv1a_init()
+    for i in 0u64..fb.pixels.len() {
+        h = dust_common.fnv1a_u32(h, fb.pixels[i])
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn rbt_ram_hash(mem: DsMem, base: u32, words: u64) -> u64 {
+    let h: u64 = dust_common.fnv1a_init()
+    for i in 0u64..words {
+        h = dust_common.fnv1a_u32(h, ds_mem_read32(mem, true, base + (i * 4u64).to_u32()))
+    }
+    h
+}
+
+// ---- Regression tests ----
+// Known expected checksums/hashes (valid header CRC-16 in every ROM):
+//  ROMIPC: RAM[0x02001000..0x0200125F] FNV-1a-32/word = 5135705581411214350
+//          full 256x192 framebuffer FNV-1a-32/pixel = 5465697761691951909
+//  ROMCART: RAM[0x02001000..0x0200125F] FNV-1a-32/word = 7468748279014800170
+//           (updated with real cycle timing: the ROM polls busy/ready before
+//            each data-port read, so recorded control/data words are the
+//            deterministic busy->ready->consumed sequence instead of the old
+//            synchronous always-ready values)
+//  ROMIRQ: RAM[0x02001000..0x0200125F] FNV-1a-32/word = 42124985760113167
+
+test "rom boot ipc sync fifo hle swi high vectors and 2d bg" {
+    let built = rbt_build_ipc_2d_rom()
+    assert rbt_expect_crc(built.rom)
+    let core: DsCore = match DsCore.from_bytes(built.rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert core.metadata.title == "ROMIPC"
+    assert core.arm9_entry == RBT_ARM9_BASE
+    assert core.arm7_entry == RBT_ARM7_BASE
+    assert (core.arm9.cp15_ctrl & 0x2000u32) != 0u32
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let frames: u64 = rbt_run_until(mut core, mut fb, 0x0200_10FCu32, 0x0200_12FCu32, 30u64)
+    assert frames <= 30u64
+    // Expected RAM fingerprint (see top-of-tests hash documentation).
+    assert rbt_ram_hash(core.mem, 0x0200_1000u32, 0x98u64) == 5135705581411214350u64
+    assert ds_mem_read32(core.mem, true, 0x0200_10FCu32) == 0x600D_CAFEu32
+    assert ds_mem_read32(core.mem, false, 0x0200_12FCu32) == 0xA7A7_A7A7u32
+    // IPCSYNC observed registers: ARM9 0x050A, ARM7 0x0A05.
+    assert ds_mem_read32(core.mem, true, 0x0200_1000u32) == 0x0000_050Au32
+    assert ds_mem_read32(core.mem, false, 0x0200_1200u32) == 0x0000_0A05u32
+    // IPC FIFO words both directions + XOR result in RAM.
+    assert ds_mem_read32(core.mem, true, 0x0200_1004u32) == 0x1111_2222u32
+    assert ds_mem_read32(core.mem, true, 0x0200_1008u32) == 0x2222_6666u32
+    assert ds_mem_read32(core.mem, false, 0x0200_1204u32) == 0x3333_4444u32
+    assert ds_mem_read32(core.mem, false, 0x0200_1208u32) == 0x2222_6666u32
+    // HLE SWI Sqrt(144)=12, WaitByLoop result r0=0, VBlankIntrWait wake marker.
+    assert ds_mem_read32(core.mem, true, 0x0200_100Cu32) == 12u32
+    assert ds_mem_read32(core.mem, false, 0x0200_1210u32) == 0u32
+    assert ds_mem_read32(core.mem, false, 0x0200_120Cu32) == 0x5642_4C4Bu32
+    // HLE SWI CpuSet copied four literal words to 0x02001100.
+    assert ds_mem_read32(core.mem, true, 0x0200_1100u32) == 0x1122_3344u32
+    assert ds_mem_read32(core.mem, true, 0x0200_1104u32) == 0x5566_7788u32
+    assert ds_mem_read32(core.mem, true, 0x0200_1108u32) == 0x99AA_BBCCu32
+    assert ds_mem_read32(core.mem, true, 0x0200_110Cu32) == 0xDDEE_FF00u32
+    assert ds_mem_read32(core.mem, true, 0x0200_1018u32) == 0x0200_1110u32
+    // High-vector mapped HLE BIOS stub word read via CPU load; CP15 bit13 set.
+    assert ds_mem_read32(core.mem, true, 0x0200_1010u32) == 0xFF0B_1051u32
+    assert ds_mem_read32(core.mem, true, 0x0200_1014u32) == 0x0005_2078u32
+    // Run one complete frame with the final display configuration so every
+    // visible scanline is rendered by the configured BG0 stripes.
+    let _ = core.run_frame(mut fb)
+    // Expected framebuffer fingerprint of the green/blue BG0 stripes.
+    assert rbt_fb_hash(fb) == 5465697761691951909u64
+    // 2D Engine A palette + VRAMCNT + BG0 stripes + DISPCNT.
+    assert ds_mem_read16(core.mem, true, 0x0500_0000u32) == 0x001Fu16
+    assert ds_mem_read16(core.mem, true, 0x0500_0002u32) == 0x03E0u16
+    assert ds_mem_read16(core.mem, true, 0x0500_0004u32) == 0x7C00u16
+    assert ds_mem_read8(core.mem, true, 0x0400_0240u32) == 0x81u8
+    assert ds_mem_read32(core.mem, true, 0x0400_0000u32) == 0x0001_0100u32
+    let green: u32 = ds_rgb6_to_rgba8(ds_rgb5_to_rgb6(0x03E0u16))
+    let blue: u32 = ds_rgb6_to_rgba8(ds_rgb5_to_rgb6(0x7C00u16))
+    assert fb.pixels[0u64] == green
+    assert fb.pixels[127u64] == green
+    assert fb.pixels[128u64] == blue
+    assert fb.pixels[255u64] == blue
+    assert fb.pixels[191u64 * 256u64] == green
+    assert fb.pixels[191u64 * 256u64 + 255u64] == blue
+    // Both CPUs ended in their idle loops (no deadlock / no fault loop).
+    assert core.arm9.regs[15u64] == built.a9_idle
+    assert core.arm7.regs[15u64] == built.a7_idle
+    assert (core.arm9.cpsr & 0x1Fu32) == 0x1Fu32
+    assert (core.arm7.cpsr & 0x1Fu32) == 0x1Fu32
+    assert (core.arm9.cpsr & DS_CPSR_I) == 0u32
+    assert (core.arm7.cpsr & DS_CPSR_I) == 0u32
+}
+
+test "rom boot real timings converge to idle across multiple frames" {
+    let built = rbt_build_ipc_2d_rom()
+    assert rbt_expect_crc(built.rom)
+    let core: DsCore = match DsCore.from_bytes(built.rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let frames: u64 = rbt_run_until(mut core, mut fb, 0x0200_10FCu32, 0x0200_12FCu32, 30u64)
+    assert frames <= 30u64
+    // Keep the converged CPUs running for several full frames: real CPU/bus
+    // timing must not deadlock the idle loops or disturb the final frame.
+    for _ in 0u64..6u64 {
+        let _ = core.run_frame(mut fb)
+    }
+    assert ds_mem_read32(core.mem, true, 0x0200_10FCu32) == 0x600D_CAFEu32
+    assert ds_mem_read32(core.mem, false, 0x0200_12FCu32) == 0xA7A7_A7A7u32
+    assert core.arm9.regs[15u64] == built.a9_idle
+    assert core.arm7.regs[15u64] == built.a7_idle
+    assert (core.arm9.cpsr & 0x1Fu32) == 0x1Fu32
+    assert (core.arm7.cpsr & 0x1Fu32) == 0x1Fu32
+    assert rbt_fb_hash(fb) == 5465697761691951909u64
+    let green: u32 = ds_rgb6_to_rgba8(ds_rgb5_to_rgb6(0x03E0u16))
+    let blue: u32 = ds_rgb6_to_rgba8(ds_rgb5_to_rgb6(0x7C00u16))
+    assert fb.pixels[0u64] == green
+    assert fb.pixels[128u64] == blue
+    assert fb.pixels[191u64 * 256u64 + 255u64] == blue
+}
+
+test "rom boot cart port read consumes busy ready and latches irq" {
+    let built = rbt_build_cart_rom()
+    assert rbt_expect_crc(built.rom)
+    let core: DsCore = match DsCore.from_bytes(built.rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert core.metadata.title == "ROMCART"
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let frames: u64 = rbt_run_until(mut core, mut fb, 0x0200_10FCu32, 0x0200_10FCu32, 30u64)
+    assert frames <= 30u64
+    assert rbt_ram_hash(core.mem, 0x0200_1000u32, 0x98u64) == 7468748279014800170u64
+    assert ds_mem_read32(core.mem, true, 0x0200_10FCu32) == 0x600D_CAFEu32
+    assert core.arm9.regs[15u64] == built.a9_idle
+    // Cycle timing is active by default in DsCore, so the synthetic ROM polls
+    // ROMCTRL ready before each data-port read. First transfer (KEY2 B7):
+    // start leaves busy set/ready clear, then ready rises while busy remains
+    // set until the last word is consumed, which clears both.
+    let ctrl_start: u32 = ds_mem_read32(core.mem, true, 0x0200_1020u32)
+    assert (ctrl_start & 0x8000_0000u32) != 0u32
+    assert (ctrl_start & 0x0080_0000u32) == 0u32
+    let ctrl_ready: u32 = ds_mem_read32(core.mem, true, 0x0200_1024u32)
+    assert (ctrl_ready & 0x8000_0000u32) != 0u32
+    assert (ctrl_ready & 0x0080_0000u32) != 0u32
+    assert ds_mem_read32(core.mem, true, 0x0200_1028u32) == 0xCAFE_BABEu32
+    let ctrl_done: u32 = ds_mem_read32(core.mem, true, 0x0200_102Cu32)
+    assert (ctrl_done & 0x8000_0000u32) == 0u32
+    assert (ctrl_done & 0x0080_0000u32) == 0u32
+    // Second transfer (KEY2 B8): same busy/ready transition, chip ID 0xC2,
+    // and the transfer IRQ latches because AUXSPICNT bit14 is set.
+    let b8_start: u32 = ds_mem_read32(core.mem, true, 0x0200_1030u32)
+    assert (b8_start & 0x8000_0000u32) != 0u32
+    assert (b8_start & 0x0080_0000u32) == 0u32
+    let b8_ready: u32 = ds_mem_read32(core.mem, true, 0x0200_1034u32)
+    assert (b8_ready & 0x8000_0000u32) != 0u32
+    assert (b8_ready & 0x0080_0000u32) != 0u32
+    assert ds_mem_read32(core.mem, true, 0x0200_1038u32) == 0x0000_00C2u32
+    let b8_done: u32 = ds_mem_read32(core.mem, true, 0x0200_103Cu32)
+    assert (b8_done & 0x8000_0000u32) == 0u32
+    assert (b8_done & 0x0080_0000u32) == 0u32
+    // With cycle timing active DsCore drains the completion IRQ into IF9 bit19.
+    assert (core.mem.if9 & (1u32 << 19u32)) != 0u32 || core.mem.cart.irq_pending
+    assert (core.mem.cart.romctrl & 0x8000_0000u32) == 0u32
+    assert (core.mem.cart.romctrl & 0x0080_0000u32) == 0u32
+    assert core.mem.cart.rom_data_out == 0x0000_00C2u32
+    assert core.mem.cart.auxspicnt == 0xC000u16
+    assert (core.arm9.cp15_ctrl & 0x2000u32) != 0u32
+    assert (core.arm9.cpsr & 0x1Fu32) == 0x1Fu32
+}
+
+test "rom boot ipc fifo irq17 irq18 both cpus with high vector hle handlers" {
+    let built = rbt_build_ipc_irq_rom()
+    assert rbt_expect_crc(built.rom)
+    let core: DsCore = match DsCore.from_bytes(built.rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert core.metadata.title == "ROMIRQ"
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let frames: u64 = rbt_run_until(mut core, mut fb, 0x0200_10FCu32, 0x0200_12FCu32, 30u64)
+    assert frames <= 30u64
+    assert rbt_ram_hash(core.mem, 0x0200_1000u32, 0x98u64) == 42124985760113167u64
+    assert ds_mem_read32(core.mem, true, 0x0200_10FCu32) == 0x600D_CAFEu32
+    // ARM7 handler popped the FIFO word sent by ARM9.
+    assert ds_mem_read32(core.mem, false, 0x0200_1210u32) == 0x0000_A1A1u32
+    // ARM9 takes two HLE IRQ17s: the first from enabling send-empty IRQ while
+    // its send FIFO is empty, the second when ARM7 drains the sent word.
+    assert ds_mem_read32(core.mem, true, 0x0200_1010u32) == 2u32
+    // ARM7 takes one HLE IRQ18 on the ARM9->ARM7 FIFO push.
+    assert ds_mem_read32(core.mem, false, 0x0200_1214u32) == 1u32
+    assert (core.mem.if9 & (1u32 << 17u32)) == 0u32
+    assert (core.mem.if7 & (1u32 << 18u32)) == 0u32
+    assert !core.arm9.irq_hle_active
+    assert !core.arm7.irq_hle_active
+    assert core.arm9.regs[15u64] == built.a9_idle
+    assert core.arm7.regs[15u64] == built.a7_idle
+    // Both handlers returned to System mode with IRQs enabled.
+    assert (core.arm9.cpsr & 0x1Fu32) == 0x1Fu32
+    assert (core.arm7.cpsr & 0x1Fu32) == 0x1Fu32
+    assert (core.arm9.cpsr & DS_CPSR_I) == 0u32
+    assert (core.arm7.cpsr & DS_CPSR_I) == 0u32
+    assert (core.arm9.cp15_ctrl & 0x2000u32) != 0u32
+}

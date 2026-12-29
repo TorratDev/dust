@@ -354,6 +354,7 @@ dependencies = [
  "dust-core",
  "dust-soft-2d",
  "dust-soft-2d-base",
+ "dust-soft-3d",
  "dust-switch",
  "emu-api",
  "horizon-hle",
@@ -371,6 +372,14 @@ dependencies = [
 
 [[package]]
 name = "dust-soft-2d-base"
+version = "0.0.0"
+dependencies = [
+ "dust-core",
+ "proc-bitfield",
+]
+
+[[package]]
+name = "dust-soft-3d"
 version = "0.0.0"
 dependencies = [
  "dust-core",

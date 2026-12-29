@@ -1,0 +1,45 @@
+namespace dust_desktop
+
+test "desktop deterministic button schedule matches bench-cli" {
+    assert deterministic_button(0u64) == dust_common.BTN_A
+    assert deterministic_button(1u64) == dust_common.BTN_B
+    assert deterministic_button(2u64) == dust_common.BTN_SELECT
+    assert deterministic_button(3u64) == dust_common.BTN_START
+    assert deterministic_button(4u64) == dust_common.BTN_RIGHT
+    assert deterministic_button(5u64) == dust_common.BTN_LEFT
+    assert deterministic_button(6u64) == dust_common.BTN_UP
+    assert deterministic_button(7u64) == dust_common.BTN_DOWN
+    assert deterministic_button(8u64) == dust_common.BTN_A
+}
+
+test "desktop cli parsing options and errors" {
+    let ok_args: [str] = [
+        "--rom", "game.nds", "--scale", "3", "--no-audio", "--no-vsync",
+        "--bench-frames", "120"
+    ]
+    let cfg: DesktopConfig = parse_args(ok_args)
+    assert cfg.error.len() == 0u64
+    assert cfg.has_rom
+    assert cfg.rom_path == "game.nds"
+    assert cfg.scale == 3u32
+    assert !cfg.audio
+    assert !cfg.vsync
+    assert cfg.bench_frames == 120u64
+    assert cfg.deterministic
+
+    let eq_args: [str] = ["--rom=foo.nds", "--scale=1", "--bench-frames=30"]
+    let cfg2: DesktopConfig = parse_args(eq_args)
+    assert cfg2.error.len() == 0u64
+    assert cfg2.rom_path == "foo.nds"
+    assert cfg2.scale == 1u32
+    assert cfg2.bench_frames == 30u64
+
+    let bad_args: [str] = ["--scale", "99"]
+    let cfg3: DesktopConfig = parse_args(bad_args)
+    assert cfg3.error.len() > 0u64
+
+    let positional: [str] = ["positional.nds"]
+    let cfg4: DesktopConfig = parse_args(positional)
+    assert cfg4.has_rom
+    assert cfg4.rom_path == "positional.nds"
+}
