@@ -807,6 +807,557 @@ async function main() {
     }
     pass(`downloaded ${pngFile} (${pngBytes.length} bytes, valid PNG signature)`);
 
+    // Verify suspended-audio resume retry: bounded wait falls back to gesture listeners
+    // without re-arming resume/timers on repeated ROM loads, and listeners are really removed.
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        let failAddModuleOnce = false;
+        try {
+          failAddModuleOnce = sessionStorage.getItem("__dustFailAddModule") === "1";
+          if (failAddModuleOnce) sessionStorage.removeItem("__dustFailAddModule");
+        } catch {}
+        const state = {
+          contexts: [],
+          closed: 0,
+          addModuleCalls: 0,
+          resumes: 0,
+          resumePlan: [],
+          failAddModuleOnce,
+        };
+        window.__audioState = state;
+        window.__captureListeners = { pointerdown: 0, keydown: 0, touchstart: 0 };
+        window.__captureAdds = { pointerdown: 0, keydown: 0, touchstart: 0 };
+        window.__captureRemoves = { pointerdown: 0, keydown: 0, touchstart: 0 };
+        const isCapture = (opts) =>
+          typeof opts === "boolean" ? opts : !!(opts && opts.capture);
+        const rawAdd = window.addEventListener.bind(window);
+        const rawRemove = window.removeEventListener.bind(window);
+        window.addEventListener = (type, fn, opts) => {
+          if (isCapture(opts) && type in window.__captureListeners) {
+            window.__captureListeners[type] += 1;
+            window.__captureAdds[type] += 1;
+          }
+          return rawAdd(type, fn, opts);
+        };
+        window.removeEventListener = (type, fn, opts) => {
+          if (isCapture(opts) && type in window.__captureListeners) {
+            window.__captureListeners[type] -= 1;
+            window.__captureRemoves[type] += 1;
+          }
+          return rawRemove(type, fn, opts);
+        };
+        window.__audioProbe = () => {
+          const ctx = state.contexts[state.contexts.length - 1] || null;
+          return {
+            state: ctx ? ctx.state : null,
+            resumes: state.resumes,
+            addModuleCalls: state.addModuleCalls,
+            closed: state.closed,
+            contexts: state.contexts.map((c) => ({
+              state: c.state,
+              closed: c.closed,
+              resumes: c.resumes,
+            })),
+            ctxResumes: ctx ? ctx.resumes : 0,
+            capture: { ...window.__captureListeners },
+            adds: { ...window.__captureAdds },
+            removes: { ...window.__captureRemoves },
+          };
+        };
+        class FakeAudioContext {
+          constructor() {
+            this.state = "suspended";
+            this.sampleRate = 48000;
+            this.destination = {};
+            this.closed = false;
+            this.resumes = 0;
+            this.audioWorklet = {
+              addModule: async () => {
+                state.addModuleCalls += 1;
+                if (state.failAddModuleOnce) {
+                  state.failAddModuleOnce = false;
+                  throw new Error("fake addModule failure");
+                }
+              },
+            };
+            state.contexts.push(this);
+          }
+          resume() {
+            state.resumes += 1;
+            this.resumes += 1;
+            const plan = state.resumePlan.shift() || "pending";
+            if (plan === "resolve") {
+              this.state = "running";
+              return Promise.resolve();
+            }
+            if (plan === "reject") {
+              return Promise.reject(new Error("fake resume rejected"));
+            }
+            return new Promise(() => {});
+          }
+          close() {
+            this.closed = true;
+            this.state = "closed";
+            state.closed += 1;
+            return Promise.resolve();
+          }
+        }
+        class FakeAudioWorkletNode {
+          constructor() {
+            this.port = { postMessage() {} };
+          }
+          connect() {}
+        }
+        window.AudioContext = FakeAudioContext;
+        window.AudioWorkletNode = FakeAudioWorkletNode;
+      })();`,
+    });
+    const audioLoadEvent = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        off();
+        reject(failMessage("timed out waiting for audio stub reload load event"));
+      }, 20000);
+      const off = cdp.on("Page.loadEventFired", () => {
+        clearTimeout(timer);
+        off();
+        resolve();
+      });
+    });
+    await cdp.send("Page.reload", { ignoreCache: true });
+    await audioLoadEvent;
+    await waitForValue(
+      cdp,
+      `document.getElementById("status")?.textContent ?? ""`,
+      (value) => typeof value === "string" && value.startsWith("Ready"),
+      "audio stub reload Ready status",
+      30000
+    );
+    const injectAudioRom = () =>
+      evaluate(
+        cdp,
+        `(() => {
+          const raw = atob(${JSON.stringify(romBase64)});
+          const bytes = new Uint8Array(raw.length);
+          for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+          const file = new File([bytes], "homebrew_ds.nds", { type: "application/octet-stream" });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          const input = document.getElementById("romInput");
+          input.files = dt.files;
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+          return input.files.length;
+        })()`,
+        30000
+      );
+    const injectAudioRomAndWait = async (label) => {
+      await evaluate(
+        cdp,
+        `document.getElementById("status").textContent = "injecting-audio"; true`
+      );
+      await injectAudioRom();
+      return await waitForValue(
+        cdp,
+        `document.getElementById("status")?.textContent ?? ""`,
+        (value) => typeof value === "string" && value.startsWith("Running homebrew_ds.nds"),
+        label,
+        20000
+      );
+    };
+    const audioProbe = () => evaluate(cdp, `window.__audioProbe()`);
+    const listenerCounts = (n) => ({ pointerdown: n, keydown: n, touchstart: n });
+    const expectAudio = (probe, expected, label) => {
+      for (const [field, want] of Object.entries(expected)) {
+        const actual = probe ? probe[field] : undefined;
+        const ok =
+          want && typeof want === "object"
+            ? JSON.stringify(actual) === JSON.stringify(want)
+            : actual === want;
+        if (!ok) {
+          throw failMessage(
+            `${label}: expected ${field}=${JSON.stringify(want)}, got ${JSON.stringify(actual)} (probe=${JSON.stringify(probe)})`
+          );
+        }
+      }
+      return probe;
+    };
+
+    await evaluate(cdp, `window.__audioState.resumePlan = ["pending", "resolve"]; true`);
+    await injectAudioRomAndWait("audio stub initial Running status");
+    await waitForValue(
+      cdp,
+      `window.__audioProbe()`,
+      (p) =>
+        p &&
+        p.state === "suspended" &&
+        p.resumes === 1 &&
+        p.capture.pointerdown === 1 &&
+        p.capture.keydown === 1 &&
+        p.capture.touchstart === 1,
+      "initial suspended audio gesture listeners",
+      5000
+    );
+    expectAudio(
+      await audioProbe(),
+      {
+        state: "suspended",
+        resumes: 1,
+        capture: listenerCounts(1),
+        contexts: [{ state: "suspended", closed: false, resumes: 1 }],
+      },
+      "initial suspended audio"
+    );
+    await injectAudioRomAndWait("audio stub second Running status");
+    await sleep(100);
+    expectAudio(
+      await audioProbe(),
+      { state: "suspended", resumes: 1, capture: listenerCounts(1), addModuleCalls: 1 },
+      "repeated ROM load"
+    );
+    await evaluate(cdp, `window.dispatchEvent(new Event("pointerdown")); true`);
+    await waitForValue(
+      cdp,
+      `window.__audioProbe()`,
+      (p) =>
+        p &&
+        p.state === "running" &&
+        p.resumes === 2 &&
+        p.capture.pointerdown === 0 &&
+        p.capture.keydown === 0 &&
+        p.capture.touchstart === 0,
+      "audio resume from pointerdown gesture",
+      5000
+    );
+    expectAudio(
+      await audioProbe(),
+      {
+        state: "running",
+        resumes: 2,
+        capture: listenerCounts(0),
+        adds: listenerCounts(1),
+        removes: listenerCounts(1),
+      },
+      "gesture listeners actually removed"
+    );
+    await evaluate(
+      cdp,
+      `(() => {
+        window.__audioState.contexts[0].state = "suspended";
+        window.dispatchEvent(new Event("pointerdown"));
+        window.dispatchEvent(new Event("keydown"));
+        window.dispatchEvent(new Event("touchstart"));
+        return true;
+      })()`
+    );
+    await sleep(100);
+    expectAudio(
+      await audioProbe(),
+      { state: "suspended", resumes: 2, capture: listenerCounts(0) },
+      "removed listeners stay silent when suspended"
+    );
+
+    // A gesture resume() that never settles must not wedge future gestures forever.
+    await evaluate(cdp, `window.__audioState.resumePlan = ["pending", "pending", "resolve"]; true`);
+    await injectAudioRomAndWait("audio stub pending wedge Running status");
+    await waitForValue(
+      cdp,
+      `window.__audioProbe()`,
+      (p) =>
+        p &&
+        p.state === "suspended" &&
+        p.resumes === 3 &&
+        p.capture.pointerdown === 1 &&
+        p.capture.keydown === 1 &&
+        p.capture.touchstart === 1,
+      "pending wedge gesture listeners installed",
+      5000
+    );
+    await evaluate(cdp, `window.dispatchEvent(new Event("pointerdown")); true`);
+    await sleep(700);
+    expectAudio(
+      await audioProbe(),
+      { state: "suspended", resumes: 4, capture: listenerCounts(1) },
+      "pending gesture times out and resets"
+    );
+    await evaluate(cdp, `window.dispatchEvent(new Event("keydown")); true`);
+    await waitForValue(
+      cdp,
+      `window.__audioProbe()`,
+      (p) =>
+        p &&
+        p.state === "running" &&
+        p.resumes === 5 &&
+        p.capture.pointerdown === 0 &&
+        p.capture.keydown === 0 &&
+        p.capture.touchstart === 0,
+      "pending gesture retry succeeds",
+      5000
+    );
+    expectAudio(
+      await audioProbe(),
+      { state: "running", resumes: 5, capture: listenerCounts(0) },
+      "pending gesture retry removed listeners"
+    );
+
+    // A rejected resume() must fall back to gesture listeners without wedging or throwing.
+    await evaluate(
+      cdp,
+      `(() => {
+        window.__audioState.contexts[0].state = "suspended";
+        window.__audioState.resumePlan = ["reject", "resolve"];
+        return true;
+      })()`
+    );
+    await injectAudioRomAndWait("audio stub rejection Running status");
+    await waitForValue(
+      cdp,
+      `window.__audioProbe()`,
+      (p) =>
+        p &&
+        p.state === "suspended" &&
+        p.resumes === 6 &&
+        p.capture.pointerdown === 1 &&
+        p.capture.keydown === 1 &&
+        p.capture.touchstart === 1,
+      "resume rejection falls back to gesture listeners",
+      5000
+    );
+    expectAudio(
+      await audioProbe(),
+      { state: "suspended", resumes: 6, capture: listenerCounts(1) },
+      "resume rejection fallback"
+    );
+    await injectAudioRomAndWait("audio stub rejection retry skip Running status");
+    await sleep(100);
+    expectAudio(
+      await audioProbe(),
+      { state: "suspended", resumes: 6, capture: listenerCounts(1) },
+      "rejected resume does not re-arm on ROM load"
+    );
+    await evaluate(cdp, `window.dispatchEvent(new Event("touchstart")); true`);
+    await waitForValue(
+      cdp,
+      `window.__audioProbe()`,
+      (p) =>
+        p &&
+        p.state === "running" &&
+        p.resumes === 7 &&
+        p.capture.pointerdown === 0 &&
+        p.capture.keydown === 0 &&
+        p.capture.touchstart === 0,
+      "gesture after rejection resumes",
+      5000
+    );
+    expectAudio(
+      await audioProbe(),
+      { state: "running", resumes: 7, capture: listenerCounts(0) },
+      "gesture after rejection removed listeners"
+    );
+
+    // addModule failure closes/resets the broken context and a later ROM load retries cleanly.
+    await evaluate(cdp, `sessionStorage.setItem("__dustFailAddModule", "1"); true`);
+    const failureLoadEvent = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        off();
+        reject(failMessage("timed out waiting for addModule failure reload load event"));
+      }, 20000);
+      const off = cdp.on("Page.loadEventFired", () => {
+        clearTimeout(timer);
+        off();
+        resolve();
+      });
+    });
+    await cdp.send("Page.reload", { ignoreCache: true });
+    await failureLoadEvent;
+    await waitForValue(
+      cdp,
+      `document.getElementById("status")?.textContent ?? ""`,
+      (value) => typeof value === "string" && value.startsWith("Ready"),
+      "audio addModule failure reload Ready status",
+      30000
+    );
+    await evaluate(cdp, `window.__audioState.resumePlan = ["resolve"]; true`);
+    await injectAudioRomAndWait("audio addModule failure Running status");
+    expectAudio(
+      await audioProbe(),
+      {
+        state: "closed",
+        resumes: 0,
+        addModuleCalls: 1,
+        closed: 1,
+        capture: listenerCounts(0),
+        contexts: [{ state: "closed", closed: true, resumes: 0 }],
+      },
+      "addModule failure closes and resets context"
+    );
+    await injectAudioRomAndWait("audio addModule retry Running status");
+    await waitForValue(
+      cdp,
+      `window.__audioProbe()`,
+      (p) => p && p.state === "running" && p.resumes === 1 && p.contexts.length === 2,
+      "audio context retry after addModule failure",
+      5000
+    );
+    expectAudio(
+      await audioProbe(),
+      {
+        state: "running",
+        resumes: 1,
+        addModuleCalls: 2,
+        closed: 1,
+        capture: listenerCounts(0),
+        contexts: [
+          { state: "closed", closed: true, resumes: 0 },
+          { state: "running", closed: false, resumes: 1 },
+        ],
+      },
+      "addModule retry creates fresh context"
+    );
+
+    // Overlapping ROM loads while the first bounded resume is pending must share one
+    // resume entry/timer and one ctx.resume() call, then fall back once to gesture listeners.
+    await evaluate(
+      cdp,
+      `(() => {
+        const state = window.__audioState;
+        const ctx = state.contexts[state.contexts.length - 1];
+        ctx.state = "suspended";
+        state.resumePlan = ["pending", "resolve"];
+        const status = document.getElementById("status");
+        status.textContent = "injecting-overlap";
+        window.__overlapStatusLog = [];
+        window.__overlapObserver?.disconnect();
+        const observer = new MutationObserver((records) => {
+          for (const record of records) {
+            let text = null;
+            for (const node of record.addedNodes) {
+              if (node.nodeType === 1 || node.nodeType === 3) text = node.textContent;
+            }
+            if (text === null && record.type === "characterData") text = record.target.textContent;
+            if (text === null) continue;
+            window.__overlapStatusLog.push({
+              text,
+              capture: { ...window.__captureListeners },
+              resumes: state.resumes,
+              state: ctx.state,
+            });
+          }
+        });
+        observer.observe(status, { childList: true, characterData: true, subtree: true });
+        window.__overlapObserver = observer;
+        return true;
+      })()`
+    );
+    await evaluate(
+      cdp,
+      `(() => {
+        const raw = atob(${JSON.stringify(romBase64)});
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        const input = document.getElementById("romInput");
+        for (const name of ["overlap_a.nds", "overlap_b.nds"]) {
+          const file = new File([bytes], name, { type: "application/octet-stream" });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          input.files = dt.files;
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        return true;
+      })()`,
+      30000
+    );
+    const overlapLog = await waitForValue(
+      cdp,
+      `window.__overlapStatusLog`,
+      (log) =>
+        Array.isArray(log) &&
+        ["overlap_a.nds", "overlap_b.nds"].every((name) =>
+          log.some((entry) => typeof entry.text === "string" && entry.text.startsWith(`Running ${name} `))
+        ),
+      "both overlapping loads report Running after shared pending resume",
+      10000
+    );
+    const overlapRunning = overlapLog.filter(
+      (entry) => typeof entry.text === "string" && entry.text.startsWith("Running ")
+    );
+    if (overlapRunning.length !== 2) {
+      throw failMessage(
+        `overlapping loads expected two Running transitions, got ${JSON.stringify(overlapRunning)}`
+      );
+    }
+    for (const entry of overlapRunning) {
+      if (
+        entry.capture.pointerdown !== 1 ||
+        entry.capture.keydown !== 1 ||
+        entry.capture.touchstart !== 1
+      ) {
+        throw failMessage(
+          `overlapping Running transition did not occur after gesture listeners installed: ${JSON.stringify(overlapRunning)}`
+        );
+      }
+      if (entry.resumes !== 2 || entry.state !== "suspended") {
+        throw failMessage(
+          `overlapping Running transition did not wait on shared pending resume: ${JSON.stringify(overlapRunning)}`
+        );
+      }
+    }
+    await evaluate(
+      cdp,
+      `(() => {
+        window.__overlapObserver?.disconnect();
+        delete window.__overlapStatusLog;
+        delete window.__overlapObserver;
+        return true;
+      })()`
+    );
+    expectAudio(
+      await audioProbe(),
+      {
+        state: "suspended",
+        resumes: 2,
+        addModuleCalls: 2,
+        capture: listenerCounts(1),
+        contexts: [
+          { state: "closed", closed: true, resumes: 0 },
+          { state: "suspended", closed: false, resumes: 2 },
+        ],
+      },
+      "overlapping loads share one pending resume and gesture fallback"
+    );
+    await evaluate(cdp, `window.dispatchEvent(new Event("pointerdown")); true`);
+    await waitForValue(
+      cdp,
+      `window.__audioProbe()`,
+      (p) =>
+        p &&
+        p.state === "running" &&
+        p.resumes === 3 &&
+        p.capture.pointerdown === 0 &&
+        p.capture.keydown === 0 &&
+        p.capture.touchstart === 0,
+      "overlapping loads gesture resumes shared context",
+      5000
+    );
+    expectAudio(
+      await audioProbe(),
+      {
+        state: "running",
+        resumes: 3,
+        addModuleCalls: 2,
+        capture: listenerCounts(0),
+        adds: listenerCounts(1),
+        removes: listenerCounts(1),
+        contexts: [
+          { state: "closed", closed: true, resumes: 0 },
+          { state: "running", closed: false, resumes: 3 },
+        ],
+      },
+      "overlapping loads gesture cleans listeners"
+    );
+
+    pass(
+      "suspended audio waits once, skips repeated loads, rejects/resumes safely, removes listeners, retries addModule failure, dedups overlapping loads"
+    );
+
     if (uncaught.length > 0) {
       throw failMessage(`uncaught Runtime.exceptionThrown: ${uncaught.join(" | ")}`);
     }

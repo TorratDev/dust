@@ -9,6 +9,7 @@ Package {
             "dust_uds_accept",
             "dust_uds_read",
             "dust_uds_write",
+            "dust_uds_finish",
             "dust_uds_close",
             "dust_uds_cleanup",
             "dust_http_listen",

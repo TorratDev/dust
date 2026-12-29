@@ -72,7 +72,10 @@ Save helpers: `ensure_extension(path, ext)` forces an extension case-insensitive
 `flags.has_zenity` / `has_kdialog` are host-probed availability bits. Explicit
 environment/force overrides bypass them. The pure selection function does not probe
 PATH itself; `probe_flags()` and `host_env()` / `host_options()` in `runner.blood`
-do the host probing and relevant env collection.
+do the host probing and relevant env collection. When neither `OS` nor `OSTYPE`
+is present, `host_env()` falls back to `std.os.target()` (`.MacOs` inserts
+`OS=macos`, `.Windows` inserts `OS=Windows_NT`, Linux/WASM insert nothing);
+existing `OS`/`OSTYPE` values are left untouched.
 
 ## Host execution (`runner.blood`)
 

@@ -7,6 +7,12 @@ on:
       - 'common/emu-api/src/blood.rs'
       - '.github/workflows/blood-bench.yml'
   workflow_dispatch:
+    inputs:
+      rust_parity:
+        description: 'Build/run legacy Rust bench and Blood vs Rust parity'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -35,11 +41,13 @@ jobs:
           node-version: '22'
 
       - name: Install Rust stable toolchain
+        if: github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
 
       - name: Cache Cargo registry
+        if: github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         uses: actions/cache@v4
         with:
           path: |
@@ -148,11 +156,13 @@ jobs:
           python3 experiments/blood-dust/tools/gen_homebrew_roms.py experiments/blood-dust/target/roms
 
       - name: Build Rust benchmark harness (release)
+        if: github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         run: |
           RUSTFLAGS="-C target-cpu=x86-64-v3" \
             cargo build --release --manifest-path experiments/blood-dust/rust-bench/Cargo.toml
 
       - name: Verify Rust harness on generated homebrew ROMs
+        if: github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         run: |
           RUST_BIN="experiments/blood-dust/rust-bench/target/release/dust-rust-bench"
           for rom in homebrew_ds.nds homebrew_3ds.3dsx homebrew_nx.nro; do
@@ -218,7 +228,7 @@ jobs:
             blood --version
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Blood compiler not found (~/.blood/bin/blood missing and vars.BLOOD_DOWNLOAD_URL unset). To enable full Blood checks, C-ABI tests, WASM E2E, and Blood vs Rust benchmark runs in CI, set the repository variable BLOOD_DOWNLOAD_URL (Settings -> Secrets and variables -> Actions -> Variables) to a verified Blood release archive or pre-populate ~/.blood in the cache."
+            echo "::notice::Blood compiler not found (~/.blood/bin/blood missing and vars.BLOOD_DOWNLOAD_URL unset). To enable full Blood checks, C-ABI tests, frozen oracle, WASM E2E, and desktop_ui bench in CI, set the repository variable BLOOD_DOWNLOAD_URL (Settings -> Secrets and variables -> Actions -> Variables) to a verified Blood release archive or pre-populate ~/.blood in the cache. Default CI is Blood-only; the legacy Blood vs Rust bench/parity is opt-in via manual workflow_dispatch with rust_parity=true."
           fi
 
       - name: Verify Blood toolchain version
@@ -227,8 +237,8 @@ jobs:
           set -euo pipefail
           version="$(blood --version 2>&1 | head -n 1)"
           echo "Blood toolchain: $version"
-          if [[ "$version" != *"0.0.26"* ]]; then
-            echo "::error::Blood toolchain 0.0.26 is required (workspace.blood pin), but found: $version. Ensure vars.BLOOD_DOWNLOAD_URL points to a Blood 0.0.26 archive or clear the stale blood toolchain cache."
+          if [[ ! "$version" =~ ^blood[[:space:]]+0\.0\.26([[:space:]]|$) ]]; then
+            echo "::error::Blood toolchain 0.0.26 is required (workspace.blood pin), but found: $version. Expected exact token 'blood 0.0.26'; ensure vars.BLOOD_DOWNLOAD_URL points to a Blood 0.0.26 release archive or clear the stale blood toolchain cache."
             exit 1
           fi
 
@@ -373,27 +383,27 @@ jobs:
             target/dust_blood.wasm target/roms/homebrew_ds.nds
 
       - name: Run Blood vs Rust full benchmark suite (3 interleaved runs)
-        if: steps.blood.outputs.available == 'true'
+        if: steps.blood.outputs.available == 'true' && github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         run: |
-          ./experiments/blood-dust/bench.sh --suite all --runs 3 \
+          ./experiments/blood-dust/bench.sh --with-rust --suite all --runs 3 \
             | tee experiments/blood-dust/target/blood-bench-report.md
 
       - name: Run Blood vs Rust homebrew ROM parity suite
-        if: steps.blood.outputs.available == 'true'
+        if: steps.blood.outputs.available == 'true' && github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         run: |
-          ./experiments/blood-dust/bench.sh --homebrew \
+          ./experiments/blood-dust/bench.sh --with-rust --homebrew \
             | tee experiments/blood-dust/target/blood-homebrew-report.md
 
       - name: Run Blood vs Rust ROM comparison (homebrew DS ROM, 30 frames)
-        if: steps.blood.outputs.available == 'true'
+        if: steps.blood.outputs.available == 'true' && github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         run: |
-          ./experiments/blood-dust/bench.sh --rom-only \
+          ./experiments/blood-dust/bench.sh --with-rust --rom-only \
             --rom experiments/blood-dust/target/roms/homebrew_ds.nds \
             --rom-frames 30 --runs 1 \
             | tee experiments/blood-dust/target/blood-rom-report.md
 
       - name: Run Blood vs Rust ROM parity (5 homebrew DS ROMs, 30 frames)
-        if: steps.blood.outputs.available == 'true'
+        if: steps.blood.outputs.available == 'true' && github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         run: |
           set -euo pipefail
           for rom in homebrew_ds.nds homebrew_ds_bg4.nds homebrew_ds_obj.nds homebrew_ds_affine.nds homebrew_ds_3d.nds; do

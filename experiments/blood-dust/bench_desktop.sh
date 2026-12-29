@@ -14,7 +14,10 @@ FRAMES=30
 RUNS=3
 ROM_HOMEBREW=0
 ROM_PATH=""
-SKIP_RUST_DESKTOP=0
+WITH_RUST=0
+if [[ "${BENCH_WITH_RUST:-0}" == "1" ]]; then
+    WITH_RUST=1
+fi
 DUMMY_SDL=0
 
 BLOOD_DESKTOP_BIN="${DUST_BLOOD_DESKTOP_BIN:-$ROOT/target/dust-blood-desktop}"
@@ -41,8 +44,12 @@ while [[ $# -gt 0 ]]; do
             RUNS="$2"
             shift 2
             ;;
+        --with-rust)
+            WITH_RUST=1
+            shift
+            ;;
         --skip-rust-desktop)
-            SKIP_RUST_DESKTOP=1
+            WITH_RUST=0
             shift
             ;;
         --dummy-sdl)
@@ -50,7 +57,14 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            echo "usage: bench_desktop.sh [--rom <path> | --rom-homebrew] [--frames N] [--runs R] [--skip-rust-desktop] [--dummy-sdl]"
+            echo "usage: bench_desktop.sh [--rom <path> | --rom-homebrew] [--frames N] [--runs R] [--with-rust] [--skip-rust-desktop] [--dummy-sdl]"
+            echo
+            echo "  Default is Blood-only (blood_desktop + blood_headless)."
+            echo "  --with-rust            Also run prebuilt legacy Rust desktop/headless/C ABI comparison"
+            echo "                         (also BENCH_WITH_RUST=1). Does not build Rust; requires"
+            echo "                         executable DUST_RUST_DESKTOP_BIN / DUST_RUST_BENCH_BIN"
+            echo "                         (or default prebuilt paths)."
+            echo "  --skip-rust-desktop    Alias for the Blood-only default (skip all Rust backends)."
             exit 0
             ;;
         *)
@@ -69,6 +83,17 @@ if [[ "$RUNS" -lt 1 || "$FRAMES" -lt 1 ]]; then
     exit 1
 fi
 
+if [[ "$WITH_RUST" -eq 1 ]]; then
+    missing=""
+    [[ -x "$RUST_DESKTOP_BIN" ]] || missing+=" $RUST_DESKTOP_BIN (DUST_RUST_DESKTOP_BIN)"
+    [[ -x "$RUST_HEADLESS_BIN" ]] || missing+=" $RUST_HEADLESS_BIN (DUST_RUST_BENCH_BIN)"
+    if [[ -n "$missing" ]]; then
+        echo "error: --with-rust/BENCH_WITH_RUST=1 requires prebuilt Rust binaries (this script does not build them):$missing" >&2
+        echo "       build them first or use --skip-rust-desktop for Blood-only." >&2
+        exit 1
+    fi
+fi
+
 BLOOD_BIN="$HOME/.blood/bin/blood"
 if [[ ! -x "$BLOOD_BIN" ]]; then
     BLOOD_BIN="blood"
@@ -79,7 +104,7 @@ BLOOD_CPU=x86-64-v3 "$BLOOD_BIN" build dust_desktop.main --release --opt 3 --lto
 if [[ ! -x "$BLOOD_HEADLESS_BIN" ]]; then
     BLOOD_CPU=x86-64-v3 "$BLOOD_BIN" build dust_bench_cli.main --release --opt 3 --lto full -o "$BLOOD_HEADLESS_BIN"
 fi
-if [[ "$SKIP_RUST_DESKTOP" -eq 0 && -x "$RUST_DESKTOP_BIN" && ! -f "$BLOOD_CORE_LIB" ]]; then
+if [[ "$WITH_RUST" -eq 1 && -x "$RUST_DESKTOP_BIN" && ! -f "$BLOOD_CORE_LIB" ]]; then
     "$BLOOD_BIN" build dust_cabi --release --opt 3 --lto full --emit cdylib -o "$BLOOD_CORE_LIB"
 fi
 
@@ -157,13 +182,13 @@ for run in $(seq 1 "$RUNS"); do
         if [[ -x "$BLOOD_HEADLESS_BIN" ]]; then
             run_backend blood_headless "$rom" "$run"
         fi
-        if [[ "$SKIP_RUST_DESKTOP" -eq 0 && -x "$RUST_DESKTOP_BIN" ]]; then
+        if [[ "$WITH_RUST" -eq 1 && -x "$RUST_DESKTOP_BIN" ]]; then
             run_backend rust_desktop "$rom" "$run"
             if [[ -f "$BLOOD_CORE_LIB" ]]; then
                 run_backend rust_desktop_blood "$rom" "$run"
             fi
         fi
-        if [[ -x "$RUST_HEADLESS_BIN" ]]; then
+        if [[ "$WITH_RUST" -eq 1 && -x "$RUST_HEADLESS_BIN" ]]; then
             run_backend rust_headless "$rom" "$run"
         fi
     done

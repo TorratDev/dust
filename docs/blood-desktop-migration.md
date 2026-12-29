@@ -11,20 +11,22 @@ tests headless, packaging). **No se copia, vendoriza ni enlaza código de Switch
 es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
 `experiments/blood-dust/packages/`. Decisión: **GO condicionado** a pasar los gates de cada fase.
 
-## Estado actual — F0.0 completo; F0a/F0b ampliamente completos en Linux; F1–F4 en progreso; F5 no iniciada (oráculo Rust congelado)
+## Estado actual — F0.0 completo; F0a/F0b ampliamente completos en Linux; F1–F4 en progreso; F5 iniciada (default Blood-only / Rust opt-in, oráculo congelado)
 
 - **Línea base Blood/SDL2:** `experiments/blood-dust/packages/desktop/` (`dust_desktop`) usa
   `c/sdl2_shim.c` (`SDL2`, textura `ABGR8888`, `SDL_QueueAudio`, teclado/táctil, hotkeys, save/load,
   `FRAME_INTERVAL_NS = 16_715_000` en `src/main.blood`, `--bench-frames`, salida `DESKTOP_BENCH` con
-  `fb_hash`/`ram_hash`/`audio_hash`). `bench_desktop.sh` compara `blood_desktop`, `blood_headless`,
-  `rust_desktop` y `rust_desktop_blood`.
+  `fb_hash`/`ram_hash`/`audio_hash`). `bench_desktop.sh` es Blood-only por defecto
+  (`blood_desktop`, `blood_headless`); `--with-rust` (o `BENCH_WITH_RUST=1`) añade `rust_desktop`,
+  `rust_desktop_blood` y `rust_headless` usando binarios Rust precompilados (no los compila; falla
+  si faltan), y `--skip-rust-desktop` es alias del default Blood-only.
 - **Oráculo Rust:** `frontend/desktop/` (features `ds`, `3ds`, `switch`, `debug-views`, `gdb-server`,
   `agent-server`, `logging`, `discord-presence`, `xq-audio`, `blood-core`, `dldi`, `jit`; ver
   `frontend/desktop/Cargo.toml`).
 - **Sin vendor de Switchblade:** `experiments/blood-dust/vendor/` fue eliminado, junto con
   `tools/build_switchblade_host.sh` y `tools/check_switchblade_vendor.sh`.
   `experiments/blood-dust/workspace.blood` vuelve a `members: ["packages/*"]` y fija solo la toolchain
-  `"0.0.26"`; `bench.sh` y `tools/verify_all.sh` comprueban `0.0.26`.
+  `"0.0.26"`; `bench.sh` y `tools/verify_all.sh` exigen `0.0.26` (resuelven `BLOOD_026_BIN`, `blood` en `PATH`, `/tmp/opencode/bloodtc/.toolchain/0.0.26/blood` o `~/.blood/bin/blood` y fallan si solo hay otra versión).
 - **Pila desktop (`experiments/blood-dust/packages/`):**
   - `desktop_ui` (`dust_desktop_ui`, entry `dust_desktop_ui.main`, binario `target/dust-desktop-ui`):
     usa el paquete oficial de primera parte Blood `ui` y `ui.tokens`, traídos por el gestor de
@@ -53,7 +55,7 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
     `--soak-seconds S`, `--no-audio`, `--no-gamepad`, `--config`, `--log`), `DsCore` en proceso, input determinista para
     bench, salida `DESKTOP_UI_BENCH backend=blood_ui|blood_ui_headless`, merge interactivo de teclado
     + gamepad `evdev` + táctil, audio ALSA vía `desktop_audio`, título con FPS y pacing de 16.715 ms.
-    **117 tests** en `src/tests.blood` (conteo actual; incluye los tests de soak añadidos; puede crecer con trabajo en curso). El bucle interactivo usa **hilo de emulación + triple buffer**
+    **118 tests** en `src/tests.blood` (conteo actual; incluye los tests de soak añadidos; puede crecer con trabajo en curso). El bucle interactivo usa **hilo de emulación + triple buffer**
     (`desktop_core`, 11 tests; el flake de estrés era solo timing del test —deadline de 1.5 s bajo carga,
     corregido a guard de 10 s—, core auditado sin carrera; 11 tests OK y 20 iteraciones limpias) e input por mutex compartido; bench/headless siguen
     deterministas y monohilo. Subida zero-copy del framebuffer contiguo vía `blood_ui_image` con
@@ -93,12 +95,12 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
     core auditado sin carrera; 11 tests OK y 20 iteraciones limpias).
   - `desktop_audio`: propio, ALSA S16 estéreo 32.768 kHz, ring 4096 + DRC + sleep, volumen/mute
     (rampa), stats, pause, fast-forward (silencio sin underrun) y helpers puros de sync-to-audio
-    (`SyncController`, `DriftController`); 10 tests Blood + humo C con PCM nulo OK. Backends
+    (`SyncController`, `DriftController`); 10 tests Blood + humo C (ALSA/PCM nulo en Linux y `test_desktop_audio_null`) OK. Backends
     portables: Linux enlaza `c/desktop_audio_alsa.c` (`asound`/`pthread`), macOS y Windows enlazan
     `c/desktop_audio_null.c` (open devuelve error y la UI queda muteada); sin sonido en macOS/Windows
     hasta backends nativos CoreAudio/WASAPI.
   - `desktop_gamepad`: propio, escaneo/hotplug `evdev` `/dev/input/event*`, ejes/botones/triggers/hat;
-    6 tests Blood + self-test C OK; sin gamepad físico probado. Linux enlaza `c/evdev_gamepad.c`;
+    6 tests Blood + self-tests C (evdev en Linux y `test_gamepad_null`) OK; sin gamepad físico probado. Linux enlaza `c/evdev_gamepad.c`;
     macOS y Windows enlazan `c/gamepad_null.c` (open 0, sin dispositivos); sin gamepad hasta backends
     nativos.
   - `desktop_input`: modelo puro de input (bindings por defecto, remap/merge/validación/conflictos,
@@ -131,15 +133,15 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
     (`desktop_png`), métodos de sesión `status`, `load_rom`, `run_frames`, `screenshot`,
     `memory_read`/`memory_write`, `reset`, `set_input`, `save_state`/`load_state`, `audio_hash`,
     `audio_samples`, `fb_hash`, `quit`, y **edición/debug** `register_read`/`register_write`,
-    `cpu_state`, `disasm` (ARM/Thumb/auto) también expuestos como tools MCP; 43 tests + smoke Python
+    `cpu_state`, `disasm` (ARM/Thumb/auto) también expuestos como tools MCP; 51 tests + smoke Python
     del daemon real stdio/socket/MCP/HTTP. HTTP limita el body a `MAX_HTTP_BODY_BYTES` 16 MiB
     (coincide con `MAX_LINE_BYTES`/`MAX_HTTP_RESPONSE_BYTES` del cliente; 413 temprano si
     `Content-Length` >16 MiB conservando la longitud declarada como centinela) y la cabecera a
     64 KiB (431 si el fin supera 64 KiB, incluso en el mismo chunk; 65536/65537 exactos probados);
     las respuestas tempranas usan `finish` acotado (`shutdown` write + drena el body declarado,
     tope <= `MAX_HTTP_DRAIN_BYTES` (16 MiB+1), timeout 250 ms) para que el 413 en cola llegue al cliente; `LineFramer.take_final` pela
-    la CR final; mantiene `MAX_STATE_BYTES` en 544 MiB, y el smoke HTTP cubre
-    `save_state` DS inline (~10 MB base64) + `load_state` inline restore, body completo 16 MiB+1
+    la CR final; `LineFramer` limita cada línea a `MAX_LINE_BYTES` 16 MiB (exactos aceptados; exceso rechazado con buffer limpiado y flag `overflow`), stdio lee con scratch acotado de 4096 B (igual que UDS) y el exceso responde JSON-RPC parse error `-32700` cerrando stdio/la conexión limpiamente (el proceso stdio sale 0; el daemon UDS sigue sirviendo conexiones posteriores); en UDS, tras la respuesta `-32700`, `dust_uds_finish` hace `shutdown(SHUT_WR)` + drenado/descarte acotado (newline/EOF/16 MiB/deadline monotónica 250 ms) antes de `uds_close` para que el peer reciba respuesta/EOF sin `ECONNRESET`; el smoke prueba 20 conexiones overflow + una conexión sin newline estancada con timeout acotado y da 10/10 ejecuciones sin resets (shortcut: un cliente que sigue escribiendo más allá del tope/timeout aún puede ver reset); mantiene `MAX_STATE_BYTES` en 544 MiB; `save_state` sin `path` (~10 MB base64) sigue soportado y el smoke HTTP cubre
+    `save_state` DS sin `path`/`load_state` inline restore, body completo 16 MiB+1
     con 413 y daemon sano.
   - `desktop_control_client` (F2): cliente puro JSON-RPC (requests/pending/timeout/feed) + MCP
     (initialize/tools/decoders) + HTTP/SSE parser/builders; 22 tests.
@@ -176,7 +178,7 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
     18 tests.
   - `desktop_dialogs` (F1): modelo/builders/parsers puros de diálogos nativos (zenity, kdialog,
     osascript, PowerShell) + capa opcional de ejecución por argv (`runner.blood`, `ProcessRunner`/
-    `FakeRunner`, timeout, spawn fail/timeout); 22 tests con proceso Linux real vía wrapper temporal;
+    `FakeRunner`, timeout, spawn fail/timeout); 24 tests con proceso Linux real vía wrapper temporal;
     cableado en `desktop_ui` para diálogo de ROM y selección de carpeta; ejecución macOS
     `osascript`/Windows PowerShell solo builder-tested; `host_env` hace fallback a
     `std.os.target` si faltan `OS`/`OSTYPE`.
@@ -188,7 +190,7 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
   - `desktop_presence` (F1) y `desktop_presence_ipc`: protocolo Discord IPC puro (frames, handshake,
     activity JSON, `UpdateGate`) 15 tests; shim C11 UDS + `Connection` + `PresenceService`/
     `PresenceRunner` (estado, handshake timeout, ping/pong, backoff/retry cap, actividad throttleada,
-    disabled no-op, `FakeTransport`/`HostTransport`) 18 tests + smoke C. `c/discord_ipc.c` se enlaza
+    disabled no-op, `FakeTransport`/`HostTransport`) 18 tests + C: Linux ejecuta smoke UDS/pthread y `test_discord_ipc_null`; no-Linux solo `test_discord_ipc_null`. `c/discord_ipc.c` se enlaza
     en Linux y macOS; Windows enlaza `c/discord_ipc_null.c` (sin presencia Discord). Cableado opcional en
     `desktop_ui` (`--discord-client-id`/`DUST_DISCORD_CLIENT_ID`/`--no-presence`) con tests de
     transporte falso; sin probar contra Discord real.
@@ -222,8 +224,19 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
     verificado) y cero excepciones no capturadas; `test_browser.mjs` lee CDP de
     `DevToolsActivePort` con fallback a stderr y limpia navegador/servidor/temporales
     en SIGINT/SIGTERM (exit 130/143); `audioCtx.resume()` acotado a 250 ms con timer
-    limpiado en `finally`, y si falla `addModule`/worklet se resetean `audioCtx`/
-    `audioNode` y se cierra el contexto fallido para permitir reintento). En CI,
+    limpiado en `finally`; si sigue suspendido tras la carrera instala listeners
+    persistentes de gesto (`pointerdown`/`keydown`/`touchstart`) con scope de contexto,
+    resume deduplicado por contexto, limpieza de timers, reintento entre gestos con espera
+    acotada de 500 ms y tokens de intento para que una promesa pendiente no bloquee
+    gestos futuros, listeners retirados al pasar a running/reemplazo de contexto/fallo
+    de `addModule`; reset/freeCore del core conservan el contexto de audio y los listeners
+    para replay, sin rearme en cargas repetidas de ROM; si falla `addModule`/worklet se resetean
+    `audioCtx`/`audioNode` y se cierra el contexto fallido para reintento;
+    `test_browser.mjs` stubea `AudioContext`/`AudioWorkletNode` suspendidos y
+    comprueba resume inicial acotado, no rearme en carga repetida, alta/baja real
+    de listeners de gesto, reintento tras timeout pendiente de 500 ms, fallback
+    tras rechazo y cierre/reset/reintento ante fallo de `addModule`; el autoplay
+    real con gesto en Safari/Firefox sigue manual/sin verificar). En CI,
     tras los E2E Node WASM y condicionado a
     Blood disponible, `Setup Chrome for WASM browser CDP E2E`
     (`browser-actions/setup-chrome@v1`, `install-dependencies: true`) y
@@ -290,15 +303,17 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
 - **Verificación actual:** con Blood **0.0.26**, `blood check --all-errors` OK, `blood lint` con
   **0 hallazgos** en los paquetes tocados/nuevos de la migración (`desktop_*`, `wasm`,
   `android`/`platform`) y **232 preexistentes** en el resto del workspace (`ds` 162, `ctr` 28,
-  `nx` 26, `desktop` legacy 13, `bench-cli` 1, `common` 1, `nx_jit` 1); `blood test` **907/907 passed** en la última ejecución completa verificada
-  (failed=0, skipped=0, refused=0; 326 en caché). Las fuentes actuales contienen **907 bloques
-  `test`** (audit JSON `blood_totals.tests`: `desktop_ui` 117, `desktop_control` 43).
+  `nx` 26, `desktop` legacy 13, `bench-cli` 1, `common` 1, `nx_jit` 1); `blood test` **918/918 passed** en la última ejecución completa verificada
+  (failed=0, skipped=0, refused=0; 327 en caché). Las fuentes actuales contienen **918 bloques
+  `test`** (audit JSON `blood_totals.tests`: `desktop_ui` 118, `desktop_control` 51, `desktop_dialogs` 24).
   `tools/verify_desktop_ui.sh`
   **PASS 7/7** por defecto (5 ROMs homebrew DS 30f + 3DS/Switch 5f con
   `backend=blood_ui_headless`, hashes `0x119d609d8730178c`/`0x52bda05e66a4a325`);
   `--skip-consoles` omite 3DS/Switch y mantiene **PASS 5/5** DS; `--rom` sigue
-  verificando un único ROM contra `dust-blood-bench`; `tools/verify_all.sh --frames 30` OK (paridad 5/5 homebrew, oráculo
-  congelado, WASM E2E + savestate, shell E2E); `tools/bench_desktop_ui.sh --headless` valida los 5 hashes;
+  verificando un único ROM contra `dust-blood-bench`; `tools/verify_all.sh --frames 30` OK
+  (Blood-only por defecto: oráculo congelado + WASM E2E + savestate + shell E2E; la paridad
+  legacy 5/5 homebrew vs Rust requiere `--rust-parity` o `DUST_VERIFY_RUST=1`);
+  `tools/bench_desktop_ui.sh --headless` valida los 5 hashes;
   `tools/soak_desktop_ui.sh` soporta modo bench (`--bench-frames` no duerme pacing) y soak interactivo
   con `--soak-seconds S` (entero positivo <=86400; `desktop_ui` y arnés rechazan >86400 y
   combinaciones con headless/bench; `desktop_ui` mide periodos reales, pacing por deadline
@@ -306,13 +321,17 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
   DUST_DISCORD_CLIENT_ID`, pasa `--no-presence`, aísla `HOME`/`XDG_CONFIG_HOME`/cwd por corrida
   —sin limpiar `XDG_DATA_HOME`/`XDG_STATE_HOME`—, valida `SOAK_DESKTOP_UI_TIMEOUT` como entero
   positivo (por defecto S+60 s, 300 s en bench), parsea `DESKTOP_UI_SOAK` exigiendo frames>0,
-  duración razonable (>=95 % o S−1 s y <=timeout) y `target_interval_ns`>0, valida
-  `--max-p99-ms`/`--min-cadence-pct` como números no negativos no vacíos y los aplica;
-  `SOAK_SAMPLE_CAP=262144` es un prefijo solo para percentiles (~72.8 min a 60 Hz, ~18.2 min
-  a 240 Hz): pasado el tope siguen contando la corrida completa `frames`, totales wall,
-  `wall_ms_per_frame`, `fps_mean`, `on_target_frames`, `dropped_frames` y `cadence_pct`,
-  mientras que percentiles (wall/present p50/p99 y `fps_p50`/`fps_p99` derivados) solo
-  cubren el prefijo, sin aviso al superar el tope (usar <= ~1 h a 60 Hz para p99 válido);
+  duración razonable (>=95 % o S−1 s, el mayor, y <=min(S+5 s, timeout)), `target_interval_ns`>0 e
+  `input_to_present_samples/p50_ns/p99_ns` (antes de `audio_stats`, todos o ninguno numéricos),
+  valida `--max-p99-ms`/`--max-input-p99-ms`/`--min-cadence-pct` como números no negativos no
+  vacíos y los aplica (`--max-input-p99-ms` exige `--soak-seconds`, se rechaza en bench/headless
+  y falla si falta el p99 o lo excede; ayuda del arnés actualizada); la tabla añade
+  `input->present n` y `input->present p50/p99 ms`; `SOAK_SAMPLE_CAP=262144` es un prefijo solo
+  para percentiles (~72.8 min a 60 Hz, ~18.2 min a 240 Hz): pasado el tope siguen contando la
+  corrida completa `frames`, totales wall, `wall_ms_per_frame`, `fps_mean`, `on_target_frames`,
+  `dropped_frames` y `cadence_pct`, mientras que percentiles (wall/present/input-to-present
+  p50/p99 y `fps_p50`/`fps_p99` derivados) solo cubren el prefijo, sin aviso al superar el tope
+  (usar <= ~1 h a 60 Hz para p99 válido);
   el sidecar de batería `<rom>.sav` junto al ROM no se aísla ni copia entre corridas); verificación corta directa de 5 s
   bajo Xvfb **PASS** (~5001 ms, cadencia ~86 % en Xvfb, hashes release 7/7 sin cambios, 3D
   `bc52c854...`), pero sin ejecución sostenida 15–30 min/hardware (`DESKTOP_UI_SOAK` no es aún el
@@ -349,8 +368,9 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
   sintéticos `READY`/negativos y `verify_android.sh` PASS), pero el APK real no se construyó
   aquí (faltan NDK/JDK/SDK/Gradle); build puede necesitar red.
   `tools/verify_oracle.sh` verifica los 5 ROMs homebrew (30 frames) contra
-  `tools/golden_oracle.json` sin invocar Rust; `ci_checks.sh` lo prueba además con
-  `DUST_RUST_BENCH_BIN=/nonexistent/...`. `tools/verify_desktop_ui.sh` prefiere Blood 0.0.26 en
+  `tools/golden_oracle.json` sin invocar ni hashear Rust (`RUST_SHA` solo se calcula en
+  `--update`, manual, que no modifica el golden en verificaciones normales);
+  `ci_checks.sh` lo prueba además con `DUST_RUST_BENCH_BIN=/nonexistent/...`. `tools/verify_desktop_ui.sh` prefiere Blood 0.0.26 en
   `/tmp/opencode/bloodtc/...` o `BLOOD_026_BIN`, si no `blood` del `PATH`. El host Linux oficial de
   Blood `ui` requiere Clang 19+ (C23 `#embed` en `pkg/ui/linux/shaders_wgsl.h`; Clang 18 falla),
   `wgpu-native` v29 y paquetes dev Linux Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig (y
@@ -360,8 +380,12 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
   `tools/bench_desktop_ui.sh`, `tools/ci_checks.sh` y `tools/verify_all.sh` autodetectan ese
   wrapper/sysroot si existe (exportan `BLOOD_CC`, `PKG_CONFIG_PATH`, `LIBRARY_PATH`/
   `LD_LIBRARY_PATH`). Ese wrapper es setup del entorno, no código del repo. `workspace.blood`,
-  `bench.sh` y `tools/verify_all.sh` ya fijan/comprueban `0.0.26`.
-- **CI (`.github/workflows/blood-bench.yml`):** el job env solo define
+  `bench.sh` y `tools/verify_all.sh` ya exigen `0.0.26` (fallan si no resuelven 0.0.26).
+- **CI (`.github/workflows/blood-bench.yml`):** **Blood-only por defecto** (ci_checks con oráculo
+  congelado + bench_desktop_ui + WASM/desktop); `workflow_dispatch` tiene el input booleano
+  `rust_parity` (default `false`) y solo con `rust_parity=true` se ejecutan toolchain/caché/build
+  Rust, verificación del harness Rust y los pasos legacy Blood vs Rust (`bench.sh --with-rust` y
+  `compare_roms.py`). El job env solo define
   `BLOOD_TOOLCHAIN: local`; `BLOOD_CC: clang-19` se define por paso únicamente en
   `Blood typecheck and unit tests`, `Build Blood desktop_ui frontend and headless smoke` y
   `Run supplementary desktop package and C checks`. Cachea `~/.blood` con clave
@@ -402,8 +426,8 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
   `browser-actions/setup-chrome@v1` (`install-dependencies: true`) y ejecuta
   `DUST_REQUIRE_BROWSER=1 node packages/wasm/web/tests/test_browser.mjs target/dust_blood.wasm
   target/roms/homebrew_ds.nds` en `experiments/blood-dust` con `DUST_BROWSER_BIN` del output
-  `chrome-path` (YAML/run blocks validados localmente, Actions no ejecutadas localmente). Sin pasos de Switchblade. Los pasos Rust de bench/paridad siguen
-  presentes (F5 no iniciada).
+  `chrome-path` (YAML/run blocks validados localmente, Actions no ejecutadas localmente). Sin pasos de Switchblade. Los pasos Rust de toolchain/bench/paridad son
+  opt-in vía `workflow_dispatch` con `rust_parity=true` (default Blood-only).
 - **Benchmark desktop_ui (`tools/bench_desktop_ui.sh`):** arnés sobre `DESKTOP_UI_BENCH` con
   `--headless`, `--rom <path>`, `--frames N`, `--runs R`, `--skip-build`, `--output markdown|json`;
   autodetecta Blood 0.0.26 y el wrapper/sysroot local como `verify_desktop_ui.sh`. Salida Markdown
@@ -413,8 +437,8 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
   optimizar cuando upstream lo soporte); soak de audio <30 ms y 0 underruns durante 15–30 min;
   comparación input-to-photon frente al fallback SDL2 (gate real bloqueado por el host `ui` fijado
   0.0.26: timestamps en dispatch/poll y no en llegada OS, sin present fence Linux y sin `EV_KEY_UP`
-  en X11/Wayland; el fallback SDL2 tampoco da timestamps/soak; solo hay proxy poll→present-return
-  planificado aparte, aún no implementado); runtime real macOS/Windows sin verificar (stubs null
+  en X11/Wayland; el fallback SDL2 tampoco da timestamps/soak; ya hay proxy poll→present-return
+  implementado con campos `input_to_present_*` y `--max-input-p99-ms`, distinto del gate real); runtime real macOS/Windows sin verificar (stubs null
   portables añadidos para audio/gamepad/presence; faltan backends nativos y compilación/runtime
   reales en esos OS);
   cablear `desktop_cli` y `desktop_control` en `desktop_ui` (`desktop_dialogs` y presencia
@@ -449,18 +473,18 @@ del frontend usa además el paquete oficial Blood `ui`:
 
 | Paquete / módulo | Responsabilidad actual / futura |
 |---|---|
-| `desktop_ui` | App Blood-first (`DsView` sobre `ui.App`) + host Linux oficial del `ui` v0.0.26; hilo emu/triple buffer (`desktop_core`), config runtime, log con sink y overlay Log cableado al buffer, input remapeable/hotkeys, diálogos de ROM y carpeta (`desktop_dialogs`), presencia Discord opcional (`--discord-client-id`/`DUST_DISCORD_CLIENT_ID`/`--no-presence`), Start Hub/Settings/Saves/Debug/Firmware/Log (`desktop_hub`), recents, firmware discovery, saves/slots 1..9 con previews v2, batería (detección/sidecar/autosave), capturas F12 PNG, `--diagnostics` JSON redactado y modos `--console auto|ds|3ds|switch` (3DS/Switch software interactivo/headless/bench + capturas/diagnostics y logging de consola `LogBuffer`/`--log`; DS con app completa). 117 tests en `src/tests.blood`. Futuro: cablear CLI/control, hotkeys completas y hosts macOS/Windows |
+| `desktop_ui` | App Blood-first (`DsView` sobre `ui.App`) + host Linux oficial del `ui` v0.0.26; hilo emu/triple buffer (`desktop_core`), config runtime, log con sink y overlay Log cableado al buffer, input remapeable/hotkeys, diálogos de ROM y carpeta (`desktop_dialogs`), presencia Discord opcional (`--discord-client-id`/`DUST_DISCORD_CLIENT_ID`/`--no-presence`), Start Hub/Settings/Saves/Debug/Firmware/Log (`desktop_hub`), recents, firmware discovery, saves/slots 1..9 con previews v2, batería (detección/sidecar/autosave), capturas F12 PNG, `--diagnostics` JSON redactado y modos `--console auto|ds|3ds|switch` (3DS/Switch software interactivo/headless/bench + capturas/diagnostics y logging de consola `LogBuffer`/`--log`; DS con app completa). 118 tests en `src/tests.blood`. Futuro: cablear CLI/control, hotkeys completas y hosts macOS/Windows |
 | `desktop_core` | Worker de emulación + triple buffer en Blood, input compartido y upload raw `blood_ui_image`; 11 tests (estrés/concurrencia con hilo real; flake resuelto: timing del test 1.5 s→guard 10 s, sin carrera; 20 iteraciones limpias) |
 | `desktop_config` | Config global/por juego, overrides, clamping, remap, JSON versionado, rutas XDG, recuperación con backup y store de overrides por juego (claves, save/load/delete/list, precedencia); 32 tests |
 | `desktop_saves` | Slots quick/1..9, envelope `DSLS` v1/v2, DSSV v8, batería y previews PNG v2 comprimidas; 35 tests |
 | `desktop_hub` | Start Hub (recents+búsqueda+scan), Settings, Saves (metadata/previews), Debug, Firmware (disco), overlay Log con `ui` oficial, a11y y snapshots; 97 tests headless |
 | `desktop_debug` | Hexdump, snapshots CPU/ROM/VRAM/audio, disasm ARM+Thumb, view models y APIs de edición de memoria/registros; 36 tests |
 | `desktop_gdb` | Servidor GDB RSP TCP/stdio, target.xml/vCont/no-ack, handshake GDB 15; 24 tests + smoke |
-| `desktop_control` / `desktop_control_client` / `desktop_control_client_ipc` / `desktop_control_cli` | Daemon JSON-RPC 2.0 por stdio/UDS/MCP/HTTP/SSE con screenshot PPM/PNG y edición/debug (`memory_write`, registros, `cpu_state`, `disasm`); 43 tests + smoke real (431 a cabecera >64 KiB, 413 de body completo 16 MiB+1 con daemon sano); cliente puro JSON-RPC/MCP/HTTP/SSE con 22 tests; transporte C11 UDS/TCP + adaptadores con 11 tests + smoke C; CLI one-shot socket/HTTP con 9 tests y E2E real UDS/HTTP contra el daemon vía `tests/smoke.py` en `ci_checks.sh` |
+| `desktop_control` / `desktop_control_client` / `desktop_control_client_ipc` / `desktop_control_cli` | Daemon JSON-RPC 2.0 por stdio/UDS/MCP/HTTP/SSE con screenshot PPM/PNG y edición/debug (`memory_write`, registros, `cpu_state`, `disasm`); 51 tests + smoke real (431 a cabecera >64 KiB, 413 de body completo 16 MiB+1 con daemon sano; `LineFramer` 16 MiB con parse `-32700` y cierre limpio de stdio/UDS en exceso, daemon UDS sigue sirviendo; UDS tras `-32700` con `dust_uds_finish` (`shutdown(SHUT_WR)` + drenado acotado newline/EOF/16 MiB/250 ms monotónica antes de `uds_close`), smoke 20 overflow + estancada con timeout, 10/10 sin resets; shortcut: escribir más allá del tope/timeout puede resetear); cliente puro JSON-RPC/MCP/HTTP/SSE con 22 tests; transporte C11 UDS/TCP + adaptadores con 11 tests + smoke C; CLI one-shot socket/HTTP con 9 tests y E2E real UDS/HTTP contra el daemon vía `tests/smoke.py` en `ci_checks.sh` |
 | `desktop_audio` | ALSA S16 estéreo 32.768 kHz, ring 4096 + DRC, volumen/mute, stats, pause, fast-forward y helpers sync-to-audio; 10 tests + humo C. macOS/Windows enlazan `c/desktop_audio_null.c` (open error, UI muteada): compilan/chequean sin sonido. Futuro: mic, backends nativos CoreAudio/WASAPI |
 | `desktop_gamepad` / `desktop_input` | `evdev`/hotplug + 6 tests; modelo puro de bindings/remap/chords/gamepad/router con 14 tests. macOS/Windows enlazan `c/gamepad_null.c` (open 0, sin dispositivos). Futuro: backends nativos `GCController`/XInput/WGI |
 | `desktop_recents` / `desktop_firmware` / `desktop_log` / `desktop_diagnostics` / `desktop_png` | Recents+scan XDG (31 tests); firmware discovery/validación (10 tests; loader del core pendiente); log buffer+sink+modelo `LogViewer` (23 tests); informe diagnóstico con redacción/JSON atómico (20 tests, usado por `desktop_ui --diagnostics`); PNG encoder/decoder con deflate comprimido fixed-Huffman (18 tests) |
-| `desktop_dialogs` / `desktop_cli` / `desktop_console` / `desktop_console_ui` | Diálogos nativos + runner argv con timeout/ejecución Linux real (22 tests, cableado en `desktop_ui` para diálogo de ROM y selección de carpeta; `host_env` fallback a `std.os.target` sin `OS`/`OSTYPE`); modelo CLI/env puro con `--diagnostics`/`DUST_DIAGNOSTICS` y paridad con `desktop_ui` (37 tests, sin cablear); sesión multi-consola software (10 tests) + adaptador `ui` (7 tests, usado por `desktop_ui` en 3DS/Switch) |
+| `desktop_dialogs` / `desktop_cli` / `desktop_console` / `desktop_console_ui` | Diálogos nativos + runner argv con timeout/ejecución Linux real (24 tests, cableado en `desktop_ui` para diálogo de ROM y selección de carpeta; `host_env` fallback a `std.os.target` sin `OS`/`OSTYPE`); modelo CLI/env puro con `--diagnostics`/`DUST_DIAGNOSTICS` y paridad con `desktop_ui` (37 tests, sin cablear); sesión multi-consola software (10 tests) + adaptador `ui` (7 tests, usado por `desktop_ui` en 3DS/Switch) |
 | `desktop_presence` / `desktop_presence_ipc` | Protocolo Discord IPC puro (15 tests) + shim C11 UDS/Connection/PresenceService/PresenceRunner con retry/backoff/ping (18 tests + smoke C); `discord_ipc.c` en Linux/macOS, `discord_ipc_null.c` en Windows; cableado opcional en `desktop_ui` con tests de transporte falso, sin probar con Discord real |
 | `desktop_gpu` / `desktop_gpu_integration` | Prototipos C11 `wgpu-native` v29 headless 2D/3D + pixel-diff CPU (144+ PASS), standalone no enlazado en `desktop_ui`; gate real C ABI+present 5/5 ROMs, 160 casos pixel-exactos. Futuro: integrar, render-to-texture compartido y backends GPU |
 | `desktop_web` + `android_jni` | Contrato puro shell/input/savestate (19 tests) + shell JS/WASM con PWA/offline v6, botones Install/Update y controles táctiles; shim JNI C11 + Kotlin `NativeCore.kt` con stub tests host; skeleton `platform/android` (classic Views, AudioTrack, recursos/iconos, persistencia, capturas) + driver `build_apk.sh` (`--check` validación offline de prerequisitos/versiones: hosts Linux x86_64/macOS, Windows rechazado, tokens release exactos, fallback JDK macOS, Gradle probado con JDK seleccionado; fixtures `READY`/negativos); APK real sin construir/verificar |
@@ -487,7 +511,7 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
 | Start Hub | Recientes, iconos/títulos parseados, preview/último savestate, navegación teclado, drag-drop, firmware, settings (`ui/start_hub.rs`) | `desktop_hub` + `desktop_recents` + `desktop_firmware` + `desktop_ui`: recents con búsqueda/borrado/play count, scan biblioteca, Settings, Saves, Debug, Firmware, overlay Log y a11y; faltan iconos/drag-drop y loader de firmware en core | F0b/F1 |
 | Vistas debug | Feature `debug-views`: ARM7/9 estado/memoria/disasm, paletas, BG maps, canales audio, DS ROM info, FS (11 vistas); `debug_views/` | `desktop_debug` (36 tests: ARM+Thumb disasm, CPU/ROM/VRAM/audio, hexdump virtual, APIs de edición memoria/registros) + `desktop_hub`/`desktop_ui` headless y panel Log en hub cableado al buffer; faltan paletas/BG maps/FS | F1 |
 | GDB | Feature `gdb-server`: protocolo remoto, break/watchpoints, step (`emu/gdb_server.rs`) | `desktop_gdb` (RSP TCP/stdio, GDB 15 handshake, target.xml, `vCont`, step, breakpoints software; 24 tests + smoke); faltan watchpoints, ARM7 y modo Thumb de control | F1/F2 |
-| Agent | Feature `agent-server`: gRPC tonic, `gui`, control shared/agent/human, help dialog, screenshots, Get/SetConfig (`emu/agent_host.rs`) | `desktop_control` (JSON-RPC stdio/UDS/MCP/HTTP/SSE, screenshot PPM/PNG, edición memoria/registros/cpu_state/disasm; 43 tests + smoke real) + `desktop_control_client` (22 tests) + `desktop_control_client_ipc` (UDS/TCP, 11 tests + C smoke) + `desktop_control_cli` (9 tests, E2E real UDS/HTTP vía `tests/smoke.py` en `ci_checks.sh`); falta adaptador gRPC/help UI y cableado en app | F2 |
+| Agent | Feature `agent-server`: gRPC tonic, `gui`, control shared/agent/human, help dialog, screenshots, Get/SetConfig (`emu/agent_host.rs`) | `desktop_control` (JSON-RPC stdio/UDS/MCP/HTTP/SSE, screenshot PPM/PNG, edición memoria/registros/cpu_state/disasm; 51 tests + smoke real) + `desktop_control_client` (22 tests) + `desktop_control_client_ipc` (UDS/TCP, 11 tests + C smoke) + `desktop_control_cli` (9 tests, E2E real UDS/HTTP vía `tests/smoke.py` en `ci_checks.sh`); falta adaptador gRPC/help UI y cableado en app | F2 |
 | Logging | Feature `logging`: slog term/imgui, consola buffer (`ui/log.rs`) | `desktop_log` (ring/filtros/sink rotado + modelo `LogViewer`; 23 tests) cableado en `desktop_ui`: DS con overlay Log de `desktop_hub` (97 tests) sincronizado al `LogBuffer` (`sync_hub_log`) y 3DS/Switch con `LogBuffer` de consola interactiva (líneas config/rom/window/`ui: exit`, flush a `--log`; sin overlay Log); `desktop_diagnostics` (20 tests) + `desktop_ui --diagnostics` generan informe redactado compartiendo el buffer | F1 |
 | Discord | Feature `discord-presence`: “Playing title”, timestamps, toggle (`ui.rs`) | `desktop_presence` (15 tests) + `desktop_presence_ipc` (shim UDS/Connection/PresenceService/PresenceRunner con retry/backoff/ping; 18 tests + smoke C; UDS Linux/macOS, null shim Windows); cableado opcional en `desktop_ui` (`--discord-client-id`/`DUST_DISCORD_CLIENT_ID`/`--no-presence`, tests con transporte falso); sin probar con Discord real | F1/F2 |
 | Updater | **No existe** en Rust desktop; Switchblade sí tiene updater (referencia, no se copia) | No reutilizar; servicio Blood separado solo si producto lo pide | fuera F0–F1 |
@@ -513,14 +537,16 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
   junto al ROM no se aísla ni copia, por lo que un ROM con batería puede leer/escribirlo entre
   corridas), valida `SOAK_DESKTOP_UI_TIMEOUT`
   positivo y umbrales no negativos no vacíos, parsea `DESKTOP_UI_SOAK` —frames/duración razonable/
-  `target_interval_ns`>0/wall p50-p99/FPS p50-p99-media/cadencia/present/audio— y aplica
-  `--max-p99-ms`/`--min-cadence-pct`, timeout por defecto S+60 s; aunque
+  `target_interval_ns`>0/wall p50-p99/FPS p50-p99-media/cadencia/present/
+  `input_to_present_samples/p50_ns/p99_ns` todos o ninguno numéricos/audio— y aplica
+  `--max-p99-ms`/`--max-input-p99-ms` (exige `--soak-seconds`, rechazado en bench/headless; falla si falta el p99 o lo excede)/`--min-cadence-pct`,
+  timeout por defecto S+60 s; la tabla añade `input->present n` y `p50/p99 ms`; aunque
   `--soak-seconds` admite hasta 86400 s, `SOAK_SAMPLE_CAP=262144` es un prefijo
   solo para percentiles (~72.8 min a 60 Hz, ~18.2 min a 240 Hz): pasado el tope siguen
   contando la corrida completa `frames`, totales wall, `wall_ms_per_frame`, `fps_mean`,
   `on_target_frames`, `dropped_frames` y `cadence_pct`, mientras que percentiles
-  (wall/present p50/p99 y `fps_p50`/`fps_p99` derivados) solo cubren el prefijo —usar <= ~1 h
-  a 60 Hz para p99 válido—);
+  (wall/present/input-to-present p50/p99 y `fps_p50`/`fps_p99` derivados) solo cubren el prefijo
+  —usar <= ~1 h a 60 Hz para p99 válido—);
   verificación corta directa de 5 s bajo Xvfb **PASS** (~5001 ms,
   cadencia ~86 % en Xvfb; hashes release 7/7 sin cambios, 3D `bc52c854...`) y
   `tools/smoke_desktop_ui_interactive.sh` **PASS** con
@@ -537,9 +563,12 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
   `ui` oficial fijado 0.0.26 —`HostEvent.t_ns` se estampa en dispatch/poll y no en llegada OS
   (descarta timestamps X11/Wayland), sin present-complete/fence en Linux (`blood_ui_gpu_fence` es
   stub; `wgpuDevicePoll` mide encolado, no fotón) y sin emisión `EV_KEY_UP` en Linux X11/Wayland—;
-  el fallback SDL2 tampoco aporta timestamps ni salida de soak. Se planifica aparte una
-  instrumentación **proxy** poll→present-return (distinta del gate real, aún no implementada); el
-  gate real requiere timestamps/fence del host upstream o fotodiodo de hardware.
+  el fallback SDL2 tampoco aporta timestamps ni salida de soak. Ya existe la instrumentación
+  **proxy** poll→present-return implementada (delta desde el `t_ns` del input hasta el reloj del
+  host tras presentar; `DESKTOP_UI_SOAK` y diagnostics exponen `input_to_present_*` y el arnés
+  `--max-input-p99-ms`, verificado por tests y soak corto bajo Xvfb/xdotool; distinta del gate
+  real, no mide hardware ni fotón); el gate real requiere timestamps/fence del host upstream o
+  fotodiodo de hardware.
 - **F0b — Base de producto Linux (ampliamente completa).** Paquetes cableados y testeados:
   `desktop_config` (32 tests: store de overrides por juego incluido), `desktop_saves` (35 tests:
   slots 1..9, DSSV v8, batería, previews v2 PNG comprimidas), `desktop_hub` (97 tests: Start
@@ -547,13 +576,13 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
   memoria/registros + Thumb), `desktop_recents` (31), `desktop_firmware` (10), `desktop_log` (23:
   buffer/sink/LogViewer), `desktop_diagnostics` (20: informe redactado), `desktop_input` (14); app
   `desktop_ui` con config/log/input/recents/hub/saves/previews/batería/screenshots F12/diagnósticos,
-  overlay Log del hub cableado al buffer de la app y 117 tests en `src/tests.blood` (conteo actual;
-  puede crecer con trabajo en curso). `desktop_dialogs` está cableado en la app (22 tests, runner
+  overlay Log del hub cableado al buffer de la app y 118 tests en `src/tests.blood` (conteo actual;
+  puede crecer con trabajo en curso). `desktop_dialogs` está cableado en la app (24 tests, runner
   argv incluido: diálogo de ROM y selección de carpeta); presencia Discord opcional cableada
   (`desktop_presence_ipc`, 18 tests, transporte falso; sin probar con Discord real);
   `desktop_console_ui` ya se usa para 3DS/Switch básico (`--console`, capturas/diagnostics y
   logging de consola `LogBuffer`/`--log`; sin hub/saves/debug/audio); falta cablear `desktop_cli` (37 tests, con
-  `--diagnostics`/`DUST_DIAGNOSTICS` y paridad con `desktop_ui`), `desktop_control` (43 tests) y
+  `--diagnostics`/`DUST_DIAGNOSTICS` y paridad con `desktop_ui`), `desktop_control` (51 tests) y
   `desktop_control_cli` (9 tests);
   hotkeys fast-forward/reset/escala/fullscreen/vsync no-op; loader de firmware en core; gates F0a
   sin regresión.
@@ -567,7 +596,7 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
   el hash varía con el binario/epoch y es una instantánea de validación, no contrato fijo; permisos
   normalizados); `libwgpu_native.so` externo no bundleado y riesgo `RUNPATH` documentado),
   saves/config/firmware/recents/presence (15 + 18 tests, presencia opcional
-  cableada con transporte falso, sin Discord real), diálogos (22 tests), CLI puro (37 tests, con
+  cableada con transporte falso, sin Discord real), diálogos (24 tests), CLI puro (37 tests, con
   `--diagnostics`/`DUST_DIAGNOSTICS`),
   diagnósticos (20 tests + `--diagnostics` en app). Portabilidad macOS/Windows: backends null
   portables de `desktop_audio`/`desktop_gamepad`/`desktop_presence_ipc` (Linux/macOS UDS en
@@ -581,8 +610,8 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
 - **F2 — Control/automatización headless (ampliamente cubierto).** `desktop_control`: JSON-RPC 2.0
   stdio + UDS + **MCP** (`--mcp`, tools de sesión y debug) + HTTP/1.1 loopback (`/rpc`, `/health`,
   `/events` SSE), screenshots PPM/PNG, métodos de sesión y edición/debug (`memory_write`,
-  `register_read`/`register_write`, `cpu_state`, `disasm` ARM/Thumb/auto), 43 tests + smoke Python
-  real de los 4 transportes (cabecera >64 KiB 431, body completo 16 MiB+1 413 con daemon sano); `desktop_control_client` puro (22 tests); `desktop_control_client_ipc`
+  `register_read`/`register_write`, `cpu_state`, `disasm` ARM/Thumb/auto), 51 tests + smoke Python
+  real de los 4 transportes (endurecimiento `LineFramer` 16 MiB/scratch 4096 B con parse `-32700` y cierre limpio en exceso (UDS: `dust_uds_finish` hace `shutdown(SHUT_WR)` + drenado acotado newline/EOF/16 MiB/250 ms monotónica antes de `uds_close`, daemon sigue sirviendo, smoke 20 overflow + estancada con timeout 10/10 sin resets; shortcut: seguir escribiendo tras el tope/timeout puede resetear), cabecera >64 KiB 431, body completo 16 MiB+1 413 con daemon sano); `desktop_control_client` puro (22 tests); `desktop_control_client_ipc`
   con shim C11 UDS/TCP y adaptadores (11 tests + C smoke con servidores falsos); `desktop_control_cli`
   cliente socket/HTTP con 9 tests y E2E real contra el daemon (UDS/HTTP) vía
   `packages/desktop_control_cli/tests/smoke.py`, ejecutado por `tools/ci_checks.sh`. **Pendiente:**
@@ -612,8 +641,13 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
   packages/wasm/web/tests/test_browser.mjs target/dust_blood.wasm
   target/roms/homebrew_ds.nds` desde `experiments/blood-dust`) y
   `DUST_BROWSER_BIN` del output `chrome-path`; YAML/bloques run validados
-  localmente, Actions no ejecutadas localmente; instalación PWA en
-  SO/Firefox/Safari siguen manuales/sin verificar); `desktop_web` puro (19 tests);
+  localmente, Actions no ejecutadas localmente; `test_browser.mjs` stubea
+  `AudioContext`/`AudioWorkletNode` suspendidos y comprueba resume inicial
+  acotado a 250 ms, no rearme en carga repetida, alta/baja real de listeners
+  de gesto, reintento tras timeout pendiente de 500 ms, fallback tras rechazo
+  y cierre/reset/reintento ante fallo de `addModule`; instalación PWA en
+  SO/Firefox/Safari y autoplay real con gesto en Safari/Firefox siguen
+  manuales/sin verificar); `desktop_web` puro (19 tests);
   `android_jni` (shim C11 + Kotlin `NativeCore.kt`, stub tests host OK; `tools/verify_android.sh`
   offline con stub JNI + artefactos C ABI + check static + preflight de `build_apk.sh`
   (`SKIP` si faltan SDK/NDK/JDK/Gradle)); `platform/android`
@@ -635,21 +669,29 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
   build puede requerir red para deps de Gradle; alineación 16 KB del `.so` core depende del
   linker de Blood; host Android sin UI completa/on-screen/file picker de slots/AAudio;
   `frontend/android` Rust intacto.
-- **F5 — Retirada progresiva de Rust (no iniciada; oráculo congelado).** Orden: `agent` →
+- **F5 — Retirada progresiva de Rust (iniciada; default Blood-only, Rust opt-in; oráculo congelado).** Orden: `agent` →
   `desktop` → `emu-api`/DS → renders GPU → 3DS/Switch; binarios/oráculos Rust congelados en CI
   (`frontend/desktop`, `frontend/android/rust`, `rust-bench`) permanecen; baseline Rust congelada
   en `tools/golden_oracle.json` (5 ROMs homebrew, 30 frames, sha256 del binario
-  `dust-rust-bench`) y `tools/verify_oracle.sh` verifica paridad Blood sin invocar Rust (solo
-  `--update` explícito usa Rust); `tools/ci_checks.sh` lo comprueba con
+  `dust-rust-bench`) y `tools/verify_oracle.sh` verifica paridad Blood sin invocar ni hashear Rust
+  (`RUST_SHA` solo se calcula en `--update` manual; el golden no se modifica en verificación normal);
+  `tools/verify_all.sh` es Blood-only por defecto (oráculo congelado, sin compilar/invocar Rust ni
+  `compare_roms.py`) y la paridad legacy contra Rust es opt-in con `--rust-parity` o
+  `DUST_VERIFY_RUST=1`; `bench.sh` exige `--with-rust` o `BENCH_WITH_RUST=1` y sin opt-in sale
+  con error remitiendo a `tools/verify_oracle.sh` / `tools/bench_desktop_ui.sh`;
+  `bench_desktop.sh` es Blood-only por defecto (`--with-rust`/`BENCH_WITH_RUST=1` para Rust
+  precompilado —no lo compila, falla si falta—, `--skip-rust-desktop` alias); `tools/ci_checks.sh` comprueba el oráculo con
   `DUST_RUST_BENCH_BIN=/nonexistent/...`; CI ejecuta `tools/audit_rust_migration.sh --json` tras
   `ci_checks` siempre (sin depender de Blood; falla si falta el script), valida el schema
   `dust-rust-migration-audit` y sube `target/rust-migration-audit.json` como artefacto (falla si la salida es inválida);
-  mantener SDL2 (`packages/desktop`) como fallback hasta superar cada gate.
+  el workflow es Blood-only por defecto y solo `workflow_dispatch` con `rust_parity=true` ejecuta
+  toolchain/cache/build Rust y la comparación legacy; mantener SDL2 (`packages/desktop`) como
+  fallback hasta superar cada gate.
 
 ## Riesgos y mitigaciones
 
 1. **Compilador Blood pre-alpha (riesgo #1).** Toolchain **0.0.26** fijada en `workspace.blood`
-   (`bench.sh` y `tools/verify_all.sh` también la comprueban); el pin de los paquetes oficiales
+   (`bench.sh` y `tools/verify_all.sh` también la exigen); el pin de los paquetes oficiales
    `ui`/`ui.tokens` (`source: .Blood`, `refs/tags/v0.0.26`, commit
    `5e39bf1df33b6f948a10ad29dc8060682bf0233d`) vive en `package.lock`. CI cachea `0.0.26`, usa
    `BLOOD_TOOLCHAIN=local` y falla si `blood --version` no coincide; medir build >100k LOC, codegen en
@@ -667,7 +709,7 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
 5. **Audio, gamepad y diálogos en hardware real.** `desktop_audio` y `desktop_gamepad` solo tienen
    tests/humo con PCM nulo y sin gamepad físico; faltan soak <30 ms/0 underruns 15–30 min, hotplug y
    pruebas input-to-photon en hardware real (gate real bloqueado por el host `ui` 0.0.26; proxy
-   poll→present-return planificado aparte, no implementado). En macOS/Windows enlazan stubs null
+   poll→present-return implementado, pero no sustituye la medida en hardware). En macOS/Windows enlazan stubs null
    (`desktop_audio_null.c`/`gamepad_null.c`: sin sonido ni gamepad) solo para compilar/chequear;
    faltan backends nativos CoreAudio/WASAPI/gamepad y verificación real de compilación/runtime.
    `desktop_dialogs` cubre ejecución argv Linux real con
@@ -733,7 +775,7 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
   `discord-rpc` (MIT/Apache-2.0 y forks fijados en `Cargo.toml`/`Cargo.lock`) permanecen solo como
   oráculo/fallback hasta F5.
 - **Pin de compilador:** Blood `0.0.26` en `workspace.blood` (más `bench.sh` y `tools/verify_all.sh`
-  que lo comprueban), con hashes de descarga y `std-store` fijados; CI lo cachea/verifica (clave
+  que lo exigen), con hashes de descarga y `std-store` fijados; CI lo cachea/verifica (clave
   `blood-toolchain-0.0.26-...` y paso `Verify Blood toolchain version` que falla si `blood --version`
   no es `0.0.26`). El pin de los paquetes oficiales `ui`/`ui.tokens` (`source: .Blood`,
   `refs/tags/v0.0.26`, commit `5e39bf1df33b6f948a10ad29dc8060682bf0233d`) está en `package.lock`, no en
@@ -742,19 +784,20 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
 ## Verificación reproducible
 
 ```bash
-# Blood 0.0.26 (o BLOOD_026_BIN; verify_desktop_ui.sh también busca PATH)
+# Blood 0.0.26 (o BLOOD_026_BIN; verify_desktop_ui.sh también busca PATH; verify_all.sh/bench.sh exigen 0.0.26 con fallback local)
 # Host Linux oficial de ui: Clang 19+, wgpu-native v29 y dev packages Wayland/XCB/xkbcommon/
 # FreeType/HarfBuzz/Fontconfig/dbus/vulkan; verify_* autodetectan BLOOD_CC=/tmp/opencode/llvm/bin/wgpu-clang
 # y sysroot /tmp/opencode/sysroot si existen (setup local, no repo).
 cd experiments/blood-dust
 blood check --all-errors
 blood lint                         # 0 hallazgos en paquetes de la migración; workspace completo: 232 preexistentes (legacy/sin tocar)
-blood test                         # Blood 0.0.26: última ejecución completa verificada 907/907 passed (failed=0, skipped=0, refused=0; 326 en caché); fuentes actuales 907 bloques test (desktop_ui 117)
+blood test                         # Blood 0.0.26: última ejecución completa verificada 918/918 passed (failed=0, skipped=0, refused=0; 327 en caché); fuentes actuales 918 bloques test (desktop_ui 118, desktop_control 51, desktop_dialogs 24)
 tools/verify_desktop_ui.sh --frames 30   # 7/7: 5 ROMs DS 30f + 3DS/Switch 5f (blood_ui_headless; 3D hash 0xbc52c854787b4034)
 tools/verify_desktop_ui.sh --frames 30 --skip-consoles  # 5/5 solo ROMs homebrew DS
-tools/verify_all.sh --frames 30    # paridad 5/5 homebrew + oráculo congelado + WASM E2E + shell E2E
-tools/verify_oracle.sh             # 5/5 homebrew vs golden_oracle.json sin invocar Rust
-tools/verify_oracle.sh --json     # resumen JSON; --update requiere binario Rust
+tools/verify_all.sh --frames 30    # Blood-only: oráculo congelado + WASM E2E + shell E2E
+tools/verify_all.sh --rust-parity  # legacy opt-in: + build/paridad 5/5 homebrew vs Rust (DUST_VERIFY_RUST=1)
+tools/verify_oracle.sh             # 5/5 homebrew vs golden_oracle.json sin invocar/hashear Rust
+tools/verify_oracle.sh --json     # resumen JSON; --update (manual) requiere binario Rust y hashea su sha256
 tools/verify_web.sh                # build WASM + E2E core/ROMs+shell + check_static + test_server + E2E navegador CDP (--skip-build respeta DUST_WASM/DUST_ROMS_DIR; SKIP distinto de OK sin Chromium salvo DUST_REQUIRE_BROWSER=1)
 tools/verify_android.sh            # stub JNI + artefactos C ABI + Android static checks + sintaxis/--help/--check de build_apk.sh offline (--skip-build; --check SKIP sin SDK/NDK/JDK/Gradle)
 platform/android/build_apk.sh --check  # prereq offline (hosts Linux x86_64/macOS, Windows rechazado; versiones release exactas Blood 0.0.26/NDK API 28/SDK android-35 + build-tools 35.0.0/JDK 17+/Gradle 8.9+, fallback JDK macOS); --build/--out-dir APK real no construido aquí
@@ -766,23 +809,24 @@ tools/soak_desktop_ui.sh --soak-seconds 5 --skip-build  # soak interactivo corto
 tools/smoke_desktop_ui_interactive.sh --skip-build --strict  # Xvfb+xdotool: F5/F9/F12/F2/Esc, PNG 256x384 393698 B, log, diagnostics JSON; PASS local (presencia off, strace sin socket/connect Discord) y strict en CI
 tools/package_desktop_ui.sh --version 0.1.0 --out-dir target/dist  # build completo validado: tarball ~1.6 MB, contenido, smokes extraídos 7/7, diagnostics, desktop-file-validate, install.sh --destdir, ldd limpio; CI smoke en ci_checks.sh
 tools/verify_packaging_repro.sh    # PASS local: dos builds con umask 002/022 y SOURCE_DATE_EPOCH fijo, SHA-256 y bytes idénticos (el hash varía con binario/epoch: instantánea de validación, no contrato fijo), permisos normalizados (dirs/bin/install 755, docs/desktop/SVG 644)
-packages/desktop_audio/build.sh             # C smoke null-PCM (build/ ignorado por .gitignore)
-packages/desktop_gamepad/build.sh           # C self-test test_gamepad (build/ ignorado por .gitignore)
+packages/desktop_audio/build.sh             # C smoke ALSA/PCM null (Linux) + test_desktop_audio_null (build/ ignorado por .gitignore)
+packages/desktop_gamepad/build.sh           # Linux evdev test_gamepad + test_gamepad_null; no-Linux solo null (build/ ignorado por .gitignore)
 packages/desktop_gpu/build.sh               # C test wgpu-native (144+ PASS)
 packages/desktop_gpu_integration/build.sh   # 5/5 ROMs, 160 casos pixel-exactos
-packages/desktop_presence_ipc/build.sh      # C smoke UDS/pthreads
+packages/desktop_presence_ipc/build.sh      # Linux C smoke UDS/pthreads + test_discord_ipc_null; no-Linux solo test_discord_ipc_null
 packages/desktop_control_client_ipc/build.sh # C smoke UDS/TCP fake servers
 packages/android_jni/build_test.sh          # shim JNI sobre C ABI host (stub tests)
 platform/macos/package.sh --help            # script/template no ejecutado en macOS aquí
 platform/windows/package.ps1 -Help          # script/template no ejecutado en Windows aquí
 
-# Fallback SDL2 y benchmark actual (sin cambios)
+# Fallback SDL2 y benchmark (Blood-only por defecto; --with-rust compara Rust precompilado y falla si faltan los binarios)
 ./bench_desktop.sh --rom-homebrew --frames 30 --runs 3
+./bench.sh --with-rust              # benchmark legacy Blood vs Rust (sin --with-rust sale con error)
 
 # Gates a automatizar (F0a/F1/F2/F3):
 # - hilo emu + triple buffer, p99 frame time a 59.8261 Hz, 0 allocs/recreaciones por frame
 # - latencia <30 ms y 0 underruns de audio en soak 15-30 min; input-to-photon vs SDL2
-#   (gate real bloqueado por el host ui 0.0.26; proxy poll→present-return planificado aparte)
+#   (gate real bloqueado por el host ui 0.0.26; proxy poll→present-return implementado aparte)
 # - fb_hash/ram_hash/audio_hash == oráculo congelado en 5 ROMs homebrew + checkpoints comerciales
 # - soak 1h (RAM plana); pixel-diff/SSIM y >=90% FPS 3D (F3)
 ```

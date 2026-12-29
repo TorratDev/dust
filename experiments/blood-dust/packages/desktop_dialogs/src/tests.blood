@@ -414,6 +414,61 @@ test "backend selection honors force env platform desktop tools and headless fal
     assert DialogBackend.name(.PowerShell) == "powershell"
 }
 
+test "host env target fallback injects OS only when OS and OSTYPE absent" {
+    let flags_none: DialogFlags = DialogFlags {}
+    let mac_env: std.Map<str, str> = env_with_target_fallback(env([]), .MacOs)
+    match mac_env.lookup("OS") {
+        .Some(v) => assert v == "macos"
+        .None => assert false
+    }
+    assert mac_env.lookup("OSTYPE") is .None
+    assert select_backend(mac_env, flags_none) is .MacOS
+
+    let win_env: std.Map<str, str> = env_with_target_fallback(env([]), .Windows)
+    match win_env.lookup("OS") {
+        .Some(v) => assert v == "Windows_NT"
+        .None => assert false
+    }
+    assert win_env.lookup("OSTYPE") is .None
+    assert select_backend(win_env, flags_none) is .PowerShell
+
+    let linux_env: std.Map<str, str> = env_with_target_fallback(env([]), .Linux)
+    assert linux_env.lookup("OS") is .None
+    assert linux_env.lookup("OSTYPE") is .None
+    assert select_backend(linux_env, flags_none) is .None
+
+    let wasm_env: std.Map<str, str> = env_with_target_fallback(env([]), .Wasm)
+    assert wasm_env.lookup("OS") is .None
+    assert wasm_env.lookup("OSTYPE") is .None
+    assert select_backend(wasm_env, flags_none) is .None
+
+    let explicit_os: std.Map<str, str> = env_with_target_fallback(env(["OS", "Linux"]), .MacOs)
+    match explicit_os.lookup("OS") {
+        .Some(v) => assert v == "Linux"
+        .None => assert false
+    }
+    assert explicit_os.lookup("OSTYPE") is .None
+
+    let explicit_ostype: std.Map<str, str> = env_with_target_fallback(env(["OSTYPE", "darwin23"]), .Windows)
+    assert explicit_ostype.lookup("OS") is .None
+    match explicit_ostype.lookup("OSTYPE") {
+        .Some(v) => assert v == "darwin23"
+        .None => assert false
+    }
+    assert select_backend(explicit_ostype, flags_none) is .MacOS
+}
+
+test "host options and probe flags expose host env defaults" {
+    provide { std.sys.Host } {
+        let flags: DialogFlags = probe_flags()
+        let options: DialogOptions = host_options()
+        assert flags == options.flags
+        assert options.timeout_ns == DEFAULT_TIMEOUT_NS
+        assert options.env.lookup("PATH") is .None
+        assert host_env().lookup("PATH") is .None
+    }
+}
+
 test "validation rejects invalid titles paths names filters and multiple save" {
     let no_title: FileDialogRequest = FileDialogRequest.open_rom("/roms")
     no_title.title = "   "

@@ -1922,6 +1922,9 @@ priv fn sample_diag_pacing() -> DiagnosticPacing {
         emu_p99: 30_000_000u64
         present_p50: 10_000_000u64
         present_p99: 20_000_000u64
+        input_to_present_samples: 12u64
+        input_to_present_p50: 3_000_000u64
+        input_to_present_p99: 7_500_000u64
         wall_p50: 40_000_000u64
         wall_p99: 50_000_000u64
         target_interval_ns: FRAME_INTERVAL_NS
@@ -2056,6 +2059,9 @@ test "desktop ui diagnostic report builds fields pacing log and redaction" {
     assert report.field_value("pacing.emu_p99_ns") is .Some("30000000")
     assert report.field_value("pacing.present_p50_ns") is .Some("10000000")
     assert report.field_value("pacing.present_p99_ns") is .Some("20000000")
+    assert report.field_value("pacing.input_to_present_samples") is .Some("12")
+    assert report.field_value("pacing.input_to_present_p50_ns") is .Some("3000000")
+    assert report.field_value("pacing.input_to_present_p99_ns") is .Some("7500000")
     assert report.field_value("pacing.wall_p50_ns") is .Some("40000000")
     assert report.field_value("pacing.wall_p99_ns") is .Some("50000000")
     assert report.field_value("pacing.target_interval_ns") is .Some("16715000")
@@ -3476,6 +3482,9 @@ test "desktop ui formats soak line with derived fps and stats" {
         emu_p99: 0u64
         present_p50: 5_000_000u64
         present_p99: 7_000_000u64
+        input_to_present_samples: 12u64
+        input_to_present_p50: 3_000_000u64
+        input_to_present_p99: 7_500_000u64
         wall_p50: 16_715_000u64
         wall_p99: 20_000_000u64
         target_interval_ns: FRAME_INTERVAL_NS
@@ -3489,6 +3498,7 @@ test "desktop ui formats soak line with derived fps and stats" {
     assert line.contains("fps_p50=59.83 fps_p99=50.00 fps_mean=59.83")
     assert line.contains("on_target_frames=98 dropped_frames=2 cadence_pct=98.00")
     assert line.contains("present_p50_ns=5000000 present_p99_ns=7000000")
+    assert line.contains("input_to_present_samples=12 input_to_present_p50_ns=3000000 input_to_present_p99_ns=7500000 audio_stats=")
     assert line.ends_with("audio_stats=\"frames=10/4096 underruns=0\"")
 
     let empty: DiagnosticPacing = DiagnosticPacing {
@@ -3500,6 +3510,9 @@ test "desktop ui formats soak line with derived fps and stats" {
         emu_p99: 0u64
         present_p50: 0u64
         present_p99: 0u64
+        input_to_present_samples: 0u64
+        input_to_present_p50: 0u64
+        input_to_present_p99: 0u64
         wall_p50: 0u64
         wall_p99: 0u64
         target_interval_ns: FRAME_INTERVAL_NS
@@ -3511,5 +3524,44 @@ test "desktop ui formats soak line with derived fps and stats" {
     let empty_line: str = format_soak_line("blood_ui", "x.nds", 0u64, empty)
     assert empty_line.contains("frames=0 duration_ms=0 target_interval_ns=16715000 wall_ms_per_frame=0.000")
     assert empty_line.contains("fps_p50=0.00 fps_p99=0.00 fps_mean=0.00")
+    assert empty_line.contains("input_to_present_samples=0 input_to_present_p50_ns=0 input_to_present_p99_ns=0 audio_stats=\"\"")
     assert empty_line.ends_with("audio_stats=\"\"")
+}
+
+test "desktop ui input-to-present and clock guard helpers" {
+    assert pending_input_timestamp(0u64, 0u64) == 0u64
+    assert pending_input_timestamp(0u64, 5_000u64) == 5_000u64
+    assert pending_input_timestamp(5_000u64, 0u64) == 5_000u64
+    assert pending_input_timestamp(5_000u64, 7_000u64) == 5_000u64
+    assert pending_input_timestamp(5_000u64, 3_000u64) == 3_000u64
+
+    assert input_to_present_delta(0u64, 1_000u64) is .None
+    assert input_to_present_delta(1_000u64, 1_000u64) == .Some(0u64)
+    assert input_to_present_delta(1_000u64, 4_500u64) == .Some(3_500u64)
+    assert input_to_present_delta(1_000u64, 500u64) == .Some(0u64)
+
+    assert guarded_elapsed_ns(1_000u64, 1_500u64) == .Some(500u64)
+    assert guarded_elapsed_ns(1_000u64, 1_000u64) == .Some(0u64)
+    assert guarded_elapsed_ns(1_000u64, 999u64) is .None
+
+    assert advance_frame_deadline(1_000u64, 16_715_000u64) == 16_716_000u64
+    assert advance_frame_deadline(18_446_744_073_709_551_615u64, 16_715_000u64)
+        == 18_446_744_073_709_551_615u64
+
+    assert next_frame_deadline(1_000u64, 16_715_000u64, 1_000u64, 1_000u64)
+        == 16_716_000u64
+    assert next_frame_deadline(1_000u64, 100u64, 1_000u64, 1_500u64) == 1_100u64
+    assert next_frame_deadline(18_446_744_073_709_551_615u64, 16_715_000u64, 1_000u64, 1_000u64)
+        == 16_716_000u64
+    assert next_frame_deadline(18_446_744_073_709_551_610u64, 16_715_000u64, 1_000u64, 1_500u64)
+        == 16_716_000u64
+    assert next_frame_deadline(18_446_744_073_709_551_614u64, 100u64, 18_446_744_073_709_551_614u64, 18_446_744_073_709_551_614u64)
+        == 18_446_744_073_709_551_615u64
+
+    assert metrics_input_event(ui.engine.EV_KEY, false)
+    assert metrics_input_event(ui.engine.EV_TEXT, false)
+    assert !metrics_input_event(ui.engine.EV_DOWN, false)
+    assert metrics_input_event(ui.engine.EV_DOWN, true)
+    assert !metrics_input_event(ui.engine.EV_KEY_UP, true)
+    assert !metrics_input_event(ui.engine.EV_UP, true)
 }

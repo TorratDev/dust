@@ -2,7 +2,8 @@
 
 Small Blood + C11 host output stream for Dust DS audio: stereo 32768 Hz S16,
 bounded ring buffer, writer thread and simple dynamic rate control (DRC) over
-Linux ALSA, with a compile-only null backend on macOS/Windows. The C shim owns
+Linux ALSA, with a portable null backend on macOS/Windows (compile/check only,
+no sound). The C shim owns
 only host mechanics (ring, interpolation, ALSA), never emulator domain logic;
 the Blood side exposes thin `extern service` wrappers plus pure Blood
 ring/DC/drift models with VM tests.
@@ -27,8 +28,9 @@ ring/DC/drift models with VM tests.
   waits without consuming the ring or counting underruns; fast-forward keeps
   draining the ring while outputting silence with no underrun penalty. Leaving
   either mode resets underruns/stream interpolation before resuming output.
-- `c/desktop_audio_null.c` — portable stub for macOS/Windows: `open` fails and
-  `queue` returns an error, setters/stats are no-ops returning zero, so compile/
+- `c/desktop_audio_null.c` — portable stub for macOS/Windows: `open` and
+  `queue` return `DESKTOP_AUDIO_ERR_STATE`, setters/getters/stats are no-ops
+  returning zero, and `apply_volume` still scales/clamps/mutes, so compile/
   check works without ALSA (UI stays muted).
 - `src/audio.blood` — `DesktopAudio` extern service and wrappers (`open`,
   `open_default`, `close`, `queue`, `queued_bytes`, `underrun_count`,
@@ -44,27 +46,40 @@ ring/DC/drift models with VM tests.
   conversion (DS 0..1023 around 512 -> centred S16), DRC ratio math,
   volume/mute math, stats latency/formatting, and sync pacing for
   underflow/stable/overflow, fast-forward mute and pause.
-- `c/test_desktop_audio.c` — standalone C smoke test (uses ALSA `null` PCM via
-  `DESKTOP_AUDIO_PCM=null`), including pause/resume, fast-forward mute and
-  stats flag checks.
-- `build.sh` — compiles and runs the C smoke test (`cc` or `clang`).
+- `c/test_desktop_audio.c` — Linux standalone C smoke test (uses ALSA `null`
+  PCM via `DESKTOP_AUDIO_PCM=null`), including pause/resume, fast-forward mute
+  and stats flag checks.
+- `c/test_desktop_audio_null.c` — portable C null-backend test: `open`/`queue`
+  `ERR_STATE`, zeroed getters/stats, no-op setters and `apply_volume` scaling/
+  mute/clamping.
+- `build.sh` — on Linux compiles and runs both the ALSA smoke test and the null
+  test; on non-Linux runs only the portable null test, with no ALSA/Linux
+  headers or pthread (`cc` or `clang`).
 
 ## Dependencies
 
-- C11 compiler (`cc`/`clang`) and POSIX threads (no extra library).
+- C11 compiler (`cc`/`clang`).
 - Linux only: ALSA development headers/library (`pkg-config --cflags --libs
-  alsa` -> `-lasound`). macOS/Windows use the null backend and need no ALSA
-  headers or extra libraries. No vendored miniaudio or other third-party
-  dependency.
+  alsa` -> `-lasound`) and POSIX threads (`-lpthread`). The null backend/test
+  on non-Linux needs no ALSA headers, Linux headers or pthread. No vendored
+  miniaudio or other third-party dependency.
 
 ## Build and test
 
 ```bash
-# C standalone build + smoke (default uses ALSA null PCM)
+# C build + smoke: Linux runs ALSA null-PCM smoke and null test;
+# non-Linux runs only the portable null test.
 packages/desktop_audio/build.sh
 CC=clang packages/desktop_audio/build.sh
 
-# Object compile only with both compilers
+# Portable null test only (no ALSA headers/pthread)
+cc -std=c11 -O2 -Wall -Wextra -Werror -Ipackages/desktop_audio/c \
+  packages/desktop_audio/c/desktop_audio_null.c \
+  packages/desktop_audio/c/test_desktop_audio_null.c \
+  -o packages/desktop_audio/build/test_desktop_audio_null
+packages/desktop_audio/build/test_desktop_audio_null
+
+# Linux ALSA object compile only with both compilers
 cc -std=c11 -O2 -Wall -Wextra -Werror -c \
   packages/desktop_audio/c/desktop_audio_alsa.c $(pkg-config --cflags alsa)
 clang -std=c11 -O2 -Wall -Wextra -Werror -c \
@@ -77,8 +92,10 @@ BLOOD_TOOLCHAIN=local /tmp/opencode/bloodtc/.toolchain/0.0.26/blood test desktop
 BLOOD_TOOLCHAIN=local /tmp/opencode/bloodtc/.toolchain/0.0.26/blood lint desktop_audio
 ```
 
-The C smoke output is `desktop_audio C smoke OK`; Blood tests run 10/10 pass,
-`blood check desktop_audio` reports `ok: check`, and lint reports 0 findings.
+On Linux the C smoke outputs `desktop_audio C smoke OK` and
+`desktop_audio null C smoke OK`; non-Linux outputs only
+`desktop_audio null C smoke OK`. Blood tests run 10/10 pass, `blood check
+desktop_audio` reports `ok: check`, and lint reports 0 findings.
 
 ## Sync-to-audio pacing
 
@@ -122,9 +139,10 @@ PCM name (default `default`; tests use `null`).
 ## Current limits / blockers
 
 - Linux ALSA only; macOS/Windows select `c/desktop_audio_null.c` (open fails,
-  UI muted, no sound) until native CoreAudio/WASAPI backends exist. The C
-  smoke test/build script targets Linux; macOS/Windows compile and runtime
-  behavior are unverified here.
+  UI muted, no sound) until native CoreAudio/WASAPI backends exist. `build.sh`
+  runs the ALSA smoke only on Linux and runs the portable null test on every
+  host (non-Linux needs no ALSA/Linux headers or pthread), but real macOS/
+  Windows compilation and runtime behavior remain unverified here.
 - No mic input yet. Pause/fast-forward and pure sync-to-audio pacing helpers
   are available for UI, engine loop and audio callers.
 - DRC is a simple proportional fill controller plus linear resampling, not a

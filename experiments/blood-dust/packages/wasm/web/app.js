@@ -89,6 +89,8 @@ let mouseDown = false;
 let activeTouchId = null;
 let audioCtx = null;
 let audioNode = null;
+let audioResume = null;
+let audioGesture = null;
 let hasSaveState = false;
 let savedState = null;
 let hasBattery = false;
@@ -896,9 +898,116 @@ async function importBatteryFromFile(file) {
   }
 }
 
+function clearAudioGestureListeners(ctx) {
+  if (!audioGesture) return;
+  if (ctx !== undefined && audioGesture.ctx !== ctx) return;
+  audioGesture.cleanup();
+  audioGesture = null;
+}
+
+function installAudioGestureListeners(ctx) {
+  if (audioGesture && audioGesture.ctx === ctx) return;
+  clearAudioGestureListeners();
+  let pending = false;
+  let pendingTimer = null;
+  let attempt = 0;
+  const settlePending = (token) => {
+    if (token !== attempt || !pending) return;
+    pending = false;
+    if (pendingTimer !== null) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+  };
+  const retry = () => {
+    if (audioCtx !== ctx || ctx.state !== "suspended" || pending) return;
+    pending = true;
+    const token = ++attempt;
+    let result;
+    try {
+      result = ctx.resume();
+    } catch {
+      settlePending(token);
+      return;
+    }
+    // Guard against a resume() that never settles so later gestures can still retry.
+    pendingTimer = setTimeout(() => {
+      pendingTimer = null;
+      if (token === attempt) {
+        pending = false;
+        attempt += 1;
+      }
+    }, 500);
+    Promise.resolve(result)
+      .then(() => {
+        if (token !== attempt) return;
+        settlePending(token);
+        if (ctx.state === "running") clearAudioGestureListeners(ctx);
+      })
+      .catch(() => {
+        if (token !== attempt) return;
+        settlePending(token);
+      });
+  };
+  const types = ["pointerdown", "keydown", "touchstart"];
+  for (const type of types) window.addEventListener(type, retry, true);
+  audioGesture = {
+    ctx,
+    cleanup: () => {
+      if (pendingTimer !== null) clearTimeout(pendingTimer);
+      pendingTimer = null;
+      pending = false;
+      attempt += 1;
+      for (const type of types) window.removeEventListener(type, retry, true);
+    },
+  };
+}
+
+function resumeAudio() {
+  const ctx = audioCtx;
+  if (!ctx || ctx.state !== "suspended") return Promise.resolve();
+  if (audioResume && audioResume.ctx === ctx) return audioResume.promise;
+  if (audioGesture && audioGesture.ctx === ctx) return Promise.resolve();
+  const entry = { ctx, promise: null };
+  entry.promise = (async () => {
+    // Autoplay policy can leave resume() pending until a user gesture; bound the wait
+    // so ROM loading still completes (audio resumes if the context is later allowed).
+    let timer = null;
+    try {
+      let resuming;
+      try {
+        resuming = Promise.resolve(ctx.resume()).catch(() => {});
+      } catch {
+        resuming = Promise.resolve();
+      }
+      resuming.then(() => {
+        if (ctx.state === "running") clearAudioGestureListeners(ctx);
+      });
+      await Promise.race([
+        resuming,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, 250);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    if (audioCtx === ctx && ctx.state === "suspended") {
+      // Safari/Firefox require resume() inside a real user gesture; wait once for it.
+      installAudioGestureListeners(ctx);
+    }
+  })().finally(() => {
+    if (audioResume === entry) audioResume = null;
+  });
+  audioResume = entry;
+  return entry.promise;
+}
+
 async function initAudio() {
   if (!window.AudioWorkletNode || !window.AudioContext) return;
   if (!audioCtx) {
+    clearAudioGestureListeners();
+    audioResume = null;
     const ctx = new AudioContext({ sampleRate: 48000 });
     audioCtx = ctx;
     try {
@@ -912,7 +1021,11 @@ async function initAudio() {
       audioNode = node;
     } catch (err) {
       // Allow a later initAudio() call to retry instead of leaving a broken context.
-      if (audioCtx === ctx) audioCtx = null;
+      if (audioCtx === ctx) {
+        clearAudioGestureListeners(ctx);
+        audioCtx = null;
+      }
+      if (audioResume && audioResume.ctx === ctx) audioResume = null;
       audioNode = null;
       try {
         ctx.close()?.catch(() => {});
@@ -924,19 +1037,7 @@ async function initAudio() {
     configureAudio(activeConsole?.sampleRate ?? 32768);
   }
   if (audioCtx.state === "suspended") {
-    // Autoplay policy can leave resume() pending until a user gesture; bound the wait
-    // so ROM loading still completes (audio resumes if the context is later allowed).
-    let timer = null;
-    try {
-      await Promise.race([
-        audioCtx.resume().catch(() => {}),
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, 250);
-        }),
-      ]);
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-    }
+    await resumeAudio();
   }
 }
 

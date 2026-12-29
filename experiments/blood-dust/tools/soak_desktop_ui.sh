@@ -22,6 +22,8 @@ SOAK_MODE=0
 SKIP_BUILD=0
 MAX_P99_MS=""
 SAW_MAX_P99_MS=0
+MAX_INPUT_P99_MS=""
+SAW_MAX_INPUT_P99_MS=0
 MIN_CADENCE_PCT=""
 SAW_MIN_CADENCE_PCT=0
 RSS_GROWTH_WARN_MB=20
@@ -41,6 +43,7 @@ usage: tools/soak_desktop_ui.sh [options]
   --no-audio               Forward --no-audio to desktop_ui.
   --no-gamepad             Forward --no-gamepad to desktop_ui.
   --max-p99-ms MS          Fail if wall p99 exceeds MS (default: report only).
+  --max-input-p99-ms MS    Fail if input-to-present p99 exceeds MS (default: report only).
   --min-cadence-pct PCT    Fail if target_cadence_pct is below PCT (default: report only).
   -h, --help               Show this help.
 
@@ -50,8 +53,9 @@ Note: --bench-frames does not sleep frame pacing, so wall/FPS are unpaced
 throughput and target_cadence_pct is synthetic, not interactive cadence.
 With --soak-seconds S, runs the real interactive loop for S seconds instead,
 skips the headless baseline/hash parity, parses DESKTOP_UI_SOAK and applies
---max-p99-ms/--min-cadence-pct to wall_p99_ns/cadence_pct. --headless cannot
-be combined with --soak-seconds.
+--max-p99-ms/--max-input-p99-ms/--min-cadence-pct to
+wall_p99_ns/input_to_present_p99_ns/cadence_pct. --headless cannot be combined
+with --soak-seconds, and --max-input-p99-ms requires --soak-seconds.
 EOF
 }
 
@@ -125,6 +129,17 @@ while [[ $# -gt 0 ]]; do
       SAW_MAX_P99_MS=1
       shift
       ;;
+    --max-input-p99-ms)
+      [[ $# -ge 2 ]] || { echo "error: missing value for --max-input-p99-ms" >&2; exit 1; }
+      MAX_INPUT_P99_MS="$2"
+      SAW_MAX_INPUT_P99_MS=1
+      shift 2
+      ;;
+    --max-input-p99-ms=*)
+      MAX_INPUT_P99_MS="${1#--max-input-p99-ms=}"
+      SAW_MAX_INPUT_P99_MS=1
+      shift
+      ;;
     --min-cadence-pct)
       [[ $# -ge 2 ]] || { echo "error: missing value for --min-cadence-pct" >&2; exit 1; }
       MIN_CADENCE_PCT="$2"
@@ -178,6 +193,16 @@ fi
 if [[ "$SAW_MAX_P99_MS" -eq 1 || -n "$MAX_P99_MS" ]]; then
   if ! [[ "$MAX_P99_MS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     echo "error: --max-p99-ms must be non-negative number (got '$MAX_P99_MS')" >&2
+    exit 1
+  fi
+fi
+if [[ "$SAW_MAX_INPUT_P99_MS" -eq 1 || -n "$MAX_INPUT_P99_MS" ]]; then
+  if [[ "$SOAK_MODE" -ne 1 ]]; then
+    echo "error: --max-input-p99-ms requires --soak-seconds (bench mode has no input-to-present metrics)" >&2
+    exit 1
+  fi
+  if ! [[ "$MAX_INPUT_P99_MS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    echo "error: --max-input-p99-ms must be non-negative number (got '$MAX_INPUT_P99_MS')" >&2
     exit 1
   fi
 fi
@@ -392,6 +417,16 @@ parse_soak_line() {
   [[ "${SOAK[cadence_pct]}" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
   [[ "${SOAK[present_p50_ns]}" =~ ^[0-9]+$ ]] || return 1
   [[ "${SOAK[present_p99_ns]}" =~ ^[0-9]+$ ]] || return 1
+  if [[ -n "${SOAK[input_to_present_samples]+x}" \
+    || -n "${SOAK[input_to_present_p50_ns]+x}" \
+    || -n "${SOAK[input_to_present_p99_ns]+x}" ]]; then
+    [[ -n "${SOAK[input_to_present_samples]+x}" \
+      && -n "${SOAK[input_to_present_p50_ns]+x}" \
+      && -n "${SOAK[input_to_present_p99_ns]+x}" ]] || return 1
+    [[ "${SOAK[input_to_present_samples]}" =~ ^[0-9]+$ ]] || return 1
+    [[ "${SOAK[input_to_present_p50_ns]}" =~ ^[0-9]+$ ]] || return 1
+    [[ "${SOAK[input_to_present_p99_ns]}" =~ ^[0-9]+$ ]] || return 1
+  fi
   LAST_SOAK_LINE="$line"
   return 0
 }
@@ -429,7 +464,8 @@ if [[ "$SOAK_MODE" -eq 1 ]]; then
   LAST_SOAK_LINE=""
   declare -a S_BACKEND=() S_FRAMES=() S_DURATION=() S_WALL=() S_WALL_P50=() S_WALL_P99=() \
     S_FPS_P50=() S_FPS_P99=() S_FPS_MEAN=() S_CADENCE=() S_ON_TARGET=() S_DROPPED=() \
-    S_PRESENT_P50=() S_PRESENT_P99=() S_AUDIO=() S_RSS_MB=() S_RSS_KB=()
+    S_PRESENT_P50=() S_PRESENT_P99=() S_INPUT_SAMPLES=() S_INPUT_P50=() \
+    S_AUDIO=() S_RSS_MB=() S_RSS_KB=()
   FAIL_REASONS=()
   WARN_REASONS=()
 
@@ -445,7 +481,8 @@ if [[ "$SOAK_MODE" -eq 1 ]]; then
       S_BACKEND+=("-"); S_FRAMES+=("-"); S_DURATION+=("-"); S_WALL+=("-")
       S_WALL_P50+=("-"); S_WALL_P99+=("-"); S_FPS_P50+=("-"); S_FPS_P99+=("-")
       S_FPS_MEAN+=("-"); S_CADENCE+=("-"); S_ON_TARGET+=("-"); S_DROPPED+=("-")
-      S_PRESENT_P50+=("-"); S_PRESENT_P99+=("-"); S_AUDIO+=("-")
+      S_PRESENT_P50+=("-"); S_PRESENT_P99+=("-"); S_INPUT_SAMPLES+=("-")
+      S_INPUT_P50+=("-"); S_AUDIO+=("-")
       S_RSS_MB+=("-"); S_RSS_KB+=("")
       continue
     fi
@@ -454,7 +491,8 @@ if [[ "$SOAK_MODE" -eq 1 ]]; then
       S_BACKEND+=("-"); S_FRAMES+=("-"); S_DURATION+=("-"); S_WALL+=("-")
       S_WALL_P50+=("-"); S_WALL_P99+=("-"); S_FPS_P50+=("-"); S_FPS_P99+=("-")
       S_FPS_MEAN+=("-"); S_CADENCE+=("-"); S_ON_TARGET+=("-"); S_DROPPED+=("-")
-      S_PRESENT_P50+=("-"); S_PRESENT_P99+=("-"); S_AUDIO+=("-")
+      S_PRESENT_P50+=("-"); S_PRESENT_P99+=("-"); S_INPUT_SAMPLES+=("-")
+      S_INPUT_P50+=("-"); S_AUDIO+=("-")
       S_RSS_MB+=("-"); S_RSS_KB+=("")
       continue
     fi
@@ -473,6 +511,14 @@ if [[ "$SOAK_MODE" -eq 1 ]]; then
     dropped="${SOAK[dropped_frames]:-?}"
     present_p50="$(ns_to_ms "${SOAK[present_p50_ns]:-0}")"
     present_p99="$(ns_to_ms "${SOAK[present_p99_ns]:-0}")"
+    input_samples="-"
+    input_p50="-"
+    input_p99="-"
+    if [[ -n "${SOAK[input_to_present_samples]:-}" ]]; then
+      input_samples="${SOAK[input_to_present_samples]}"
+      input_p50="$(ns_to_ms "${SOAK[input_to_present_p50_ns]:-0}")"
+      input_p99="$(ns_to_ms "${SOAK[input_to_present_p99_ns]:-0}")"
+    fi
     audio="${SOAK[audio_stats]-?}"
     rss_kb="$(read_rss_kb "$time_file" || true)"
     rss_mb="-"
@@ -499,12 +545,26 @@ if [[ "$SOAK_MODE" -eq 1 ]]; then
       awk -v c="$cadence" -v m="$MIN_CADENCE_PCT" 'BEGIN { exit !((c + 0) < (m + 0)) }'; then
       FAIL_REASONS+=("run $i: cadence ${cadence}% < ${MIN_CADENCE_PCT}%")
     fi
+    if [[ -n "$MAX_INPUT_P99_MS" ]]; then
+      if [[ -z "${SOAK[input_to_present_p99_ns]:-}" ]]; then
+        FAIL_REASONS+=("run $i: input_to_present_p99_ns missing (required by --max-input-p99-ms)")
+      elif awk -v ns="${SOAK[input_to_present_p99_ns]}" -v t="$MAX_INPUT_P99_MS" 'BEGIN { exit !((ns + 0) > (t + 0) * 1000000.0) }'; then
+        FAIL_REASONS+=("run $i: input-to-present p99 ${input_p99} ms > ${MAX_INPUT_P99_MS} ms")
+      fi
+    fi
 
     S_BACKEND+=("$backend"); S_FRAMES+=("$frames_seen"); S_DURATION+=("$duration_ms")
     S_WALL+=("$wall_ms"); S_WALL_P50+=("$wall_p50"); S_WALL_P99+=("$wall_p99")
     S_FPS_P50+=("$fps_p50"); S_FPS_P99+=("$fps_p99"); S_FPS_MEAN+=("$fps_mean")
     S_CADENCE+=("$cadence"); S_ON_TARGET+=("$on_target"); S_DROPPED+=("$dropped")
-    S_PRESENT_P50+=("$present_p50"); S_PRESENT_P99+=("$present_p99"); S_AUDIO+=("$audio")
+    S_PRESENT_P50+=("$present_p50"); S_PRESENT_P99+=("$present_p99")
+    S_INPUT_SAMPLES+=("$input_samples")
+    if [[ "$input_p50" == "-" ]]; then
+      S_INPUT_P50+=("-")
+    else
+      S_INPUT_P50+=("$input_p50/$input_p99")
+    fi
+    S_AUDIO+=("$audio")
     S_RSS_MB+=("$rss_mb"); S_RSS_KB+=("$rss_kb")
   done
 
@@ -523,15 +583,16 @@ if [[ "$SOAK_MODE" -eq 1 ]]; then
   echo "rom: $ROM_PATH"
   echo "mode: soak | seconds: $SOAK_SECONDS | runs: $RUNS | timeout: ${TIMEOUT}s"
   echo
-  echo "| run | backend | frames | duration ms | wall ms/f | wall p50/p99 ms | FPS p50/p99/mean | cadence % | on-target/dropped | present p50/p99 ms | audio | RSS MB |"
-  echo "|---:|---|---:|---:|---:|---|---:|---:|---|---:|---|---:|"
+  echo "| run | backend | frames | duration ms | wall ms/f | wall p50/p99 ms | FPS p50/p99/mean | cadence % | on-target/dropped | present p50/p99 ms | input->present n | input->present p50/p99 ms | audio | RSS MB |"
+  echo "|---:|---|---:|---:|---:|---|---:|---:|---|---:|---:|---|---:|---|---:|"
   for ((i = 0; i < RUNS; i++)); do
-    printf '| %d | %s | %s | %s | %s | %s/%s | %s/%s/%s | %s | %s/%s | %s/%s | %s | %s |\n' \
+    printf '| %d | %s | %s | %s | %s | %s/%s | %s/%s/%s | %s | %s/%s | %s/%s | %s | %s | %s | %s |\n' \
       "$((i + 1))" "${S_BACKEND[$i]}" "${S_FRAMES[$i]}" "${S_DURATION[$i]}" \
       "${S_WALL[$i]}" "${S_WALL_P50[$i]}" "${S_WALL_P99[$i]}" \
       "${S_FPS_P50[$i]}" "${S_FPS_P99[$i]}" "${S_FPS_MEAN[$i]}" \
       "${S_CADENCE[$i]}" "${S_ON_TARGET[$i]}" "${S_DROPPED[$i]}" \
-      "${S_PRESENT_P50[$i]}" "${S_PRESENT_P99[$i]}" "${S_AUDIO[$i]}" "${S_RSS_MB[$i]}"
+      "${S_PRESENT_P50[$i]}" "${S_PRESENT_P99[$i]}" "${S_INPUT_SAMPLES[$i]}" \
+      "${S_INPUT_P50[$i]}" "${S_AUDIO[$i]}" "${S_RSS_MB[$i]}"
   done
   echo
   if [[ "$RUNS" -gt 1 && -n "${S_RSS_KB[0]:-}" && -n "${S_RSS_KB[$((RUNS - 1))]:-}" && "${S_RSS_KB[0]}" =~ ^[0-9]+$ && "${S_RSS_KB[$((RUNS - 1))]}" =~ ^[0-9]+$ ]]; then

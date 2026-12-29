@@ -213,7 +213,7 @@ else
 fi
 
 RUST_SHA=""
-if [[ -f "$RUST_BIN" ]]; then
+if [[ "$UPDATE" -eq 1 ]]; then
   RUST_SHA="$(sha256sum "$RUST_BIN" | awk '{print $1}')"
 fi
 

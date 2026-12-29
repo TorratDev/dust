@@ -394,8 +394,10 @@ adb shell am start -n com.torratdev.dust/.MainActivity
 - **Limitations**: Windows-style/odd ROM names are sanitized to
   `[A-Za-z0-9_-]` with other characters replaced by `_`; the bundled asset is
   always `game.sav` even if a directory is passed via the `rom` extra (only the
-  file name is used); battery kinds are auto-detected by the core from the ROM
-  header, so a sidecar alone cannot change the backup type; raw savestates are
+  file name is used); battery kinds are auto-detected by the core by reading the
+  ROM game code at `0xC..0xF` and looking it up in the embedded `game_db`
+  table (not a header-byte heuristic; unknown/homebrew and NAND titles yield
+  `NONE`), so a sidecar alone cannot change the backup type; raw savestates are
   Android-local and not interoperable with desktop `DSLS` slot files; no
   save-slot browser/preview UI, delete UI trigger, or cloud backup. None of
   these storage paths, fsync/rename behavior, or lifecycle flushes have been

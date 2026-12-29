@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# Full verification: Blood check + tests, native Blood/Rust ROM parity, WASM E2E.
+# Full verification: Blood check + tests, frozen golden oracle, WASM E2E.
+# Legacy Blood vs Rust parity is opt-in via --rust-parity or DUST_VERIFY_RUST=1.
 set -euo pipefail
 
+CALLER_PWD="$PWD"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -n "${BLOOD_026_BIN:-}" && "$BLOOD_026_BIN" != /* ]]; then
+  BLOOD_026_BIN="$CALLER_PWD/$BLOOD_026_BIN"
+fi
 cd "$ROOT"
 
 FRAMES=30
@@ -10,6 +15,10 @@ FRAMES_EXPLICIT=0
 SKIP_WASM=0
 SKIP_ORACLE=0
 QUICK=0
+RUST_PARITY=0
+if [[ "${DUST_VERIFY_RUST:-0}" == "1" ]]; then
+  RUST_PARITY=1
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -36,13 +45,20 @@ while [[ $# -gt 0 ]]; do
       QUICK=1
       shift
       ;;
+    --rust-parity)
+      RUST_PARITY=1
+      shift
+      ;;
     -h|--help)
-      echo "usage: tools/verify_all.sh [--skip-wasm] [--skip-oracle] [--frames N] [--quick]"
+      echo "usage: tools/verify_all.sh [--skip-wasm] [--skip-oracle] [--frames N] [--quick] [--rust-parity]"
       echo
-      echo "  --frames N     Frames per ROM parity run (default: 30)."
+      echo "  --frames N     Frames per ROM run (default: 30). The frozen golden oracle"
+      echo "                 only runs when frames is 30 (otherwise it is SKIP)."
       echo "  --skip-wasm    Skip the WASM build and Node E2E checks."
       echo "  --skip-oracle  Skip the frozen golden oracle (Blood vs golden_oracle.json)."
-      echo "  --quick        Fast pass: 5 frames (unless --frames given) and skip WASM."
+      echo "  --quick        Fast pass: 5 frames (unless --frames given), skip WASM and oracle."
+      echo "  --rust-parity  Legacy opt-in: build Rust bench and compare the 5 ROMs vs Rust"
+      echo "                 (also DUST_VERIFY_RUST=1). Default is Blood-only + frozen oracle."
       exit 0
       ;;
     *)
@@ -59,26 +75,44 @@ fi
 
 if [[ "$QUICK" -eq 1 ]]; then
   SKIP_WASM=1
+  SKIP_ORACLE=1
   if [[ "$FRAMES_EXPLICIT" -eq 0 ]]; then
     FRAMES=5
   fi
 fi
 
-if ! command -v blood >/dev/null 2>&1 && [[ -x "$HOME/.blood/bin/blood" ]]; then
-  export PATH="$HOME/.blood/bin:$PATH"
-fi
-if ! command -v blood >/dev/null 2>&1; then
-  echo "error: blood not found in PATH or ~/.blood/bin" >&2
+BLOOD_026=""
+FOUND_BLOOD_VERSIONS=()
+for candidate in \
+  "${BLOOD_026_BIN:-}" \
+  "$(command -v blood 2>/dev/null || true)" \
+  /tmp/opencode/bloodtc/.toolchain/0.0.26/blood \
+  "$HOME/.blood/bin/blood"; do
+  [[ -n "$candidate" && -x "$candidate" ]] || continue
+  candidate="$(readlink -f -- "$candidate" 2>/dev/null || true)"
+  [[ -n "$candidate" && -x "$candidate" ]] || continue
+  version="$("$candidate" --version 2>&1 | head -n 1 || true)"
+  if [[ "$version" =~ ^blood[[:space:]]+0\.0\.26([[:space:]]|$) ]]; then
+    BLOOD_026="$candidate"
+    break
+  fi
+  FOUND_BLOOD_VERSIONS+=("$candidate: ${version:-<no version output>}")
+done
+if [[ -z "$BLOOD_026" ]]; then
+  if [[ ${#FOUND_BLOOD_VERSIONS[@]} -gt 0 ]]; then
+    found_list="$(printf '%s; ' "${FOUND_BLOOD_VERSIONS[@]}")"
+    found_list="${found_list%; }"
+    echo "error: Blood 0.0.26 required (found $found_list); set BLOOD_026_BIN or install Blood 0.0.26" >&2
+  else
+    echo "error: Blood 0.0.26 not found (set BLOOD_026_BIN or add Blood 0.0.26 to PATH)" >&2
+  fi
   exit 1
 fi
-
-# workspace.blood pins 0.0.26; newer toolchains require opting into the local pin.
-if [[ -z "${BLOOD_TOOLCHAIN:-}" ]]; then
-  BLOOD_VERSION="$(blood --version 2>&1 | head -n 1)"
-  if [[ "$BLOOD_VERSION" != *"0.0.26"* ]]; then
-    export BLOOD_TOOLCHAIN=local
-  fi
+if [[ "$BLOOD_026" == /tmp/opencode/bloodtc/.toolchain/0.0.26/blood ]]; then
+  export BLOOD_STD_STORE="${BLOOD_STD_STORE:-/tmp/opencode/bloodtc/.toolchain/0.0.26/std-store}"
 fi
+export PATH="$(dirname "$BLOOD_026"):$PATH"
+export BLOOD_026_BIN="$BLOOD_026"
 if [[ -z "${BLOOD_CC:-}" && -x /tmp/opencode/llvm/bin/wgpu-clang ]]; then
   export BLOOD_CC=/tmp/opencode/llvm/bin/wgpu-clang
 fi
@@ -142,14 +176,15 @@ run_stage() {
 }
 
 echo "## Toolchain"
-echo "- blood: $(blood --version 2>&1 | head -n 1)"
+echo "- blood: $("$BLOOD_026" --version 2>&1 | head -n 1)"
 echo "- BLOOD_TOOLCHAIN: ${BLOOD_TOOLCHAIN:-default}"
 echo "- frames: $FRAMES"
+echo "- rust parity: $([[ "$RUST_PARITY" -eq 1 ]] && echo enabled || echo disabled)"
 echo
 
 # 1-2. Blood typecheck and unit tests (always attempt both).
-run_stage "blood check --all-errors" blood check --all-errors || true
-run_stage "blood test" blood test || true
+run_stage "blood check --all-errors" "$BLOOD_026" check --all-errors || true
+run_stage "blood test" "$BLOOD_026" test || true
 
 # 3. Homebrew ROMs.
 mkdir -p "$ROMS_DIR"
@@ -164,23 +199,28 @@ else
   record "generate homebrew ROMs" OK
 fi
 
-# 4-5. Native benchmarks.
+# 4-5. Native benchmarks (Rust is only built/touched with --rust-parity).
 BLOOD_BUILT=0
 RUST_BUILT=0
 mkdir -p target
-if run_stage "build Blood bench" blood build dust_bench_cli.main --release -o "$BLOOD_BIN"; then
+if run_stage "build Blood bench" "$BLOOD_026" build dust_bench_cli.main --release -o "$BLOOD_BIN"; then
   BLOOD_BUILT=1
 fi
-if [[ -x "$RUST_BIN" ]]; then
-  echo "==> Rust bench already built: $RUST_BIN"
-  record "build Rust bench" OK
-  RUST_BUILT=1
-elif run_stage "build Rust bench" cargo build --release --manifest-path rust-bench/Cargo.toml; then
-  RUST_BUILT=1
+if [[ "$RUST_PARITY" -eq 1 ]]; then
+  if [[ -x "$RUST_BIN" ]]; then
+    echo "==> Rust bench already built: $RUST_BIN"
+    record "build Rust bench" OK
+    RUST_BUILT=1
+  elif run_stage "build Rust bench" cargo build --release --manifest-path rust-bench/Cargo.toml; then
+    RUST_BUILT=1
+  fi
 fi
 
-# 6. ROM parity.
-if [[ "$BLOOD_BUILT" -eq 1 && "$RUST_BUILT" -eq 1 ]]; then
+# 6. Legacy Blood vs Rust ROM parity (opt-in).
+if [[ "$RUST_PARITY" -eq 0 ]]; then
+  echo "==> skipping Rust parity (Blood-only default; opt in with --rust-parity or DUST_VERIFY_RUST=1)"
+  record "Rust parity" SKIP
+elif [[ "$BLOOD_BUILT" -eq 1 && "$RUST_BUILT" -eq 1 ]]; then
   for rom in "${REQUIRED_ROMS[@]}"; do
     rom_path="$ROMS_DIR/$rom"
     echo "==> parity: $rom (frames=$FRAMES)"
@@ -208,7 +248,7 @@ fi
 
 # 7. Frozen golden oracle (Blood vs Rust baseline, no Rust required).
 if [[ "$SKIP_ORACLE" -eq 1 ]]; then
-  echo "==> skipping oracle golden (--skip-oracle)"
+  echo "==> skipping oracle golden (oracle SKIP)"
   record "oracle golden" SKIP
 elif [[ ! -f tools/verify_oracle.sh || ! -f tools/golden_oracle.json ]]; then
   echo "==> skipping oracle golden (tools/verify_oracle.sh or tools/golden_oracle.json missing)"
@@ -220,19 +260,8 @@ elif [[ "$BLOOD_BUILT" -ne 1 || ! -x "$BLOOD_BIN" ]]; then
   echo "==> oracle golden (Blood bench binary unavailable)"
   record "oracle golden" FAIL
 else
-  ORACLE_BLOOD="${BLOOD_026_BIN:-}"
-  if [[ -z "$ORACLE_BLOOD" ]]; then
-    if [[ -x /tmp/opencode/bloodtc/.toolchain/0.0.26/blood ]]; then
-      ORACLE_BLOOD=/tmp/opencode/bloodtc/.toolchain/0.0.26/blood
-    else
-      ORACLE_BLOOD="$(command -v blood)"
-    fi
-  fi
-  if [[ -z "${BLOOD_STD_STORE:-}" && -d /tmp/opencode/bloodtc/.toolchain/0.0.26/std-store ]]; then
-    BLOOD_STD_STORE=/tmp/opencode/bloodtc/.toolchain/0.0.26/std-store
-  fi
   run_stage "oracle golden" env \
-    BLOOD_026_BIN="$ORACLE_BLOOD" \
+    BLOOD_026_BIN="$BLOOD_026" \
     BLOOD_STD_STORE="${BLOOD_STD_STORE:-}" \
     BLOOD_CC="${BLOOD_CC:-}" \
     PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-}" \
@@ -246,7 +275,7 @@ if [[ "$SKIP_WASM" -eq 1 ]]; then
   echo "==> skipping WASM (--skip-wasm/--quick)"
   record "WASM build + E2E" SKIP
 else
-  if run_stage "build dust_wasm" blood build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full -o "$WASM_BIN"; then
+  if run_stage "build dust_wasm" "$BLOOD_026" build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full -o "$WASM_BIN"; then
     cp "$WASM_BIN" packages/wasm/web/dust_blood.wasm
     run_stage "E2E WASM core" node packages/wasm/run_e2e_wasm.mjs "$WASM_BIN" || true
     run_stage "E2E WASM ROMs" node packages/wasm/run_e2e_wasm_rom.mjs "$WASM_BIN" || true

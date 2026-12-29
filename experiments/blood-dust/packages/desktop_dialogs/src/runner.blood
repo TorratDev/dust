@@ -120,6 +120,24 @@ pub fn probe_flags() -> DialogFlags needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+// Pure target fallback for host_env(), kept injectable for tests.
+priv fn env_with_target_fallback(env: std.Map<str, str>, target: std.os.Os) -> std.Map<str, str> {
+    let out: std.Map<str, str> = std.Map.new()
+    let keys = env.keys_view()
+    let vals = env.values_view()
+    for i in 0u64..keys.len() {
+        out.insert(keys[i].clone(), vals[i].clone())
+    }
+    if out.lookup("OS") is .None && out.lookup("OSTYPE") is .None {
+        match target {
+            .MacOs => out.insert("OS", "macos")
+            .Windows => out.insert("OS", "Windows_NT")
+            .Linux | .Wasm => {}
+        }
+    }
+    out
+}
+
 // Reads only the environment variables select_backend inspects.
 pub fn host_env() -> std.Map<str, str> needs { std.sys.Env } {
     let m: std.Map<str, str> = std.Map.new()
@@ -141,14 +159,7 @@ pub fn host_env() -> std.Map<str, str> needs { std.sys.Env } {
             .None => {}
         }
     }
-    if m.lookup("OS") is .None && m.lookup("OSTYPE") is .None {
-        match std.os.target() {
-            .MacOs => m.insert("OS", "macos")
-            .Windows => m.insert("OS", "Windows_NT")
-            .Linux | .Wasm => {}
-        }
-    }
-    m
+    env_with_target_fallback(m, std.os.target())
 }
 
 pub fn host_options() -> DialogOptions needs { std.sys.Env, std.sys.Fs } {

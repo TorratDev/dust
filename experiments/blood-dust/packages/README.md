@@ -11,9 +11,17 @@ Run from `experiments/blood-dust/`.
 
 ### Requirements
 
-- **Blood `0.0.26`** (`workspace.blood` fixes `toolchain: "0.0.26"`). Scripts prefer
-  `BLOOD_026_BIN` / `/tmp/opencode/bloodtc/.toolchain/0.0.26/blood`, then `blood` on
-  `PATH`, and set `BLOOD_TOOLCHAIN=local` when needed. CI sets `BLOOD_TOOLCHAIN=local` at
+- **Blood `0.0.26`** (`workspace.blood` fixes `toolchain: "0.0.26"`). `verify_all.sh` and
+  `bench.sh` require exact `0.0.26`, probing `BLOOD_026_BIN`, `blood` on `PATH`,
+  `/tmp/opencode/bloodtc/.toolchain/0.0.26/blood`, then `~/.blood/bin/blood` (failing if
+  only another version exists). `bench_desktop.sh` uses `$HOME/.blood/bin/blood` then
+  `blood` on `PATH`. Packaging/Android and other verify scripts use `BLOOD_BIN`
+  (or `BLOOD_026_BIN`) with their own fallbacks (e.g. `/tmp/.../0.0.26/blood`,
+  `$HOME/.blood/bin/blood`, `blood` on `PATH`); the desktop verify/bench/soak/package
+  scripts prefer `BLOOD_026_BIN` then `/tmp/.../0.0.26/blood` then `PATH` (some accept
+  any version; `platform/android/build_apk.sh --check` enforces exact 0.0.26). Other
+  scripts default `BLOOD_TOOLCHAIN=local`; `verify_all.sh`/`bench.sh` do not set
+  `BLOOD_TOOLCHAIN`. CI sets `BLOOD_TOOLCHAIN=local` at
   job level and `BLOOD_CC: clang-19` per step only on typecheck/tests, the `desktop_ui`
   build, and `ci_checks`; it caches `~/.blood` with key `blood-toolchain-0.0.26-...` and
   fails in `Verify Blood toolchain version` if `blood --version` is not `0.0.26`. CI installs
@@ -46,7 +54,10 @@ Run from `experiments/blood-dust/`.
   packages/wasm/web/tests/test_browser.mjs target/dust_blood.wasm
   target/roms/homebrew_ds.nds` from `experiments/blood-dust` with
   `DUST_BROWSER_BIN` from the `chrome-path` output; workflow YAML/run blocks
-  validated locally, Actions not executed locally.
+  validated locally, Actions not executed locally. CI is Blood-only by default
+  (frozen oracle in `ci_checks`, `bench_desktop_ui`, WASM E2E); legacy Rust
+  toolchain/build/bench/parity steps are opt-in only via manual
+  `workflow_dispatch` with `rust_parity=true`.
 
 ### Build and run `desktop_ui`
 
@@ -102,9 +113,10 @@ tools/verify_android.sh                     # JNI stub + C ABI + Android static 
 platform/android/build_apk.sh --help        # arm64 debug APK driver (--check prereq offline; --build/--out-dir)
 platform/android/build_apk.sh --check       # hosts Linux x86_64/macOS (Windows rejected); exact release tokens Blood 0.0.26 + NDK API 28 + SDK android-35/build-tools 35.0.0 + JDK 17+ + Gradle 8.9+ (AGP 8.7.3), macOS JDK fallback; real APK not built here
 
-# Full verification (check + tests + 5-ROM parity + oracle + WASM E2E)
+# Full verification (Blood-only default: check + tests + frozen oracle + WASM E2E)
 tools/verify_all.sh                         # --quick, --skip-wasm, --skip-oracle, --frames N
 tools/verify_all.sh --skip-oracle
+tools/verify_all.sh --rust-parity           # legacy opt-in: + Rust build/5-ROM parity (DUST_VERIFY_RUST=1)
 
 # CI supplement: C ABI, oracle, C smokes (audio/gamepad/GPU/presence), web test_server, check_static, GDB/control + control CLI E2E, desktop_ui, packaging static+smoke
 tools/ci_checks.sh
@@ -126,8 +138,9 @@ tools/package_desktop_ui.sh --version 0.1.0
 tools/package_desktop_ui.sh --skip-build --version 0.1.0 --out-dir target/dist
 
 # Legacy SDL2 / Rust comparison benches
-./bench.sh                                  # --suite ds --runs 7 --skip-wasm, --rom ...
-./bench_desktop.sh --rom-homebrew --frames 30 --runs 3
+./bench.sh --with-rust                      # opt-in (BENCH_WITH_RUST=1); --suite ds --runs 7 --skip-wasm, --rom ...
+./bench_desktop.sh --rom-homebrew --frames 30 --runs 3   # Blood-only default; add --with-rust/BENCH_WITH_RUST=1
+# --skip-rust-desktop is an alias for the Blood-only default in bench_desktop.sh
 ```
 
 ## Package index
@@ -147,20 +160,20 @@ invented here.
 | `sys_shim` | `dust_sys_shim` | C shim for atomics, ucontext PC, NCE host entry | FFI `dust_atomic_*`, `dust_ucontext_*`, `dust_nce_*`; C `c/dust_shim.c` | `blood test sys_shim`; `src/tests.blood` | Core support |
 | `cabi` | `dust_cabi` | C ABI for DS/3DS/Switch: core lifecycle, input, frame, layout, savestate, memory, battery, audio | deps `dust_common`/`dust_ds`/`dust_ctr`/`dust_nx`; FFI symbols `dust_core_*` | `test_cabi.c`; run via `tools/ci_checks.sh`; builds `libdust_blood_core.so` + `dust_core.h` | Shared ABI |
 | `bench-cli` | `dust_bench_cli` | Unified bench/ROM CLI (`--verify`, `--suite`, `--rom`) and `print_bench` | deps `dust_common`/`dust_ds`/`dust_ctr`/`dust_nx`/`dust_nx_jit`; `ffi: Ffi {}` | `blood build dust_bench_cli.main --release ...`; no `tests.blood`; exercised by `bench.sh`/`verify_all.sh` | Tool |
-| `wasm` | `dust_wasm` | WASM bundle (`dust_wasm_create/set_input/run_frame/reset/main_ram/save_state/load_state`, backup/save/60f exports) and static web shell/PWA assets under `web/` (`index.html`, `app.js`, `sw.js`, `manifest.webmanifest`, `dust_blood.wasm`) | deps `dust_common`/`dust_ds`/`dust_ctr`/`dust_nx`; FFI export symbols, `ld_flags: ["--export-memory"]` | `node packages/wasm/run_e2e_wasm.mjs target/dust_blood.wasm`, `node packages/wasm/run_e2e_wasm_rom.mjs target/dust_blood.wasm`; `python3 packages/wasm/web/check_static.py`; `python3 packages/wasm/web/server.py`; `node packages/wasm/web/tests/test_browser.mjs` (raw-CDP Chromium E2E; reads `DevToolsActivePort` with stderr fallback, cleans up browser/server/temp on SIGINT/SIGTERM, asserts `dust-homebrew_ds-*` screenshot); no `tests.blood` | F4 web shell; CI builds with `--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full`; Node E2E + static/server checks in CI; browser E2E runs in `verify_web.sh` locally (`SKIP` distinct from `OK` without Chromium unless `DUST_REQUIRE_BROWSER=1`; `--skip-build` respects `DUST_WASM`/`DUST_ROMS_DIR`, build mode uses freshly built target paths; ROM-generation failure prints `RESULT: FAIL`; verified Brave direct PASS, `--skip-build` PASS, browser-less PATH `SKIP` PASS, `DUST_REQUIRE_BROWSER=1` FAIL, custom paths PASS, forced ROM failure `RESULT: FAIL`, SIGTERM cleanup exit 143 no leftovers) and in CI after WASM Node E2E when Blood is available (`browser-actions/setup-chrome@v1` + `DUST_REQUIRE_BROWSER=1`; workflow YAML/run blocks validated locally, Actions not executed locally); real PWA OS install/Firefox/Safari manual/unverified |
+| `wasm` | `dust_wasm` | WASM bundle (`dust_wasm_create/set_input/run_frame/reset/main_ram/save_state/load_state`, backup/save/60f exports) and static web shell/PWA assets under `web/` (`index.html`, `app.js`, `sw.js`, `manifest.webmanifest`, `dust_blood.wasm`) | deps `dust_common`/`dust_ds`/`dust_ctr`/`dust_nx`; FFI export symbols, `ld_flags: ["--export-memory"]` | `node packages/wasm/run_e2e_wasm.mjs target/dust_blood.wasm`, `node packages/wasm/run_e2e_wasm_rom.mjs target/dust_blood.wasm`; `python3 packages/wasm/web/check_static.py`; `python3 packages/wasm/web/server.py`; `node packages/wasm/web/tests/test_browser.mjs` (raw-CDP Chromium E2E; reads `DevToolsActivePort` with stderr fallback, cleans up browser/server/temp on SIGINT/SIGTERM, asserts `dust-homebrew_ds-*` screenshot); no `tests.blood` | F4 web shell; CI builds with `--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full`; Node E2E + static/server checks in CI; browser E2E runs in `verify_web.sh` locally (`SKIP` distinct from `OK` without Chromium unless `DUST_REQUIRE_BROWSER=1`; `--skip-build` respects `DUST_WASM`/`DUST_ROMS_DIR`, build mode uses freshly built target paths; ROM-generation failure prints `RESULT: FAIL`; verified Brave direct PASS, `--skip-build` PASS, browser-less PATH `SKIP` PASS, `DUST_REQUIRE_BROWSER=1` FAIL, custom paths PASS, forced ROM failure `RESULT: FAIL`, SIGTERM cleanup exit 143 no leftovers) and in CI after WASM Node E2E when Blood is available (`browser-actions/setup-chrome@v1` + `DUST_REQUIRE_BROWSER=1`; workflow YAML/run blocks validated locally, Actions not executed locally); browser E2E also stubs suspended `AudioContext`/`AudioWorkletNode` for bounded 250 ms initial resume, persistent gesture listeners (retry across gestures; removed on running/context replacement/`addModule` failure; actual add/remove), 500 ms pending timeout retry, rejection fallback and `addModule` failure close/reset/retry; real PWA OS install/Firefox/Safari and real Safari/Firefox autoplay gesture behavior manual/unverified |
 | `wasm-bench` | `dust_wasm_bench` | Pure WASM benchmark exports `bench_ds`/`bench_ctr`/`bench_nx` | deps `dust_ds`/`dust_ctr`/`dust_nx`; FFI export symbols | `node packages/wasm-bench/run_wasm.mjs`; no `tests.blood` | Tool |
-| `desktop` | `dust_desktop` | Legacy SDL2 desktop frontend and benchmark fallback | deps `dust_common`/`dust_ds`; FFI `dust_sdl_*`, C `SDL2` (`c/sdl2_shim.c`) | `blood build dust_desktop.main`; `src/tests.blood`; `bench_desktop.sh` | Legacy fallback until F5 |
+| `desktop` | `dust_desktop` | Legacy SDL2 desktop frontend and benchmark fallback | deps `dust_common`/`dust_ds`; FFI `dust_sdl_*`, C `SDL2` (`c/sdl2_shim.c`) | `blood build dust_desktop.main`; `src/tests.blood`; `bench_desktop.sh` (Blood-only default; Rust comparison opt-in) | Legacy fallback until F5 |
 
 ### Desktop app, UI and host services (F0)
 
 | Package | Name | Role | Deps / FFI | Key commands / tests | Status |
 |---|---|---|---|---|---|
-| `desktop_ui` | `dust_desktop_ui` | Blood-first desktop app entry (`dust_desktop_ui.main`): official `ui` scene/app, emulation thread, config/log/input/hub/saves/diagnostics/screenshots, native ROM/folder dialogs, optional Discord presence, interactive soak (`--soak-seconds`), DS full app + 3DS/Switch software modes | deps `dust_common`/`dust_ds`/`dust_ctr`/`dust_nx`, `desktop_console`/`desktop_console_ui`, `desktop_audio`, `desktop_gamepad`, `desktop_core`, `desktop_config`, `desktop_input`, `desktop_log`, `desktop_saves`, `desktop_png`, `desktop_hub`, `desktop_recents`, `desktop_debug`, `desktop_diagnostics`, `desktop_dialogs`, `desktop_presence`, `desktop_presence_ipc`, official `ui` (`allow_ffi`, live-relayout callback) and `ui.tokens` | `blood build dust_desktop_ui.main --release --opt 3 --lto full -o target/dust-desktop-ui`; `src/tests.blood` (117 test blocks); `tools/verify_desktop_ui.sh`, `bench_desktop_ui.sh`, `soak_desktop_ui.sh`, `smoke_desktop_ui_interactive.sh` | Active main app; ROM/folder dialogs wired (`desktop_dialogs`); optional Discord presence wired in DS and console-session loops (`--discord-client-id`/`DUST_DISCORD_CLIENT_ID`/`--no-presence`) with fake-transport tests only (real Discord untested); `desktop_cli`/`desktop_control`/`desktop_gdb` not wired; 3DS/Switch hub/saves/debug/audio remain DS-only, but console interactive logging is wired (`LogBuffer` with config/rom/window/`ui: exit` lines, `--log` flush, diagnostics log summary); console sessions load config for startup logging and diagnostics runtime fields (config UI/overrides for console input remain DS-only); interactive smoke PASS locally (Xvfb+xdotool), CI runs strict; interactive soak short 5 s Xvfb PASS, sustained 15–30 min/hardware p99 pending |
+| `desktop_ui` | `dust_desktop_ui` | Blood-first desktop app entry (`dust_desktop_ui.main`): official `ui` scene/app, emulation thread, config/log/input/hub/saves/diagnostics/screenshots, native ROM/folder dialogs, optional Discord presence, interactive soak (`--soak-seconds`), DS full app + 3DS/Switch software modes | deps `dust_common`/`dust_ds`/`dust_ctr`/`dust_nx`, `desktop_console`/`desktop_console_ui`, `desktop_audio`, `desktop_gamepad`, `desktop_core`, `desktop_config`, `desktop_input`, `desktop_log`, `desktop_saves`, `desktop_png`, `desktop_hub`, `desktop_recents`, `desktop_debug`, `desktop_diagnostics`, `desktop_dialogs`, `desktop_presence`, `desktop_presence_ipc`, official `ui` (`allow_ffi`, live-relayout callback) and `ui.tokens` | `blood build dust_desktop_ui.main --release --opt 3 --lto full -o target/dust-desktop-ui`; `src/tests.blood` (118 test blocks); `tools/verify_desktop_ui.sh`, `bench_desktop_ui.sh`, `soak_desktop_ui.sh`, `smoke_desktop_ui_interactive.sh` | Active main app; ROM/folder dialogs wired (`desktop_dialogs`); optional Discord presence wired in DS and console-session loops (`--discord-client-id`/`DUST_DISCORD_CLIENT_ID`/`--no-presence`) with fake-transport tests only (real Discord untested); `desktop_cli`/`desktop_control`/`desktop_gdb` not wired; 3DS/Switch hub/saves/debug/audio remain DS-only, but console interactive logging is wired (`LogBuffer` with config/rom/window/`ui: exit` lines, `--log` flush, diagnostics log summary); console sessions load config for startup logging and diagnostics runtime fields (config UI/overrides for console input remain DS-only); interactive smoke PASS locally (Xvfb+xdotool), CI runs strict; interactive soak short 5 s Xvfb PASS, sustained 15–30 min/hardware p99 pending |
 | `desktop_core` | `desktop_core` | Worker thread + triple buffer + raw `blood_ui_image` upload | deps `dust_common`/`dust_ds`; FFI `blood_ui_image`, `caps: [.Clock]`, `test_caps: [.Scheduler]` | `blood test desktop_core`; `src/tests.blood` (scheduler-gated stress tests; prior timing flake was test deadline, now resolved with a longer guard) | Wired in `desktop_ui` |
 | `desktop_console` | `desktop_console` | Multi-console software headless session (DS/3DS/Switch) | deps `dust_common`/`dust_ds`/`dust_ctr`/`dust_nx` | `blood test desktop_console`; `src/tests.blood` | Used by `desktop_console_ui`/`desktop_ui` |
 | `desktop_console_ui` | `desktop_console_ui` | Official-`ui` adapter for console sessions | deps `desktop_console`/`dust_common`, official `ui` (`allow_ffi`) and `ui.tokens` | `blood test desktop_console_ui`; `src/tests.blood` | Used by `desktop_ui` (3DS/Switch) |
-| `desktop_audio` | `desktop_audio` | ALSA S16 stereo 32.768 kHz stream, ring/DRC, volume/mute/pause/fast-forward, sync pacing | FFI `desktop_audio_*`; Linux C `c/desktop_audio_alsa.c`, libs `asound`/`pthread`; macOS/Windows C `c/desktop_audio_null.c` (no libs) | `packages/desktop_audio/build.sh`; `blood test desktop_audio`; `src/tests.blood` + C smoke | Wired in `desktop_ui`; Linux interactive audio untested on real hardware; macOS/Windows null backend returns open error (UI muted, no sound until native CoreAudio/WASAPI) |
-| `desktop_gamepad` | `desktop_gamepad` | Linux `evdev` gamepad polling/hotplug; null backend on macOS/Windows | deps `dust_common`; FFI `dust_gamepad_*`; Linux C `c/evdev_gamepad.c`, macOS/Windows C `c/gamepad_null.c` (open 0, no devices), C self-test `c/test_gamepad.c` | `blood test desktop_gamepad`; `src/tests.blood`; `packages/desktop_gamepad/build.sh` (builds/runs `c/test_gamepad.c`; `build/` ignored via `.gitignore`; also run by `tools/ci_checks.sh`) | Wired in `desktop_ui`; C self-test passes; physical gamepad untested; no gamepad on macOS/Windows until native backends |
+| `desktop_audio` | `desktop_audio` | ALSA S16 stereo 32.768 kHz stream, ring/DRC, volume/mute/pause/fast-forward, sync pacing | FFI `desktop_audio_*`; Linux C `c/desktop_audio_alsa.c`, libs `asound`/`pthread`; macOS/Windows C `c/desktop_audio_null.c` (no libs) | `packages/desktop_audio/build.sh`; `blood test desktop_audio`; `src/tests.blood` + C smoke ALSA/PCM null (Linux) + `test_desktop_audio_null` | Wired in `desktop_ui`; Linux interactive audio untested on real hardware; macOS/Windows null backend returns open error (UI muted, no sound until native CoreAudio/WASAPI) |
+| `desktop_gamepad` | `desktop_gamepad` | Linux `evdev` gamepad polling/hotplug; null backend on macOS/Windows | deps `dust_common`; FFI `dust_gamepad_*`; Linux C `c/evdev_gamepad.c`, macOS/Windows C `c/gamepad_null.c` (open 0, no devices), C self-tests `c/test_gamepad.c` (Linux evdev) and `c/test_gamepad_null.c` | `blood test desktop_gamepad`; `src/tests.blood`; `packages/desktop_gamepad/build.sh` (Linux builds/runs `c/test_gamepad.c` + `c/test_gamepad_null.c`; non-Linux runs null test only; `build/` ignored via `.gitignore`; also run by `tools/ci_checks.sh`) | Wired in `desktop_ui`; C self-tests pass; physical gamepad untested; no gamepad on macOS/Windows until native backends |
 | `desktop_input` | `desktop_input` | Input bindings/remap/chords/gamepad mapping/router | deps `dust_common` | `blood test desktop_input`; `src/tests.blood` | Wired in `desktop_ui` |
 
 ### Desktop services and tools (F0b–F2)
@@ -179,9 +192,9 @@ invented here.
 | `desktop_dialogs` | `desktop_dialogs` | Native dialog builders/parsers (zenity/kdialog/osascript/PowerShell) + argv `ProcessRunner`/`FakeRunner` with timeout | `caps: [.Process, .Env, .Fs]` | `blood test desktop_dialogs`; `src/tests.blood` | Wired in `desktop_ui` for startup ROM dialog and Hub library folder picker; `host_env` falls back to `std.os.target` when `OS`/`OSTYPE` absent; macOS/Windows execution untested |
 | `desktop_cli` | `desktop_cli` | Pure CLI/env model (`DUST_*`) and parser parity with `desktop_ui` | `caps: []` | `blood test desktop_cli`; `src/tests.blood` | Present, not wired (app uses own parser) |
 | `desktop_presence` | `desktop_presence` | Pure Discord IPC framing, handshake/activity JSON, `UpdateGate` | `caps: []` | `blood test desktop_presence`; `src/tests.blood` | Used by `desktop_presence_ipc` and optional `desktop_ui` presence; untested with real Discord |
-| `desktop_presence_ipc` | `desktop_presence_ipc` | Discord UDS socket shim + `Connection`/`PresenceService`/`PresenceRunner` retry/backoff | deps `desktop_presence`; FFI `desktop_presence_ipc_*`; Linux/macOS C `c/discord_ipc.c`, Windows C `c/discord_ipc_null.c` | `packages/desktop_presence_ipc/build.sh`; `blood test desktop_presence_ipc`; `src/tests.blood` + C smoke `tests/test_discord_ipc.c` | Wired optionally in `desktop_ui` via `PresenceSession` for DS and console sessions (`--discord-client-id`/`DUST_DISCORD_CLIENT_ID`/`--no-presence`); fake-transport tests only; real Discord untested; Windows null backend has no Discord presence |
+| `desktop_presence_ipc` | `desktop_presence_ipc` | Discord UDS socket shim + `Connection`/`PresenceService`/`PresenceRunner` retry/backoff | deps `desktop_presence`; FFI `desktop_presence_ipc_*`; Linux/macOS C `c/discord_ipc.c`, Windows C `c/discord_ipc_null.c` | `packages/desktop_presence_ipc/build.sh`; `blood test desktop_presence_ipc`; `src/tests.blood`; C: Linux runs UDS smoke `tests/test_discord_ipc.c` + `tests/test_discord_ipc_null.c`, non-Linux runs `tests/test_discord_ipc_null.c` only | Wired optionally in `desktop_ui` via `PresenceSession` for DS and console sessions (`--discord-client-id`/`DUST_DISCORD_CLIENT_ID`/`--no-presence`); fake-transport tests only; real Discord untested; Windows null backend has no Discord presence |
 | `desktop_gdb` | `desktop_gdb` | GDB RSP server over TCP/stdio for DS: framing, target.xml, vCont, step/breakpoints, memory | deps `dust_common`/`dust_ds`; FFI `gdb_socket_*`; C `c/gdb_socket.c` | `blood test desktop_gdb`; `src/tests.blood`; `python3 packages/desktop_gdb/tests/smoke.py target/dust-desktop-gdb target/roms/homebrew_ds.nds` | Standalone tool; 15-compatible handshake |
-| `desktop_control` | `dust_desktop_control` | Control daemon: JSON-RPC 2.0 stdio/UDS/MCP/HTTP+SSE, session/debug/memory/register/disasm/screenshot tools; HTTP body cap 16 MiB (413 early if `Content-Length` >16 MiB, declared length retained as sentinel), header cap 64 KiB (431 if header end >64 KiB, exact 65536/65537 tested), bounded early-response finish (`shutdown` write + drain declared body capped <= `MAX_HTTP_DRAIN_BYTES` (16 MiB+1), 250 ms timeout) so queued 413 survives, `LineFramer.take_final` strips trailing CR, `MAX_STATE_BYTES` 544 MiB; HTTP smoke covers inline DS `save_state` (~10 MB base64)/`load_state` and full 16 MiB+1 body 413 with daemon health | deps `dust_common`/`dust_ds`/`desktop_debug`/`desktop_png`; `caps: [.Fs, .Stdio, .Env]`; FFI `dust_uds_*`/`dust_http_*`; C `c/uds_server.c`, `c/http_server.c` | `blood test desktop_control`; `src/tests.blood`; `python3 packages/desktop_control/tests/smoke.py <daemon-bin> <rom.nds>` | Standalone daemon; not wired into app |
+| `desktop_control` | `dust_desktop_control` | Control daemon: JSON-RPC 2.0 stdio/UDS/MCP/HTTP+SSE, session/debug/memory/register/disasm/screenshot tools; HTTP body cap 16 MiB (413 early if `Content-Length` >16 MiB, declared length retained as sentinel), header cap 64 KiB (431 if header end >64 KiB, exact 65536/65537 tested), bounded early-response finish (`shutdown` write + drain declared body capped <= `MAX_HTTP_DRAIN_BYTES` (16 MiB+1), 250 ms timeout) so queued 413 survives, `LineFramer.take_final` strips trailing CR, `LineFramer` line cap `MAX_LINE_BYTES` 16 MiB (exact accepted; over-limit rejected with buffer cleared + `overflow` flag), bounded 4096 B stdio scratch (same as UDS) with over-limit JSON-RPC parse error `-32700` and clean stdio exit/connection close (stdio process exits 0; UDS daemon keeps serving later connections); on UDS, after the `-32700` reply `dust_uds_finish` does `shutdown(SHUT_WR)` + bounded drain/discard (newline/EOF/16 MiB/250 ms monotonic deadline) before `uds_close` so the peer gets the response/EOF without `ECONNRESET`, smoke loops 20 overflow connections + a stalled no-newline connection with bounded timeout (10/10 runs zero resets; shortcut: streaming beyond cap/timeout can still reset), `MAX_STATE_BYTES` 544 MiB; pathless DS `save_state` (~10 MB base64) still supported, HTTP smoke covers pathless `save_state`/`load_state` inline (~10 MB base64) and full 16 MiB+1 body 413 with daemon health | deps `dust_common`/`dust_ds`/`desktop_debug`/`desktop_png`; `caps: [.Fs, .Stdio, .Env]`; FFI `dust_uds_*`/`dust_http_*`; C `c/uds_server.c`, `c/http_server.c` | `blood test desktop_control`; `src/tests.blood`; `python3 packages/desktop_control/tests/smoke.py <daemon-bin> <rom.nds>` | Standalone daemon; not wired into app |
 | `desktop_control_client` | `desktop_control_client` | Pure JSON-RPC, MCP, HTTP/SSE request builders and response parsers (16 MiB response caps) | deps `dust_common` | `blood test desktop_control_client`; `src/tests.blood` | Used by control CLI/IPC |
 | `desktop_control_client_ipc` | `desktop_control_client_ipc` | C11 UDS/TCP socket shim + `ControlTransport`/`HostTransport` adapters; default timeout 30 s; on send `ERR_SOCKET`/`ERR_CLOSED`, `http_exchange` attempts one `recv_http` to surface a queued 413 (falls back to original send error) | deps `desktop_control_client`; FFI `control_socket_*`; C `c/control_socket.c` | `packages/desktop_control_client_ipc/build.sh`; `blood test desktop_control_client_ipc`; `src/tests.blood` + `tests/test_control_socket.c` | Present; real daemon E2E exercised via `desktop_control_cli/tests/smoke.py` in `tools/ci_checks.sh` |
 | `desktop_control_cli` | `desktop_control_cli` | One-shot control CLI over UDS/HTTP with JSON output | deps `dust_common`/`desktop_control_client`/`desktop_control_client_ipc`; `caps: [.Stdio, .Env]` | `blood test desktop_control_cli`; `src/tests.blood`; `python3 packages/desktop_control_cli/tests/smoke.py <cli-bin> <daemon-bin> <rom.nds>` | Present; real daemon E2E smoke run by `tools/ci_checks.sh` |
@@ -213,18 +226,18 @@ platform and remain under their own licenses, with per-platform notes under
 
 ## Known inconsistencies / notes
 
-- Source `test` block counts verified at this update: `desktop_ui` **117**, `desktop_core`
+- Source `test` block counts verified at this update: `desktop_ui` **118**, `desktop_core`
   **11**, `desktop_config` **32**, `desktop_cli` **37**, `desktop_saves` **35**, `desktop_log`
   **23**, `desktop_hub` **97**, `desktop_debug` **36**, `desktop_presence` **15**,
-  `desktop_presence_ipc` **18**, `desktop_dialogs` **22**, `desktop_control` **43**,
-  `desktop_control_client_ipc` **11**. Workspace sources contain **907** `test` blocks (audit JSON
-  `blood_totals.tests` = 907; `desktop_ui` gained tests including soak), and the last complete verified
-  `blood test` run passed **907/907 tests** (`failed=0`, `skipped=0`, `refused=0`, `cached=326`;
+  `desktop_presence_ipc` **18**, `desktop_dialogs` **24**, `desktop_control` **51**,
+  `desktop_control_client_ipc` **11**. Workspace sources contain **918** `test` blocks (audit JSON
+  `blood_totals.tests` = 918; `desktop_ui` gained tests including soak), and the last complete verified
+  `blood test` run passed **918/918 tests** (`failed=0`, `skipped=0`, `refused=0`, `cached=327`;
   `blood check --all-errors` OK, `blood lint` 0 findings in touched/new migration packages
   (`desktop_*`, `wasm`, `android`/`platform`); full workspace has 232 pre-existing findings in
   legacy/untouched packages (`ds` 162, `ctr` 28, `nx` 26, legacy `desktop` 13, `bench-cli` 1,
-  `common` 1, `nx_jit` 1)). Treat counts as snapshots; the
-  workspace total varies with concurrent work.
+  `common` 1, `nx_jit` 1)).
+  Treat counts as snapshots; the workspace total varies with concurrent work.
 - Linux packaging final full-build validation: tarball ~1.6 MB with complete contents
   (`bin/dust-desktop-ui`, `.desktop`, SVG icon, README, LICENSE, THIRD-PARTY-NOTICES, `install.sh`);
   extracted smokes 7/7 (5 DS 30f + 3DS/Switch 5f), `--diagnostics`, `desktop-file-validate`,
@@ -271,22 +284,28 @@ platform and remain under their own licenses, with per-platform notes under
   `--skip-consoles`.
 - Interactive soak `--soak-seconds` (positive integer <=86400) is implemented in `desktop_ui` and
   `soak_desktop_ui.sh` (actual frame periods, absolute-deadline pacing, auto-exit cleanup,
-  `DESKTOP_UI_SOAK` line with `SOAK_SAMPLE_CAP` 262144; harness unsets `DUST_DISCORD_CLIENT_ID`,
-  passes `--no-presence`, isolates `HOME`/`XDG_CONFIG_HOME`/cwd per run without clearing
-  inherited `XDG_DATA_HOME`/`XDG_STATE_HOME`, and does not isolate or copy the battery
-  sidecar `<rom>.sav` beside the ROM (a battery-backed ROM can read/write it across runs),
-  validates `SOAK_DESKTOP_UI_TIMEOUT` as a positive
-  integer with default timeout S+60 s, parses the line and fails if frames<=0,
-  duration is unreasonable (`<` 95 % or S−1 s, whichever is larger, or `>` timeout) or
-  `target_interval_ns<=0`, and validates/applies `--max-p99-ms`/`--min-cadence-pct` as
-  non-negative non-empty numbers). The cap is a prefix for percentiles only (~72.8 min at
-  60 Hz, ~18.2 min at 240 Hz): while `--soak-seconds` accepts up to 86400 (24 h), beyond the
-  cap `frames`, wall totals, `wall_ms_per_frame`, `fps_mean`, `on_target_frames`,
-  `dropped_frames`, and `cadence_pct` still cover the full run, while percentiles
-  (wall/present p50/p99 and derived `fps_p50`/`fps_p99`) cover only the prefix; no warning
-  is emitted above the cap. Use <= ~1 h at 60 Hz for a valid p99. A direct 5 s run under Xvfb passed (~5001 ms, cadence ~86 % on Xvfb;
-  release 7/7 hashes unchanged, 3D `bc52c854...`). Sustained 15–30 min/hardware p99 at 59.8261 Hz
-  is still pending with no long-run result yet; bench mode via `--bench-frames` remains unpaced.
+  `DESKTOP_UI_SOAK` line with `input_to_present_samples/p50_ns/p99_ns` before `audio_stats` and
+  `SOAK_SAMPLE_CAP` 262144, proxy input-to-present from input `t_ns` to host clock after present;
+  diagnostics JSON exposes `pacing.input_to_present_samples/p50_ns/p99_ns`; harness unsets
+  `DUST_DISCORD_CLIENT_ID`, passes `--no-presence`, isolates `HOME`/`XDG_CONFIG_HOME`/cwd per run
+  without clearing inherited `XDG_DATA_HOME`/`XDG_STATE_HOME`, and does not isolate or copy the
+  battery sidecar `<rom>.sav` beside the ROM (a battery-backed ROM can read/write it across runs),
+  validates `SOAK_DESKTOP_UI_TIMEOUT` as a positive integer with default timeout S+60 s, parses the
+  line and fails if frames<=0, duration is unreasonable (`<` 95 % or S−1 s, whichever is larger, or
+  `>` min(S+5 s, timeout)), `target_interval_ns<=0`, or `input_to_present_*` is partially present/non-numeric
+  (accepts all three or none), and validates/applies `--max-p99-ms`/`--max-input-p99-ms` (requires
+  `--soak-seconds`, rejected in bench/headless mode; fails if input p99 is missing or
+  exceeds)/`--min-cadence-pct` as non-negative non-empty numbers; harness help updated; the
+  Markdown table adds `input->present n` and `p50/p99 ms` columns). The cap is a prefix for
+  percentiles only (~72.8 min at 60 Hz, ~18.2 min at 240 Hz): while `--soak-seconds` accepts up to
+  86400 (24 h), beyond the cap `frames`, wall totals, `wall_ms_per_frame`, `fps_mean`,
+  `on_target_frames`, `dropped_frames`, and `cadence_pct` still cover the full run, while
+  percentiles (wall/present/input-to-present p50/p99 and derived `fps_p50`/`fps_p99`) cover only
+  the prefix; no warning is emitted above the cap. Use <= ~1 h at 60 Hz for a valid p99. A direct
+  5 s run under Xvfb passed (~5001 ms, cadence ~86 % on Xvfb; release 7/7 hashes unchanged, 3D
+  `bc52c854...`); the proxy fields were also verified with tests and a short xdotool soak.
+  Sustained 15–30 min/hardware p99 at 59.8261 Hz is still pending with no long-run result yet;
+  bench mode via `--bench-frames` remains unpaced.
 - `experiments/blood-dust/README.md` keeps dated historical sections (2026-12-27/2026-12-28)
   mentioning `0.0.23`/`208` tests/`--opt z` (explicitly marked historical), while the current
   workspace is Blood `0.0.26` and current docs mention `--opt 3 --lto full`.

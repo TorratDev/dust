@@ -103,7 +103,14 @@ What does **not** transfer directly:
   vanilla ES modules, no COOP/COEP, WebGL2 RGBA blit with Canvas2D fallback,
   `AudioWorklet` ring/resampler (`audioCtx.resume()` bounded by a 250 ms race
   whose timer is cleared in `finally` so autoplay-pending does not hang ROM
-  loading, while audio resumes when allowed; if `addModule`/worklet creation
+  loading; if still suspended after the race, persistent context-scoped
+  `pointerdown`/`keydown`/`touchstart` gesture listeners retry resume across
+  gestures with a 500 ms bounded wait and attempt tokens so a pending promise cannot wedge
+  later gestures, resume is deduplicated per context, timers are cleaned up,
+  repeated ROM loads do not re-arm, and gesture listeners are removed only
+  when the context reaches running, is replaced, or `addModule`/worklet
+  creation fails (core reset/`freeCore` preserves the audio context and
+  pending gesture listeners for replay); if `addModule`/worklet creation
   fails, `audioCtx`/`audioNode` reset and the failed context closes for retry),
   keyboard + gamepad (deadzone, DS left-stick
   D-pad) + mouse/touch + on-screen touch controls on coarse/narrow viewports,
@@ -134,10 +141,14 @@ What does **not** transfer directly:
   server/profile and verifies registration, cache and all precached assets,
   manifest/installability, offline reload after stopping the server, ROM load
   via `DataTransfer`, frame advance, save/load, PNG screenshot download
-  (asserting `dust-homebrew_ds-*` filename), and no uncaught exceptions; reads
-  the CDP endpoint from `DevToolsActivePort` with stderr fallback and cleans up
-  browser/server/temp on SIGINT/SIGTERM (exit 130/143). Real PWA OS install,
-  Firefox, and Safari remain manual/unverified.
+  (asserting `dust-homebrew_ds-*` filename), uncaught exceptions, and a stubbed
+  suspended `AudioContext`/`AudioWorkletNode` flow asserting bounded 250 ms
+  initial resume, no re-arm on repeated ROM loads, actual gesture listener
+  add/remove, 500 ms pending timeout retry, rejection fallback, and `addModule`
+  failure close/reset/retry; reads the CDP endpoint from `DevToolsActivePort`
+  with stderr fallback and cleans up browser/server/temp on SIGINT/SIGTERM
+  (exit 130/143). Real PWA OS install, Firefox, and Safari remain
+  manual/unverified, including real Safari/Firefox autoplay gesture behavior.
 - **Pure contract**: `experiments/blood-dust/packages/desktop_web` (19 tests,
   `caps: []`) models `ShellState`/`ShellEvent`, `WebController`, keyboard/
   gamepad/touch mapping, two-phase savestate ABI helpers and the 17-byte input
@@ -469,14 +480,18 @@ classic `AudioTrack` stream (not AAudio) and a locked PCM ring.
   `test_browser.mjs` covers Chromium service-worker registration/control, cache
   and precached assets, manifest/installability, offline reload, ROM load,
   frames, save/load, PNG screenshot (`dust-homebrew_ds-*`), cleanup on
-  SIGINT/SIGTERM (`DevToolsActivePort` with stderr fallback) and uncaught
-  exceptions. CI runs it after
+  SIGINT/SIGTERM (`DevToolsActivePort` with stderr fallback), uncaught
+  exceptions, and stubbed suspended-audio gesture resume (bounded initial
+  resume, no repeated-load re-arm, real listener add/remove, 500 ms pending
+  timeout retry, rejection fallback, `addModule` failure close/reset/retry).
+  CI runs it after
   the Node WASM E2E when Blood is available (`browser-actions/setup-chrome@v1`
   with `install-dependencies: true`, then `DUST_REQUIRE_BROWSER=1` with
   `DUST_BROWSER_BIN` from `chrome-path`; workflow YAML/run blocks validated
   locally, Actions not executed locally); locally it skips without a browser
   unless `DUST_REQUIRE_BROWSER=1`. Real PWA OS install, Firefox and Safari
-  remain manual/unverified. Battery/import-export/drop/PWA prompt paths still
+  remain manual/unverified, including real Safari/Firefox autoplay gesture
+  behavior (only stubbed suspended-audio behavior is automated). Battery/import-export/drop/PWA prompt paths still
   rely on the Node VM E2E stubs rather than the browser stage.
 - Input/touch conventions: `desktop_web` maps lower-screen touch to TSC
   0..4095x0..3071 and documents unified `dust_common.BTN_*` bits; the new

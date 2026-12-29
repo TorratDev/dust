@@ -261,6 +261,107 @@ def smoke_socket(binary, rom, tmpdir, use_env):
             proc.wait()
 
 
+def oversized_line():
+    return b"a" * (16 * 1024 * 1024 + 1024) + b"\n"
+
+
+def assert_line_too_large(payload, label):
+    lines = payload.splitlines()
+    assert len(lines) == 1, (label, payload[:200])
+    reply = json.loads(lines[0])
+    assert reply["jsonrpc"] == "2.0" and reply["id"] is None, reply
+    err = reply["error"]
+    assert err["code"] == -32700 and "line exceeds" in err["message"], reply
+
+
+def smoke_stdio_overflow(binary):
+    proc = subprocess.Popen(
+        [binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        try:
+            out, err = proc.communicate(oversized_line(), timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+            raise AssertionError(f"stdio overflow did not exit: {out[:200]!r} {err[:200]!r}")
+        assert proc.returncode == 0, (proc.returncode, out[:200], err[:200])
+        assert_line_too_large(out, "stdio")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def smoke_socket_overflow(binary, rom, tmpdir):
+    sock_path = os.path.join(tmpdir, "overflow.sock")
+    proc = subprocess.Popen(
+        [binary, "--socket", sock_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        payload = oversized_line()
+        for i in range(20):
+            s = wait_connect(sock_path, proc)
+            try:
+                s.settimeout(15.0)
+                try:
+                    s.sendall(payload)
+                except ConnectionResetError as exc:
+                    raise AssertionError(f"uds overflow #{i} reset during send") from exc
+                chunks = []
+                while True:
+                    try:
+                        chunk = s.recv(4096)
+                    except ConnectionResetError as exc:
+                        raise AssertionError(
+                            f"uds overflow #{i} reset before clean EOF"
+                        ) from exc
+                    except socket.timeout:
+                        raise AssertionError(
+                            f"uds overflow #{i} did not close connection within 15s"
+                        ) from None
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            finally:
+                s.close()
+            assert_line_too_large(b"".join(chunks), f"uds #{i}")
+
+        stalled = wait_connect(sock_path, proc)
+        try:
+            stalled.settimeout(15.0)
+            stalled.sendall(b"a" * (16 * 1024 * 1024 + 1024))
+            chunks = []
+            while True:
+                chunk = stalled.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            assert_line_too_large(b"".join(chunks), "uds no-newline")
+            s2 = wait_connect(sock_path, proc)
+            try:
+                s2.settimeout(5.0)
+                f2 = s2.makefile("rwb")
+                try:
+                    r = send(f2, 1, "load_rom", {"path": rom})
+                    assert r["result"]["loaded"] is True, r
+                    r = send(f2, 2, "quit")
+                    assert r["result"]["running"] is False, r
+                finally:
+                    f2.close()
+            finally:
+                s2.close()
+        finally:
+            stalled.close()
+        assert proc.wait(timeout=10) == 0
+        assert not os.path.exists(sock_path), "socket file was not removed"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def mcp_send(writer, message, reader):
     writer.write((json.dumps(message) + "\n").encode())
     writer.flush()
@@ -632,6 +733,10 @@ def main():
         print("socket flag smoke ok")
         smoke_socket(binary, rom, tmpdir, True)
         print("socket env smoke ok")
+        smoke_stdio_overflow(binary)
+        print("stdio overflow smoke ok")
+        smoke_socket_overflow(binary, rom, tmpdir)
+        print("socket overflow smoke ok")
         smoke_mcp(binary, rom)
         print("mcp smoke ok")
         smoke_http(binary, rom, tmpdir)

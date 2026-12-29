@@ -4,17 +4,21 @@
 
 ## `verify_all.sh`
 
-Verificación integral del laboratorio `blood-dust`: typecheck, tests, paridad
-Rust vs Blood en los ROMs homebrew DS, oráculo congelado y E2E WASM en Node. No
-arranca servidores en segundo plano y termina con un resumen `OK`/`FAIL`/`SKIP`
-por etapa (exit code 1 si alguna falla).
+Verificación integral del laboratorio `blood-dust`: typecheck, tests, oráculo
+congelado y E2E WASM en Node. **Por defecto es Blood-only**: no compila ni invoca
+Rust ni ejecuta `compare_roms.py`; la paridad legacy de los 5 ROMs contra Rust es
+opt-in con `--rust-parity` o `DUST_VERIFY_RUST=1`. No arranca servidores en
+segundo plano y termina con un resumen `OK`/`FAIL`/`SKIP` por etapa (exit code 1
+si alguna falla).
 
 ```bash
-tools/verify_all.sh                # todo (30 frames por ROM, incluye oráculo y WASM)
+tools/verify_all.sh                # Blood-only: 30 frames, oráculo congelado + WASM
 tools/verify_all.sh --skip-wasm    # sin compilación/E2E WASM
 tools/verify_all.sh --skip-oracle  # sin oráculo congelado
-tools/verify_all.sh --frames 60    # otro número de frames por ROM (omite el oráculo: golden de 30)
-tools/verify_all.sh --quick        # 5 frames (salvo --frames) y sin WASM
+tools/verify_all.sh --frames 60    # otro número de frames (omite el oráculo: golden de 30)
+tools/verify_all.sh --quick        # SKIP_WASM=1/SKIP_ORACLE=1 + 5 frames por defecto (--frames explícito manda; --skip-* redundantes)
+tools/verify_all.sh --rust-parity  # legacy: añade build Rust + paridad 5 ROMs vs Rust
+DUST_VERIFY_RUST=1 tools/verify_all.sh  # equivalente a --rust-parity
 ```
 
 Etapas que ejecuta (desde `experiments/blood-dust/`):
@@ -23,8 +27,9 @@ Etapas que ejecuta (desde `experiments/blood-dust/`):
 2. `blood test` (incluye `desktop_core`: 11 tests de worker/triple buffer y estrés/concurrencia con hilo real, con guard de deadline de 10 s)
 3. `python3 tools/gen_homebrew_roms.py target/roms` (solo si faltan ROMs)
 4. `blood build dust_bench_cli.main --release -o target/dust-blood-bench`
-5. `cargo build --release --manifest-path rust-bench/Cargo.toml` (solo si falta el binario)
-6. `python3 tools/compare_roms.py --require-all --frames $FRAMES target/roms/<rom>`
+5. (solo con `--rust-parity`/`DUST_VERIFY_RUST=1`) `cargo build --release --manifest-path rust-bench/Cargo.toml`
+   si falta el binario; sin opt-in esta etapa no existe y se registra `Rust parity SKIP`
+6. (solo con opt-in Rust) `python3 tools/compare_roms.py --require-all --frames $FRAMES target/roms/<rom>`
    para los 5 ROMs `homebrew_ds.nds`, `homebrew_ds_bg4.nds`, `homebrew_ds_obj.nds`,
    `homebrew_ds_affine.nds` y `homebrew_ds_3d.nds` (imprime `MATCH`/`DIFF` por ROM)
 7. `oracle golden`: si existen `tools/verify_oracle.sh` y `tools/golden_oracle.json`
@@ -38,21 +43,25 @@ Etapas que ejecuta (desde `experiments/blood-dust/`):
    - `node packages/wasm/run_e2e_wasm.mjs target/dust_blood.wasm`
    - `node packages/wasm/run_e2e_wasm_rom.mjs target/dust_blood.wasm`
 
-El resumen final imprime una fila por etapa registrada (14 filas si se ejecutan oráculo
-y WASM: typecheck, tests, ROMs, builds Blood/Rust, 5 paridades, oráculo, build/copia
-WASM y 2 E2E). Con `--skip-oracle` el oráculo registra `SKIP`; con `--skip-wasm`/`--quick`
-se omite el bloque WASM.
+El resumen final imprime una fila por etapa registrada (con `--rust-parity` añade
+build Rust + 5 paridades; sin opt-in registra `Rust parity SKIP`). Con `--skip-oracle`
+el oráculo registra `SKIP`; con `--quick` se fijan `SKIP_WASM=1`, `SKIP_ORACLE=1` y
+5 frames (salvo `--frames`): no se compila/ejecuta el bloque WASM ni el oráculo, pero el
+resumen registra `WASM build + E2E SKIP` y `oracle golden SKIP`.
 
-Añade `~/.blood/bin` al `PATH` si `blood` no está disponible, exporta
-`BLOOD_TOOLCHAIN=local` cuando la herramienta instalada no es `0.0.26` (el
-workspace fija `0.0.26`) y autodetecta el wrapper/sysroot local
+Exige Blood `0.0.26` exacta (el workspace lo fija) y la resuelve entre
+`BLOOD_026_BIN`, `blood` del `PATH`, `/tmp/opencode/bloodtc/.toolchain/0.0.26/blood`
+y `~/.blood/bin/blood`; si solo encuentra otra versión falla con error claro
+(exit 1). Este enforcement exacto también está en `bench.sh` y CI; en cambio
+`verify_web.sh` y `verify_android.sh` solo prefieren `0.0.26` y caen a cualquier
+`blood` del `PATH` sin comprobar la versión. Autodetecta el wrapper/sysroot local
 (`/tmp/opencode/llvm/bin/wgpu-clang`, `/tmp/opencode/sysroot`). `--help` lista
 todas las opciones.
 
 ## `verify_web.sh`
 
-Verificación F4 del shell web/PWA: compila `dust_wasm` con Blood 0.0.26
-(`--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full` a
+Verificación F4 del shell web/PWA: compila `dust_wasm` con Blood (prefiere
+0.0.26; `--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full` a
 `target/dust_blood.wasm`), valida la cabecera WASM, genera los 5 ROMs homebrew
 si faltan y ejecuta los E2E Node `run_e2e_wasm.mjs` (core) y
 `run_e2e_wasm_rom.mjs` (ROMs + shell), `packages/wasm/web/check_static.py`,
@@ -63,9 +72,11 @@ etapa de navegador usa `DUST_BROWSER_BIN` o busca Brave/Chrome/Chromium en el
 `DUST_REQUIRE_BROWSER=1` que falla; `verify_web.sh` registra `SKIP` (no `OK`) si
 `test_browser.mjs` imprime `SKIP:`. Imprime `OK`/`FAIL`/`SKIP` por etapa y
 `RESULT: PASS|FAIL` (exit 1 si alguna falla). La generación de ROMs va por
-`run_stage`, así que si falla imprime `RESULT: FAIL` normal. Autodetecta Blood 0.0.26
-(`BLOOD_026_BIN`, `/tmp/opencode/bloodtc/...`, `blood` del `PATH`, `~/.blood/bin`)
-y el wrapper/sysroot local. Opciones: `--skip-build` (reutiliza
+`run_stage`, así que si falla imprime `RESULT: FAIL` normal. Prefiere/autodetecta
+Blood 0.0.26 en orden `BLOOD_026_BIN`, `/tmp/opencode/bloodtc/.../0.0.26/blood`,
+`blood` del `PATH` y `~/.blood/bin/blood`; si no hay 0.0.26 cae a cualquier `blood`
+del `PATH` sin exigir versión exacta (falla solo si no encuentra compilador), y
+autodetecta el wrapper/sysroot local. Opciones: `--skip-build` (reutiliza
 `target/dust_blood.wasm` y respeta `DUST_WASM`/`DUST_ROMS_DIR` del llamador; el
 modo build usa las rutas `target/dust_blood.wasm`/`target/roms` y genera los
 ROMs solo si falta alguno de los cinco, reutilizando los existentes), `--help`. Verificado: Brave directo PASS, `verify_web.sh --skip-build` PASS, PATH
@@ -82,6 +93,11 @@ tools/verify_web.sh --skip-build
 navegador temporales y verifica service worker, caché y todos los assets
 precacheados, manifest/installability, reload offline, carga de ROM vía
 `DataTransfer`, frames, save/load, descarga PNG y cero excepciones no capturadas.
+También stubea un `AudioContext`/`AudioWorkletNode` suspendido y comprueba el
+resume inicial acotado a 250 ms, que no se rearme en cargas repetidas de ROM, el
+alta/baja real de listeners de gesto persistentes, el reintento tras timeout
+pendiente de 500 ms, el fallback tras rechazo y el cierre/reset/reintento del
+contexto si falla `addModule`.
 Cubre Chromium/Brave/Chrome; instalación PWA real del SO, Firefox y Safari
 siguen manuales/sin verificar. En CI, el workflow ejecuta esta etapa tras los
 E2E Node WASM cuando Blood está disponible (`Setup Chrome for WASM browser CDP
@@ -103,9 +119,11 @@ Verificación F4 offline de Android: ejecuta el stub JNI de host
 `--check` (preflight offline sin crear artefactos: Blood 0.0.26, JDK 17+,
 Gradle 8.9+, SDK 35/build-tools 35.0.0 y NDK API 28; si falta algo lo reporta
 como `SKIP` y no falla la verificación). No usa SDK/NDK/Gradle/Kotlin, no
-compila APK ni valida arm64/on-device. Detecta Blood 0.0.26
-(`BLOOD_026_BIN`, `/tmp/opencode/bloodtc/...`, `blood` del `PATH`, `~/.blood/bin`)
-y exporta `BLOOD_TOOLCHAIN=local`; usa `CC` (por defecto `cc`), sin wrapper/sysroot de `ui`. Imprime `OK`/`FAIL` por etapa y
+compila APK ni valida arm64/on-device. Prefiere/autodetecta Blood 0.0.26 en orden
+`BLOOD_BIN`/`BLOOD_026_BIN`, `/tmp/opencode/bloodtc/.../0.0.26/blood`, `blood` del
+`PATH` y `~/.blood/bin/blood`; si no hay 0.0.26 cae a cualquier `blood` del `PATH`
+sin exigir versión exacta (el `--check` de `build_apk.sh` sí valida 0.0.26 exacta,
+pero solo como preflight `SKIP`). Exporta `BLOOD_TOOLCHAIN=local`; usa `CC` (por defecto `cc`), sin wrapper/sysroot de `ui`. Imprime `OK`/`FAIL` por etapa y
 `RESULT: PASS|FAIL` (exit 1 si algo falla). Opciones: `--skip-build` (exige
 reutilizar `target/libdust_blood_core.so`/`target/dust_core.h` existentes; aún
 compila y ejecuta el stub JNI), `-h`/`--help`.
@@ -119,9 +137,9 @@ tools/verify_android.sh --skip-build
 
 - `gen_homebrew_roms.py`: genera los ROMs homebrew deterministas en `target/roms/`.
 - `compare_roms.py`: compara hashes `ROM_RESULT` entre los harness Blood y Rust (5 ROMs homebrew DS, 2D + 3D, y ROMs reales como `ref660.nds`).
-- `../bench.sh --rom-homebrew --rom-frames 30 --runs 3`: benchmark intercalado Blood vs Rust de los 5 ROMs DS homebrew con tabla combinada y puerta de paridad. Compila el binario nativo `dust_bench_cli.main` (`BLOOD_CPU=x86-64-v3 --release --opt 3 --lto full`) y, salvo `--skip-wasm`, los WASM `dust_wasm_bench` y `dust_wasm` (`--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full`).
-- `../bench.sh --rom-only --rom /ruta/rom.nds --rom-frames 30 --runs 3`: benchmark intercalado con verificación de paridad sobre un ROM real (p.ej. `ref660.nds` a 30/120 frames).
-- `../bench_desktop.sh --rom-homebrew --frames 30 --runs 3`: comparativa de frontends desktop (Blood SDL2 vs desktop Rust vs Blood core por C ABI vs headless) con `emu`/`present`/`wall` ms/frame y `fb_hash`; en ROMs cifrados usar `--rom <rom.nds>`.
+- `../bench.sh --with-rust --rom-homebrew --rom-frames 30 --runs 3`: benchmark legacy intercalado Blood vs Rust de los 5 ROMs DS homebrew con tabla combinada y puerta de paridad. Requiere `--with-rust` o `BENCH_WITH_RUST=1`; sin opt-in sale con error y remite a `tools/verify_oracle.sh` / `tools/bench_desktop_ui.sh`. Compila/usa el binario nativo `dust_bench_cli.main` (`BLOOD_CPU=x86-64-v3 --release --opt 3 --lto full`); `--rom-homebrew` (y `--rom-only`) sale tras la comparativa nativa sin compilar WASM, mientras que en los modos que llegan a la suite completa se compilan además, salvo `--skip-wasm`, los WASM `dust_wasm_bench` y `dust_wasm` (`--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full`).
+- `../bench.sh --with-rust --rom-only --rom /ruta/rom.nds --rom-frames 30 --runs 3`: benchmark legacy intercalado con verificación de paridad sobre un ROM real (p.ej. `ref660.nds` a 30/120 frames).
+- `../bench_desktop.sh --rom-homebrew --frames 30 --runs 3`: comparativa de frontends desktop con `emu`/`present`/`wall` ms/frame y `fb_hash`; por defecto Blood-only (`blood_desktop` + `blood_headless`), `--with-rust`/`BENCH_WITH_RUST=1` añade Rust desktop/headless/C ABI con binarios Rust precompilados (no los compila; falla si faltan) y `--skip-rust-desktop` es alias del default Blood-only. En ROMs cifrados usar `--rom <rom.nds>`.
 
 ## `verify_desktop_ui.sh`
 
@@ -189,10 +207,11 @@ tools/bench_desktop_ui.sh --headless --frames 30 --no-audio --no-gamepad --skip-
 xvfb-run -a tools/bench_desktop_ui.sh --frames 5 --rom target/roms/homebrew_ds_3d.nds --skip-build
 ```
 
-En CI (`.github/workflows/blood-bench.yml`, job env solo `BLOOD_TOOLCHAIN=local`;
-`BLOOD_CC: clang-19` por paso únicamente en typecheck/tests, build `desktop_ui`
-y `ci_checks`; caché de `~/.blood` con clave `blood-toolchain-0.0.26-...` y paso
-`Verify Blood toolchain version` que falla si `blood --version` no es `0.0.26`) el paso
+En CI (`.github/workflows/blood-bench.yml`, Blood-only por defecto; toolchain/cache/build Rust
+y bench/paridad Rust son opt-in solo con `workflow_dispatch` input `rust_parity=true`; job env
+solo `BLOOD_TOOLCHAIN=local`; `BLOOD_CC: clang-19` por paso únicamente en typecheck/tests,
+build `desktop_ui` y `ci_checks`; caché de `~/.blood` con clave `blood-toolchain-0.0.26-...` y
+paso `Verify Blood toolchain version` que falla si `blood --version` no es `0.0.26`) el paso
 headless ejecuta también
 smokes multi-consola `--console 3ds --rom target/roms/homebrew_3ds.3dsx
 --headless-frames 5` (`fb_hash=0x119d609d8730178c`) y `--console switch --rom
@@ -240,18 +259,25 @@ Discord IPC. Tiene dos modos:
   (override con `SOAK_DESKTOP_UI_TIMEOUT`, entero positivo; valores vacíos/cero/
   no numéricos fallan) y parsea `DESKTOP_UI_SOAK` (frames, `duration_ms`,
   `target_interval_ns`, wall p50/p99, FPS p50/p99/media, cadencia, present
-  p50/p99 y stats de audio). Requiere línea completa y verifica `frames>0`,
-  `duration_ms` razonable (`>=` 95 % de S o S−1 s, el mayor, y `<=` timeout) y
-  `target_interval_ns>0`; `--max-p99-ms`/`--min-cadence-pct` se aplican a wall
-  p99 y `cadence_pct` reales. `desktop_ui` mide periodos reales con pacing por
-  deadline absoluto, auto-exit y muestras capadas a `SOAK_SAMPLE_CAP` (262144;
-  ~72.8 min a 60 Hz, ~18.2 min a 240 Hz). El tope es un prefijo solo para los
-  percentiles: aunque `--soak-seconds` admite hasta 86400 (24 h), pasadas las
-  262144 muestras `frames`, totales de wall, `wall_ms_per_frame`, `fps_mean`,
-  `on_target_frames`, `dropped_frames` y `cadence_pct` siguen contando la corrida
-  completa, mientras que percentiles (wall/present p50/p99 y `fps_p50`/`fps_p99`
-  derivados) solo reflejan el prefijo; no se emite aviso al superar el tope. Usar
-  <= ~1 h a 60 Hz para p99 válido. No usa baseline headless ni compara hashes.
+  p50/p99, `input_to_present_samples/p50_ns/p99_ns` antes de `audio_stats` y
+  stats de audio). Requiere línea completa y verifica `frames>0`,
+  `duration_ms` razonable (`>=` 95 % de S o S−1 s, el mayor, y `<=` min(S+5 s, timeout)) y
+  `target_interval_ns>0`; los tres campos `input_to_present_*` se aceptan todos
+  o ninguno y deben ser numéricos. `--max-p99-ms`/`--max-input-p99-ms` (exige
+  `--soak-seconds`, rechazado en bench/headless; falla si falta el p99 de input o
+  lo excede)/`--min-cadence-pct` se aplican a wall p99, input-to-present p99 y
+  `cadence_pct` reales. `desktop_ui` mide periodos
+  reales con pacing por deadline absoluto, auto-exit y muestras capadas a
+  `SOAK_SAMPLE_CAP` (262144; ~72.8 min a 60 Hz, ~18.2 min a 240 Hz), e incluye
+  el proxy input-to-present poll→present-return. La tabla Markdown incluye
+  `input->present n` y `input->present p50/p99 ms`. El tope es un prefijo solo
+  para los percentiles: aunque `--soak-seconds` admite hasta 86400 (24 h),
+  pasadas las 262144 muestras `frames`, totales de wall, `wall_ms_per_frame`,
+  `fps_mean`, `on_target_frames`, `dropped_frames` y `cadence_pct` siguen
+  contando la corrida completa, mientras que percentiles (wall/present/
+  input-to-present p50/p99 y `fps_p50`/`fps_p99` derivados) solo reflejan el
+  prefijo; no se emite aviso al superar el tope. Usar <= ~1 h a 60 Hz para p99
+  válido. No usa baseline headless ni compara hashes.
 
 En ambos modos valida `--rom` no vacío, `--frames`/`--runs` enteros positivos y
 los umbrales no negativos; imprime tabla Markdown y `RESULT: PASS|WARN|FAIL`
@@ -259,7 +285,9 @@ los umbrales no negativos; imprime tabla Markdown y `RESULT: PASS|WARN|FAIL`
 <path>` (por defecto `target/roms/homebrew_ds_3d.nds`), `--frames N` (600 por
 defecto), `--soak-seconds S` (modo interactivo, máx. 86400), `--runs R` (1 por
 defecto), `--skip-build`, `--no-audio`/`--no-gamepad` (reenviados a
-`desktop_ui`), `--max-p99-ms MS`, `--min-cadence-pct PCT` y `-h`/`--help`.
+`desktop_ui`), `--max-p99-ms MS`, `--max-input-p99-ms MS` (requiere
+`--soak-seconds`; rechazado en bench/headless), `--min-cadence-pct PCT` y
+`-h`/`--help` (ayuda del arnés actualizada con esta regla).
 También acepta `SOAK_DESKTOP_UI_TIMEOUT` (entero positivo) como override del
 timeout.
 
@@ -336,8 +364,9 @@ Verifica la paridad de `target/dust-blood-bench` (C ABI/core Blood) contra la
 línea base Rust congelada en `tools/golden_oracle.json` (5 ROMs homebrew DS,
 30 frames, hashes `fb_hash`/`ram_hash`/`audio_hash`/`audio_samples`/
 `state_hash` + metadata; incluye sha256 del binario Rust de referencia). La
-verificación normal **nunca invoca Rust**: usa el binario Rust solo para
-actualizar explícitamente el golden con `--update` (que regenera y muestra diff).
+verificación normal **nunca invoca ni hashea Rust** (`RUST_SHA` solo se calcula
+en `--update`, que regenera el golden y muestra diff; no toca `golden_oracle.json`
+en el camino normal).
 Por defecto compila `target/dust-blood-bench` con Blood 0.0.26 (`--opt 3 --lto
 full`) si falta o está obsoleto, genera los ROMs homebrew si faltan, autodetecta
 el wrapper/sysroot local como `verify_desktop_ui.sh`, imprime `PASS`/`FAIL` por
@@ -363,14 +392,15 @@ Complemento de CI para lo que `blood test` no cubre: comprueba entorno Blood
 los `*.sh` (`bash -n`) y `*.py` (`ast.parse`), genera ROMs homebrew si faltan,
 compila/ejecuta `dust_cabi` + `test_cabi`, corre el oráculo congelado
 (`verify_oracle.sh --json` con Rust inexistente), builds/humo C de
-`desktop_audio`, `desktop_gamepad` (`build.sh` compila/ejecuta `c/test_gamepad.c`;
-`build/` está en `.gitignore`), `desktop_gpu` y `desktop_gpu_integration` (si hay `wgpu-native`),
-`desktop_presence_ipc`, stub JNI de `android_jni`, chequeo
+`desktop_audio` (Linux ALSA/PCM null + `test_desktop_audio_null`), `desktop_gamepad`
+(`build.sh` en Linux compila/ejecuta `c/test_gamepad.c` + `c/test_gamepad_null.c`; en
+no-Linux solo el test null; `build/` está en `.gitignore`), `desktop_gpu` y `desktop_gpu_integration` (si hay `wgpu-native`),
+`desktop_presence_ipc` (Linux UDS smoke + `test_discord_ipc_null`; no-Linux solo `test_discord_ipc_null`), stub JNI de `android_jni`, chequeo
 estático del host Android (`platform/android/check_static.py`, 12 grupos,
 incluidos recursos/iconos, persistencia y capturas), chequeo estático del shell
 web (`packages/wasm/web/check_static.py`, 11 grupos, caché v6 e install/update),
 test runtime del servidor web (`packages/wasm/web/tests/test_server.py`),
-builds y smokes Python de `desktop_gdb` y `desktop_control` (smoke HTTP con `save_state`/`load_state` inline DS ~10 MB base64), build de
+builds y smokes Python de `desktop_gdb` y `desktop_control` (daemon real stdio/UDS/MCP/HTTP; smoke HTTP con `save_state` sin `path`/`load_state` inline DS ~10 MB base64 y 413/431; `LineFramer` 16 MiB con parse `-32700` y cierre limpio en exceso: proceso stdio sale 0 y daemon UDS sigue sirviendo; en UDS, tras `-32700`, `dust_uds_finish` hace `shutdown(SHUT_WR)` + drenado/descarte acotado newline/EOF/16 MiB/250 ms monotónica antes de `uds_close` para que el peer reciba respuesta/EOF sin `ECONNRESET`, y el smoke prueba 20 conexiones overflow + conexión sin newline estancada con timeout acotado, 10/10 ejecuciones sin resets; shortcut: seguir escribiendo más allá del tope/timeout puede resetear), build de
 `desktop_control_cli` (`target/dust_desktop_control_cli`) y smoke Python E2E contra el daemon
 (`packages/desktop_control_cli/tests/smoke.py <cli> <daemon> <rom>`, reutiliza/compila
 `target/dust_desktop_control`; `SKIP` si faltan fuentes, daemon, ROM o `python3`), `verify_desktop_ui.sh`
@@ -473,7 +503,11 @@ sin dependencias, raw CDP) usa Brave/Chrome/Chromium (`DUST_BROWSER_BIN` o PATH)
 temporales. Verifica service worker y control de página, caché y precache
 completo, manifest/installability, reload offline tras detener el servidor, ROM
 inyectado con `DataTransfer`, avance de frames, save/load, PNG screenshot válido
-con nombre `dust-homebrew_ds-*` y cero `Runtime.exceptionThrown`. Lee el endpoint
+con nombre `dust-homebrew_ds-*` y cero `Runtime.exceptionThrown`. Además stubea un
+`AudioContext`/`AudioWorkletNode` suspendido para comprobar resume inicial
+acotado a 250 ms, no rearme en cargas repetidas, alta/baja real de listeners de
+gesto persistentes, reintento tras timeout pendiente de 500 ms, fallback tras
+rechazo y cierre/reset/reintento del contexto si falla `addModule`. Lee el endpoint
 CDP de `DevToolsActivePort` del perfil (con fallback al stderr), y limpia
 navegador/servidor/temporales en SIGINT/SIGTERM (exit 130/143). Sin navegador
 hace `SKIP` (exit 0) salvo `DUST_REQUIRE_BROWSER=1` (exit 1). No cubre

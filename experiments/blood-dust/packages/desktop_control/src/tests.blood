@@ -813,6 +813,207 @@ test "line framer handles large lines pushed in chunks" {
     assert framer.pop() is .None
 }
 
+test "line framer accepts under-limit large chunked line" {
+    let framer: LineFramer = LineFramer.new()
+    let chunk: Vec<u8> = Vec.filled(1024u64 * 1024u64, 97u8)
+    let chunks: u64 = 12u64
+    let i: u64 = 0u64
+    while i < chunks {
+        framer.push(chunk.view_of())
+        assert !framer.overflowed()
+        assert framer.pop() is .None
+        i = i + 1u64
+    }
+    let total: u64 = chunks * 1024u64 * 1024u64
+    assert framer.line_len == total
+    let nl: Vec<u8> = std.bytes.of_str("\n")
+    framer.push(nl.view_of())
+    match framer.pop() {
+        .Some(line) => {
+            assert line.len() == total
+            assert line.byte(0u64) == 97u8
+            assert line.byte(line.len() - 1u64) == 97u8
+        }
+        .None => assert false
+    }
+    assert !framer.overflowed() && framer.line_len == 0u64
+    assert framer.pop() is .None
+}
+
+test "line framer accepts line exactly at max limit" {
+    let framer: LineFramer = LineFramer.new()
+    let chunk_size: u64 = 1024u64 * 1024u64
+    let chunks: u64 = MAX_LINE_BYTES / chunk_size
+    assert chunks * chunk_size == MAX_LINE_BYTES
+    let chunk: Vec<u8> = Vec.filled(chunk_size, 98u8)
+    let i: u64 = 0u64
+    while i < chunks {
+        framer.push(chunk.view_of())
+        assert !framer.overflowed()
+        assert framer.line_len == (i + 1u64) * chunk_size
+        i = i + 1u64
+    }
+    let nl: Vec<u8> = std.bytes.of_str("\n")
+    framer.push(nl.view_of())
+    match framer.pop() {
+        .Some(line) => {
+            assert line.len() == MAX_LINE_BYTES
+            assert line.byte(0u64) == 98u8
+            assert line.byte(line.len() - 1u64) == 98u8
+        }
+        .None => assert false
+    }
+    assert !framer.overflowed() && framer.line_len == 0u64
+    assert framer.pop() is .None
+}
+
+test "line framer accepts CRLF line exactly at max payload limit" {
+    let framer: LineFramer = LineFramer.new()
+    let chunk_size: u64 = 1024u64 * 1024u64
+    let chunks: u64 = MAX_LINE_BYTES / chunk_size
+    let chunk: Vec<u8> = Vec.filled(chunk_size, 100u8)
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_LINE_BYTES + 2u64)
+    let i: u64 = 0u64
+    while i < chunks {
+        combined.push_bytes(chunk.view_of())
+        i = i + 1u64
+    }
+    let crlf: Vec<u8> = std.bytes.of_str("\r\n")
+    combined.push_bytes(crlf.view_of())
+    framer.push(combined.view_of())
+    assert !framer.overflowed()
+    match framer.pop() {
+        .Some(line) => {
+            assert line.len() == MAX_LINE_BYTES
+            assert line.byte(0u64) == 100u8
+            assert line.byte(line.len() - 1u64) == 100u8
+        }
+        .None => assert false
+    }
+    assert !framer.overflowed() && framer.line_len == 0u64
+    assert framer.pop() is .None
+
+    let split: LineFramer = LineFramer.new()
+    i = 0u64
+    while i < chunks {
+        split.push(chunk.view_of())
+        i = i + 1u64
+    }
+    let cr: Vec<u8> = std.bytes.of_str("\r")
+    let nl: Vec<u8> = std.bytes.of_str("\n")
+    split.push(cr.view_of())
+    assert !split.overflowed() && split.line_len == MAX_LINE_BYTES + 1u64
+    split.push(nl.view_of())
+    match split.pop() {
+        .Some(line) => assert line.len() == MAX_LINE_BYTES
+        .None => assert false
+    }
+    assert !split.overflowed() && split.line_len == 0u64
+}
+
+test "line framer rejects CRLF line with one extra payload byte" {
+    let framer: LineFramer = LineFramer.new()
+    let chunk_size: u64 = 1024u64 * 1024u64
+    let chunks: u64 = MAX_LINE_BYTES / chunk_size
+    let chunk: Vec<u8> = Vec.filled(chunk_size, 101u8)
+    let i: u64 = 0u64
+    while i < chunks {
+        framer.push(chunk.view_of())
+        assert !framer.overflowed()
+        i = i + 1u64
+    }
+    let over: Vec<u8> = std.bytes.of_str("x\r\n")
+    framer.push(over.view_of())
+    assert framer.overflowed()
+    assert framer.buf.len() == 0u64 && framer.pos == 0u64 && framer.scan == 0u64
+    assert framer.line_len == 0u64
+    assert framer.pop() is .None && framer.take_final() is .None
+}
+
+test "line framer rejects multi-byte overrun chunk and clears buffer" {
+    let framer: LineFramer = LineFramer.new()
+    let chunk_size: u64 = 1024u64 * 1024u64
+    let chunks: u64 = MAX_LINE_BYTES / chunk_size
+    let chunk: Vec<u8> = Vec.filled(chunk_size, 102u8)
+    let i: u64 = 0u64
+    while i < chunks {
+        framer.push(chunk.view_of())
+        assert !framer.overflowed()
+        i = i + 1u64
+    }
+    let overrun: Vec<u8> = Vec.filled(8u64, 120u8)
+    framer.push(overrun.view_of())
+    assert framer.overflowed()
+    assert framer.buf.len() == 0u64 && framer.pos == 0u64 && framer.scan == 0u64
+    assert framer.line_len == 0u64
+    assert framer.pop() is .None && framer.take_final() is .None
+    let nl: Vec<u8> = std.bytes.of_str("\n")
+    framer.push(nl.view_of())
+    assert framer.overflowed() && framer.pop() is .None
+}
+
+test "line framer handles full CRLF line plus partial line in one push" {
+    let framer: LineFramer = LineFramer.new()
+    let chunk_size: u64 = 1024u64 * 1024u64
+    let chunks: u64 = MAX_LINE_BYTES / chunk_size
+    let chunk: Vec<u8> = Vec.filled(chunk_size, 103u8)
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_LINE_BYTES + 16u64)
+    let i: u64 = 0u64
+    while i < chunks {
+        combined.push_bytes(chunk.view_of())
+        i = i + 1u64
+    }
+    let tail: Vec<u8> = std.bytes.of_str("\r\n{\"partial\":")
+    combined.push_bytes(tail.view_of())
+    framer.push(combined.view_of())
+    assert !framer.overflowed()
+    assert framer.line_len == 11u64
+    match framer.pop() {
+        .Some(line) => assert line.len() == MAX_LINE_BYTES && line.byte(line.len() - 1u64) == 103u8
+        .None => assert false
+    }
+    assert framer.pop() is .None
+    let rest: Vec<u8> = std.bytes.of_str("1}\r\n")
+    framer.push(rest.view_of())
+    match framer.pop() {
+        .Some(line) => assert line == "{\"partial\":1}"
+        .None => assert false
+    }
+    assert !framer.overflowed() && framer.line_len == 0u64 && framer.pop() is .None
+}
+
+test "line framer rejects over-limit lines and clears buffer" {
+    let framer: LineFramer = LineFramer.new()
+    let chunk_size: u64 = 1024u64 * 1024u64
+    let chunks: u64 = MAX_LINE_BYTES / chunk_size
+    let chunk: Vec<u8> = Vec.filled(chunk_size, 99u8)
+    let i: u64 = 0u64
+    while i < chunks {
+        framer.push(chunk.view_of())
+        assert !framer.overflowed()
+        i = i + 1u64
+    }
+    assert framer.line_len == MAX_LINE_BYTES
+    let over: Vec<u8> = std.bytes.of_str("x\n")
+    framer.push(over.view_of())
+    assert framer.overflowed()
+    assert framer.buf.len() == 0u64 && framer.pos == 0u64 && framer.scan == 0u64
+    assert framer.line_len == 0u64
+    assert framer.pop() is .None
+    assert framer.take_final() is .None
+    let nl: Vec<u8> = std.bytes.of_str("\n")
+    framer.push(nl.view_of())
+    assert framer.overflowed() && framer.buf.len() == 0u64 && framer.pop() is .None
+}
+
+test "line too large protocol error response" {
+    let reply: str = line_too_large_json()
+    assert error_code(reply) == RPC_PARSE_ERROR
+    let error = field(parse_reply(reply), "error")
+    let message: str = field(error, "message").as_str() ?? ""
+    assert message.contains("exceeds 16777216 bytes")
+}
+
 test "dispatch reset set_input audio_hash audio_samples and fb_hash via fake session" {
     provide { std.sys.MemFs } {
         let session: FakeSession = FakeSession.new()

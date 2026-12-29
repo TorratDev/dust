@@ -218,9 +218,75 @@ priv fn parse_soak_seconds(mut cfg: UiConfig, value: str) -> Option<u64> {
     .None
 }
 
+/// Computes the absolute soak deadline, saturating at u64::MAX.
+// shortcut: wall clock jumps backward extend the soak window; acceptable until a monotonic clock is wired.
 pub fn soak_deadline_from(start_ns: u64, seconds: u64) -> u64 {
     let bounded: u64 = if seconds > MAX_SOAK_SECONDS { MAX_SOAK_SECONDS } else { seconds }
     start_ns.saturating_add(bounded * 1_000_000_000u64)
+}
+
+/// Keeps the earliest pending input timestamp; host events with t_ns == 0 are ignored.
+pub fn pending_input_timestamp(current: u64, event_t_ns: u64) -> u64 {
+    if event_t_ns == 0u64 {
+        return current
+    }
+    if current == 0u64 || event_t_ns < current {
+        return event_t_ns
+    }
+    current
+}
+
+/// Input-to-present proxy delta; ignores missing timestamps and clamps backward clocks to 0.
+pub fn input_to_present_delta(input_t_ns: u64, present_t_ns: u64) -> Option<u64> {
+    if input_t_ns == 0u64 {
+        return .None
+    }
+    if present_t_ns < input_t_ns {
+        return .Some(0u64)
+    }
+    .Some(present_t_ns - input_t_ns)
+}
+
+/// Returns elapsed nanoseconds, or None when the clock moved backward.
+pub fn guarded_elapsed_ns(start_ns: u64, end_ns: u64) -> Option<u64> {
+    if end_ns < start_ns {
+        .None
+    } else {
+        .Some(end_ns - start_ns)
+    }
+}
+
+/// Saturated frame deadline advance; avoids u64 wrap on extreme clocks.
+pub fn advance_frame_deadline(next_deadline: u64, frame_interval: u64) -> u64 {
+    next_deadline.saturating_add(frame_interval)
+}
+
+/// Advances the deadline, reanchoring when saturation or a clock jump would sleep
+/// for more than four frame intervals; preserves normal pacing and late-deadline lag.
+pub fn next_frame_deadline(
+    next_deadline: u64,
+    frame_interval: u64,
+    frame_start: u64,
+    now: u64,
+) -> u64 {
+    let advanced: u64 = advance_frame_deadline(next_deadline, frame_interval)
+    let double: u64 = frame_interval.saturating_add(frame_interval)
+    let max_ahead: u64 = double.saturating_add(double)
+    if advanced >= now && advanced - now > max_ahead {
+        let anchored: u64 = frame_start.saturating_add(frame_interval)
+        if anchored >= now && anchored - now <= max_ahead {
+            return anchored
+        }
+        return now
+    }
+    advanced
+}
+
+/// Host event kinds counted for input-to-present metrics; touch belongs to DS only.
+pub fn metrics_input_event(kind: u32, include_touch: bool) -> bool {
+    kind == ui.engine.EV_KEY
+        || kind == ui.engine.EV_TEXT
+        || (include_touch && kind == ui.engine.EV_DOWN)
 }
 
 priv fn has_flag_value(args: [str], i: u64) -> bool {
@@ -1547,6 +1613,9 @@ pub struct DiagnosticPacing {
     pub emu_p99: u64 = 0u64
     pub present_p50: u64 = 0u64
     pub present_p99: u64 = 0u64
+    pub input_to_present_samples: u64 = 0u64
+    pub input_to_present_p50: u64 = 0u64
+    pub input_to_present_p99: u64 = 0u64
     pub wall_p50: u64 = 0u64
     pub wall_p99: u64 = 0u64
     pub target_interval_ns: u64 = 0u64
@@ -1707,7 +1776,7 @@ pub fn format_soak_line(
     let fps_p99_text: str = std.text.fmt_f64_fixed(fps_p99, 2u64)
     let fps_mean_text: str = std.text.fmt_f64_fixed(fps_mean, 2u64)
     let cadence_text: str = std.text.fmt_f64_fixed(cadence_pct, 2u64)
-    "DESKTOP_UI_SOAK backend=${backend} rom=${rom_path} frames=${p.frames} duration_ms=${duration_ms} target_interval_ns=${p.target_interval_ns} wall_ms_per_frame=${wall_ms_text} wall_p50_ns=${p.wall_p50} wall_p99_ns=${p.wall_p99} fps_p50=${fps_p50_text} fps_p99=${fps_p99_text} fps_mean=${fps_mean_text} on_target_frames=${p.on_target_frames} dropped_frames=${pacing_dropped(p)} cadence_pct=${cadence_text} present_p50_ns=${p.present_p50} present_p99_ns=${p.present_p99} audio_stats=\"${p.audio_stats}\""
+    "DESKTOP_UI_SOAK backend=${backend} rom=${rom_path} frames=${p.frames} duration_ms=${duration_ms} target_interval_ns=${p.target_interval_ns} wall_ms_per_frame=${wall_ms_text} wall_p50_ns=${p.wall_p50} wall_p99_ns=${p.wall_p99} fps_p50=${fps_p50_text} fps_p99=${fps_p99_text} fps_mean=${fps_mean_text} on_target_frames=${p.on_target_frames} dropped_frames=${pacing_dropped(p)} cadence_pct=${cadence_text} present_p50_ns=${p.present_p50} present_p99_ns=${p.present_p99} input_to_present_samples=${p.input_to_present_samples} input_to_present_p50_ns=${p.input_to_present_p50} input_to_present_p99_ns=${p.input_to_present_p99} audio_stats=\"${p.audio_stats}\""
 }
 
 pub fn build_diagnostics_report(
@@ -1777,6 +1846,9 @@ pub fn build_diagnostics_report(
             report.add_field("pacing.emu_p99_ns", "${p.emu_p99}")
             report.add_field("pacing.present_p50_ns", "${p.present_p50}")
             report.add_field("pacing.present_p99_ns", "${p.present_p99}")
+            report.add_field("pacing.input_to_present_samples", "${p.input_to_present_samples}")
+            report.add_field("pacing.input_to_present_p50_ns", "${p.input_to_present_p50}")
+            report.add_field("pacing.input_to_present_p99_ns", "${p.input_to_present_p99}")
             report.add_field("pacing.wall_p50_ns", "${p.wall_p50}")
             report.add_field("pacing.wall_p99_ns", "${p.wall_p99}")
             report.add_field("pacing.target_interval_ns", "${p.target_interval_ns}")

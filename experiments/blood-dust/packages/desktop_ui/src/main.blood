@@ -451,6 +451,9 @@ fn pacing_from_bench(b: Bench, audio_stats: str) -> DiagnosticPacing {
         emu_p99: b.emu_p99
         present_p50: b.present_p50
         present_p99: b.present_p99
+        input_to_present_samples: 0u64
+        input_to_present_p50: 0u64
+        input_to_present_p99: 0u64
         wall_p50: b.wall_p50
         wall_p99: b.wall_p99
         target_interval_ns: b.target_interval_ns
@@ -944,6 +947,8 @@ fn run_interactive(
     let diag_on_target: u64 = 0u64
     let diag_wall_samples: Vec<u64> = Vec.with_capacity(64u64)
     let diag_present_samples: Vec<u64> = Vec.with_capacity(64u64)
+    let diag_input_to_present_samples: Vec<u64> = Vec.with_capacity(64u64)
+    let diag_pending_input_ns: u64 = 0u64
     let diag_have_prev: bool = false
     let diag_prev_frame_start: u64 = 0u64
     if runtime.loaded_from_file {
@@ -1086,8 +1091,13 @@ fn run_interactive(
     let soak_start_ns: u64 = std.sys.Clock.now()
     let soak_deadline_ns: u64 = soak_deadline_from(soak_start_ns, cli.soak_seconds)
     let next_deadline: u64 = soak_start_ns
+    let last_clock_ns: u64 = soak_start_ns
     while open {
         let frame_start: u64 = std.sys.Clock.now()
+        if frame_start < last_clock_ns {
+            next_deadline = frame_start
+        }
+        last_clock_ns = frame_start
         if soak_on && frame_start >= soak_deadline_ns {
             open = false
             break
@@ -1100,6 +1110,9 @@ fn run_interactive(
         }
         for i in 0u64..n {
             let e: ui.engine.HostEvent = into[i]
+            if metrics_on && metrics_input_event(e.kind, true) {
+                diag_pending_input_ns = pending_input_timestamp(diag_pending_input_ns, e.t_ns)
+            }
             if e.kind == ui.engine.EV_QUIT {
                 open = false
             } else if e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_KEY_UP || e.kind == ui.engine.EV_TEXT {
@@ -1508,10 +1521,12 @@ fn run_interactive(
         let inp: dust_common.InputState = merge_touch(inp0, if menu_open { false } else { touch_down }, touch_x, touch_y)
         desktop_core.submit_input(ui_slots, inp)
         let present_start: u64 = std.sys.Clock.now()
+        let presented: bool = false
         if menu_open {
             let kind_m: ui.engine.FrameKind = menu_w.step_host_with(hub_state, mut sh, draw_hub_state)
             if !(kind_m is ui.engine.FrameKind.Idle) {
                 let _ = sh.present(mut menu_w, kind_m, menu_w.wants_frame())
+                presented = true
             }
         } else {
             let maybe_idx: Option<u64> = desktop_core.acquire_slot(ui_slots)
@@ -1522,32 +1537,48 @@ fn run_interactive(
             let kind: ui.engine.FrameKind = w.step_host(app, mut sh)
             if !(kind is ui.engine.FrameKind.Idle) {
                 let _ = sh.present(mut w, kind, w.wants_frame())
+                presented = true
             }
         }
-        let present_dt: u64 = std.sys.Clock.now() - present_start
+        let present_elapsed: Option<u64> = guarded_elapsed_ns(present_start, std.sys.Clock.now())
+        if metrics_on && presented {
+            let present_host_ns: u64 = ui.WindowHost.now_ns()
+            if diag_pending_input_ns > 0u64 && present_host_ns >= diag_pending_input_ns {
+                let delta: u64 = input_to_present_delta(diag_pending_input_ns, present_host_ns) ?? 0u64
+                if diag_input_to_present_samples.len() < SOAK_SAMPLE_CAP {
+                    diag_input_to_present_samples.push(delta)
+                }
+            }
+            diag_pending_input_ns = 0u64
+        }
         if metrics_on {
             if diag_have_prev {
-                let backward: bool = frame_start < diag_prev_frame_start
-                let period: u64 = if backward { 0u64 } else { frame_start - diag_prev_frame_start }
-                diag_frames = diag_frames + 1u64
-                diag_wall_ns = diag_wall_ns + period
-                if !backward && period <= frame_interval + PACING_ON_TARGET_SLACK_NS {
-                    diag_on_target = diag_on_target + 1u64
+                if frame_start >= diag_prev_frame_start {
+                    let period: u64 = frame_start - diag_prev_frame_start
+                    diag_frames = diag_frames + 1u64
+                    diag_wall_ns = diag_wall_ns + period
+                    if period <= frame_interval + PACING_ON_TARGET_SLACK_NS {
+                        diag_on_target = diag_on_target + 1u64
+                    }
+                    if diag_wall_samples.len() < SOAK_SAMPLE_CAP {
+                        diag_wall_samples.push(period)
+                    }
                 }
-                if diag_wall_samples.len() < SOAK_SAMPLE_CAP {
-                    diag_wall_samples.push(period)
-                }
-                diag_present_ns = diag_present_ns + present_dt
-                if diag_present_samples.len() < SOAK_SAMPLE_CAP {
-                    diag_present_samples.push(present_dt)
+                if present_elapsed is .Some(present_dt) {
+                    diag_present_ns = diag_present_ns + present_dt
+                    if diag_present_samples.len() < SOAK_SAMPLE_CAP {
+                        diag_present_samples.push(present_dt)
+                    }
                 }
             }
             diag_prev_frame_start = frame_start
             diag_have_prev = true
         }
-        if frame_interval > 0u64 {
-            next_deadline = next_deadline + frame_interval
-            let now: u64 = std.sys.Clock.now()
+        let now: u64 = std.sys.Clock.now()
+        if now < frame_start || now < last_clock_ns {
+            next_deadline = now
+        } else if frame_interval > 0u64 {
+            next_deadline = next_frame_deadline(next_deadline, frame_interval, frame_start, now)
             if now < next_deadline {
                 let sleep_ns: u64 = next_deadline - now
                 if soak_on && soak_deadline_ns < next_deadline {
@@ -1564,6 +1595,7 @@ fn run_interactive(
                 next_deadline = now
             }
         }
+        last_clock_ns = now
     }
     let soak_elapsed_ms: u64 = if soak_on {
         let end_ns: u64 = std.sys.Clock.now()
@@ -1592,8 +1624,10 @@ fn run_interactive(
     log_line(mut log, desktop_log.LogLevel.Info, "ui", "exit")
     flush_ui_log(cli.log_path, log)
     if metrics_on {
+        let i2p_samples: u64 = diag_input_to_present_samples.len()
         let (wall_p50, wall_p99): (u64, u64) = dust_common.percentiles_ns(mut diag_wall_samples)
         let (present_p50, present_p99): (u64, u64) = dust_common.percentiles_ns(mut diag_present_samples)
+        let (i2p_p50, i2p_p99): (u64, u64) = dust_common.percentiles_ns(mut diag_input_to_present_samples)
         let pacing: DiagnosticPacing = DiagnosticPacing {
             frames: diag_frames
             emu_ns: 0u64
@@ -1603,6 +1637,9 @@ fn run_interactive(
             emu_p99: 0u64
             present_p50: present_p50
             present_p99: present_p99
+            input_to_present_samples: i2p_samples
+            input_to_present_p50: i2p_p50
+            input_to_present_p99: i2p_p99
             wall_p50: wall_p50
             wall_p99: wall_p99
             target_interval_ns: frame_interval
@@ -1651,6 +1688,8 @@ fn run_console_interactive(
     let diag_on_target: u64 = 0u64
     let diag_wall_samples: Vec<u64> = Vec.with_capacity(64u64)
     let diag_present_samples: Vec<u64> = Vec.with_capacity(64u64)
+    let diag_input_to_present_samples: Vec<u64> = Vec.with_capacity(64u64)
+    let diag_pending_input_ns: u64 = 0u64
     let diag_have_prev: bool = false
     let diag_prev_frame_start: u64 = 0u64
     let sh: ui.Window = ui.Window.open(
@@ -1701,8 +1740,13 @@ fn run_console_interactive(
     let soak_start_ns: u64 = std.sys.Clock.now()
     let soak_deadline_ns: u64 = soak_deadline_from(soak_start_ns, cli.soak_seconds)
     let next_deadline: u64 = soak_start_ns
+    let last_clock_ns: u64 = soak_start_ns
     while open {
         let frame_start: u64 = std.sys.Clock.now()
+        if frame_start < last_clock_ns {
+            next_deadline = frame_start
+        }
+        last_clock_ns = frame_start
         if soak_on && frame_start >= soak_deadline_ns {
             open = false
             break
@@ -1711,6 +1755,9 @@ fn run_console_interactive(
         let n: u64 = sh.poll_window(0u64, mut into, mut w, ui.OutlineText {})
         for i in 0u64..n {
             let e: ui.engine.HostEvent = into[i]
+            if metrics_on && metrics_input_event(e.kind, false) {
+                diag_pending_input_ns = pending_input_timestamp(diag_pending_input_ns, e.t_ns)
+            }
             if e.kind == ui.engine.EV_QUIT {
                 open = false
             } else if e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_KEY_UP || e.kind == ui.engine.EV_TEXT {
@@ -1765,33 +1812,50 @@ fn run_console_interactive(
         image = upload_frame(mut sh, image, state.framebuffer, mut canvas)
         let view: desktop_console_ui.ConsoleView = state.view(image)
         let kind: ui.engine.FrameKind = w.step_host(view, mut sh)
+        let presented: bool = false
         if !(kind is ui.engine.FrameKind.Idle) {
             let _ = sh.present(mut w, kind, w.wants_frame())
+            presented = true
         }
-        let present_dt: u64 = std.sys.Clock.now() - present_start
+        let present_elapsed: Option<u64> = guarded_elapsed_ns(present_start, std.sys.Clock.now())
+        if metrics_on && presented {
+            let present_host_ns: u64 = ui.WindowHost.now_ns()
+            if diag_pending_input_ns > 0u64 && present_host_ns >= diag_pending_input_ns {
+                let delta: u64 = input_to_present_delta(diag_pending_input_ns, present_host_ns) ?? 0u64
+                if diag_input_to_present_samples.len() < SOAK_SAMPLE_CAP {
+                    diag_input_to_present_samples.push(delta)
+                }
+            }
+            diag_pending_input_ns = 0u64
+        }
         if metrics_on {
             if diag_have_prev {
-                let backward: bool = frame_start < diag_prev_frame_start
-                let period: u64 = if backward { 0u64 } else { frame_start - diag_prev_frame_start }
-                diag_frames = diag_frames + 1u64
-                diag_wall_ns = diag_wall_ns + period
-                if !backward && period <= FRAME_INTERVAL_NS + PACING_ON_TARGET_SLACK_NS {
-                    diag_on_target = diag_on_target + 1u64
+                if frame_start >= diag_prev_frame_start {
+                    let period: u64 = frame_start - diag_prev_frame_start
+                    diag_frames = diag_frames + 1u64
+                    diag_wall_ns = diag_wall_ns + period
+                    if period <= FRAME_INTERVAL_NS + PACING_ON_TARGET_SLACK_NS {
+                        diag_on_target = diag_on_target + 1u64
+                    }
+                    if diag_wall_samples.len() < SOAK_SAMPLE_CAP {
+                        diag_wall_samples.push(period)
+                    }
                 }
-                if diag_wall_samples.len() < SOAK_SAMPLE_CAP {
-                    diag_wall_samples.push(period)
-                }
-                diag_present_ns = diag_present_ns + present_dt
-                if diag_present_samples.len() < SOAK_SAMPLE_CAP {
-                    diag_present_samples.push(present_dt)
+                if present_elapsed is .Some(present_dt) {
+                    diag_present_ns = diag_present_ns + present_dt
+                    if diag_present_samples.len() < SOAK_SAMPLE_CAP {
+                        diag_present_samples.push(present_dt)
+                    }
                 }
             }
             diag_prev_frame_start = frame_start
             diag_have_prev = true
         }
-        if FRAME_INTERVAL_NS > 0u64 {
-            next_deadline = next_deadline + FRAME_INTERVAL_NS
-            let now: u64 = std.sys.Clock.now()
+        let now: u64 = std.sys.Clock.now()
+        if now < frame_start || now < last_clock_ns {
+            next_deadline = now
+        } else if FRAME_INTERVAL_NS > 0u64 {
+            next_deadline = next_frame_deadline(next_deadline, FRAME_INTERVAL_NS, frame_start, now)
             if now < next_deadline {
                 let sleep_ns: u64 = next_deadline - now
                 if soak_on && soak_deadline_ns < next_deadline {
@@ -1808,6 +1872,7 @@ fn run_console_interactive(
                 next_deadline = now
             }
         }
+        last_clock_ns = now
     }
     let soak_elapsed_ms: u64 = if soak_on {
         let end_ns: u64 = std.sys.Clock.now()
@@ -1823,8 +1888,10 @@ fn run_console_interactive(
     log_line(mut log, desktop_log.LogLevel.Info, "ui", "exit")
     flush_ui_log(cli.log_path, log)
     if metrics_on {
+        let i2p_samples: u64 = diag_input_to_present_samples.len()
         let (wall_p50, wall_p99): (u64, u64) = dust_common.percentiles_ns(mut diag_wall_samples)
         let (present_p50, present_p99): (u64, u64) = dust_common.percentiles_ns(mut diag_present_samples)
+        let (i2p_p50, i2p_p99): (u64, u64) = dust_common.percentiles_ns(mut diag_input_to_present_samples)
         let pacing: DiagnosticPacing = DiagnosticPacing {
             frames: diag_frames
             emu_ns: 0u64
@@ -1834,6 +1901,9 @@ fn run_console_interactive(
             emu_p99: 0u64
             present_p50: present_p50
             present_p99: present_p99
+            input_to_present_samples: i2p_samples
+            input_to_present_p50: i2p_p50
+            input_to_present_p99: i2p_p99
             wall_p50: wall_p50
             wall_p99: wall_p99
             target_interval_ns: FRAME_INTERVAL_NS

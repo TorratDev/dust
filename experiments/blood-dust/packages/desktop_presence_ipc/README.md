@@ -7,6 +7,11 @@ three-layer package:
    Unix-domain socket, sends whole buffers, receives exact byte counts with a
    timeout, and closes handles. It carries raw bytes only; framing and JSON
    stay in Blood. Handles live in a fixed slot table in this process.
+   `c/discord_ipc_null.c` is the portable Windows/no-I/O stub (`connect`
+   returns 0 and sets `ERR_SOCKET`; `last_error` starts `OK`; valid-handle
+   send/recv return `ERR_SOCKET`, invalid handles or NULL buffers with nonzero
+   length/cap return `ERR_ARGS`, oversized length/cap returns `ERR_TOO_LARGE`,
+   and `close` never changes `last_error`).
 2. **Protocol and state machine (`src/ipc.blood`, `src/connection.blood`)** —
    `desktop_presence` owns Discord framing, handshake/activity JSON and the
    `UpdateGate` throttle. `Connection` is the pure phase model
@@ -74,18 +79,29 @@ BLOOD_STD_STORE=/tmp/opencode/bloodtc/.toolchain/0.0.26/std-store \
 /tmp/opencode/bloodtc/.toolchain/0.0.26/blood lint .
 ```
 
-C smoke test (uses a temporary Unix socket server and pthreads):
+C smoke tests: on Linux `build.sh` builds and runs the UDS/pthread smoke
+(`test_discord_ipc`, temporary Unix socket server) and then the portable null
+smoke (`test_discord_ipc_null`). On non-Linux it runs only the null smoke, with
+no Unix-socket/Linux headers or pthread:
 
 ```sh
 CC=cc ./build.sh
 CC=clang ./build.sh
 ```
 
-or directly:
+or directly (Linux UDS smoke):
 
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror -Ic \
     c/discord_ipc.c tests/test_discord_ipc.c -lpthread -o build/test_discord_ipc
+```
+
+Portable null smoke (no pthread):
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror -Ic \
+    c/discord_ipc_null.c tests/test_discord_ipc_null.c \
+    -o build/test_discord_ipc_null
 ```
 
 ## Limits
@@ -94,7 +110,15 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -Ic \
   slots (max 8) and are not synchronized across threads; a single presence
   service/runner should own its connection.
 - **Unix sockets only**: Linux/macOS `AF_UNIX` paths. Windows named pipes are
-  not implemented.
+  not implemented; Windows uses `c/discord_ipc_null.c` (no Discord presence).
+- **Null shim contract**: initial `last_error` is `OK`; `connect` returns 0 and
+  sets `ERR_SOCKET`; `send`/`recv` with handles 1..8 and valid buffers return
+  `ERR_SOCKET`; invalid handles (`<=0` or `>8`) or NULL buffer with nonzero
+  length/cap set and return `ERR_ARGS`; lengths/caps above
+  `DUST_DISCORD_IPC_MAX_FRAME_BYTES` set and return `ERR_TOO_LARGE`; `close`
+  is ignored for any handle and does not modify `last_error`. `build.sh` runs
+  the UDS smoke only on Linux and always runs the portable null smoke; real
+  macOS/Windows compilation and runtime are still unverified here.
 - **Socket discovery**: honors `DUST_DISCORD_IPC_PATH`; otherwise scans
   `$XDG_RUNTIME_DIR`, `$TMPDIR`, and `/run/user/<uid>` for
   `discord-ipc-0..9`.

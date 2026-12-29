@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -9,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 // Minimal AF_UNIX byte-stream server for the Blood JSON-RPC dispatcher.
@@ -172,6 +174,91 @@ int64_t dust_uds_write(int fd, const uint8_t *buf, uint64_t len) {
         return -(int64_t)(n < 0 ? errno : EIO);
     }
     return (int64_t)off;
+}
+
+// Mirrors MAX_LINE_BYTES in src/main.blood.
+#define DUST_UDS_DRAIN_MAX (16u * 1024u * 1024u)
+#define DUST_UDS_DRAIN_TIMEOUT_MS 250
+
+static int dust_uds_remaining_ms(const struct timespec *start) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return 0;
+    }
+    int64_t sec = (int64_t)(now.tv_sec - start->tv_sec);
+    int64_t nsec = (int64_t)(now.tv_nsec - start->tv_nsec);
+    int64_t ms = sec * 1000 + nsec / 1000000;
+    if (ms <= 0) {
+        return DUST_UDS_DRAIN_TIMEOUT_MS;
+    }
+    if (ms >= DUST_UDS_DRAIN_TIMEOUT_MS) {
+        return 0;
+    }
+    return (int)(DUST_UDS_DRAIN_TIMEOUT_MS - ms);
+}
+
+// Send FIN after the queued error response, then discard the unread tail of the
+// oversized line so close() does not reset the connection before the client
+// reads the response. Does not close fd; uds_close remains the single close point.
+// shortcut: drains at most 16 MiB / 250 ms, a client that keeps writing past
+// either bound can still see ECONNRESET when uds_close runs.
+void dust_uds_finish(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    shutdown(fd, SHUT_WR);
+    struct timespec start;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        memset(&start, 0, sizeof(start));
+    }
+    uint64_t drained = 0u;
+    uint8_t buf[8192];
+    while (drained < DUST_UDS_DRAIN_MAX) {
+        int timeout_ms = dust_uds_remaining_ms(&start);
+        if (timeout_ms <= 0) {
+            break;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (pr == 0) {
+            break;
+        }
+        if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+            break;
+        }
+        size_t want = sizeof(buf);
+        uint64_t left = DUST_UDS_DRAIN_MAX - drained;
+        if (left < (uint64_t)want) {
+            want = (size_t)left;
+        }
+        ssize_t n = recv(fd, buf, want, MSG_DONTWAIT);
+        if (n > 0) {
+            drained += (uint64_t)n;
+            if (memchr(buf, '\n', (size_t)n) != NULL) {
+                break;
+            }
+            continue;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+        }
+        break;
+    }
 }
 
 void dust_uds_close(int fd) {

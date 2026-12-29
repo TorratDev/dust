@@ -117,10 +117,15 @@ pub fn usage_text() -> str {
     "usage: dust_desktop_control [--socket <path>] [--mcp|--mcp-stdio] [--http <port>]\n  default: JSON-RPC 2.0 over stdio\n  --mcp or --mcp-stdio: MCP (Model Context Protocol) over stdio\n  --socket <path> or DUST_CONTROL_SOCKET=<path>: AF_UNIX line-framed server\n  --http <port>: HTTP/1.1 loopback server (POST /rpc, GET /health, GET /events)"
 }
 
+// Maximum decoded bytes in one line (matches client/HTTP 16 MiB caps; CRLF's CR is excluded).
+pub const MAX_LINE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
 pub struct LineFramer {
     pub buf: std.bytes.Bytes
     pub pos: u64
     pub scan: u64
+    pub line_len: u64
+    pub overflow: bool
 }
 
 pub fn LineFramer.new() -> LineFramer {
@@ -128,16 +133,75 @@ pub fn LineFramer.new() -> LineFramer {
         buf: std.bytes.Bytes.with_capacity(4096u64)
         pos: 0u64
         scan: 0u64
+        line_len: 0u64
+        overflow: false
     }
 }
 
+pub fn LineFramer.overflowed(f: LineFramer) -> bool {
+    f.overflow
+}
+
+fn LineFramer.reject(mut f: LineFramer) {
+    f.overflow = true
+    f.buf.clear()
+    f.pos = 0u64
+    f.scan = 0u64
+    f.line_len = 0u64
+}
+
 pub fn LineFramer.push(mut f: LineFramer, data: [u8]) {
-    if data.len() > 0u64 {
-        f.buf.push_bytes(data)
+    if f.overflow || data.len() == 0u64 {
+        return
+    }
+    let start: u64 = 0u64
+    while start < data.len() {
+        match find_newline(data, start) {
+            .Some(nl) => {
+                let seg: u64 = nl - start
+                let total: u64 = f.line_len + seg
+                if total > MAX_LINE_BYTES + 1u64 {
+                    f.reject()
+                    return
+                }
+                let last_cr: bool = if seg > 0u64 {
+                    data[nl - 1u64] == 13u8
+                } else if f.buf.len() > 0u64 {
+                    f.buf.view_of()[f.buf.len() - 1u64] == 13u8
+                } else {
+                    false
+                }
+                if total > MAX_LINE_BYTES && !last_cr {
+                    f.reject()
+                    return
+                }
+                f.buf.push_bytes(data[start..nl + 1u64])
+                f.line_len = 0u64
+                start = nl + 1u64
+            }
+            .None => {
+                let seg: u64 = data.len() - start
+                let total: u64 = f.line_len + seg
+                if total > MAX_LINE_BYTES + 1u64 {
+                    f.reject()
+                    return
+                }
+                if total > MAX_LINE_BYTES && data[data.len() - 1u64] != 13u8 {
+                    f.reject()
+                    return
+                }
+                f.buf.push_bytes(data[start..data.len()])
+                f.line_len = total
+                start = data.len()
+            }
+        }
     }
 }
 
 pub fn LineFramer.pop(mut f: LineFramer) -> Option<str> {
+    if f.overflow {
+        return .None
+    }
     let view: [u8] = f.buf.view_of()
     let from: u64 = if f.scan > f.pos { f.scan } else { f.pos }
     match find_newline(view, from) {
@@ -161,6 +225,7 @@ pub fn LineFramer.pop(mut f: LineFramer) -> Option<str> {
                 f.buf.clear()
                 f.pos = 0u64
                 f.scan = 0u64
+                f.line_len = 0u64
             } else if f.pos > 65536u64 {
                 let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(f.buf.len() - f.pos)
                 rest.push_bytes(view[f.pos..f.buf.len()])
@@ -174,10 +239,13 @@ pub fn LineFramer.pop(mut f: LineFramer) -> Option<str> {
 }
 
 pub fn LineFramer.take_final(mut f: LineFramer) -> Option<str> {
-    if f.pos >= f.buf.len() {
-        f.buf.clear()
-        f.pos = 0u64
-        f.scan = 0u64
+    if f.overflow || f.pos >= f.buf.len() {
+        if !f.overflow {
+            f.buf.clear()
+            f.pos = 0u64
+            f.scan = 0u64
+            f.line_len = 0u64
+        }
         return .None
     }
     let view: [u8] = f.buf.view_of()
@@ -190,7 +258,12 @@ pub fn LineFramer.take_final(mut f: LineFramer) -> Option<str> {
     f.buf.clear()
     f.pos = 0u64
     f.scan = 0u64
+    f.line_len = 0u64
     .Some(line)
+}
+
+pub fn line_too_large_json() -> str {
+    error_json(rpc_error("null", RPC_PARSE_ERROR, "Parse error: line exceeds ${MAX_LINE_BYTES} bytes"))
 }
 
 fn find_newline(data: [u8], from: u64) -> Option<u64> {
@@ -231,6 +304,7 @@ fn handle_stdio_line<T: Session>(mut session: T, line: str, mcp: bool) -> Option
 
 fn run_stdio_mode<T: Session>(mut session: T, mcp: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let framer: LineFramer = LineFramer.new()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
     while Session.is_running(session) {
         while framer.pop() is .Some(line) {
             let reply: Option<str> = handle_stdio_line(mut session, line, mcp)
@@ -244,8 +318,9 @@ fn run_stdio_mode<T: Session>(mut session: T, mcp: bool) -> u8 needs { std.sys.S
         if !Session.is_running(session) {
             break
         }
+        scratch.clear()
         let got: u64 = try {
-            std.sys.Stdio.read_in(mut framer.buf)?
+            std.sys.Stdio.read_in_max(mut scratch, 4096u64)?
         } catch {
             std.sys.IoError { .. } => 0u64
         }
@@ -256,6 +331,11 @@ fn run_stdio_mode<T: Session>(mut session: T, mcp: bool) -> u8 needs { std.sys.S
                     let _ = write_line(out)
                 }
             }
+            return 0u8
+        }
+        framer.push(scratch.view_of())
+        if framer.overflowed() {
+            let _ = write_line(line_too_large_json())
             return 0u8
         }
         while framer.pop() is .Some(line) {
@@ -288,6 +368,11 @@ fn serve_socket_client<T: Session>(mut session: T, client_fd: i32) needs { UdsHo
             break
         }
         framer.push(scratch.view_of()[0u64..n.to_u64()])
+        if framer.overflowed() {
+            let _ = write_socket_line(client_fd, line_too_large_json())
+            uds_finish(client_fd)
+            break
+        }
         while framer.pop() is .Some(line) {
             let reply: Option<str> = handle_line(mut session, line)
             if reply is .Some(out) {
