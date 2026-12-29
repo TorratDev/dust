@@ -5,9 +5,25 @@ Package {
     deps: [
         Dep { name: "dust_common" }
         Dep { name: "dust_ds" }
+        Dep { name: "dust_ctr" }
+        Dep { name: "dust_nx" }
+        Dep { name: "desktop_console" }
+        Dep { name: "desktop_console_ui", allow_ffi: true }
         Dep { name: "desktop_audio", allow_ffi: true }
         Dep { name: "desktop_gamepad", allow_ffi: true }
         Dep { name: "desktop_core", caps: [.Clock], allow_ffi: true }
+        Dep { name: "desktop_config", caps: [.Fs] }
+        Dep { name: "desktop_input" }
+        Dep { name: "desktop_log", caps: [.Fs] }
+        Dep { name: "desktop_saves", caps: [.Fs, .Env] }
+        Dep { name: "desktop_png" }
+        Dep { name: "desktop_hub", caps: [.Fs, .Env] }
+        Dep { name: "desktop_recents", caps: [.Fs] }
+        Dep { name: "desktop_debug" }
+        Dep { name: "desktop_diagnostics", caps: [.Fs] }
+        Dep { name: "desktop_dialogs", caps: [.Process, .Env, .Fs] }
+        Dep { name: "desktop_presence", caps: [] }
+        Dep { name: "desktop_presence_ipc", allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.tokens", source: .Blood }
     ]

@@ -10,6 +10,36 @@ fn expect_ok_config(result: Result<Config, str>) -> Config {
     }
 }
 
+fn expect_key(result: Result<GameConfigKey, str>) -> GameConfigKey {
+    match result {
+        .Ok(k) => GameConfigKey { value: k.value.clone() }
+        .Err(_) => {
+            assert false
+            GameConfigKey { value: "" }
+        }
+    }
+}
+
+fn expect_path(result: Result<str, str>) -> str {
+    match result {
+        .Ok(p) => p.clone()
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+fn expect_override(result: Result<GameOverride, str>) -> GameOverride {
+    match result {
+        .Ok(g) => g.clone()
+        .Err(_) => {
+            assert false
+            GameOverride.default()
+        }
+    }
+}
+
 test "defaults cover every section and default keyboard bindings" {
     let cfg: Config = Config.default()
     assert cfg.paths.rom_dir == DEFAULT_ROM_DIR
@@ -325,6 +355,7 @@ test "save and load config roundtrip atomically using std sys Fs and clean up" {
 
 test "game override save and load roundtrip keeps unset sections absent" {
     provide { std.sys.MemFs } {
+        let key: GameConfigKey = expect_key(GameConfigKey.from_game_code("ADAJ"))
         let game: GameOverride = GameOverride.default()
         game.paths = .Some(PathsOverride { rom_dir: .Some("gameroms"), saves_dir: .None, states_dir: .None, firmware_dir: .None })
         game.ui = .Some(UiOverride { scale: .Some(3u8), integer_scale: .None, rotation: .Some(180u16), show_fps: .Some(true) })
@@ -332,14 +363,16 @@ test "game override save and load roundtrip keeps unset sections absent" {
         assert text.len > 2u64
         assert parse_game_override(text) is .Ok
 
-        match save_game_override("/game.json", game) {
+        match save_game_override("/cfg", key, game) {
             .Ok(()) => {}
             .Err(_) => {
                 assert false
                 return
             }
         }
-        let loaded: GameOverride = match load_game_override("/game.json") {
+        let path: str = expect_path(game_override_path("/cfg", key))
+        assert path == "/cfg/configs/adaj.json"
+        let loaded: GameOverride = match load_game_override("/cfg", key) {
             .Ok(g) => g
             .Err(_) => {
                 assert false
@@ -363,15 +396,16 @@ test "game override save and load roundtrip keeps unset sections absent" {
             }
             .None => assert false,
         }
-        std.sys.Fs.remove("/game.json")?
-        assert !std.sys.Fs.exists("/game.json")?
+        std.sys.Fs.remove_tree("/cfg")?
+        assert !std.sys.Fs.exists("/cfg")?
     }
 }
 
 test "load reports missing files and malformed JSON files" {
     provide { std.sys.MemFs } {
         assert load_config("/missing.json") is .Err
-        assert load_game_override("/missing-game.json") is .Err
+        let key: GameConfigKey = expect_key(GameConfigKey.from_game_code("ada"))
+        assert load_game_override("/cfg", key) is .Err
 
         std.sys.Fs.write_atomic("/bad.json", "{broken")?
         let bad = load_config("/bad.json")
@@ -381,9 +415,543 @@ test "load reports missing files and malformed JSON files" {
             .Ok(_) => assert false,
         }
 
-        std.sys.Fs.write_atomic("/bad-game.json", "{\"ui\":")?
-        assert load_game_override("/bad-game.json") is .Err
+        std.sys.Fs.make_dir_all("/cfg/configs")?
+        std.sys.Fs.write_atomic("/cfg/configs/ada.json", "{\"ui\":")?
+        assert load_game_override("/cfg", key) is .Err
         std.sys.Fs.remove("/bad.json")?
-        std.sys.Fs.remove("/bad-game.json")?
+        std.sys.Fs.remove_tree("/cfg")?
+    }
+}
+
+test "schema version is encoded and unversioned or v0 files upgrade to current" {
+    let cfg: Config = Config.default()
+    assert cfg.version == CONFIG_VERSION
+    let text: str = encode_config(cfg)
+    assert text.contains("\"version\"")
+
+    let unversioned: Config = expect_ok_config(parse_config("{\"ui\":{\"scale\":3}}"))
+    assert unversioned.version == CONFIG_VERSION
+    assert unversioned.ui.scale == 3u8
+
+    let legacy: Config = expect_ok_config(parse_config("{\"version\":0,\"ui\":{\"scale\":3}}"))
+    assert legacy.version == CONFIG_VERSION
+    assert legacy.ui.scale == 3u8
+
+    let current: Config = expect_ok_config(parse_config("{\"version\":1,\"ui\":{\"scale\":2}}"))
+    assert current.version == CONFIG_VERSION
+    assert current.ui.scale == 2u8
+}
+
+test "future config versions are rejected gracefully" {
+    let future = parse_config("{\"version\":2,\"ui\":{\"scale\":3}}")
+    assert future is .Err
+    match future {
+        .Err(message) => {
+            assert message.contains("version")
+            assert message.contains("2")
+        }
+        .Ok(_) => assert false,
+    }
+
+    let manual: Config = Config.default()
+    manual.version = CONFIG_VERSION + 1u32
+    assert migrate_config(manual) is .Err
+}
+
+test "expand_path expands tilde resolves relative paths and normalizes dot segments" {
+    assert expand_path("~/roms", "/home/u", "/work") == "/home/u/roms"
+    assert expand_path("~", "/home/u", "/work") == "/home/u"
+    assert expand_path("roms", "/home/u", "/work") == "/work/roms"
+    assert expand_path("./roms/../saves", "/home/u", "/work") == "/work/saves"
+    assert expand_path("/opt/../var/roms", "/home/u", "/work") == "/var/roms"
+    assert expand_path("  ~/spaced  ", "/home/u", "/work") == "/home/u/spaced"
+    assert expand_path("", "/home/u", "/work") == ""
+    assert expand_path("~/roms", "", "/work") == "~/roms"
+    assert expand_path("../sibling", "/home/u", "/work/app") == "/work/sibling"
+}
+
+test "resolve_config_paths expands configured dirs and keeps raw model strings" {
+    let cfg: Config = Config.default()
+    cfg.paths.rom_dir = "roms"
+    cfg.paths.saves_dir = "~/saves"
+    cfg.paths.states_dir = "../states"
+    cfg.paths.firmware_dir = "/opt/fw/../firmware"
+
+    let resolved: PathsConfig = resolve_config_paths(cfg, "/home/u", "/work/app")
+    assert resolved.rom_dir == "/work/app/roms"
+    assert resolved.saves_dir == "/home/u/saves"
+    assert resolved.states_dir == "/work/states"
+    assert resolved.firmware_dir == "/opt/firmware"
+    assert cfg.paths.rom_dir == "roms"
+    assert cfg.paths.saves_dir == "~/saves"
+}
+
+test "config_dir_for prefers XDG then home then falls back" {
+    assert config_dir_for("/home/u", "/xdg") == "/xdg/dust"
+    assert config_dir_for("/home/u", "  ") == "/home/u/.config/dust"
+    assert config_dir_for("", "") == "dust"
+    assert config_dir_for("  ", "/xdg/") == "/xdg/dust"
+    assert config_dir_for("/home/u/", "/xdg") == "/xdg/dust"
+}
+
+test "load_with_recovery returns defaults without error for missing config" {
+    provide { std.sys.MemFs } {
+        let outcome: LoadOutcome = load_with_recovery("/missing.json")
+        assert outcome.config.ui.scale == DEFAULT_SCALE
+        assert outcome.error is .None
+        assert outcome.backup_path is .None
+        assert !std.sys.Fs.exists("/missing.json.bak")?
+    }
+}
+
+test "load_with_recovery returns valid config without backup" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        let cfg: Config = Config.default()
+        cfg.ui.scale = 3u8
+        cfg.paths.rom_dir = "roms/custom"
+        match save_config("/cfg/config.json", cfg) {
+            .Ok(()) => {}
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let outcome: LoadOutcome = load_with_recovery("/cfg/config.json")
+        assert outcome.error is .None
+        assert outcome.backup_path is .None
+        assert outcome.config.ui.scale == 3u8
+        assert outcome.config.paths.rom_dir == "roms/custom"
+        assert outcome.config.version == CONFIG_VERSION
+        assert !std.sys.Fs.exists("/cfg/config.json.bak")?
+    }
+}
+
+test "load_with_recovery backs up malformed config byte exact and moves it aside" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        let path: str = "/cfg/config.json"
+        let bad: str = "{broken\n\t\"ui\": [1, 2, }"
+        std.sys.Fs.write_atomic(path, bad)?
+
+        let outcome: LoadOutcome = load_with_recovery(path)
+        assert outcome.config.ui.scale == DEFAULT_SCALE
+        assert outcome.config.paths.rom_dir == DEFAULT_ROM_DIR
+        assert outcome.error is .Some
+        match outcome.backup_path {
+            .Some(backup) => {
+                assert backup == "/cfg/config.json.bak"
+                assert std.sys.Fs.exists(backup)?
+                let backed: str = std.sys.Fs.read_text(backup)?
+                assert backed == bad
+            }
+            .None => assert false,
+        }
+        assert !std.sys.Fs.exists(path)?
+
+        let again: LoadOutcome = load_with_recovery(path)
+        assert again.error is .None
+        assert again.backup_path is .None
+        assert again.config.ui.scale == DEFAULT_SCALE
+        std.sys.Fs.remove_tree("/cfg")?
+    }
+}
+
+test "load_with_recovery backs up invalid UTF-8 config bytes exactly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/bad")?
+        let path: str = "/bad/config.json"
+        let raw: Vec<u8> = Vec.filled(4u64, 0xFFu8)
+        std.sys.Fs.write_atomic(path, raw.view_of())?
+
+        let outcome: LoadOutcome = load_with_recovery(path)
+        assert outcome.error is .Some
+        assert outcome.config.ui.scale == DEFAULT_SCALE
+        match outcome.backup_path {
+            .Some(backup) => {
+                assert backup == "/bad/config.json.bak"
+                let backed: Vec<u8> = std.sys.Fs.read(backup)?
+                assert backed.len() == 4u64
+                for i in 0u64..4u64 {
+                    assert backed[i] == 0xFFu8
+                }
+            }
+            .None => assert false,
+        }
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Fs.remove_tree("/bad")?
+    }
+}
+
+test "load_with_recovery backs up future-version config and reports version error" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        let path: str = "/cfg/config.json"
+        let text: str = "{\"version\":99,\"ui\":{\"scale\":3}}"
+        std.sys.Fs.write_atomic(path, text)?
+
+        let outcome: LoadOutcome = load_with_recovery(path)
+        assert outcome.config.ui.scale == DEFAULT_SCALE
+        match outcome.error {
+            .Some(message) => {
+                assert message.contains("version")
+                assert message.contains("99")
+            }
+            .None => assert false,
+        }
+        match outcome.backup_path {
+            .Some(backup) => {
+                assert backup == "/cfg/config.json.bak"
+                assert std.sys.Fs.read_text(backup)? == text
+            }
+            .None => assert false,
+        }
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Fs.remove_tree("/cfg")?
+    }
+}
+
+test "game config keys derive stable sanitized filenames from game codes" {
+    let upper: GameConfigKey = expect_key(GameConfigKey.from_game_code("  ADAJ  "))
+    let lower: GameConfigKey = expect_key(GameConfigKey.from_game_code("adaj"))
+    assert upper.value == "adaj"
+    assert lower.value == "adaj"
+    assert upper.file_name() == "adaj.json"
+    assert expect_key(GameConfigKey.from_game_code("Game Two!")).value == "game_two"
+    assert expect_key(GameConfigKey.from_game_code("Pokémon™ !! Deluxe")).value == "pok_mon_deluxe"
+    assert expect_key(GameConfigKey.from_game_code("___Game__Name___")).value == "game__name"
+    assert expect_key(GameConfigKey.from_game_code("A--B")).value == "a--b"
+    assert expect_key(GameConfigKey.parse("valid_key-2")).value == "valid_key-2"
+    assert GameConfigKey.from_game_code("").is_err()
+    assert GameConfigKey.from_game_code("   ").is_err()
+    assert GameConfigKey.from_game_code("!!!").is_err()
+}
+
+test "game config keys derive from unix and windows rom paths" {
+    assert expect_key(GameConfigKey.from_rom_path("/roms/Mario Kart DS.nds")).value == "mario_kart_ds"
+    assert expect_key(GameConfigKey.from_rom_path("C:\\roms\\Super.Mario.64.nds")).value == "super_mario_64"
+    assert expect_key(GameConfigKey.from_rom_path("roms/Game!!! (USA).nds")).value == "game_usa"
+    assert expect_key(GameConfigKey.from_rom_path("roms/Zelda_Minish Cap.gba")).value == "zelda_minish_cap"
+    assert expect_key(GameConfigKey.from_rom_path(".hidden.nds")).value == "hidden"
+    assert expect_key(GameConfigKey.from_rom_path("roms/Game.NDS")).value == "game"
+    assert expect_key(GameConfigKey.from_rom_path("  roms/game.nds  ")).value == "game"
+    assert GameConfigKey.from_rom_path("/roms/").is_err()
+    assert GameConfigKey.from_rom_path(".").is_err()
+    assert GameConfigKey.from_rom_path("").is_err()
+}
+
+test "game config keys reject traversal and invalid raw keys" {
+    assert GameConfigKey.from_game_code("../evil").is_err()
+    assert GameConfigKey.from_game_code("a/b").is_err()
+    assert GameConfigKey.from_game_code("a\\b").is_err()
+    assert GameConfigKey.from_game_code("..").is_err()
+    assert GameConfigKey.from_rom_path("../evil.nds").is_err()
+    assert GameConfigKey.from_rom_path("roms/../../evil.nds").is_err()
+    assert GameConfigKey.from_rom_path("roms\\..\\evil.nds").is_err()
+    assert GameConfigKey.parse("../evil").is_err()
+    assert GameConfigKey.parse("Bad Name").is_err()
+    assert GameConfigKey.parse("").is_err()
+    assert GameConfigKey.parse("_bad").is_err()
+    assert GameConfigKey.parse("bad_").is_err()
+    assert GameConfigKey.parse("-bad").is_err()
+    let max_key: str = std.text.repeat("a", GAME_CONFIG_KEY_MAX_BYTES)
+    let over_key: str = std.text.repeat("a", GAME_CONFIG_KEY_MAX_BYTES + 1u64)
+    assert GameConfigKey.parse(max_key) is .Ok
+    assert GameConfigKey.parse(over_key) is .Err
+    assert GameConfigKey.from_game_code(over_key) is .Err
+}
+
+test "per-game save and load roundtrip is atomic under configs" {
+    provide { std.sys.MemFs } {
+        let key: GameConfigKey = expect_key(GameConfigKey.from_game_code("Game1"))
+        let first: GameOverride = GameOverride.default()
+        first.ui = .Some(UiOverride { scale: .Some(3u8) })
+        first.paths = .Some(PathsOverride { rom_dir: .Some("game-roms") })
+
+        assert save_game_override("/cfg", key, first) is .Ok
+        let path: str = expect_path(game_override_path("/cfg", key))
+        assert path == "/cfg/configs/game1.json"
+        assert std.sys.Fs.exists(path)?
+        let root_entries = std.sys.Fs.list("/cfg")?
+        assert root_entries.len() == 1u64
+        assert root_entries[0u64].name == "configs"
+        let file_entries = std.sys.Fs.list("/cfg/configs")?
+        assert file_entries.len() == 1u64
+        assert file_entries[0u64].name == "game1.json"
+
+        let loaded: GameOverride = expect_override(load_game_override("/cfg", key))
+        match loaded.ui {
+            .Some(u) => assert u.scale == .Some(3u8),
+            .None => assert false,
+        }
+        match loaded.paths {
+            .Some(p) => assert p.rom_dir == .Some("game-roms"),
+            .None => assert false,
+        }
+
+        let second: GameOverride = GameOverride.default()
+        second.audio = .Some(AudioOverride { volume_percent: .Some(25u8) })
+        assert save_game_override("/cfg", key, second) is .Ok
+        let entries_after = std.sys.Fs.list("/cfg/configs")?
+        assert entries_after.len() == 1u64
+        let reloaded: GameOverride = expect_override(load_game_override("/cfg", key))
+        assert reloaded.ui is .None
+        assert reloaded.paths is .None
+        match reloaded.audio {
+            .Some(a) => assert a.volume_percent == .Some(25u8),
+            .None => assert false,
+        }
+        std.sys.Fs.remove_tree("/cfg")?
+    }
+}
+
+test "load rejects malformed and future-version game overrides" {
+    provide { std.sys.MemFs } {
+        let key: GameConfigKey = expect_key(GameConfigKey.from_game_code("bad"))
+        std.sys.Fs.make_dir_all("/cfg/configs")?
+        assert load_game_override("/cfg", key) is .Err
+
+        std.sys.Fs.write_atomic("/cfg/configs/bad.json", "{broken")?
+        let malformed = load_game_override("/cfg", key)
+        assert malformed is .Err
+        match malformed {
+            .Err(message) => assert message.len > 0u64,
+            .Ok(_) => assert false,
+        }
+
+        std.sys.Fs.write_atomic("/cfg/configs/bad.json", "{\"version\":2,\"ui\":{\"scale\":3}}")?
+        let future = load_game_override("/cfg", key)
+        assert future is .Err
+        match future {
+            .Err(message) => {
+                assert message.contains("version")
+                assert message.contains("2")
+            }
+            .Ok(_) => assert false,
+        }
+
+        let future_manual: GameOverride = GameOverride.default()
+        future_manual.version = CONFIG_VERSION + 1u32
+        assert migrate_game_override(future_manual) is .Err
+        std.sys.Fs.remove_tree("/cfg")?
+    }
+}
+
+test "game override JSON tolerates unknown fields and migrates legacy versions" {
+    let legacy: GameOverride = expect_override(parse_game_override(
+        "{\"version\":0,\"ui\":{\"scale\":3},\"unknown_section\":{\"x\":1}}"
+    ))
+    assert legacy.version == CONFIG_VERSION
+    match legacy.ui {
+        .Some(u) => assert u.scale == .Some(3u8),
+        .None => assert false,
+    }
+
+    let current: GameOverride = GameOverride.default()
+    current.audio = .Some(AudioOverride { volume_percent: .Some(30u8) })
+    let text: str = encode_game_override(current)
+    assert text.contains("\"version\"")
+    let back: GameOverride = expect_override(parse_game_override(text))
+    assert back.version == CONFIG_VERSION
+    match back.audio {
+        .Some(a) => assert a.volume_percent == .Some(30u8),
+        .None => assert false,
+    }
+    assert parse_game_override("{\"ui\":{\"scale\":true}}") is .Err
+    assert parse_game_override("[1,2]") is .Err
+}
+
+test "delete game override removes existing and is idempotent for missing" {
+    provide { std.sys.MemFs } {
+        let key: GameConfigKey = expect_key(GameConfigKey.from_game_code("game"))
+        let game: GameOverride = GameOverride.default()
+        game.ui = .Some(UiOverride { scale: .Some(2u8) })
+        assert save_game_override("/cfg", key, game) is .Ok
+        let path: str = expect_path(game_override_path("/cfg", key))
+        assert std.sys.Fs.exists(path)?
+        assert delete_game_override("/cfg", key) is .Ok
+        assert !std.sys.Fs.exists(path)?
+        assert delete_game_override("/cfg", key) is .Ok
+        assert delete_game_override("/missing", key) is .Ok
+        let invalid: GameConfigKey = GameConfigKey { value: "../evil" }
+        assert delete_game_override("/cfg", invalid) is .Err
+    }
+}
+
+test "save removes empty overrides and rejects invalid keys" {
+    provide { std.sys.MemFs } {
+        let key: GameConfigKey = expect_key(GameConfigKey.from_game_code("empty"))
+        let game: GameOverride = GameOverride.default()
+        game.ui = .Some(UiOverride { scale: .Some(3u8) })
+        assert save_game_override("/cfg", key, game) is .Ok
+        let path: str = expect_path(game_override_path("/cfg", key))
+        assert std.sys.Fs.exists(path)?
+        assert save_game_override("/cfg", key, GameOverride.default()) is .Ok
+        assert !std.sys.Fs.exists(path)?
+        assert save_game_override("/cfg", key, GameOverride.default()) is .Ok
+        assert !std.sys.Fs.exists("/cfg/configs/empty.json")?
+
+        let invalid: GameConfigKey = GameConfigKey { value: "../evil" }
+        assert save_game_override("/cfg", invalid, game) is .Err
+        assert load_game_override("/cfg", invalid) is .Err
+        assert game_override_path("/cfg", invalid) is .Err
+        assert !std.sys.Fs.exists("/cfg/configs/../evil.json")?
+    }
+}
+
+test "game_override_is_empty checks every section and keyboard entries" {
+    let game: GameOverride = GameOverride.default()
+    assert game_override_is_empty(game)
+
+    game.paths = .Some(PathsOverride { rom_dir: .Some("   "), saves_dir: .None, states_dir: .None, firmware_dir: .None })
+    game.ui = .Some(UiOverride { scale: .None, integer_scale: .None, rotation: .None, show_fps: .None })
+    game.audio = .Some(AudioOverride { enabled: .None, volume_percent: .None, buffer_ms: .None })
+    game.emulation = .Some(EmulationOverride { vsync: .None, frame_limit_hz: .None, fast_forward: .None, pause_on_focus_loss: .None })
+    game.input = .Some(InputOverride { keyboard: std.Map.new() })
+    game.debug = .Some(DebugOverride { debug_views: .None })
+    game.agent = .Some(AgentOverride { enabled: .None, socket_path: .Some("  ") })
+    assert game_override_is_empty(game)
+
+    let blank_keyboard: std.Map<str, str> = std.Map.new()
+    blank_keyboard.insert("a", "   ")
+    blank_keyboard.insert(" ", "z")
+    game.input = .Some(InputOverride { keyboard: blank_keyboard })
+    assert game_override_is_empty(game)
+
+    let valid_keyboard: std.Map<str, str> = std.Map.new()
+    valid_keyboard.insert("a", "q")
+    game.input = .Some(InputOverride { keyboard: valid_keyboard })
+    assert !game_override_is_empty(game)
+
+    let path_only: GameOverride = GameOverride.default()
+    path_only.paths = .Some(PathsOverride { rom_dir: .None, saves_dir: .None, states_dir: .None, firmware_dir: .Some("fw") })
+    assert !game_override_is_empty(path_only)
+
+    let volume_only: GameOverride = GameOverride.default()
+    volume_only.audio = .Some(AudioOverride { enabled: .None, volume_percent: .Some(10u8), buffer_ms: .None })
+    assert !game_override_is_empty(volume_only)
+
+    let agent_only: GameOverride = GameOverride.default()
+    agent_only.agent = .Some(AgentOverride { enabled: .Some(true), socket_path: .None })
+    assert !game_override_is_empty(agent_only)
+
+    let debug_only: GameOverride = GameOverride.default()
+    debug_only.debug = .Some(DebugOverride { debug_views: .Some(false) })
+    assert !game_override_is_empty(debug_only)
+}
+
+test "list_game_overrides sorts keys skips malformed and reports issues" {
+    provide { std.sys.MemFs } {
+        let zeta: GameOverride = GameOverride.default()
+        zeta.ui = .Some(UiOverride { scale: .Some(3u8) })
+        let alpha: GameOverride = GameOverride.default()
+        alpha.audio = .Some(AudioOverride { volume_percent: .Some(40u8) })
+        let middle: GameOverride = GameOverride.default()
+        middle.debug = .Some(DebugOverride { debug_views: .Some(true) })
+        assert save_game_override("/cfg", expect_key(GameConfigKey.from_game_code("zeta")), zeta) is .Ok
+        assert save_game_override("/cfg", expect_key(GameConfigKey.from_game_code("alpha")), alpha) is .Ok
+        assert save_game_override("/cfg", expect_key(GameConfigKey.from_game_code("middle")), middle) is .Ok
+
+        std.sys.Fs.write_atomic("/cfg/configs/broken.json", "{bad")?
+        std.sys.Fs.write_atomic("/cfg/configs/future.json", "{\"version\":99}")?
+        std.sys.Fs.write_atomic("/cfg/configs/Bad Name.json", "{}")?
+        std.sys.Fs.write_atomic("/cfg/configs/notes.txt", "ignored")?
+        std.sys.Fs.write_atomic("/cfg/configs/.hidden.json", "{}")?
+
+        let report: GameOverrideList = match list_game_overrides("/cfg") {
+            .Ok(r) => r
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert report.overrides.len() == 3u64
+        assert report.overrides[0u64].key.value == "alpha"
+        assert report.overrides[1u64].key.value == "middle"
+        assert report.overrides[2u64].key.value == "zeta"
+        match report.overrides[2u64].game.ui {
+            .Some(u) => assert u.scale == .Some(3u8),
+            .None => assert false,
+        }
+        assert report.skipped.len() == 3u64
+        assert report.skipped[0u64].file_name == "Bad Name.json"
+        assert report.skipped[1u64].file_name == "broken.json"
+        assert report.skipped[2u64].file_name == "future.json"
+        assert report.skipped[2u64].error.contains("version")
+
+        let missing: GameOverrideList = match list_game_overrides("/missing") {
+            .Ok(r) => r
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert missing.overrides.is_empty()
+        assert missing.skipped.is_empty()
+        assert list_game_overrides("   ") is .Err
+        std.sys.Fs.remove_tree("/cfg")?
+    }
+}
+
+test "resolve_config_for_game applies game global and default precedence" {
+    let global: Config = Config.default()
+    global.ui.scale = 3u8
+    global.audio.volume_percent = 55u8
+    global.input.keyboard.insert("a", "q")
+    global.input.keyboard.insert("pause", "Escape")
+
+    let game: GameOverride = GameOverride.default()
+    game.ui = .Some(UiOverride { scale: .Some(99u8), integer_scale: .None, rotation: .None, show_fps: .None })
+    game.audio = .Some(AudioOverride { enabled: .None, volume_percent: .Some(20u8), buffer_ms: .None })
+    let keyboard: std.Map<str, str> = std.Map.new()
+    keyboard.insert("a", "m")
+    keyboard.insert("b", "y")
+    game.input = .Some(InputOverride { keyboard: keyboard })
+
+    let resolved: ResolvedConfig = resolve_config_for_game(global, game)
+    assert resolved.ui_scale() == SCALE_MAX
+    assert resolved.ui.scale.origin is .Game
+    assert resolved.ui.integer_scale.origin is .Default
+    assert resolved.volume_percent() == 20u8
+    assert resolved.audio.volume_percent.origin is .Game
+    assert resolved.audio.enabled.origin is .Default
+    assert resolved.audio.buffer_ms.origin is .Default
+    assert resolved.frame_limit_hz() == 60u32
+    assert resolved.emulation.frame_limit_hz.origin is .Default
+    assert resolved.paths.saves_dir.origin is .Default
+    assert resolved.agent.socket_path.origin is .Default
+    assert resolved.key_binding("a") == .Some("m")
+    assert resolved.key_binding_origin("a") == .Some(Origin.Game)
+    assert resolved.key_binding("b") == .Some("y")
+    assert resolved.key_binding_origin("b") == .Some(Origin.Game)
+    assert resolved.key_binding("pause") == .Some("Escape")
+    assert resolved.key_binding_origin("pause") == .Some(Origin.Global)
+    assert resolved.key_binding("start") == .Some("Enter")
+    assert resolved.key_binding_origin("start") == .Some(Origin.Default)
+    assert resolved.key_binding("missing") is .None
+
+    let no_game: ResolvedConfig = resolve_config_for_game(global, GameOverride.default())
+    assert no_game.ui_scale() == 3u8
+    assert no_game.ui.scale.origin is .Global
+    assert no_game.volume_percent() == 55u8
+    assert no_game.audio.volume_percent.origin is .Global
+    assert no_game.key_binding("a") == .Some("q")
+    assert no_game.key_binding_origin("a") == .Some(Origin.Global)
+}
+
+test "game config store rejects empty dirs and blocked config dirs" {
+    provide { std.sys.MemFs } {
+        let key: GameConfigKey = expect_key(GameConfigKey.from_game_code("edge"))
+        let game: GameOverride = GameOverride.default()
+        game.ui = .Some(UiOverride { scale: .Some(2u8) })
+        assert save_game_override("", key, game) is .Err
+        assert save_game_override("   ", key, game) is .Err
+        assert load_game_override("", key) is .Err
+        assert delete_game_override("", key) is .Err
+        assert list_game_overrides("") is .Err
+        assert game_override_path("  ", key) is .Err
+
+        std.sys.Fs.write_atomic("/blocked", "not a dir")?
+        assert save_game_override("/blocked", key, game) is .Err
     }
 }

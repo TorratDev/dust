@@ -1,15 +1,61 @@
 # Blood F4 Plan: Web and Android Hosts for Dust
 
-Status: investigation + spike, no production host changes. Scope is Dust's
-Blood DS/3DS/Switch cores on the web (WASM) and Android (arm64). Reference
-checkout studied: `/tmp/opencode/switchblade` (`tools/web`, `scripts/web-host.sh`,
-`site/assets/app`).
+Status: F4 spikes implemented in packages, no production host changes to
+`frontend/web`/`frontend/android`. Shipped in the Blood workspace: zero-import
+WASM core with savestate and DS battery (import/export) ABI, JS web shell with
+gamepad/touch controls, drag-drop ROM/`.dstate`/`.sav`, battery and screenshot
+controls, savestate/live-region checks, `server.py` local dev server and
+installable PWA/offline shell (`manifest.webmanifest`, `sw.js` cache
+`dust-blood-v6`, SVG icon, Install App/Update & Reload prompt buttons), pure
+`desktop_web` contract (19 tests),
+`android_jni` C/Kotlin bridge (host stub tests OK), and a classic-Views
+`platform/android` host skeleton (SurfaceView touch/keyboard/gamepad, emu
+thread, `AudioTrack`, `Shot` PNG screenshots, classic resources/theme/adaptive
+icons, app-private savestate/battery persistence). Static checks cover Android
+(12 groups, including resources/icons, persistence and screenshots) and the web
+shell (11 groups, cache v6 and install/update wiring). Offline verification tools:
+`tools/verify_web.sh` (WASM build + Node E2E + static checks + dev server tests +
+raw-CDP Chromium browser E2E, skipped if no Chromium unless `DUST_REQUIRE_BROWSER=1`)
+and `tools/verify_android.sh` (JNI host stub + C ABI artifacts + Android static
+checks + `build_apk.sh` syntax/`--help`/`--check` preflight, `--check` `SKIP`
+when SDK/NDK/JDK/Gradle are missing). CI runs the browser CDP E2E after the WASM Node E2E
+when Blood is available (`browser-actions/setup-chrome@v1` with
+`install-dependencies: true`, then `DUST_REQUIRE_BROWSER=1 node
+packages/wasm/web/tests/test_browser.mjs target/dust_blood.wasm
+target/roms/homebrew_ds.nds` from `experiments/blood-dust`, with
+`DUST_BROWSER_BIN` from the `chrome-path` output); workflow YAML/run blocks were
+validated locally, Actions were not executed locally. `platform/android/build_apk.sh` drives the arm64
+debug APK: `--help`, strict argument parsing, and `--check` offline prerequisite
+validation (supported hosts Linux x86_64/macOS arm64/x86_64, Windows rejected
+cleanly at preflight; exact release tokens only for Blood 0.0.26 even with
+`BLOOD_TOOLCHAIN=local`, Gradle 8.9+ for AGP 8.7.3 and JDK 17+, rejecting
+prerelease/suffix; NDK API 28 LLVM with portable version-sorted
+`<sdk>/ndk/<latest>` selection, exact SDK `platforms/android-35/android.jar`
+and `build-tools/35.0.0/aapt2`; JDK from canonicalized `JAVA_HOME`, macOS
+`/usr/libexec/java_home -v 17+`, or marker-checked `javac` root rejecting
+`/usr`; Gradle probed with the selected JDK env; PATH tools canonicalized
+absolute). Default/`--build` builds
+`dust_cabi` arm64 cdylib into `jniLibs/arm64-v8a`, compiles `dust_jni.c` with
+NDK clang (JNI link flags `-Wl,--no-undefined -Wl,-z,max-page-size=16384`; core
+`.so` 16 KB alignment still depends on the Blood linker), and runs Gradle
+`:app:assembleDebug` (optional `--out-dir`); build mode may need network access
+for Gradle plugins/dependencies. Platform `platform/android/.gitignore` covers
+`app/build/`, `app/src/main/jniLibs/`, `.gradle/` and `local.properties`.
+Preflight reports `MISSING_PREREQUISITES` cleanly and creates target/`jniLibs`
+only after it passes; synthetic `READY`, fake `--build --out-dir` and negative
+version fixtures were verified and `tools/verify_android.sh` passes, but a real
+APK was not built here (missing NDK/JDK/SDK/Gradle) and on-device run is
+unverified. Scope is Dust's Blood DS/3DS/Switch cores on the web (WASM)
+and Android (arm64). External reference checkout studied (outside this repo;
+not vendored or linked): `/tmp/opencode/switchblade` (`tools/web`,
+`scripts/web-host.sh`, `site/assets/app`). Package index:
+`experiments/blood-dust/packages/README.md`.
 
 ## 1. What Switchblade's web host actually does
 
 | Piece | Path | Finding |
 | --- | --- | --- |
-| Build | `/tmp/opencode/switchblade/tools/web/build.sh` | Sources `scripts/toolchain.sh` (pins Blood `0.0.26` + sealed std-store) and `scripts/web-host.sh`; stages all `src/` + `libs/*` into a temp workspace and calls `build_web_host` -> `blood build site_web --cdylib --target wasm32-unknown-unknown --opt z --lto full -o site/assets/app/switchblade.wasm`; copies `libs/gui2/linux/shaders.wgsl` and `tools/web/panel.wgsl`. Output is committed. |
+| Build | `/tmp/opencode/switchblade/tools/web/build.sh` | Sources `scripts/toolchain.sh` (pins Blood `0.0.26` + sealed std-store) and `scripts/web-host.sh`; stages all `src/` + `libs/*` into a temp workspace and calls `build_web_host` -> `blood build site_web --cdylib --target wasm32-unknown-unknown --opt z --lto full -o site/assets/app/switchblade.wasm`; copies `libs/gui2/linux/shaders.wgsl` and `tools/web/panel.wgsl`. Output is committed. (External reference snapshot only; Dust's own `dust_wasm` build uses `--opt 3 --lto full`.) |
 | Package | `/tmp/opencode/switchblade/tools/web/package.blood` | `site_web` depends on `ui`, `switchblade`, `switchblade_host`, `plugin.host`, and imports host functions (`measure_text`, `clock_now/wall/zone`, `random_fill`, `poll_events`, `present_frame`, `emit`, `copy_requested`, `panel_height`, `take_request`) via `Ffi.symbols` + `--allow-undefined --export-memory`. This is **not** zero-import. |
 | App loop | `/tmp/opencode/switchblade/tools/web/main.blood` | Compiles the real desktop launcher loop into WASM over demo layers (`PageSystem`, `PageApp`, `PageClipboard`, `PageControl`, `PageMachine`). `step` drains input/timers, diffs state, emits page messages (open/copy/toast/state/secret/paste), and presents a display list only for the last frame in a batch. `Browser` extern service is the entire host API. |
 | JS bindings | `/tmp/opencode/switchblade/site/assets/app/session.js` | Binds `env` imports; reads module memory fresh per call (never retains typed arrays after heap growth); queues `HostEvent` records (24 bytes); decodes frame buffers (quad 80 B, stroke 64 B, clip 32 B, run 64 B, icon 48 B); handles copy flag and control JSON requests. |
@@ -47,31 +93,79 @@ What does **not** transfer directly:
 
 - **Web core**: `experiments/blood-dust/packages/wasm` (`dust_wasm`) builds
   `target/dust_blood.wasm` with `caps: []`, zero host imports, exports
-  `dust_wasm_create/destroy/set_input/run_frame/reset/main_ram` and
-  `ds/ctr/nx_wasm_60f`.
-- **Existing web shell**: `experiments/blood-dust/packages/wasm/web/`
-  (`index.html`, `app.js`, `audio-worklet.js`) is already the minimal-host
-  shape: vanilla ES modules (no npm/webpack), no COOP/COEP, WebGL2 RGBA blit
-  with Canvas2D fallback, `AudioWorklet` ring/resampler, keyboard + mouse/touch,
-  fixed 60 Hz pacing capped at 3 frames/rAF, console picker for DS/3DS/Switch.
-  It is missing gamepad input, accessibility live-region semantics, savestate
-  exports, and a full headless shell check (only a VM stub in
-  `run_e2e_wasm_rom.mjs`).
-- **Savestate mismatch**: `packages/wasm/web/app.js` already feature-detects
-  `dust_wasm_save_state` / `dust_wasm_load_state` (two-phase size query), but
-  `packages/wasm/src/lib.blood` does not export them; `packages/cabi` does.
+  `dust_wasm_create/destroy/set_input/run_frame/reset/main_ram`,
+  `dust_wasm_save_state/load_state` (two-phase, same ABI as `cabi`),
+  `dust_wasm_set_backup/backup_kind/battery_size/battery_read/battery_write`
+  (DS battery), and `ds/ctr/nx_wasm_60f`.
+- **Web shell**: `experiments/blood-dust/packages/wasm/web/`
+  (`index.html`, `app.js`, `audio-worklet.js`, `manifest.webmanifest`, `sw.js`,
+  `icons/icon.svg`, `server.py`, `check_static.py`) is the minimal host:
+  vanilla ES modules, no COOP/COEP, WebGL2 RGBA blit with Canvas2D fallback,
+  `AudioWorklet` ring/resampler (`audioCtx.resume()` bounded by a 250 ms race
+  whose timer is cleared in `finally` so autoplay-pending does not hang ROM
+  loading, while audio resumes when allowed; if `addModule`/worklet creation
+  fails, `audioCtx`/`audioNode` reset and the failed context closes for retry),
+  keyboard + gamepad (deadzone, DS left-stick
+  D-pad) + mouse/touch + on-screen touch controls on coarse/narrow viewports,
+  console picker, `role="status"` live region, Save/Load State UI
+  (feature-detected, two-phase, cleared on new ROM), **drag & drop** (one ROM
+  `.nds`/`.3dsx`/`.nro`, `.dstate` state, or `.sav` battery; size/type/empty
+  validation with overlay), **Screenshot** button (canvas PNG via `toBlob`
+  with `toDataURL` fallback; `preserveDrawingBuffer: true`), DS battery controls
+  (type selector, `.sav` import/download/clear), fixed 60 Hz pacing capped at
+  3 frames/rAF, and **installable PWA / offline cache** (`manifest.webmanifest`
+  standalone + SVG icon; `sw.js` cache-first precache of shell assets +
+  `dust_blood.wasm`, cache `dust-blood-v6`, install/activate cleanup,
+  `SKIP_WAITING`, network fallback / offline `index.html`; `Install App` shows on
+  `beforeinstallprompt` and hides after `prompt()`/`userChoice` or
+  `appinstalled`, while `Update & Reload` appears when a new worker reaches
+  `installed` under an existing controller and posts `SKIP_WAITING`;
+  `controllerchange` reloads once only for updates). `server.py` is the stdlib
+  local dev server (correct WASM/PWA MIME types, `Cache-Control: no-store`,
+  `nosniff`, no COOP/COEP) and `check_static.py` validates 11 static groups
+  (files, manifest, index refs, controls incl. Install/Update, cache
+  version/precache/lifecycle, app wiring incl. PWA registration/update message,
+  forbidden patterns, README sync, JS syntax). Covered headlessly by
+  `run_e2e_wasm_rom.mjs` (`SHELL_E2E`, `SHELL_STATE_E2E`) including on-screen
+  touch input, pause/reset, savestate replay, battery UI, drag-drop, screenshot
+  capture and PWA install/update prompt flows. The raw-CDP browser E2E
+  (`packages/wasm/web/tests/test_browser.mjs`, Node 22 zero-dependency, Brave/
+  Chrome/Chromium via `DUST_BROWSER_BIN` or PATH) runs an isolated temp shell/
+  server/profile and verifies registration, cache and all precached assets,
+  manifest/installability, offline reload after stopping the server, ROM load
+  via `DataTransfer`, frame advance, save/load, PNG screenshot download
+  (asserting `dust-homebrew_ds-*` filename), and no uncaught exceptions; reads
+  the CDP endpoint from `DevToolsActivePort` with stderr fallback and cleans up
+  browser/server/temp on SIGINT/SIGTERM (exit 130/143). Real PWA OS install,
+  Firefox, and Safari remain manual/unverified.
+- **Pure contract**: `experiments/blood-dust/packages/desktop_web` (19 tests,
+  `caps: []`) models `ShellState`/`ShellEvent`, `WebController`, keyboard/
+  gamepad/touch mapping, two-phase savestate ABI helpers and the 17-byte input
+  packet; it is the seed for JS/Android host delegation.
 - **C ABI**: `experiments/blood-dust/packages/cabi` (`libdust_blood_core.so`,
-  header `target/dust_core.h`) already exposes create/destroy, set_input,
-  run_frame (pixels + i16 audio), GPU command stream, reset, save/load state,
-  read/write memory, and `dust_core_screen_layout`. There is no battery-save
-  file API or console-detect-from-fd helper in the C ABI.
-- **Android UI/core split**: `frontend/android/app/src/main/java/com/dust/android/`
-  (`MainActivity.kt`, `EmulatorActivity.kt`, `NativeCore.kt`, `RomRepository.kt`,
-  `ui/EmulatorScreen.kt`, `ui/LibraryScreen.kt`) is Compose UI over a `SurfaceView`
-  and `NativeCore` JNI methods. The current library is Rust `libdust_android.so`
-  (`frontend/android/rust/src/lib.rs`), which owns the emulator thread, surface,
-  AAudio, and stats. The Rust crate declares a non-default `blood-core` feature,
-  but `frontend/android/rust/src/lib.rs` has no Blood code path yet.
+  header `target/dust_core.h`) exposes create/destroy, set_input, run_frame
+  (pixels + i16 audio), GPU command stream, reset, save/load state, read/write
+  memory, `dust_core_screen_layout`, DS battery (`set_backup`,
+  `battery_size/read/write`, reset/savestate persistence) and per-core audio
+  helpers (`audio_sample_rate/channels/sample_count`, `read_audio`); no
+  console-detect-from-fd helper yet.
+- **Android UI/core split**: existing `frontend/android/...` (Compose UI over
+  `SurfaceView`, Rust `libdust_android.so`) is untouched. New Blood-path pieces:
+  `experiments/blood-dust/packages/android_jni` (thin JNI C11 shim +
+  `kotlin/NativeCore.kt`, host x86_64 stub tests against the real C ABI .so) and
+  `experiments/blood-dust/platform/android` (Gradle classic-Views skeleton:
+  `MainActivity`, `EmulatorHost` with dedicated emu thread, `lockCanvas` blit,
+  `AudioTrack` ring, touch/keyboard/gamepad input with 12-bit bottom-screen
+  touch, status overlay, `Shot` button/PNG screenshots under
+  `filesDir/screenshots`, classic framework resources/theme/adaptive launcher
+  icons, volume-key quick save/load and app-private persistence of savestates
+  `filesDir/states/*.state` plus battery `<rom>.sav` autosave/flush;
+  `check_static.py` validates 12 static groups in CI (including Android
+  resources/icons, app-private persistence and screenshots); `build_apk.sh`
+  is the arm64 debug APK driver (`--check` prereq/version validation on
+  Linux x86_64/macOS with Windows rejected cleanly, `--build`/`--out-dir`, no
+  real APK built here); still no on-screen
+  controller/HUD/file picker/full save-slot UI).
 - **Android ABI gaps**:
   - `frontend/android/rust/build_blood_android.sh` builds `packages/cabi` with
     `--target android-arm64 --emit cdylib` and requires NDK API 28
@@ -87,10 +181,12 @@ What does **not** transfer directly:
     unified `dust_common.BTN_*` mask (`X=1<<2`, `Y=1<<3`, `L=1<<4`, `R=1<<5`,
     `UP=1<<8`, ... `START=1<<12`, `SELECT=1<<13`). A bridge must translate;
     never forward `NativeCore` mask bits directly.
-  - Android touch UI passes `touchX/touchY` in 0..255 / 0..191; Blood DS
-    `ds_apply_input` accepts them raw (masked to 12 bits) just like the Rust
-    engine, while the web shell scales to TSC 0..4095 / 0..3071. Pick one
-    convention before cross-host parity checks.
+  - Touch convention: the web shell and the new `platform/android` skeleton
+    both scale bottom-screen touch to TSC 12-bit `0..4095` / `0..3071`; the
+    legacy `frontend/android` UI passes raw `0..255` / `0..191` (the DS core
+    masks raw input to 12 bits without rescaling). Pick one contract before
+    cross-host parity checks; `scripts`/host tests only cover the new 12-bit
+    path.
 
 ## 3. F4 web plan (recommended path)
 
@@ -100,15 +196,41 @@ Dust's WASM build in F4 (no Switchblade code is vendored).
 
 ### Phase W1 — promote the current minimal host (low risk)
 
-Target layout (future change; existing `packages/wasm/web` and `packages/wasm`
-are untouched by this spike): `packages/desktop_web/` with a tiny static JS host
-and no bundler.
+Implemented in the Blood workspace: `dust_wasm` exports savestate save/load,
+`main_ram` and the DS battery ABI (`set_backup`/`backup_kind`/`battery_size`/
+`battery_read`/`battery_write`); `desktop_web` is pure with 19 tests; the JS
+shell has gamepad/touch/on-screen controls, accessibility status live region,
+Save/Load State UI, drag-drop ROM/`.dstate`/`.sav`, battery import/download/
+clear, Screenshot PNG capture, `server.py` dev server, PWA/offline shell
+(`manifest.webmanifest` + `sw.js`, cache `dust-blood-v6`, Install App/Update &
+Reload prompt controls) and headless Node checks; `run_e2e_wasm_rom.mjs` covers
+5 homebrew ROMs plus shell/savestate/on-screen-touch/battery/drop/screenshot/
+PWA-install-update E2E; `packages/wasm/web/check_static.py` validates 11 static
+groups; `tools/verify_web.sh` chains the WASM build, WASM header check, Node E2E
+core/ROMs+shell, static checks, `packages/wasm/web/tests/test_server.py`, and
+the raw-CDP browser E2E (`tests/test_browser.mjs`, `DUST_WASM`/`DUST_ROM`, skip
+if no Chromium unless `DUST_REQUIRE_BROWSER=1`). `--skip-build` preserves caller
+`DUST_WASM`/`DUST_ROMS_DIR` (build mode uses freshly built target paths); the
+browser stage reports `SKIP` distinctly from `OK`, and ROM generation runs
+through the normal stage wrapper so failures print `RESULT: FAIL`.
+CI runs the browser CDP E2E after the WASM Node E2E when Blood is available:
+`Setup Chrome for WASM browser CDP E2E` uses `browser-actions/setup-chrome@v1`
+with `install-dependencies: true`, and `Run Blood WASM browser CDP E2E` runs
+`DUST_REQUIRE_BROWSER=1 node packages/wasm/web/tests/test_browser.mjs
+target/dust_blood.wasm target/roms/homebrew_ds.nds` in `experiments/blood-dust`
+with `DUST_BROWSER_BIN` from the `chrome-path` output; workflow YAML/run blocks
+were validated locally, Actions were not executed locally. Still pending:
+optional `desktop_web/check.mjs` standalone driver and real PWA OS
+install/Firefox/Safari validation.
 
-1. **Core exports** in `packages/wasm/src/lib.blood`: add
-   `dust_wasm_save_state` and `dust_wasm_load_state` with the same two-phase
-   size-query behavior as `packages/cabi` (`out_buf == 0`/short returns `-2` +
-   needed bytes), and `dust_wasm_screen_layout` if the JS host should not
-   hardcode console sizes. Keep `caps: []` and zero imports.
+Implemented directly in `packages/wasm/web` + `packages/wasm` (there is no
+separate `desktop_web` JS host package): tiny static JS host with no bundler.
+
+1. **Core exports** in `packages/wasm/src/lib.blood`: `dust_wasm_save_state`
+   and `dust_wasm_load_state` (two-phase size-query, same ABI as `packages/cabi`:
+   `out_buf == 0`/short returns `-2` + needed bytes), `main_ram`, the battery
+   ABI above, and `ds/ctr/nx_wasm_60f`. Keep `caps: []` and zero imports;
+   `dust_wasm_screen_layout` is still not exported (canvas sizes stay in JS).
 2. **Host responsibilities** (mirror `packages/wasm/web/app.js`):
    - Canvas/WebGL2: single RGBA8 texture updated from WASM memory; keep
      Canvas2D fallback; 3DS top+bottom packing stays in JS; no COOP/COEP.
@@ -128,7 +250,8 @@ and no bundler.
      announcement (mode, console, pause/error, loaded file), plus keyboard focus
      handling and file-picker/drag-drop labels; canvas cannot expose a tree.
 3. **Headless check**: add `packages/desktop_web/check.mjs` (Node 22, no Bun
-   dependency required) modeled on `tools/web/check.mjs`:
+   dependency required) modeled on Switchblade's external reference
+   `/tmp/opencode/switchblade/tools/web/check.mjs` (not vendored or copied):
    - compile/instantiate `target/dust_blood.wasm`, assert
      `WebAssembly.Module.imports(mod).length === 0`;
    - feed the generated homebrew ROM from `target/roms/`, fake clock/rAF/DOM/
@@ -146,11 +269,31 @@ BLOOD_TOOLCHAIN=local blood build dust_wasm \
 cp target/dust_blood.wasm packages/wasm/web/dust_blood.wasm
 node packages/wasm/run_e2e_wasm.mjs target/dust_blood.wasm
 node packages/wasm/run_e2e_wasm_rom.mjs target/dust_blood.wasm
-python3 -m http.server 8080 --directory packages/wasm/web
+python3 packages/wasm/web/server.py --port 8080
+python3 packages/wasm/web/check_static.py
 ```
 
-`tools/verify_all.sh` currently builds WASM with `--opt z` while README/bench
-use `--opt 3 --lto full`; unify this in F4 (use opt 3 + LTO for release shell).
+`tools/verify_all.sh` builds WASM with `--opt 3 --lto full`, matching
+README/bench; CI does the same (`--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full`)
+after caching/verifying Blood `0.0.26` (cache key `blood-toolchain-0.0.26-...` plus the
+`Verify Blood toolchain version` step that fails unless `blood --version` reports `0.0.26`).
+The static shell/PWA check (11 groups, including `dust-blood-v6` cache and
+Install/Update wiring) runs without a browser and is part of
+`tools/ci_checks.sh`; `verify_web.sh --skip-build` passes with a 974513-byte WASM, 11 static
+groups, 51 dev-server checks, and the Chromium CDP browser E2E when Brave/Chrome/
+Chromium is available (verified: Brave direct PASS, browser-less PATH reports
+browser `SKIP` PASS, `DUST_REQUIRE_BROWSER=1` FAIL, custom `DUST_WASM`/
+`DUST_ROMS_DIR` PASS, forced ROM failure prints `RESULT: FAIL`, SIGTERM cleanup
+exits 143 with no leftovers). The CI workflow runs the browser stage after the Node
+WASM E2E when Blood is available: `Setup Chrome for WASM browser CDP E2E`
+(`browser-actions/setup-chrome@v1`, `install-dependencies: true`) followed by
+`Run Blood WASM browser CDP E2E` (`DUST_REQUIRE_BROWSER=1 node
+packages/wasm/web/tests/test_browser.mjs target/dust_blood.wasm
+target/roms/homebrew_ds.nds` from `experiments/blood-dust`, with
+`DUST_BROWSER_BIN` from the `chrome-path` output). Locally, `verify_web.sh` and
+`test_browser.mjs` still skip without a browser unless `DUST_REQUIRE_BROWSER=1`.
+Workflow YAML and shell run blocks were validated locally; GitHub Actions were
+not executed locally.
 
 ### Phase W2 — optional Blood-owned UI shell (only after W1 proves need)
 
@@ -162,10 +305,13 @@ duplicates the desktop UI. Then:
   emits quads/strokes/text runs and consumes host events, without native
   FFI/link dependencies; Switchblade's UI is architectural reference only, not
   vendored code.
-- Add a web host package analogous to `tools/web` (`main.blood` + package with
-  `Ffi` host symbols, `--allow-undefined --export-memory`), staged by a
-  workspace copy script like `scripts/web-host.sh`; JS side mirrors
-  `session.js`/`paint.js` (WGSL shapes + Canvas2D text/icons + ARIA status).
+- Add a Dust-owned web host package following the same pattern as Switchblade's
+  external reference `tools/web` (`main.blood` + package with `Ffi` host
+  symbols, `--allow-undefined --export-memory`; no code copied or vendored),
+  staged by Dust's own workspace script analogous to Switchblade's
+  `scripts/web-host.sh`; Dust's JS host follows the same pattern as
+  Switchblade's `session.js`/`paint.js` (WGSL shapes + Canvas2D text/icons +
+  ARIA status), without copying their code.
 - Build/test with pinned Blood `0.0.26` + std-store and the official `ui`
   package (`package.lock`) if using the Blood-side UI package; keep this path
   separate from the zero-import `dust_wasm` bundle. Gate on: WASM
@@ -179,6 +325,41 @@ backend behind them to `libdust_blood_core.so` (arm64, API 28+).
 
 ### Phase A1 — build and package the core
 
+Status: `platform/android` skeleton (classic Views, `minSdk = 28`, arm64-v8a
+only) and `packages/android_jni` (JNI shim + Kotlin `NativeCore.kt`) exist;
+`packages/android_jni/build_test.sh` passes host stub tests against
+`libdust_blood_core.so`, and `platform/android/check_static.py` checks 12
+static groups (required files, JNI exports, Kotlin/NativeCore calls, manifest/
+Gradle, classic resources/theme/icons, sourceSets, `BTN_*` bits, app-private
+savestate/battery persistence, screenshots, legacy references, Kotlin/KTS
+balance, README/libs) in CI. `tools/verify_android.sh` runs the offline Android
+verification chain (JNI host stub, C ABI artifacts, `platform/android/check_static.py`,
+`build_apk.sh` syntax/`--help`/`--check` preflight, `--check` reported `SKIP` when
+SDK/NDK/JDK/Gradle are missing) without Android SDK/NDK/Gradle/Kotlin;
+`--skip-build` reuses existing `target/libdust_blood_core.so` and `target/dust_core.h`.
+`platform/android/build_apk.sh` is the APK driver: strict argument parsing and
+`--check` validates offline prerequisites (supported hosts Linux x86_64/macOS
+arm64/x86_64, Windows rejected cleanly; exact release tokens only for Blood
+0.0.26 even with `BLOOD_TOOLCHAIN=local`, Gradle 8.9+ for AGP 8.7.3 and JDK
+17+, rejecting prerelease/suffix; NDK API 28 LLVM with portable NDK version
+sorting; exact SDK `platforms/android-35/android.jar` +
+`build-tools/35.0.0/aapt2`; JDK 17+ from canonicalized `JAVA_HOME`, macOS
+`/usr/libexec/java_home -v 17+`, or `javac` fallback with
+`release`/`bin/java`/`bin/javac` markers and `/usr` stub rejected; Gradle
+`--version` probed with selected JDK `JAVA_HOME`/`PATH`; PATH-resolved tools
+canonicalized absolute). Default/`--build` builds `dust_cabi` arm64 cdylib to
+`jniLibs/arm64-v8a/libdust_blood_core.so`, compiles `dust_jni.c` with NDK clang
+(`-Wl,--no-undefined -Wl,-z,max-page-size=16384`; core `.so` 16 KB ELF alignment
+still depends on the Blood linker) and runs Gradle `:app:assembleDebug`,
+optional `--out-dir`; build mode may need network access for Gradle deps.
+Preflight reports `MISSING_PREREQUISITES` cleanly and creates nothing until it
+passes, then creates target/`jniLibs` (synthetic `READY`, fake
+`--build --out-dir` and negative version fixtures verified).
+`platform/android/.gitignore` ignores `app/build/`, `app/src/main/jniLibs/`,
+`.gradle/` and `local.properties`. The real NDK arm64 cross-compile/APK build
+and on-device persistence run were **not** run here (missing NDK/JDK/SDK/Gradle);
+`frontend/android` Rust flavor remains untouched.
+
 - Add a `bloodCore` Android product flavor/build variant (or a separate spike
   app module) with `minSdk = 28`, `abiFilters = arm64-v8a`; leave the default
   Rust/`minSdk 26` flavor untouched.
@@ -189,6 +370,11 @@ backend behind them to `libdust_blood_core.so` (arm64, API 28+).
 ```bash
 # dry run (works without NDK; reports MISSING_NDK_SYSROOT until NDK set)
 frontend/android/rust/build_blood_android.sh --check
+
+# Blood APK driver: offline prereq check, then build (reports MISSING_PREREQUISITES)
+experiments/blood-dust/platform/android/build_apk.sh --help
+experiments/blood-dust/platform/android/build_apk.sh --check
+experiments/blood-dust/platform/android/build_apk.sh --build --out-dir target/apk
 
 ANDROID_NDK_HOME=/path/to/android-ndk-r27 \
   frontend/android/rust/build_blood_android.sh
@@ -203,7 +389,11 @@ ANDROID_NDK_HOME=/path/to/android-ndk-r27 \
 Do **not** rewrite Kotlin UI. Implement the existing
 `Java_com_dust_android_NativeCore_native*` JNI symbols in a small C shim
 (compiled to `libdust_android.so` for the Blood flavor, or a new library loaded
-only by that flavor) that calls the C ABI in `target/dust_core.h`:
+only by that flavor) that calls the C ABI in `target/dust_core.h`.
+Status: `packages/android_jni` implements this shim for
+`com.torratdev.dust.NativeCore` (not the old `com.dust.android` symbols) with
+battery and audio helpers; `platform/android/EmulatorHost.kt` uses it with a
+classic `AudioTrack` stream (not AAudio) and a locked PCM ring.
 
 - `nativeCreate(configJson)`: allocate host state, start one dedicated emulator
   thread, call `blood_thread_enter()` on that thread before any Blood call, and
@@ -213,9 +403,11 @@ only by that flavor) that calls the C ABI in `target/dust_core.h`:
   lifetime. Resolve/link `dust_core_*` from `libdust_blood_core.so`.
 - `nativeLoadRom(handle, romFd, savePath)`: read the fd into a buffer and call
   `dust_core_create(console_kind, rom_ptr, rom_len)`; select DS by default (or
-  detect by header as Kotlin/extension dictates). Gap: C ABI has no cartridge
-  battery-save file load/save; keep savePath in the shim and add explicit C ABI
-  calls or accept missing battery saves for the F4 spike.
+  detect by header as Kotlin/extension dictates). C ABI now exposes battery
+  backup calls (`set_backup`, `battery_size/read/write`); the skeleton wires
+  them to app-private `filesDir/<rom-stem>.sav` sidecars with autosave interval
+  and pause/destroy flush (static-checked only, not run on a device), plus
+  quick/numbered savestates under `filesDir/states/`.
 - `nativeSetInput`: translate `DsKey` bits to `dust_common.BTN_*` (table in
   §2), pass `touchX/Y` with the chosen 0..255/0..191 or 12-bit convention, call
   `dust_core_set_input`.
@@ -224,11 +416,11 @@ only by that flavor) that calls the C ABI in `target/dust_core.h`:
   blits `fb` pixels to the window (`ANativeWindow_lock` + RGBA copy for spike;
   GLES/Vulkan later); use `dust_core_screen_layout` for DS/3DS stacking and
   Switch size. Handle `Surface` recreation and pause/resume safely.
-- **Audio**: C ABI returns interleaved i16 stereo samples. Add an AAudio output
-  (API 26+, compatible with minSdk 28) with a small ring buffer; resample
-  32768/32728/48000 Hz to the device rate as the web AudioWorklet does.
-  Gap: no audio implementation exists in `packages/cabi`; this is the largest
-  new Android host piece.
+- **Audio**: C ABI returns interleaved i16 stereo samples plus per-core rate/
+  channel/count/read helpers. `platform/android` now has a blocking `AudioTrack`
+  output with a small ring (platform resampling, fail-muted fallback); a
+  low-latency AAudio output with explicit resampling (32768/32728/48000 Hz) is
+  still pending and was not run on a device.
 - `nativeSetPaused`: stop advancing frames (and pause audio). `nativeSetTurbo`:
   no Blood turbo API; either ignore or run N frames per tick (cap 4) for the
   spike; return `jit_active = 0.0` in `nativeGetStats` because Blood cores are
@@ -256,18 +448,41 @@ only by that flavor) that calls the C ABI in `target/dust_core.h`:
 
 ## 5. Open gaps / decisions
 
-- Verify real arm64 cross-compile with an NDK (currently only `--check` dry run
-  was possible; `MISSING_NDK_SYSROOT`).
-- Decide whether Android uses a C JNI shim over `libdust_blood_core.so` (plan
-  above) or extends the existing Rust JNI host with `blood-core`; the C shim
-  removes Rust from the Blood path and matches the Kotlin/JNI request.
-- Add Android audio output and battery-save persistence to the host; C ABI
-  currently returns framebuffer/audio per frame and savestates only.
-- Add savestate exports to `dust_wasm` and use one deterministic Node shell
-  check instead of browser-only manual testing.
-- Resolve the input/touch conventions (unified button bits, 12-bit TSC vs
-  UI 0..255 coordinates) in one shared contract; the pure `dust_desktop_web`
-  package is the seed for the input packet/state contract.
+- Verify real arm64 cross-compile with an NDK, APK build and on-device run:
+  `platform/android/build_apk.sh` exists and its `--check`/build preflight was
+  verified with synthetic `READY`/negative version fixtures and a fake
+  `--build --out-dir` flow (`tools/verify_android.sh` PASS), but no real APK
+  was built here (missing NDK/JDK/SDK/Gradle); `platform/android` + `android_jni` otherwise
+  remain host-stub/static only and `kotlin/NativeCore.kt` was not compiled with
+  `kotlinc` by the stub harness.
+- C JNI shim direction is implemented in `packages/android_jni` over
+  `libdust_blood_core.so` (Rust JNI host untouched); old `frontend/android`
+  Compose flow and DS-key/touch bridge still need porting to `android_jni`.
+- Android host still needs full UI (on-screen controller/HUD/file picker/slot
+  browser), a real built/on-device APK (driver `build_apk.sh` exists) and a
+  low-latency AAudio path with resampling;
+  savestate/battery persistence and the `Shot` screenshot path are wired
+  app-private and static-checked only (12 groups), and touch/keyboard/gamepad
+  mapping is untested on a device.
+- Web shell still needs a standalone `desktop_web/check.mjs` deterministic
+  driver (current checks live in `run_e2e_wasm_rom.mjs` and `tools/verify_web.sh`);
+  `test_browser.mjs` covers Chromium service-worker registration/control, cache
+  and precached assets, manifest/installability, offline reload, ROM load,
+  frames, save/load, PNG screenshot (`dust-homebrew_ds-*`), cleanup on
+  SIGINT/SIGTERM (`DevToolsActivePort` with stderr fallback) and uncaught
+  exceptions. CI runs it after
+  the Node WASM E2E when Blood is available (`browser-actions/setup-chrome@v1`
+  with `install-dependencies: true`, then `DUST_REQUIRE_BROWSER=1` with
+  `DUST_BROWSER_BIN` from `chrome-path`; workflow YAML/run blocks validated
+  locally, Actions not executed locally); locally it skips without a browser
+  unless `DUST_REQUIRE_BROWSER=1`. Real PWA OS install, Firefox and Safari
+  remain manual/unverified. Battery/import-export/drop/PWA prompt paths still
+  rely on the Node VM E2E stubs rather than the browser stage.
+- Input/touch conventions: `desktop_web` maps lower-screen touch to TSC
+  0..4095x0..3071 and documents unified `dust_common.BTN_*` bits; the new
+  `platform/android` skeleton uses the same 12-bit touch mapping and unified
+  `BTN_*` bits (never legacy `DsKey` order), while legacy `frontend/android`
+  still uses raw 0..255/0..191 touch.
 - For web UI shell reuse, Switchblade (reference only, not vendored) has no
   WASM/web host Dust can link against, and the official Blood `ui` package used
   by `desktop_ui` is currently native/Linux-host-oriented rather than a WASM

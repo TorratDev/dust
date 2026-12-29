@@ -1,0 +1,116 @@
+namespace desktop_control_client_ipc
+
+// Thin FFI layer over c/control_socket.c. The C shim owns nonblocking sockets,
+// poll timeouts, EINTR handling and HTTP framing; JSON stays in Blood.
+
+// 30s so pathless save_state (~10 MB inline base64) can finish under load.
+pub const DEFAULT_TIMEOUT_MS: u32 = 30000u32
+pub const MAX_LINE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+pub const ERR_OK: i32 = 0i32
+pub const ERR_ARGS: i32 = -1i32
+pub const ERR_TIMEOUT: i32 = -2i32
+pub const ERR_CLOSED: i32 = -3i32
+pub const ERR_SOCKET: i32 = -4i32
+pub const ERR_TOO_LARGE: i32 = -5i32
+pub const ERR_PROTOCOL: i32 = -6i32
+
+pub extern service ControlSocketHost {
+    fn control_socket_connect_uds_p(@ptr path: [u8], len: u64, timeout_ms: u32) -> i32 = "control_socket_connect_uds"
+    fn control_socket_connect_tcp_p(@ptr host: [u8], len: u64, port: u32, timeout_ms: u32) -> i32 = "control_socket_connect_tcp"
+    fn control_socket_send_p(handle: i32, @ptr data: [u8], len: u64, timeout_ms: u32) -> i64 = "control_socket_send"
+    fn control_socket_recv_exact_p(handle: i32, @ptr mut out: [u8], cap: u64, timeout_ms: u32) -> i64 = "control_socket_recv_exact"
+    fn control_socket_recv_line_p(handle: i32, @ptr mut out: [u8], cap: u64, timeout_ms: u32) -> i64 = "control_socket_recv_line"
+    fn control_socket_recv_http_p(handle: i32, @ptr mut out: [u8], cap: u64, timeout_ms: u32) -> i64 = "control_socket_recv_http"
+    fn control_socket_close(handle: i32) = "control_socket_close"
+    fn control_socket_last_error() -> i32 = "control_socket_last_error"
+}
+
+// Injectable transport service used by the high-level wrappers; tests provide
+// a fake implementation with scripted failures and responses.
+pub service ControlTransport {
+    fn connect_uds(path: str, timeout_ms: u32) -> i32
+    fn connect_tcp(host: str, port: u32, timeout_ms: u32) -> i32
+    fn send(handle: i32, data: [u8], timeout_ms: u32) -> i64
+    fn recv_line(handle: i32, mut out: [u8], timeout_ms: u32) -> i64
+    fn recv_exact(handle: i32, mut out: [u8], timeout_ms: u32) -> i64
+    fn recv_http(handle: i32, mut out: [u8], timeout_ms: u32) -> i64
+    fn close(handle: i32)
+    fn last_error() -> i32
+}
+
+pub layer HostTransport: ControlTransport needs { ControlSocketHost } {
+    fn connect_uds(path: str, timeout_ms: u32) -> i32 {
+        let bytes: Vec<u8> = std.bytes.of_str(path)
+        ControlSocketHost.control_socket_connect_uds_p(bytes.view_of(), bytes.len(), timeout_ms)
+    }
+    fn connect_tcp(host: str, port: u32, timeout_ms: u32) -> i32 {
+        let bytes: Vec<u8> = std.bytes.of_str(host)
+        ControlSocketHost.control_socket_connect_tcp_p(bytes.view_of(), bytes.len(), port, timeout_ms)
+    }
+    fn send(handle: i32, data: [u8], timeout_ms: u32) -> i64 {
+        if data.len() == 0u64 {
+            return 0i64
+        }
+        ControlSocketHost.control_socket_send_p(handle, data, data.len(), timeout_ms)
+    }
+    fn recv_line(handle: i32, mut out: [u8], timeout_ms: u32) -> i64 {
+        if out.len() == 0u64 {
+            return ERR_ARGS.to_i64()
+        }
+        ControlSocketHost.control_socket_recv_line_p(handle, mut out, out.len(), timeout_ms)
+    }
+    fn recv_exact(handle: i32, mut out: [u8], timeout_ms: u32) -> i64 {
+        if out.len() == 0u64 {
+            return 0i64
+        }
+        ControlSocketHost.control_socket_recv_exact_p(handle, mut out, out.len(), timeout_ms)
+    }
+    fn recv_http(handle: i32, mut out: [u8], timeout_ms: u32) -> i64 {
+        if out.len() == 0u64 {
+            return ERR_ARGS.to_i64()
+        }
+        ControlSocketHost.control_socket_recv_http_p(handle, mut out, out.len(), timeout_ms)
+    }
+    fn close(handle: i32) {
+        if handle > 0i32 {
+            ControlSocketHost.control_socket_close(handle)
+        }
+    }
+    fn last_error() -> i32 {
+        ControlSocketHost.control_socket_last_error()
+    }
+}
+
+pub fn open_uds(path: str, timeout_ms: u32) -> i32 needs { ControlTransport } {
+    ControlTransport.connect_uds(path, timeout_ms)
+}
+
+pub fn open_tcp(host: str, port: u32, timeout_ms: u32) -> i32 needs { ControlTransport } {
+    ControlTransport.connect_tcp(host, port, timeout_ms)
+}
+
+pub fn send_bytes(handle: i32, data: [u8], timeout_ms: u32) -> i64 needs { ControlTransport } {
+    ControlTransport.send(handle, data, timeout_ms)
+}
+
+pub fn read_line(handle: i32, mut out: [u8], timeout_ms: u32) -> i64 needs { ControlTransport } {
+    ControlTransport.recv_line(handle, mut out, timeout_ms)
+}
+
+pub fn read_exact(handle: i32, mut out: [u8], timeout_ms: u32) -> i64 needs { ControlTransport } {
+    ControlTransport.recv_exact(handle, mut out, timeout_ms)
+}
+
+pub fn read_http(handle: i32, mut out: [u8], timeout_ms: u32) -> i64 needs { ControlTransport } {
+    ControlTransport.recv_http(handle, mut out, timeout_ms)
+}
+
+pub fn close_handle(handle: i32) needs { ControlTransport } {
+    ControlTransport.close(handle)
+}
+
+pub fn last_error_code() -> i32 needs { ControlTransport } {
+    ControlTransport.last_error()
+}

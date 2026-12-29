@@ -12,6 +12,7 @@ FRAMES=30
 RUNS=1
 SKIP_BUILD=0
 OUTPUT="markdown"
+EXTRA_ARGS=()
 
 usage() {
   cat <<'EOF'
@@ -22,6 +23,8 @@ usage: tools/bench_desktop_ui.sh [options]
   --frames N       Frames per run (default: 30; known hashes are for 30 frames).
   --runs R         Number of runs per ROM (default: 1; 3 for stable medians).
   --skip-build     Reuse target/dust-desktop-ui without compiling.
+  --no-audio       Forward --no-audio to desktop_ui.
+  --no-gamepad     Forward --no-gamepad to desktop_ui.
   --output FMT     markdown (default) or json.
   -h, --help       Show this help.
 EOF
@@ -62,6 +65,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-build)
       SKIP_BUILD=1
+      shift
+      ;;
+    --no-audio|--no-gamepad)
+      EXTRA_ARGS+=("$1")
       shift
       ;;
     --output)
@@ -256,6 +263,9 @@ run_bench() {
   local args=(--rom "$rom" --bench-frames "$FRAMES")
   if [[ "$HEADLESS" -eq 1 ]]; then
     args=(--headless "${args[@]}")
+  fi
+  if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+    args+=("${EXTRA_ARGS[@]}")
   fi
   local rc=0
   set +e

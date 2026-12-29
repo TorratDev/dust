@@ -2,36 +2,60 @@
 
 Small Blood + C11 host output stream for Dust DS audio: stereo 32768 Hz S16,
 bounded ring buffer, writer thread and simple dynamic rate control (DRC) over
-Linux ALSA. The C shim owns only host mechanics (ring, interpolation, ALSA),
-never emulator domain logic; the Blood side exposes thin `extern service`
-wrappers plus pure Blood ring/DC/drift models with VM tests.
+Linux ALSA, with a compile-only null backend on macOS/Windows. The C shim owns
+only host mechanics (ring, interpolation, ALSA), never emulator domain logic;
+the Blood side exposes thin `extern service` wrappers plus pure Blood
+ring/DC/drift models with VM tests.
 
 ## Files
 
-- `package.blood` — package `desktop_audio`, FFI symbols and ALSA link
-  (`c/desktop_audio_alsa.c`, `asound`, `pthread`).
+- `package.blood` — package `desktop_audio`, FFI symbols and per-platform
+  links: Linux uses `c/desktop_audio_alsa.c` with `asound`/`pthread`; macOS and
+  Windows use `c/desktop_audio_null.c` with no extra libraries.
 - `c/desktop_audio.h` — C API: `open`, `close`, `queue`, `queued_bytes`,
-  `underrun_count`, `set_drift_ppm`, `set_adjust`.
+  `underrun_count`, `set_volume`, `set_muted`, `set_paused`,
+  `set_fast_forward`, `set_drift_ppm`, `set_adjust`,
+  `desktop_audio_stats_get` plus scalar telemetry getters and `apply_volume`.
+  Stats include `paused`/`fast_forward` flags, and `desktop_audio_paused` /
+  `desktop_audio_fast_forward` mirror the mode setters.
 - `c/desktop_audio_alsa.c` — ALSA S16_LE playback, 4096-frame ring (drop oldest
   on overflow), writer thread, linear resampler with Q32 ratio, proportional
-  fill controller (`target = capacity / 16`, 256 frames / ~7.8 ms at 32768 Hz), ALSA underrun recovery/counter,
-  and optional drift/DC/gain hooks.
+  fill controller (`target = capacity / 16`, 256 frames / ~7.8 ms at 32768 Hz),
+  ALSA underrun recovery/counter, click-free volume/mute gain ramp (128 frames
+  for 0..200%, clamped i16 output), pause/fast-forward modes, overflow/drop
+  counters and optional drift/DC/gain hooks. Pause drops the device stream and
+  waits without consuming the ring or counting underruns; fast-forward keeps
+  draining the ring while outputting silence with no underrun penalty. Leaving
+  either mode resets underruns/stream interpolation before resuming output.
+- `c/desktop_audio_null.c` — portable stub for macOS/Windows: `open` fails and
+  `queue` returns an error, setters/stats are no-ops returning zero, so compile/
+  check works without ALSA (UI stays muted).
 - `src/audio.blood` — `DesktopAudio` extern service and wrappers (`open`,
   `open_default`, `close`, `queue`, `queued_bytes`, `underrun_count`,
-  `set_drift_ppm`, `set_adjust`, `set_ds_adjust`).
-- `src/ring.blood` — pure Blood `PcmRing`, `adjust_sample`,
-  `drift_correction_ppm`, `effective_ratio_q32`, `DriftController`.
+  `set_volume`, `set_muted`, `volume_milli`, `muted`, `set_paused`, `paused`,
+  `set_fast_forward`, `fast_forward`, `stats`, `set_drift_ppm`, `set_adjust`,
+  `set_ds_adjust`).
+- `src/ring.blood` — pure Blood `PcmRing`, `adjust_sample`, volume/mute
+  clamping/scaling/ramp helpers, `AudioStats` + latency/formatting helpers,
+  `drift_correction_ppm`, `effective_ratio_q32`, `DriftController`, and
+  sync-to-audio pacing helpers (`frames_queued_from_bytes`, `buffered_ms`,
+  `pacing_sleep_ns`, `SyncController`).
 - `src/tests.blood` — pure Blood tests for ring wrap/overflow/bytes, DC/gain
-  conversion (DS 0..1023 around 512 -> centred S16) and DRC ratio math.
+  conversion (DS 0..1023 around 512 -> centred S16), DRC ratio math,
+  volume/mute math, stats latency/formatting, and sync pacing for
+  underflow/stable/overflow, fast-forward mute and pause.
 - `c/test_desktop_audio.c` — standalone C smoke test (uses ALSA `null` PCM via
-  `DESKTOP_AUDIO_PCM=null`).
+  `DESKTOP_AUDIO_PCM=null`), including pause/resume, fast-forward mute and
+  stats flag checks.
 - `build.sh` — compiles and runs the C smoke test (`cc` or `clang`).
 
 ## Dependencies
 
 - C11 compiler (`cc`/`clang`) and POSIX threads (no extra library).
-- ALSA development headers/library (`pkg-config --cflags --libs alsa` ->
-  `-lasound`). No vendored miniaudio or other third-party dependency.
+- Linux only: ALSA development headers/library (`pkg-config --cflags --libs
+  alsa` -> `-lasound`). macOS/Windows use the null backend and need no ALSA
+  headers or extra libraries. No vendored miniaudio or other third-party
+  dependency.
 
 ## Build and test
 
@@ -46,14 +70,25 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -c \
 clang -std=c11 -O2 -Wall -Wextra -Werror -c \
   packages/desktop_audio/c/desktop_audio_alsa.c $(pkg-config --cflags alsa)
 
-# Blood 0.0.25 package check and VM tests
+# Blood 0.0.26 package check, VM tests and lint
 cd experiments/blood-dust
-BLOOD_TOOLCHAIN=local ~/.blood/bin/blood check desktop_audio
-BLOOD_TOOLCHAIN=local ~/.blood/bin/blood test desktop_audio
+BLOOD_TOOLCHAIN=local /tmp/opencode/bloodtc/.toolchain/0.0.26/blood check desktop_audio
+BLOOD_TOOLCHAIN=local /tmp/opencode/bloodtc/.toolchain/0.0.26/blood test desktop_audio
+BLOOD_TOOLCHAIN=local /tmp/opencode/bloodtc/.toolchain/0.0.26/blood lint desktop_audio
 ```
 
-The C smoke output is `desktop_audio C smoke OK`; Blood tests run 4/4 pass and
-`blood check desktop_audio` reports `ok: check`.
+The C smoke output is `desktop_audio C smoke OK`; Blood tests run 10/10 pass,
+`blood check desktop_audio` reports `ok: check`, and lint reports 0 findings.
+
+## Sync-to-audio pacing
+
+`desktop_audio.SyncController` models pacing at frame boundaries: queue bytes
+convert to frames via `frames_queued_from_bytes` / `buffered_frames`,
+`buffered_ms` reports queued latency, and `sleep_ns` returns 0 on underflow or
+at target fill (default 256 frames, ~7.8 ms at 32768 Hz) or the sleep for
+excess frames above a configurable budget, capped at 100 ms. Pause and
+fast-forward report muted output and skip pacing/DRC waits. The C writer still
+uses the existing proportional DRC fill controller for resampling.
 
 ## Usage sketch
 
@@ -63,6 +98,13 @@ provide { desktop_audio.DesktopAudio } {
         desktop_audio.set_ds_adjust() // DC=512, gain shift=6 for DS audio samples
         let samples: [i16] = core.audio_samples()
         let _ = desktop_audio.queue(samples)
+        desktop_audio.set_volume(1000i32) // 100% (0..2000 milli)
+        desktop_audio.set_muted(false)
+        desktop_audio.set_paused(true)       // preserve queued audio, silence device
+        desktop_audio.set_paused(false)
+        desktop_audio.set_fast_forward(true) // mute while draining queued audio
+        desktop_audio.set_fast_forward(false)
+        let s: desktop_audio.AudioStats = desktop_audio.stats()
         let pending: u64 = desktop_audio.queued_bytes()
         let underruns: u64 = desktop_audio.underrun_count()
         desktop_audio.set_drift_ppm(0i32)
@@ -79,11 +121,12 @@ PCM name (default `default`; tests use `null`).
 
 ## Current limits / blockers
 
-- Linux ALSA only; macOS/Windows backends are future host ports.
-- No mic input, volume slider or sync-to-audio pacing wrapper yet (the stream
-  exposes `queued_bytes`/`underrun_count` for callers to pace or monitor).
+- Linux ALSA only; macOS/Windows select `c/desktop_audio_null.c` (open fails,
+  UI muted, no sound) until native CoreAudio/WASAPI backends exist. The C
+  smoke test/build script targets Linux; macOS/Windows compile and runtime
+  behavior are unverified here.
+- No mic input yet. Pause/fast-forward and pure sync-to-audio pacing helpers
+  are available for UI, engine loop and audio callers.
 - DRC is a simple proportional fill controller plus linear resampling, not a
   cubic/high-quality resampler.
-- Blood 0.0.26 verification was skipped because `experiments/blood-dust/workspace.blood`
-  is still pinned to `0.0.23` (out of scope for this package); local Blood 0.0.25
-  check/test and lint are clean.
+- Verified with Blood 0.0.26 local toolchain: check, 10/10 tests and lint clean.

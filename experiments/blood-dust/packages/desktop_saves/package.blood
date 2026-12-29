@@ -5,5 +5,6 @@ Package {
     deps: [
         Dep { name: "dust_common" }
         Dep { name: "dust_ds" }
+        Dep { name: "desktop_png" }
     ]
 }

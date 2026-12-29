@@ -1,0 +1,798 @@
+namespace desktop_control_client
+
+fn parse_value(text: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = (try std.json.decode<std.json.Value>(text)).ok()
+    match parsed {
+        .Some(v) => v
+        .None => std.json.Value.Null
+    }
+}
+
+fn field(v: std.json.Value, key: str) -> std.json.Value {
+    json_get(v, key) ?? std.json.Value.Null
+}
+
+fn result_or_null(response: RpcResponse) -> std.json.Value {
+    match response_result(response) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+fn expect_response(outcome: FeedOutcome) -> RpcResponse {
+    match outcome {
+        .Response { response } => response.clone()
+        .Notification { .. } => {
+            assert false
+            RpcResponse { id: 0u64, result: std.json.Value.Null, has_result: false, error: .None }
+        }
+        .UnknownResponse { response } => {
+            assert false
+            response.clone()
+        }
+        .ParseError { .. } => {
+            assert false
+            RpcResponse { id: 0u64, result: std.json.Value.Null, has_result: false, error: .None }
+        }
+    }
+}
+
+fn expect_result_json(response: RpcResponse) -> std.json.Value {
+    result_or_null(response)
+}
+
+fn expect_err_message(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(msg) => msg.clone()
+    }
+}
+
+fn test_hex(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for b in data {
+        let hi: u8 = b >> 4u8
+        let lo: u8 = b & 15u8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+test "jsonrpc request and notification encoders" {
+    assert encode_request(1u64, "status", "") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\"}"
+    assert encode_request(2u64, "run_frames", "{\"frames\":3}") == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"run_frames\",\"params\":{\"frames\":3}}"
+    assert encode_notification("notifications/initialized", "") == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    assert encode_notification("note", "{\"x\":\"a\\\"b\"}") == "{\"jsonrpc\":\"2.0\",\"method\":\"note\",\"params\":{\"x\":\"a\\\"b\"}}"
+    let escaped: str = encode_request(5u64, "odd\"method", "")
+    let v: std.json.Value = parse_value(escaped)
+    assert field(v, "method").as_str() == .Some("odd\"method")
+    assert field(v, "id").as_u64() == .Some(5u64)
+}
+
+test "client increments ids and records pending requests" {
+    let c: Client = Client.new()
+    let r1: RpcRequest = Client.begin_request(mut c, "status", "", 100u64, 500u64)
+    let r2: RpcRequest = Client.begin_request(mut c, "run_frames", "{\"frames\":2}", 125u64, 0u64)
+    assert r1.id == 1u64 && r2.id == 2u64
+    assert r1.json == encode_request(1u64, "status", "")
+    assert Client.pending_count(c) == 2u64
+    assert Client.is_pending(c, 1u64) && Client.is_pending(c, 2u64)
+    match Client.pending_request(c, 1u64) {
+        .Some(p) => {
+            assert p.id == 1u64 && p.method == "status"
+            assert p.sent_at_ms == 100u64 && p.timeout_ms == 500u64
+        }
+        .None => assert false
+    }
+    assert Client.pending_request(c, 3u64) is .None
+}
+
+test "response decoding success error and data" {
+    let ok: RpcResponse = match decode_response("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"loaded\":true,\"frames\":3}}") {
+        .Ok(r) => r
+        .Err(_) => { assert false; RpcResponse { id: 0u64, result: std.json.Value.Null, has_result: false, error: .None } }
+    }
+    assert ok.id == 7u64 && ok.has_result
+    assert field(ok.result, "loaded").as_bool() == .Some(true)
+    assert field(ok.result, "frames").as_u64() == .Some(3u64)
+    assert ok.error is .None
+
+    let failed: RpcResponse = match decode_response("{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32601,\"message\":\"Method not found: bogus\",\"data\":{\"method\":\"bogus\"}}}") {
+        .Ok(r) => r
+        .Err(_) => { assert false; RpcResponse { id: 0u64, result: std.json.Value.Null, has_result: false, error: .None } }
+    }
+    assert failed.id == 8u64 && !failed.has_result
+    match failed.error {
+        .Some(e) => {
+            assert e.code == RPC_METHOD_NOT_FOUND
+            assert e.message == "Method not found: bogus"
+            match e.data {
+                .Some(d) => assert field(d, "method").as_str() == .Some("bogus")
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    let err: RpcError = match response_result(failed) {
+        .Ok(_) => { assert false; rpc_error(0i64, "") }
+        .Err(e) => e
+    }
+    assert err.code == RPC_METHOD_NOT_FOUND
+}
+
+test "response envelope validation errors" {
+    let bad_json: Result<RpcResponse, RpcError> = decode_response("{not json")
+    match bad_json {
+        .Err(e) => assert e.code == RPC_PARSE_ERROR
+        .Ok(_) => assert false
+    }
+    match decode_response("{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}") {
+        .Err(e) => assert e.code == RPC_INVALID_REQUEST
+        .Ok(_) => assert false
+    }
+    match decode_response("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{}}") {
+        .Err(e) => assert e.code == RPC_INVALID_REQUEST
+        .Ok(_) => assert false
+    }
+    match decode_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{},\"error\":{\"code\":1,\"message\":\"x\"}}") {
+        .Err(e) => assert e.code == RPC_INVALID_REQUEST
+        .Ok(_) => assert false
+    }
+    match decode_response("{\"jsonrpc\":\"2.0\",\"id\":1}") {
+        .Err(e) => assert e.code == RPC_INVALID_REQUEST
+        .Ok(_) => assert false
+    }
+    match decode_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1}}") {
+        .Err(e) => assert e.code == RPC_INVALID_REQUEST
+        .Ok(_) => assert false
+    }
+}
+
+test "feed matches out-of-order responses to in-flight requests" {
+    let c: Client = Client.new()
+    let r1: RpcRequest = Client.begin_request(mut c, "run_frames", "{\"frames\":2}", 100u64, 1000u64)
+    let r2: RpcRequest = Client.begin_request(mut c, "status", "", 101u64, 1000u64)
+    let line2: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"loaded\":false,\"frames\":0}}"
+    let line1: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"loaded\":true,\"frames\":2}}"
+    let out2: FeedOutcome = Client.feed(mut c, line2)
+    let resp2: RpcResponse = expect_response(out2)
+    assert resp2.id == r2.id && field(resp2.result, "loaded").as_bool() == .Some(false)
+    assert !Client.is_pending(c, 2u64) && Client.is_pending(c, 1u64)
+    assert Client.pending_count(c) == 1u64
+    let out1: FeedOutcome = Client.feed(mut c, line1)
+    let resp1: RpcResponse = expect_response(out1)
+    assert resp1.id == r1.id && field(resp1.result, "frames").as_u64() == .Some(2u64)
+    assert Client.pending_count(c) == 0u64
+}
+
+test "feed returns unknown id responses and error objects without dropping pending" {
+    let c: Client = Client.new()
+    let _r1: RpcRequest = Client.begin_request(mut c, "status", "", 100u64, 1000u64)
+    let unknown_line: str = "{\"jsonrpc\":\"2.0\",\"id\":99,\"error\":{\"code\":-32000,\"message\":\"no ROM loaded\"}}"
+    match Client.feed(mut c, unknown_line) {
+        .UnknownResponse { response } => {
+            assert response.id == 99u64
+            match response.error {
+                .Some(e) => assert e.code == RPC_SERVER_ERROR && e.message == "no ROM loaded"
+                .None => assert false
+            }
+        }
+        .Response { .. } => assert false
+        .Notification { .. } => assert false
+        .ParseError { .. } => assert false
+    }
+    assert Client.is_pending(c, 1u64)
+    let matched: RpcResponse = expect_response(Client.feed(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"loaded\":false}}"))
+    assert matched.id == 1u64
+    assert Client.pending_count(c) == 0u64
+}
+
+test "feed reports parse errors and server error envelopes" {
+    let c: Client = Client.new()
+    match Client.feed(mut c, "{oops") {
+        .ParseError { error } => {
+            assert error.code == RPC_PARSE_ERROR && error.message == "Parse error"
+        }
+        .Response { .. } => assert false
+        .Notification { .. } => assert false
+        .UnknownResponse { .. } => assert false
+    }
+    match Client.feed(mut c, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}") {
+        .ParseError { error } => assert error.code == RPC_PARSE_ERROR
+        .Response { .. } => assert false
+        .Notification { .. } => assert false
+        .UnknownResponse { .. } => assert false
+    }
+    match Client.feed(mut c, "{\"id\":1,\"result\":{}}") {
+        .ParseError { error } => assert error.code == RPC_INVALID_REQUEST
+        .Response { .. } => assert false
+        .Notification { .. } => assert false
+        .UnknownResponse { .. } => assert false
+    }
+    match Client.feed(mut c, "[]") {
+        .ParseError { error } => assert error.code == RPC_INVALID_REQUEST
+        .Response { .. } => assert false
+        .Notification { .. } => assert false
+        .UnknownResponse { .. } => assert false
+    }
+}
+
+test "feed parses notifications and leaves pending state alone" {
+    let c: Client = Client.new()
+    let _r: RpcRequest = Client.begin_request(mut c, "status", "", 10u64, 100u64)
+    match Client.feed(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"progress\",\"params\":{\"frames\":5}}") {
+        .Notification { notification } => {
+            assert notification.method == "progress"
+            assert field(notification.params, "frames").as_u64() == .Some(5u64)
+        }
+        .Response { .. } => assert false
+        .UnknownResponse { .. } => assert false
+        .ParseError { .. } => assert false
+    }
+    assert Client.pending_count(c) == 1u64 && Client.is_pending(c, 1u64)
+    let decoded = match decode_notification("{\"jsonrpc\":\"2.0\",\"method\":\"alive\"}") {
+        .Ok(n) => n
+        .Err(_) => { assert false; RpcNotification { method: "", params: std.json.Value.Null } }
+    }
+    assert decoded.method == "alive"
+    assert decoded.params.is_null()
+    match decode_notification("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"alive\"}") {
+        .Err(e) => assert e.code == RPC_INVALID_REQUEST
+        .Ok(_) => assert false
+    }
+}
+
+test "client expiry uses caller clock and zero timeout never expires" {
+    let c: Client = Client.new()
+    let r1: RpcRequest = Client.begin_request(mut c, "a", "", 1000u64, 500u64)
+    let r2: RpcRequest = Client.begin_request(mut c, "b", "", 1100u64, 1000u64)
+    let r3: RpcRequest = Client.begin_request(mut c, "c", "", 1200u64, 0u64)
+    assert Client.next_deadline_ms(c) == .Some(1500u64)
+    assert Client.expire(mut c, 1499u64).len() == 0u64
+    let first: Vec<PendingRequest> = Client.expire(mut c, 1500u64)
+    assert first.len() == 1u64 && first[0u64].id == r1.id && first[0u64].method == "a"
+    assert Client.pending_count(c) == 2u64 && !Client.is_pending(c, r1.id)
+    assert Client.next_deadline_ms(c) == .Some(2100u64)
+    let second: Vec<PendingRequest> = Client.expire(mut c, 2100u64)
+    assert second.len() == 1u64 && second[0u64].id == r2.id
+    assert Client.is_pending(c, r3.id)
+    assert Client.expire(mut c, 999999u64).len() == 0u64
+    assert Client.next_deadline_ms(c) is .None
+}
+
+test "client cancel and clear pending requests" {
+    let c: Client = Client.new()
+    let r1: RpcRequest = Client.begin_request(mut c, "one", "", 0u64, 100u64)
+    let _r2: RpcRequest = Client.begin_request(mut c, "two", "", 0u64, 100u64)
+    match Client.cancel(mut c, r1.id) {
+        .Some(p) => assert p.id == r1.id && p.method == "one"
+        .None => assert false
+    }
+    assert Client.cancel(mut c, r1.id) is .None
+    assert Client.pending_count(c) == 1u64
+    assert Client.clear(mut c) == 1u64
+    assert Client.pending_count(c) == 0u64
+    assert Client.clear(mut c) == 0u64
+}
+
+test "client id allocation wraps at MAX_REQUEST_ID and skips pending ids" {
+    let c: Client = Client.new()
+    c.next_id = MAX_REQUEST_ID
+    let last: RpcRequest = Client.begin_request(mut c, "last", "", 0u64, 100u64)
+    assert last.id == MAX_REQUEST_ID
+    assert c.next_id == 1u64
+    c.pending.insert(1u64, PendingRequest { id: 1u64, method: "busy", sent_at_ms: 0u64, timeout_ms: 100u64 })
+    let skipped: RpcRequest = Client.begin_request(mut c, "skipped", "", 0u64, 100u64)
+    assert skipped.id == 2u64
+    assert c.next_id == 3u64
+    let d: Client = Client.new()
+    d.next_id = MAX_REQUEST_ID + 10u64
+    let wrapped: RpcRequest = Client.begin_request(mut d, "wrap", "", 0u64, 100u64)
+    assert wrapped.id == 1u64
+}
+
+test "mcp initialize params notification and result parse" {
+    let params: str = mcp_initialize_params("dust-ui", "1.2")
+    let v: std.json.Value = parse_value(params)
+    assert field(v, "protocolVersion").as_str() == .Some(MCP_PROTOCOL_VERSION)
+    assert field(v, "capabilities").is_object()
+    assert field(field(v, "clientInfo"), "name").as_str() == .Some("dust-ui")
+    assert field(field(v, "clientInfo"), "version").as_str() == .Some("1.2")
+    assert mcp_initialized_notification() == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let init_json: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"dust_desktop_control\",\"version\":\"0.2.0\"}}"
+    let init = match mcp_parse_initialize_result(parse_value(init_json)) {
+        .Ok(r) => r
+        .Err(_) => { assert false; McpInitializeResult { protocol_version: "", capabilities: std.json.Value.Null, tools_capability: false, server_name: "", server_version: "" } }
+    }
+    assert init.protocol_version == "2024-11-05"
+    assert init.tools_capability
+    assert init.server_name == "dust_desktop_control" && init.server_version == "0.2.0"
+    match mcp_parse_initialize_result(parse_value("{\"protocolVersion\":\"2024-11-05\"}")) {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+}
+
+test "mcp tools list extracts names descriptions and schemas" {
+    let list_json: str = "{\"tools\":[{\"name\":\"status\",\"description\":\"Return emulator status\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"load_rom\",\"description\":\"Load a ROM\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}"
+    let tools: Vec<McpTool> = match mcp_parse_tools_list(parse_value(list_json)) {
+        .Ok(t) => t
+        .Err(_) => { assert false; Vec.new<McpTool>() }
+    }
+    assert tools.len() == 2u64
+    assert tools[0u64].name == "status" && tools[0u64].description == "Return emulator status"
+    assert field(tools[0u64].input_schema, "type").as_str() == .Some("object")
+    assert tools[1u64].name == "load_rom" && tools[1u64].description == "Load a ROM"
+    let path_prop: std.json.Value = field(field(field(tools[1u64].input_schema, "properties"), "path"), "type")
+    assert path_prop.as_str() == .Some("string")
+    match mcp_parse_tools_list(parse_value("{\"tools\":{}}")) {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+    match mcp_parse_tools_list(parse_value("{\"tools\":[{\"description\":\"no name\"}]}")) {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+}
+
+test "mcp tools call params builders" {
+    assert mcp_tools_call_params("status", "") == "{\"name\":\"status\"}"
+    let with_args: str = mcp_tools_call_params("load_rom", "{\"path\":\"/rom.nds\"}")
+    assert with_args == "{\"name\":\"load_rom\",\"arguments\":{\"path\":\"/rom.nds\"}}"
+    let escaped: str = mcp_tools_call_params("say\"hi", "")
+    let v: std.json.Value = parse_value(escaped)
+    assert field(v, "name").as_str() == .Some("say\"hi")
+    assert json_get(v, "arguments") is .None
+}
+
+test "mcp tools call result parses text content and isError" {
+    let ok_line: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"loaded\\\":true,\\\"running\\\":true,\\\"title\\\":\\\"FAKE\\\",\\\"frames\\\":2,\\\"width\\\":256,\\\"height\\\":384,\\\"fb_hash\\\":\\\"0000000000001234\\\"}\"}],\"isError\":false}}"
+    let response: RpcResponse = match decode_response(ok_line) {
+        .Ok(r) => r
+        .Err(_) => { assert false; RpcResponse { id: 0u64, result: std.json.Value.Null, has_result: false, error: .None } }
+    }
+    assert response.id == 3u64
+    let call: McpToolCallResult = match mcp_parse_tool_call_result(response.result) {
+        .Ok(c) => c
+        .Err(_) => { assert false; McpToolCallResult { is_error: true, has_text: false, text: "", content_count: 0u64 } }
+    }
+    assert !call.is_error && call.has_text && call.content_count == 1u64
+    let status_info: StatusInfo = match mcp_decode_status(call) {
+        .Ok(s) => s
+        .Err(_) => { assert false; StatusInfo { loaded: false, running: false, title: "", frames: 0u64, width: 0u32, height: 0u32, fb_hash: "" } }
+    }
+    assert status_info.loaded && status_info.running && status_info.title == "FAKE"
+    assert status_info.frames == 2u64 && status_info.width == 256u32 && status_info.height == 384u32
+    assert status_info.fb_hash == "0000000000001234"
+
+    let err_line: str = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"error\\\":{\\\"code\\\":-32000,\\\"message\\\":\\\"no ROM loaded\\\"}}\"}],\"isError\":true}}"
+    let err_response: RpcResponse = match decode_response(err_line) {
+        .Ok(r) => r
+        .Err(_) => { assert false; RpcResponse { id: 0u64, result: std.json.Value.Null, has_result: false, error: .None } }
+    }
+    let err_call: McpToolCallResult = match mcp_parse_tool_call_result(err_response.result) {
+        .Ok(c) => c
+        .Err(_) => { assert false; McpToolCallResult { is_error: false, has_text: false, text: "", content_count: 0u64 } }
+    }
+    assert err_call.is_error
+    let message: str = expect_err_message(mcp_decode_tool_json(err_call))
+    assert message == "no ROM loaded"
+    match mcp_parse_tool_call_result(parse_value("{\"isError\":false}")) {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+}
+
+test "mcp decoders cover memory read save state screenshot audio and fb hashes" {
+    let mem_call: McpToolCallResult = McpToolCallResult {
+        is_error: false
+        has_text: true
+        text: "{\"addr\":33554432,\"len\":4,\"hex\":\"01020304\"}"
+        content_count: 1u64
+    }
+    let mem: MemoryReadInfo = match mcp_decode_memory_read(mem_call) {
+        .Ok(v) => v
+        .Err(_) => { assert false; MemoryReadInfo { addr: 0u64, len: 0u64, hex: "" } }
+    }
+    assert mem.addr == 33554432u64 && mem.len == 4u64 && mem.hex == "01020304"
+
+    let saved_call: McpToolCallResult = McpToolCallResult {
+        is_error: false
+        has_text: true
+        text: "{\"bytes\":3,\"hash\":\"abc123\",\"base64\":\"BwgJ\"}"
+        content_count: 1u64
+    }
+    let saved: SaveStateInfo = match mcp_decode_save_state(saved_call) {
+        .Ok(v) => v
+        .Err(_) => { assert false; SaveStateInfo { path: "", bytes: 0u64, hash: "", base64: "" } }
+    }
+    assert saved.bytes == 3u64 && saved.hash == "abc123" && saved.base64 == "BwgJ" && saved.path == ""
+
+    let saved_path: SaveStateInfo = match parse_save_state_json(parse_value("{\"path\":\"/state.bin\",\"bytes\":3,\"hash\":\"abc123\"}")) {
+        .Ok(v) => v
+        .Err(_) => { assert false; SaveStateInfo { path: "", bytes: 0u64, hash: "", base64: "" } }
+    }
+    assert saved_path.path == "/state.bin" && saved_path.base64 == ""
+
+    let shot_call: McpToolCallResult = McpToolCallResult {
+        is_error: false
+        has_text: true
+        text: "{\"path\":\"/tmp/shot.ppm\",\"format\":\"ppm\",\"width\":2,\"height\":1,\"bytes\":17}"
+        content_count: 1u64
+    }
+    let shot: ScreenshotInfo = match mcp_decode_screenshot(shot_call) {
+        .Ok(v) => v
+        .Err(_) => { assert false; ScreenshotInfo { path: "", format: "", width: 0u32, height: 0u32, bytes: 0u64 } }
+    }
+    assert shot.path == "/tmp/shot.ppm" && shot.format == "ppm" && shot.bytes == 17u64
+
+    let audio: AudioHashInfo = match parse_audio_hash_json(parse_value("{\"hash\":\"deadbeef\",\"samples\":3}")) {
+        .Ok(v) => v
+        .Err(_) => { assert false; AudioHashInfo { hash: "", samples: 0u64 } }
+    }
+    assert audio.hash == "deadbeef" && audio.samples == 3u64
+    let fb: FbHashInfo = match parse_fb_hash_json(parse_value("{\"hash\":\"0011223344556677\",\"width\":256,\"height\":384}")) {
+        .Ok(v) => v
+        .Err(_) => { assert false; FbHashInfo { hash: "", width: 0u32, height: 0u32 } }
+    }
+    assert fb.width == 256u32 && fb.height == 384u32 && fb.hash == "0011223344556677"
+    match parse_status_json(parse_value("{\"loaded\":true}")) {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+    let loaded_status: StatusInfo = match parse_status_json(parse_value("{\"loaded\":true,\"running\":true,\"title\":\"GAME\",\"frames\":9,\"width\":256,\"height\":384,\"fb_hash\":\"ff\"}")) {
+        .Ok(v) => v
+        .Err(_) => { assert false; StatusInfo { loaded: false, running: false, title: "", frames: 0u64, width: 0u32, height: 0u32, fb_hash: "" } }
+    }
+    assert loaded_status.loaded && loaded_status.frames == 9u64 && loaded_status.title == "GAME"
+}
+
+test "http request builders format POST rpc GET health and GET events" {
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\"}"
+    let rpc: str = http_rpc_request("127.0.0.1:8080", body)
+    assert rpc == "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n${body}"
+    let unicode_body: str = "{\"x\":\"é\"}"
+    let unicode_req: str = http_rpc_request("localhost", unicode_body)
+    assert unicode_req.contains("Content-Length: ${unicode_body.len()}\r\n")
+    assert http_health_request("localhost:3000") == "GET /health HTTP/1.1\r\nHost: localhost:3000\r\nConnection: close\r\n\r\n"
+    assert http_events_request("localhost:3000") == "GET /events HTTP/1.1\r\nHost: localhost:3000\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+}
+
+test "http response parser handles 200 multi headers and Content-Length" {
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+    let raw: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Trace: abc\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}TRAILING"
+    let resp: HttpResponse = match parse_http_response(raw) {
+        .Ok(r) => r
+        .Err(_) => { assert false; HttpResponse { status: 0u16, reason: "", headers: Vec.new<HttpHeader>(), body: "" } }
+    }
+    assert resp.status == 200u16 && resp.reason == "OK"
+    assert HttpResponse.is_success(resp)
+    assert resp.headers.len() == 4u64
+    assert resp.body == body
+    assert HttpResponse.header(resp, "content-type") == .Some("application/json")
+    assert HttpResponse.header(resp, "X-TRACE") == .Some("abc")
+    assert HttpResponse.header(resp, "x-missing") is .None
+    let value: std.json.Value = parse_value(resp.body)
+    assert field(value, "id").as_u64() == .Some(1u64)
+}
+
+test "http response parser handles 204 400 404 and malformed input" {
+    let no_content: HttpResponse = match parse_http_response("HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") {
+        .Ok(r) => r
+        .Err(_) => { assert false; HttpResponse { status: 0u16, reason: "", headers: Vec.new<HttpHeader>(), body: "" } }
+    }
+    assert no_content.status == 204u16 && no_content.reason == "No Content" && no_content.body == ""
+    assert HttpResponse.is_success(no_content)
+
+    let bad_body: str = "{\"error\":{\"code\":-32700}}"
+    let bad: HttpResponse = match parse_http_response("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${bad_body.len()}\r\n\r\n${bad_body}") {
+        .Ok(r) => r
+        .Err(_) => { assert false; HttpResponse { status: 0u16, reason: "", headers: Vec.new<HttpHeader>(), body: "" } }
+    }
+    assert bad.status == 400u16 && bad.reason == "Bad Request" && !HttpResponse.is_success(bad)
+    assert field(parse_value(bad.body), "error").is_object()
+
+    let missing_body: str = "{\"error\":\"not found\"}"
+    let missing: HttpResponse = match parse_http_response("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ${missing_body.len()}\r\n\r\n${missing_body}") {
+        .Ok(r) => r
+        .Err(_) => { assert false; HttpResponse { status: 0u16, reason: "", headers: Vec.new<HttpHeader>(), body: "" } }
+    }
+    assert missing.status == 404u16 && missing.reason == "Not Found"
+    assert parse_http_response("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi") is .Err
+    assert parse_http_response("HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n") is .Err
+    assert parse_http_response("HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n") is .Err
+    assert parse_http_response("HTTP/1.1 200 OK\r\n\r\n") is .Err
+    assert parse_http_response("FTP/1.1 200 OK\r\n\r\n") is .Err
+    assert parse_http_response("HTTP/1.1 20 OK\r\n\r\n") is .Err
+}
+
+test "sse parser extracts data payloads and ignores other lines" {
+    assert parse_sse_line("data: {\"loaded\":true}\n") == .Some("{\"loaded\":true}")
+    assert parse_sse_line("data: {\"loaded\":true}\r\n") == .Some("{\"loaded\":true}")
+    assert parse_sse_line("data:no-space") == .Some("no-space")
+    assert parse_sse_line("event: status") is .None
+    assert parse_sse_line(": comment") is .None
+    assert parse_sse_line("") is .None
+    let body: str = "data: {\"frames\":1}\r\n\r\ndata: {\"frames\":2}\n\nevent: done\n"
+    let events: Vec<str> = parse_sse_events(body)
+    assert events.len() == 2u64
+    assert events[0u64] == "{\"frames\":1}" && events[1u64] == "{\"frames\":2}"
+    assert field(parse_value(events[1u64]), "frames").as_u64() == .Some(2u64)
+}
+
+struct FakeDustSession {
+    pub loaded: bool
+    pub running: bool
+    pub title: str
+    pub frames: u64
+    pub path: str
+    pub memory: Vec<u8>
+    pub saved: Vec<u8>
+    pub button_count: u64
+    pub lx: i64
+}
+
+fn FakeDustSession.new() -> FakeDustSession {
+    FakeDustSession {
+        loaded: false
+        running: true
+        title: ""
+        frames: 0u64
+        path: ""
+        memory: [1u8, 2u8, 3u8, 4u8]
+        saved: [7u8, 8u8, 9u8]
+        button_count: 0u64
+        lx: 0i64
+    }
+}
+
+fn fake_status_json(s: FakeDustSession) -> str {
+    "{\"loaded\":${jbool(s.loaded)},\"running\":${jbool(s.running)},\"title\":${jstr(s.title)},\"frames\":${s.frames},\"width\":256,\"height\":384,\"fb_hash\":\"0000000000001234\"}"
+}
+
+fn fake_result_line(id: u64, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}"
+}
+
+fn fake_error_line(id: u64, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${jstr(message)}}}"
+}
+
+fn fake_handle_line(mut s: FakeDustSession, line: str) -> str {
+    let parsed: Option<std.json.Value> = (try std.json.decode<std.json.Value>(line)).ok()
+    let request: std.json.Value = match parsed {
+        .Some(v) => v
+        .None => return fake_error_line(0u64, RPC_PARSE_ERROR, "Parse error")
+    }
+    let id: u64 = match json_get(request, "id") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
+    }
+    let method: str = json_str(request, "method") ?? ""
+    let params: std.json.Value = json_get(request, "params") ?? std.json.Value.Null
+    if method == "status" {
+        return fake_result_line(id, fake_status_json(s))
+    }
+    if method == "load_rom" {
+        let path: str = json_str(params, "path") ?? ""
+        if path.len() == 0u64 {
+            return fake_error_line(id, RPC_INVALID_PARAMS, "Invalid params: missing string field \"path\"")
+        }
+        s.loaded = true
+        s.title = "FAKE"
+        s.path = path
+        s.frames = 0u64
+        return fake_result_line(id, fake_status_json(s))
+    }
+    if method == "run_frames" {
+        if !s.loaded {
+            return fake_error_line(id, RPC_SERVER_ERROR, "no ROM loaded")
+        }
+        let frames: u64 = match json_get(params, "frames") {
+            .Some(v) => match v.as_u64() {
+                .Some(n) => n
+                .None => return fake_error_line(id, RPC_INVALID_PARAMS, "Invalid params: frames")
+            }
+            .None => return fake_error_line(id, RPC_INVALID_PARAMS, "Invalid params: frames")
+        }
+        s.frames = s.frames + frames
+        return fake_result_line(id, fake_status_json(s))
+    }
+    if method == "set_input" {
+        if !s.loaded {
+            return fake_error_line(id, RPC_SERVER_ERROR, "no ROM loaded")
+        }
+        s.button_count = match json_get(params, "buttons") {
+            .Some(std.json.Value.List { items }) => items.len()
+            .Some(std.json.Value.Number { .. }) => 1u64
+            _ => 0u64
+        }
+        s.lx = match json_get(params, "lx") {
+            .Some(v) => v.as_i64() ?? 0i64
+            .None => 0i64
+        }
+        return fake_result_line(id, fake_status_json(s))
+    }
+    if method == "memory_read" {
+        if !s.loaded {
+            return fake_error_line(id, RPC_SERVER_ERROR, "no ROM loaded")
+        }
+        let addr: u64 = match json_get(params, "addr") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => 0u64
+        }
+        let len: u64 = match json_get(params, "len") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => 0u64
+        }
+        if addr + len > s.memory.len() {
+            return fake_error_line(id, RPC_SERVER_ERROR, "out of range")
+        }
+        let bytes: Vec<u8> = Vec.with_capacity(len)
+        for i in 0u64..len {
+            bytes.push(s.memory[addr + i])
+        }
+        let hex: str = test_hex(bytes.view_of())
+        return fake_result_line(id, "{\"addr\":${addr},\"len\":${len},\"hex\":${jstr(hex)}}")
+    }
+    if method == "save_state" {
+        if !s.loaded {
+            return fake_error_line(id, RPC_SERVER_ERROR, "no ROM loaded")
+        }
+        match json_get(params, "path") {
+            .Some(v) => {
+                let path: str = v.as_str() ?? ""
+                if path.len() == 0u64 {
+                    return fake_error_line(id, RPC_INVALID_PARAMS, "Invalid params: path")
+                }
+                return fake_result_line(id, "{\"path\":${jstr(path)},\"bytes\":${s.saved.len()},\"hash\":\"0000000000000001\"}")
+            }
+            .None => {}
+        }
+        return fake_result_line(id, "{\"bytes\":${s.saved.len()},\"hash\":\"0000000000000001\",\"base64\":\"BwgJ\"}")
+    }
+    if method == "load_state" {
+        if !s.loaded {
+            return fake_error_line(id, RPC_SERVER_ERROR, "no ROM loaded")
+        }
+        match json_str(params, "base64") {
+            .Some(b64) => {
+                if b64 == "AQID" {
+                    s.frames = 1u64
+                    return fake_result_line(id, fake_status_json(s))
+                }
+                return fake_error_line(id, RPC_INVALID_PARAMS, "Invalid params: invalid base64 data")
+            }
+            .None => {}
+        }
+        match json_str(params, "path") {
+            .Some(path) => {
+                if path.len() > 0u64 {
+                    s.frames = 2u64
+                    return fake_result_line(id, fake_status_json(s))
+                }
+            }
+            .None => {}
+        }
+        return fake_error_line(id, RPC_INVALID_PARAMS, "Invalid params: expected path or base64")
+    }
+    if method == "reset" {
+        if !s.loaded {
+            return fake_error_line(id, RPC_SERVER_ERROR, "no ROM loaded")
+        }
+        s.frames = 0u64
+        return fake_result_line(id, fake_status_json(s))
+    }
+    if method == "quit" {
+        s.running = false
+        return fake_result_line(id, "{\"ok\":true,\"running\":false}")
+    }
+    return fake_error_line(id, RPC_METHOD_NOT_FOUND, "Method not found: ${method}")
+}
+
+test "end-to-end fake transport dispatch and client feed" {
+    let client: Client = Client.new()
+    let session: FakeDustSession = FakeDustSession.new()
+
+    let req_status: RpcRequest = Client.begin_request(mut client, "status", "", 10u64, 1000u64)
+    let rep_status: str = fake_handle_line(mut session, req_status.json)
+    let resp_status: RpcResponse = expect_response(Client.feed(mut client, rep_status))
+    let st0: std.json.Value = expect_result_json(resp_status)
+    assert field(st0, "loaded").as_bool() == .Some(false)
+    assert field(st0, "frames").as_u64() == .Some(0u64)
+
+    let req_run_early: RpcRequest = Client.begin_request(mut client, "run_frames", "{\"frames\":1}", 11u64, 1000u64)
+    let resp_run_early: RpcResponse = expect_response(Client.feed(mut client, fake_handle_line(mut session, req_run_early.json)))
+    match response_result(resp_run_early) {
+        .Err(e) => assert e.code == RPC_SERVER_ERROR && e.message == "no ROM loaded"
+        .Ok(_) => assert false
+    }
+
+    let req_load: RpcRequest = Client.begin_request(mut client, "load_rom", "{\"path\":\"/rom.nds\"}", 12u64, 1000u64)
+    let loaded: std.json.Value = expect_result_json(expect_response(Client.feed(mut client, fake_handle_line(mut session, req_load.json))))
+    assert field(loaded, "loaded").as_bool() == .Some(true)
+    assert field(loaded, "title").as_str() == .Some("FAKE")
+    assert session.path == "/rom.nds"
+
+    let req_run: RpcRequest = Client.begin_request(mut client, "run_frames", "{\"frames\":2}", 13u64, 1000u64)
+    let ran: std.json.Value = expect_result_json(expect_response(Client.feed(mut client, fake_handle_line(mut session, req_run.json))))
+    assert field(ran, "frames").as_u64() == .Some(2u64)
+
+    let req_input: RpcRequest = Client.begin_request(mut client, "set_input", "{\"buttons\":[\"A\",\"START\"],\"lx\":-100}", 14u64, 1000u64)
+    let input_res: std.json.Value = expect_result_json(expect_response(Client.feed(mut client, fake_handle_line(mut session, req_input.json))))
+    assert field(input_res, "frames").as_u64() == .Some(2u64)
+    assert session.button_count == 2u64 && session.lx == -100i64
+
+    let req_mem: RpcRequest = Client.begin_request(mut client, "memory_read", "{\"addr\":1,\"len\":2}", 15u64, 1000u64)
+    let mem_res: std.json.Value = expect_result_json(expect_response(Client.feed(mut client, fake_handle_line(mut session, req_mem.json))))
+    let mem_call: McpToolCallResult = McpToolCallResult {
+        is_error: false
+        has_text: true
+        text: std.json.encode<std.json.Value>(mem_res)
+        content_count: 1u64
+    }
+    let mem_info: MemoryReadInfo = match mcp_decode_memory_read(mem_call) {
+        .Ok(v) => v
+        .Err(_) => { assert false; MemoryReadInfo { addr: 0u64, len: 0u64, hex: "" } }
+    }
+    assert mem_info.addr == 1u64 && mem_info.len == 2u64 && mem_info.hex == "0203"
+
+    let req_save: RpcRequest = Client.begin_request(mut client, "save_state", "", 16u64, 1000u64)
+    let save_res: std.json.Value = expect_result_json(expect_response(Client.feed(mut client, fake_handle_line(mut session, req_save.json))))
+    let saved_call: McpToolCallResult = McpToolCallResult {
+        is_error: false
+        has_text: true
+        text: std.json.encode<std.json.Value>(save_res)
+        content_count: 1u64
+    }
+    let saved: SaveStateInfo = match mcp_decode_save_state(saved_call) {
+        .Ok(v) => v
+        .Err(_) => { assert false; SaveStateInfo { path: "", bytes: 0u64, hash: "", base64: "" } }
+    }
+    assert saved.bytes == 3u64 && saved.base64 == "BwgJ"
+
+    let req_load_state: RpcRequest = Client.begin_request(mut client, "load_state", "{\"base64\":\"AQID\"}", 17u64, 1000u64)
+    let load_state_res: std.json.Value = expect_result_json(expect_response(Client.feed(mut client, fake_handle_line(mut session, req_load_state.json))))
+    let restored: StatusInfo = match parse_status_json(load_state_res) {
+        .Ok(v) => v
+        .Err(_) => { assert false; StatusInfo { loaded: false, running: false, title: "", frames: 0u64, width: 0u32, height: 0u32, fb_hash: "" } }
+    }
+    assert restored.frames == 1u64 && restored.loaded
+
+    let req_bogus: RpcRequest = Client.begin_request(mut client, "bogus", "", 18u64, 1000u64)
+    let bogus_resp: RpcResponse = expect_response(Client.feed(mut client, fake_handle_line(mut session, req_bogus.json)))
+    match response_result(bogus_resp) {
+        .Err(e) => assert e.code == RPC_METHOD_NOT_FOUND
+        .Ok(_) => assert false
+    }
+    assert Client.pending_count(client) == 0u64
+}
+
+test "http rpc request parses response body and feeds client end to end" {
+    let client: Client = Client.new()
+    let session: FakeDustSession = FakeDustSession.new()
+    let req: RpcRequest = Client.begin_request(mut client, "load_rom", "{\"path\":\"/rom.nds\"}", 50u64, 1000u64)
+    let wire_request: str = http_rpc_request("127.0.0.1:8080", req.json)
+    assert wire_request.ends_with(req.json)
+    assert wire_request.contains("Content-Length: ${req.json.len()}\r\n")
+    let json_reply: str = fake_handle_line(mut session, req.json)
+    let http_reply: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json_reply.len()}\r\nConnection: close\r\n\r\n${json_reply}"
+    let parsed: HttpResponse = match parse_http_response(http_reply) {
+        .Ok(r) => r
+        .Err(_) => { assert false; HttpResponse { status: 0u16, reason: "", headers: Vec.new<HttpHeader>(), body: "" } }
+    }
+    assert parsed.status == 200u16
+    assert HttpResponse.header(parsed, "content-type") == .Some("application/json")
+    let response: RpcResponse = expect_response(Client.feed(mut client, parsed.body))
+    assert response.id == req.id
+    let loaded: std.json.Value = expect_result_json(response)
+    assert field(loaded, "loaded").as_bool() == .Some(true)
+    assert Client.pending_count(client) == 0u64
+}

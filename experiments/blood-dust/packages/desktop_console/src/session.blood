@@ -1,0 +1,353 @@
+namespace desktop_console
+
+// Uniform headless session adapter over the DS, 3DS, and Switch software cores.
+// Deterministic and CPU-only: no window, audio device, or GPU acceleration.
+
+@repr(C, u32) @derive(Copy, Eq, Show)
+pub enum ConsoleKind {
+    Ds
+    Ctr
+    Nx
+}
+
+pub fn ConsoleKind.to_u32(k: ConsoleKind) -> u32 {
+    match k {
+        .Ds => 0u32
+        .Ctr => 1u32
+        .Nx => 2u32
+    }
+}
+
+pub fn ConsoleKind.from_u32(v: u32) -> Option<ConsoleKind> {
+    match v {
+        0u32 => .Some(.Ds)
+        1u32 => .Some(.Ctr)
+        2u32 => .Some(.Nx)
+        _ => .None
+    }
+}
+
+pub fn ConsoleKind.to_common(k: ConsoleKind) -> dust_common.ConsoleKind {
+    match k {
+        .Ds => .Ds
+        .Ctr => .Ctr
+        .Nx => .Nx
+    }
+}
+
+pub fn ConsoleKind.from_common(k: dust_common.ConsoleKind) -> ConsoleKind {
+    match k {
+        .Ds => .Ds
+        .Ctr => .Ctr
+        .Nx => .Nx
+    }
+}
+
+pub fn ConsoleKind.short_name(k: ConsoleKind) -> str {
+    dust_common.ConsoleKind.short_name(k.to_common())
+}
+
+pub fn ConsoleKind.display_name(k: ConsoleKind) -> str {
+    dust_common.ConsoleKind.display_name(k.to_common())
+}
+
+// Explicit --console values accepted by the desktop frontend.
+pub fn ConsoleKind.from_name(name: str) -> Option<ConsoleKind> {
+    if name == "ds" || name == "nds" || name == "DS" || name == "NDS" {
+        return .Some(.Ds)
+    }
+    if name == "ctr" || name == "3ds" || name == "3dsx" || name == "CTR" || name == "3DS" || name == "3DSX" {
+        return .Some(.Ctr)
+    }
+    if name == "nx" || name == "switch" || name == "nro" || name == "NX" || name == "SWITCH" || name == "NRO" {
+        return .Some(.Nx)
+    }
+    .None
+}
+
+pub fn ConsoleKind.detect_from_header(header: [u8]) -> Option<ConsoleKind> {
+    match dust_common.ConsoleKind.detect_from_header(header) {
+        .Some(k) => .Some(ConsoleKind.from_common(k))
+        .None => .None
+    }
+}
+
+pub fn ConsoleKind.detect_from_extension(path: str) -> Option<ConsoleKind> {
+    if path.ends_with(".nds") || path.ends_with(".NDS") {
+        return .Some(.Ds)
+    }
+    if path.ends_with(".3dsx") || path.ends_with(".3DSX")
+        || path.ends_with(".elf") || path.ends_with(".ELF")
+        || path.ends_with(".ncch") || path.ends_with(".NCCH")
+        || path.ends_with(".ncsd") || path.ends_with(".NCSD")
+        || path.ends_with(".3ds") || path.ends_with(".3DS")
+        || path.ends_with(".cci") || path.ends_with(".CCI")
+        || path.ends_with(".cxi") || path.ends_with(".CXI") {
+        return .Some(.Ctr)
+    }
+    if path.ends_with(".nro") || path.ends_with(".NRO")
+        || path.ends_with(".nso") || path.ends_with(".NSO")
+        || path.ends_with(".pfs0") || path.ends_with(".PFS0")
+        || path.ends_with(".nsp") || path.ends_with(".NSP")
+        || path.ends_with(".xci") || path.ends_with(".XCI")
+        || path.ends_with(".nca") || path.ends_with(".NCA") {
+        return .Some(.Nx)
+    }
+    .None
+}
+
+pub fn ConsoleKind.detect_from_path(path: str) -> Option<ConsoleKind> {
+    ConsoleKind.detect_from_extension(path)
+}
+
+// Header magic wins over the filename when both are present.
+pub fn detect(path: str, rom_bytes: [u8]) -> Option<ConsoleKind> {
+    match ConsoleKind.detect_from_header(rom_bytes) {
+        .Some(k) => .Some(k)
+        .None => ConsoleKind.detect_from_extension(path)
+    }
+}
+
+pub fn screen_layout(kind: ConsoleKind) -> dust_common.ScreenLayout {
+    dust_common.ScreenLayout.for_console(kind.to_common())
+}
+
+pub fn new_framebuffer(kind: ConsoleKind) -> dust_common.FrameBuffer {
+    dust_common.FrameBuffer.for_console(kind.to_common())
+}
+
+pub enum CoreVariant {
+    Ds(dust_ds.DsCore)
+    Ctr(dust_ctr.CtrCore)
+    Nx(dust_nx.NxCore)
+}
+
+pub struct CoreSession {
+    pub core: CoreVariant
+    pub kind: ConsoleKind
+    pub metadata: dust_common.RomMetadata
+}
+
+pub fn from_bytes(kind: ConsoleKind, rom_bytes: [u8]) -> Result<CoreSession, str> {
+    let header_kind: Option<ConsoleKind> = ConsoleKind.detect_from_header(rom_bytes)
+    if header_kind is .Some(detected) && detected != kind {
+        return .Err("ROM is a ${detected.short_name()} image, not ${kind.short_name()}")
+    }
+    match kind {
+        .Ds => match dust_ds.DsCore.from_bytes(rom_bytes) {
+            .Ok(c) => .Ok(CoreSession {
+                metadata: c.rom_metadata()
+                core: .Ds(c)
+                kind: .Ds
+            })
+            .Err(e) => .Err(e)
+        }
+        .Ctr => match dust_ctr.CtrCore.from_bytes(rom_bytes, dust_ctr.CTR_E2E_CYCLES_PER_FRAME) {
+            .Ok(c) => .Ok(CoreSession {
+                metadata: c.rom_metadata()
+                core: .Ctr(c)
+                kind: .Ctr
+            })
+            .Err(e) => .Err(e)
+        }
+        .Nx => match dust_nx.NxCore.from_bytes(rom_bytes, dust_nx.NX_E2E_CYCLES_PER_FRAME) {
+            .Ok(c) => .Ok(CoreSession {
+                metadata: c.rom_metadata()
+                core: .Nx(c)
+                kind: .Nx
+            })
+            .Err(e) => .Err(e)
+        }
+    }
+}
+
+pub fn CoreSession.console_kind(c: CoreSession) -> ConsoleKind {
+    c.kind
+}
+
+pub fn CoreSession.framebuffer_for(c: CoreSession) -> dust_common.FrameBuffer {
+    new_framebuffer(c.kind)
+}
+
+pub fn CoreSession.rom_metadata(c: CoreSession) -> dust_common.RomMetadata {
+    c.metadata.clone()
+}
+
+pub fn CoreSession.set_input(mut c: CoreSession, input: dust_common.InputState) {
+    let k: CoreVariant = move c.core
+    let updated: CoreVariant = match move k {
+        .Ds(core) => {
+            core.set_input(input)
+            .Ds(core)
+        }
+        .Ctr(core) => {
+            core.set_input(input)
+            .Ctr(core)
+        }
+        .Nx(core) => {
+            core.set_input(input)
+            .Nx(core)
+        }
+    }
+    c.core = updated
+}
+
+pub fn CoreSession.run_frame(mut c: CoreSession, mut fb: dust_common.FrameBuffer) -> dust_common.FrameOutcome {
+    let k: CoreVariant = move c.core
+    let outcome: dust_common.FrameOutcome = .Finished
+    let updated: CoreVariant = match move k {
+        .Ds(core) => {
+            outcome = core.run_frame(mut fb)
+            .Ds(core)
+        }
+        .Ctr(core) => {
+            outcome = core.run_frame(mut fb)
+            .Ctr(core)
+        }
+        .Nx(core) => {
+            outcome = core.run_frame(mut fb)
+            .Nx(core)
+        }
+    }
+    c.core = updated
+    outcome
+}
+
+// Copies the current frame's interleaved stereo i16 samples.
+pub fn CoreSession.audio_samples(mut c: CoreSession) -> Vec<i16> {
+    let k: CoreVariant = move c.core
+    let pair: (CoreVariant, Vec<i16>) = match move k {
+        .Ds(core) => {
+            let src: [i16] = core.audio_samples()
+            let out: Vec<i16> = Vec.with_capacity(src.len())
+            for i in 0u64..src.len() {
+                out.push(src[i])
+            }
+            (.Ds(core), out)
+        }
+        .Ctr(core) => {
+            let src: [i16] = core.audio_samples()
+            let out: Vec<i16> = Vec.with_capacity(src.len())
+            for i in 0u64..src.len() {
+                out.push(src[i])
+            }
+            (.Ctr(core), out)
+        }
+        .Nx(core) => {
+            let src: [i16] = core.audio_samples()
+            let out: Vec<i16> = Vec.with_capacity(src.len())
+            for i in 0u64..src.len() {
+                out.push(src[i])
+            }
+            (.Nx(core), out)
+        }
+    }
+    let (updated, out) = pair
+    c.core = updated
+    out
+}
+
+pub fn CoreSession.reset(mut c: CoreSession) -> Result<(), str> {
+    let k: CoreVariant = move c.core
+    let pair: (CoreVariant, Result<(), str>) = match move k {
+        .Ds(core) => {
+            let r: Result<(), str> = core.reset()
+            (.Ds(core), r)
+        }
+        .Ctr(core) => {
+            let r: Result<(), str> = core.reset()
+            (.Ctr(core), r)
+        }
+        .Nx(core) => {
+            let r: Result<(), str> = core.reset()
+            (.Nx(core), r)
+        }
+    }
+    let (updated, r) = pair
+    c.core = updated
+    r
+}
+
+pub fn CoreSession.save_state(mut c: CoreSession) -> Vec<u8> {
+    let k: CoreVariant = move c.core
+    let pair: (CoreVariant, Vec<u8>) = match move k {
+        .Ds(core) => {
+            let state: Vec<u8> = core.save_state()
+            (.Ds(core), state)
+        }
+        .Ctr(core) => {
+            let state: Vec<u8> = core.save_state()
+            (.Ctr(core), state)
+        }
+        .Nx(core) => {
+            let state: Vec<u8> = core.save_state()
+            (.Nx(core), state)
+        }
+    }
+    let (updated, state) = pair
+    c.core = updated
+    state
+}
+
+pub fn CoreSession.load_state(mut c: CoreSession, data: [u8]) -> Result<(), str> {
+    let k: CoreVariant = move c.core
+    let pair: (CoreVariant, Result<(), str>) = match move k {
+        .Ds(core) => {
+            let r: Result<(), str> = core.load_state(data)
+            (.Ds(core), r)
+        }
+        .Ctr(core) => {
+            let r: Result<(), str> = core.load_state(data)
+            (.Ctr(core), r)
+        }
+        .Nx(core) => {
+            let r: Result<(), str> = core.load_state(data)
+            (.Nx(core), r)
+        }
+    }
+    let (updated, r) = pair
+    c.core = updated
+    r
+}
+
+pub fn CoreSession.read_memory(mut c: CoreSession, addr: u64, mut dst: [u8]) -> bool {
+    let k: CoreVariant = move c.core
+    let pair: (CoreVariant, bool) = match move k {
+        .Ds(core) => {
+            let ok: bool = core.read_memory(addr, mut dst)
+            (.Ds(core), ok)
+        }
+        .Ctr(core) => {
+            let ok: bool = core.read_memory(addr, mut dst)
+            (.Ctr(core), ok)
+        }
+        .Nx(core) => {
+            let ok: bool = core.read_memory(addr, mut dst)
+            (.Nx(core), ok)
+        }
+    }
+    let (updated, ok) = pair
+    c.core = updated
+    ok
+}
+
+pub fn CoreSession.write_memory(mut c: CoreSession, addr: u64, src: [u8]) -> bool {
+    let k: CoreVariant = move c.core
+    let pair: (CoreVariant, bool) = match move k {
+        .Ds(core) => {
+            let ok: bool = core.write_memory(addr, src)
+            (.Ds(core), ok)
+        }
+        .Ctr(core) => {
+            let ok: bool = core.write_memory(addr, src)
+            (.Ctr(core), ok)
+        }
+        .Nx(core) => {
+            let ok: bool = core.write_memory(addr, src)
+            (.Nx(core), ok)
+        }
+    }
+    let (updated, ok) = pair
+    c.core = updated
+    ok
+}

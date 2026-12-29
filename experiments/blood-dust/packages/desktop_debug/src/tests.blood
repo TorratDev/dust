@@ -262,3 +262,940 @@ test "disasm decodes ldr str addressing and unknown words" {
     assert disassemble_arm(0xE51F_0010u32, 0u32) == "ldr r0, [pc, #-0x10]"
     assert disassemble_arm(0xEF00_0000u32, 0u32) == ".word 0xef000000"
 }
+
+test "debug view model formats cpu rom vram audio and disasm rows" {
+    let regs: [u32; 16] = [0u32; 16]
+    regs[0] = 0x12u32
+    regs[13] = 0x023F_FFFCu32
+    regs[14] = 0x0200_0010u32
+    regs[15] = 0x0200_0100u32
+    let cpu: CpuSnapshot = CpuSnapshot {
+        is_arm9: true
+        regs: regs
+        cpsr: 0x1Fu32
+        pc: 0x0200_0100u32
+        sp: 0x023F_FFFCu32
+        lr: 0x0200_0010u32
+        thumb: false
+        mode: 0x1Fu32
+        halted: false
+        irq_disabled: true
+        cycles: 1234u64
+    }
+    let cv: CpuView = cpu_view(cpu)
+    assert cv.is_arm9
+    assert cv.pc_line == "ARM9  PC 0x02000100  SP 0x023ffffc  LR 0x02000010"
+    assert cv.status_line == "ARM9  CPSR 0x0000001f  mode 0x1f  ARM  running  IRQ off  cycles 1234"
+    assert cv.regs.len() == 16u64
+    assert cv.regs[0] == "r0  0x00000012"
+    assert cv.regs[13] == "sp  0x023ffffc"
+    assert cv.regs[15] == "pc  0x02000100"
+
+    let rv: RomInfoView = rom_view(RomInfo {
+        title: "DUSTTEST"
+        publisher: "Homebrew"
+        title_id: 7u64
+        console: "Nintendo DS"
+        game_code: "DUST"
+        maker_code: "00"
+        version: 3u8
+        size_bytes: 0x20000u64
+        arm9_entry: 0x0200_0000u32
+        arm7_entry: 0x0238_0000u32
+    })
+    assert rv.title_line == "ROM DUSTTEST"
+    assert rv.lines.len() == 10u64
+    assert rv.lines[0] == "Title       DUSTTEST"
+    assert rv.lines[1] == "Publisher   Homebrew"
+    assert rv.lines[8] == "ARM9 entry  0x02000000"
+    assert rv.lines[9] == "ARM7 entry  0x02380000"
+
+    let bg: BgView = BgView {
+        index: 0u8
+        enabled: true
+        priority: 1u8
+        char_base: 0x8000u32
+        screen_base: 0x1800u32
+        color_256: true
+        size: 1u8
+        overflow: false
+        tile_count: 2u32
+        map_hash: 0x1234u64
+    }
+    let vs: VramSummary = VramSummary {
+        engine_a: true
+        dispcnt: 0x0001_1101u32
+        bg_mode: 1u8
+        obj_enabled: true
+        bg_enabled_mask: 1u8
+        bgs: [bg]
+        palette_hash: 0xABu64
+        oam_hash: 0xCDu64
+        oam_used: 1u32
+        vram_hash: 0xEFu64
+        vram_nonzero: 2u64
+    }
+    let vv: VramView = vram_view(vs)
+    assert vv.header_line == "Engine A  DISPCNT 0x00011101  mode 1  BG mask 0x01  OBJ on"
+    assert vv.bg_lines.len() == 1u64
+    assert vv.bg_lines[0] == "BG0  on  prio 1  char 0x00008000  screen 0x00001800  256-color  size 1  tiles 2"
+    assert vv.hash_lines[0] == "Palette hash  00000000000000ab"
+    assert vv.hash_lines[1] == "OAM hash      00000000000000cd  used 1"
+    assert vv.hash_lines[2] == "VRAM hash     00000000000000ef  nonzero 2"
+
+    let ch: AudioChannelView = AudioChannelView {
+        index: 0u8
+        active: true
+        format: 1u8
+        format_name: "PCM16"
+        volume: 128i32
+        pan: 64i32
+        repeat_mode: 0u8
+        src_addr: 0x0200_0000u32
+        timer_reload: 0x1000u32
+        total_samples: 16u32
+        cur_sample_index: 0i32
+    }
+    let au: AudioSummary = AudioSummary {
+        sample_rate: 32768u32
+        control: 0x7Fu16
+        master_volume: 128i64
+        samples: 64u64
+        frames: 32u64
+        sample_hash: 0xDEAD_BEEFu64
+        generated: 32u64
+        channels: [ch]
+    }
+    let av: AudioView = audio_view(au)
+    assert av.header_line == "Rate 32768 Hz  control 0x007f  master 128  samples 64  frames 32  hash 0x00000000deadbeef"
+    assert av.channel_lines.len() == 1u64
+    assert av.channel_lines[0] == "CH0  on  PCM16  vol 128  pan 64  src 0x02000000  timer 0x00001000  sample 0/16"
+
+    let row: DisasmRow = disasm_row(0x0200_0000u32, 0xE3A0_0018u32)
+    assert row.instruction == "mov r0, #0x18"
+    assert disasm_row_line(row) == "0x02000000  e3a00018  mov r0, #0x18"
+}
+
+test "debug view model builds from synthetic core with memory and disasm windows" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let view: DebugViewModel = debug_view_from_core(core, 0u64, 2u64, 0x0200_0000u32, 2u64)
+    assert view.arm9.is_arm9
+    assert !view.arm7.is_arm9
+    assert view.arm9.pc_line.starts_with("ARM9  PC 0x")
+    assert view.arm7.pc_line.starts_with("ARM7  PC 0x")
+    assert view.memory.total_rows == hex_row_count(dust_ds.DS_MAIN_RAM_SIZE)
+    assert view.memory.first_row == 0u64
+    assert view.memory.lines.len() == 2u64
+    assert view.memory.lines[0].starts_with("02000000  ")
+    assert view.memory.lines[0].contains("18 00 9f e5")
+    assert view.rom.title_line == "ROM DUSTTEST"
+    assert view.vram.header_line.starts_with("Engine A  DISPCNT")
+    assert view.vram.bg_lines.len() == 4u64
+    assert view.audio.header_line.contains("Rate 32768 Hz")
+    assert view.audio.channel_lines.len() == 16u64
+    assert view.disasm.start_addr == 0x0200_0000u32
+    assert view.disasm.rows.len() == 2u64
+    assert view.disasm.rows[0].addr == 0x0200_0000u32
+    assert view.disasm.rows[0].word == 0xE59F_0018u32
+    assert view.disasm.rows[0].instruction == "ldr r0, [pc, #0x18]"
+    assert disasm_row_line(view.disasm.rows[0]) == "0x02000000  e59f0018  ldr r0, [pc, #0x18]"
+
+    let shifted: HexView = main_ram_hex_view(core, 1u64, 1u64)
+    assert shifted.first_row == 1u64
+    assert shifted.lines.len() == 1u64
+    assert shifted.lines[0].starts_with("02000010  ")
+}
+
+test "thumb disasm decodes shifts add sub mov and cmp immediates" {
+    assert thumb_disasm(0x00C8u16, 0u32) == "lsl r0, r1, #3"
+    assert thumb_disasm(0x081Au16, 0u32) == "lsr r2, r3, #32"
+    assert thumb_disasm(0x106Cu16, 0u32) == "asr r4, r5, #1"
+    assert thumb_disasm(0x1DC8u16, 0u32) == "add r0, r1, #0x7"
+    assert thumb_disasm(0x1B1Au16, 0u32) == "sub r2, r3, r4"
+    assert thumb_disasm(0x2018u16, 0u32) == "mov r0, #0x18"
+    assert thumb_disasm(0x2905u16, 0u32) == "cmp r1, #0x5"
+    assert thumb_disasm(0x32FFu16, 0u32) == "add r2, #0xff"
+    assert thumb_disasm(0x3B01u16, 0u32) == "sub r3, #0x1"
+}
+
+test "thumb disasm decodes all alu register operations" {
+    assert thumb_disasm(0x4008u16, 0u32) == "and r0, r1"
+    assert thumb_disasm(0x4048u16, 0u32) == "eor r0, r1"
+    assert thumb_disasm(0x4088u16, 0u32) == "lsl r0, r1"
+    assert thumb_disasm(0x40C8u16, 0u32) == "lsr r0, r1"
+    assert thumb_disasm(0x4108u16, 0u32) == "asr r0, r1"
+    assert thumb_disasm(0x4148u16, 0u32) == "adc r0, r1"
+    assert thumb_disasm(0x4188u16, 0u32) == "sbc r0, r1"
+    assert thumb_disasm(0x41C8u16, 0u32) == "ror r0, r1"
+    assert thumb_disasm(0x4208u16, 0u32) == "tst r0, r1"
+    assert thumb_disasm(0x4248u16, 0u32) == "neg r0, r1"
+    assert thumb_disasm(0x4288u16, 0u32) == "cmp r0, r1"
+    assert thumb_disasm(0x42C8u16, 0u32) == "cmn r0, r1"
+    assert thumb_disasm(0x4308u16, 0u32) == "orr r0, r1"
+    assert thumb_disasm(0x4348u16, 0u32) == "mul r0, r1"
+    assert thumb_disasm(0x4388u16, 0u32) == "bic r0, r1"
+    assert thumb_disasm(0x43C8u16, 0u32) == "mvn r0, r1"
+}
+
+test "thumb disasm decodes hi register ops bx and blx" {
+    assert thumb_disasm(0x4440u16, 0u32) == "add r0, r8"
+    assert thumb_disasm(0x4488u16, 0u32) == "add r8, r1"
+    assert thumb_disasm(0x45D1u16, 0u32) == "cmp r9, r10"
+    assert thumb_disasm(0x46C8u16, 0u32) == "mov r8, r9"
+    assert thumb_disasm(0x4700u16, 0u32) == "bx r0"
+    assert thumb_disasm(0x4770u16, 0u32) == "bx lr"
+    assert thumb_disasm(0x4798u16, 0u32) == "blx r3"
+}
+
+test "thumb disasm decodes pc relative ldr and register offset transfers" {
+    assert thumb_disasm(0x4800u16, 0u32) == "ldr r0, [pc]"
+    assert thumb_disasm(0x4803u16, 0u32) == "ldr r0, [pc, #0xc]"
+    assert thumb_disasm(0x4A05u16, 0u32) == "ldr r2, [pc, #0x14]"
+    assert thumb_disasm(0x5088u16, 0u32) == "str r0, [r1, r2]"
+    assert thumb_disasm(0x5563u16, 0u32) == "strb r3, [r4, r5]"
+    assert thumb_disasm(0x583Eu16, 0u32) == "ldr r6, [r7, r0]"
+    assert thumb_disasm(0x5CD1u16, 0u32) == "ldrb r1, [r2, r3]"
+}
+
+test "thumb disasm decodes sign extended register offset transfers" {
+    assert thumb_disasm(0x5288u16, 0u32) == "strh r0, [r1, r2]"
+    assert thumb_disasm(0x5763u16, 0u32) == "ldsb r3, [r4, r5]"
+    assert thumb_disasm(0x5A3Eu16, 0u32) == "ldrh r6, [r7, r0]"
+    assert thumb_disasm(0x5ED1u16, 0u32) == "ldsh r1, [r2, r3]"
+}
+
+test "thumb disasm decodes immediate offset and sp relative transfers" {
+    assert thumb_disasm(0x6048u16, 0u32) == "str r0, [r1, #0x4]"
+    assert thumb_disasm(0x689Au16, 0u32) == "ldr r2, [r3, #0x8]"
+    assert thumb_disasm(0x706Cu16, 0u32) == "strb r4, [r5, #0x1]"
+    assert thumb_disasm(0x7FFEu16, 0u32) == "ldrb r6, [r7, #0x1f]"
+    assert thumb_disasm(0x6808u16, 0u32) == "ldr r0, [r1]"
+    assert thumb_disasm(0x8048u16, 0u32) == "strh r0, [r1, #0x2]"
+    assert thumb_disasm(0x8BDAu16, 0u32) == "ldrh r2, [r3, #0x1e]"
+    assert thumb_disasm(0x8808u16, 0u32) == "ldrh r0, [r1]"
+    assert thumb_disasm(0x9004u16, 0u32) == "str r0, [sp, #0x10]"
+    assert thumb_disasm(0x9901u16, 0u32) == "ldr r1, [sp, #0x4]"
+    assert thumb_disasm(0x9800u16, 0u32) == "ldr r0, [sp]"
+}
+
+test "thumb disasm decodes load address and sp adjust" {
+    assert thumb_disasm(0xA002u16, 0u32) == "add r0, pc, #0x8"
+    assert thumb_disasm(0xA901u16, 0u32) == "add r1, sp, #0x4"
+    assert thumb_disasm(0xB000u16, 0u32) == "add sp, #0x0"
+    assert thumb_disasm(0xB004u16, 0u32) == "add sp, #0x10"
+    assert thumb_disasm(0xB082u16, 0u32) == "sub sp, #0x8"
+}
+
+test "thumb disasm decodes push pop register lists" {
+    assert thumb_disasm(0xB503u16, 0u32) == "push {r0, r1, lr}"
+    assert thumb_disasm(0xB490u16, 0u32) == "push {r4, r7}"
+    assert thumb_disasm(0xBD05u16, 0u32) == "pop {r0, r2, pc}"
+    assert thumb_disasm(0xBC08u16, 0u32) == "pop {r3}"
+    assert thumb_disasm(0xB400u16, 0u32) == ".hword 0xb400"
+    assert thumb_disasm(0xBC00u16, 0u32) == ".hword 0xbc00"
+}
+
+test "thumb disasm decodes ldmia and stmia register lists" {
+    assert thumb_disasm(0xC006u16, 0u32) == "stmia r0!, {r1, r2}"
+    assert thumb_disasm(0xCF19u16, 0u32) == "ldmia r7!, {r0, r3, r4}"
+    assert thumb_disasm(0xC800u16, 0u32) == ".hword 0xc800"
+}
+
+test "thumb disasm decodes conditional and unconditional branches and swi" {
+    assert thumb_disasm(0xD002u16, 0x0200_0000u32) == "beq 0x02000008"
+    assert thumb_disasm(0xD1FEu16, 0x0200_0100u32) == "bne 0x02000100"
+    assert thumb_disasm(0xDCFEu16, 0x0200_0010u32) == "bgt 0x02000010"
+    assert thumb_disasm(0xE002u16, 0x0200_0000u32) == "b 0x02000008"
+    assert thumb_disasm(0xE7FEu16, 0x0200_0400u32) == "b 0x02000400"
+    assert thumb_disasm(0xDF05u16, 0u32) == "swi #0x5"
+    assert thumb_disasm(0xDEFAu16, 0u32) == ".hword 0xdefa"
+}
+
+test "thumb disasm decodes bl pair targets forward and backward" {
+    assert thumb_disasm_pair(0xF000u16, 0xF802u16, 0x0200_0000u32) == "bl 0x02000008"
+    assert thumb_disasm_pair(0xF7FFu16, 0xFFFFu16, 0x0200_0000u32) == "bl 0x02000002"
+    assert thumb_bl_target(0xF000u16, 0xF802u16, 0x0200_0000u32) == 0x0200_0008u32
+    assert thumb_bl_target(0xF7FFu16, 0xFFFFu16, 0x0200_0000u32) == 0x0200_0002u32
+    assert thumb_insn_size(0xF000u16) == 4u8
+    assert thumb_insn_size(0x2018u16) == 2u8
+    assert thumb_is_bl_prefix(0xF7FFu16)
+    assert !thumb_is_bl_prefix(0xF800u16)
+    assert thumb_disasm_pair(0xF000u16, 0xE800u16, 0u32) == ".hword 0xf000"
+    assert thumb_disasm_pair(0x2018u16, 0x4770u16, 0u32) == "mov r0, #0x18"
+}
+
+test "thumb disasm falls back to hword for undefined encodings" {
+    assert thumb_disasm(0xF000u16, 0u32) == ".hword 0xf000"
+    assert thumb_disasm(0xF800u16, 0u32) == ".hword 0xf800"
+    assert thumb_disasm(0xE800u16, 0u32) == ".hword 0xe800"
+    assert thumb_disasm(0xB100u16, 0u32) == ".hword 0xb100"
+    assert thumb_disasm(0x4701u16, 0u32) == ".hword 0x4701"
+}
+
+test "thumb disasm view builds rows lines and virtualized slices" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let code: [u8] = [
+        0x18u8, 0x20u8,
+        0x01u8, 0x30u8,
+        0x00u8, 0xF0u8, 0x02u8, 0xF8u8,
+        0x70u8, 0x47u8
+    ]
+    assert core.write_memory(0x0200_2000u64, code)
+    let view: DisasmView = thumb_disasm_view(core, 0x0200_2000u32, 4u64)
+    assert view.start_addr == 0x0200_2000u32
+    assert view.rows.len() == 4u64
+    assert view.rows[0].addr == 0x0200_2000u32
+    assert view.rows[0].word == 0x2018u32
+    assert view.rows[0].size == 2u8
+    assert view.rows[0].instruction == "mov r0, #0x18"
+    assert view.rows[1].addr == 0x0200_2002u32
+    assert view.rows[1].word == 0x3001u32
+    assert view.rows[1].instruction == "add r0, #0x1"
+    assert view.rows[2].addr == 0x0200_2004u32
+    assert view.rows[2].word == 0xF802_F000u32
+    assert view.rows[2].size == 4u8
+    assert view.rows[2].instruction == "bl 0x0200200c"
+    assert view.rows[3].addr == 0x0200_2008u32
+    assert view.rows[3].word == 0x4770u32
+    assert view.rows[3].instruction == "bx lr"
+    assert disasm_row_line(view.rows[0]) == "0x02002000  2018  mov r0, #0x18"
+    assert disasm_row_line(view.rows[2]) == "0x02002004  f802f000  bl 0x0200200c"
+
+    let one: DisasmView = thumb_disasm_view(core, 0x0200_2000u32, 1u64)
+    assert one.rows.len() == 1u64
+    assert one.rows[0].instruction == "mov r0, #0x18"
+    let tail: DisasmView = thumb_disasm_view(core, 0x0200_2004u32, 2u64)
+    assert tail.rows.len() == 2u64
+    assert tail.rows[0].instruction == "bl 0x0200200c"
+    assert tail.rows[1].addr == 0x0200_2008u32
+    assert tail.rows[1].instruction == "bx lr"
+    assert thumb_disasm_view(core, 0x0200_2000u32, 0u64).rows.len() == 0u64
+}
+
+test "thumb disasm view selects mode from flag and cpu snapshot" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert core.write_memory(0x0200_3000u64, [0x18u8, 0x00u8, 0xA0u8, 0xE3u8])
+    assert core.write_memory(0x0200_3010u64, [0x18u8, 0x20u8])
+
+    let arm: DisasmView = disasm_view_for(core, 0x0200_3000u32, 1u64, false)
+    assert arm.rows.len() == 1u64
+    assert arm.rows[0].word == 0xE3A0_0018u32
+    assert arm.rows[0].size == 4u8
+    assert arm.rows[0].instruction == "mov r0, #0x18"
+
+    let thumb: DisasmView = disasm_view_for(core, 0x0200_3010u32, 1u64, true)
+    assert thumb.rows.len() == 1u64
+    assert thumb.rows[0].word == 0x2018u32
+    assert thumb.rows[0].size == 2u8
+    assert thumb.rows[0].instruction == "mov r0, #0x18"
+
+    let regs: [u32; 16] = [0u32; 16]
+    let thumb_snap: CpuSnapshot = CpuSnapshot {
+        is_arm9: true
+        regs: regs
+        cpsr: 0x20u32
+        pc: 0x0200_3010u32
+        sp: 0u32
+        lr: 0u32
+        thumb: true
+        mode: 0x1Fu32
+        halted: false
+        irq_disabled: false
+        cycles: 0u64
+    }
+    let from_thumb: DisasmView = cpu_disasm_view(core, thumb_snap, 1u64)
+    assert from_thumb.rows[0].word == 0x2018u32
+    assert from_thumb.rows[0].size == 2u8
+
+    let arm_snap: CpuSnapshot = CpuSnapshot {
+        is_arm9: true
+        regs: regs
+        cpsr: 0x1Fu32
+        pc: 0x0200_3000u32
+        sp: 0u32
+        lr: 0u32
+        thumb: false
+        mode: 0x1Fu32
+        halted: false
+        irq_disabled: false
+        cycles: 0u64
+    }
+    let from_arm: DisasmView = cpu_disasm_view(core, arm_snap, 1u64)
+    assert from_arm.rows[0].word == 0xE3A0_0018u32
+    assert from_arm.rows[0].size == 4u8
+}
+
+priv fn expect_ok_u64(r: Result<u64, str>) -> u64 {
+    match r {
+        .Ok(v) => v
+        .Err(_) => { assert false; 0u64 }
+    }
+}
+
+priv fn expect_err_u64(r: Result<u64, str>) -> str {
+    match r {
+        .Ok(_) => { assert false; "" }
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn expect_ok_u32(r: Result<u32, str>) -> u32 {
+    match r {
+        .Ok(v) => v
+        .Err(_) => { assert false; 0u32 }
+    }
+}
+
+priv fn expect_err_u32(r: Result<u32, str>) -> str {
+    match r {
+        .Ok(_) => { assert false; "" }
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn expect_ok_bytes(r: Result<Vec<u8>, str>) -> Vec<u8> {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+}
+
+priv fn expect_err_bytes(r: Result<Vec<u8>, str>) -> str {
+    match r {
+        .Ok(_) => { assert false; "" }
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn expect_err_write(r: Result<(), str>) -> str {
+    match r {
+        .Ok(_) => { assert false; "" }
+        .Err(e) => e.clone()
+    }
+}
+
+test "debug register and hex parsing validates names and values" {
+    assert expect_ok_u64(parse_register_name("r0")) == 0u64
+    assert expect_ok_u64(parse_register_name("r12")) == 12u64
+    assert expect_ok_u64(parse_register_name("r15")) == 15u64
+    assert expect_ok_u64(parse_register_name("sp")) == 13u64
+    assert expect_ok_u64(parse_register_name("lr")) == 14u64
+    assert expect_ok_u64(parse_register_name("pc")) == 15u64
+    assert expect_ok_u64(parse_register_name("cpsr")) == 16u64
+    assert expect_ok_u64(parse_register_name("R5")) == 5u64
+    assert expect_ok_u64(parse_register_name("  PC  ")) == 15u64
+    assert expect_err_u64(parse_register_name("")).contains("empty register name")
+    assert expect_err_u64(parse_register_name("r16")).contains("unknown register")
+    assert expect_err_u64(parse_register_name("r00")).contains("unknown register")
+    assert expect_err_u64(parse_register_name("r01")).contains("unknown register")
+    assert expect_err_u64(parse_register_name("r100")).contains("unknown register")
+    assert expect_err_u64(parse_register_name("pcx")).contains("unknown register")
+    assert expect_ok_u64(parse_register_index(0u64)) == 0u64
+    assert expect_ok_u64(parse_register_index(16u64)) == 16u64
+    assert expect_err_u64(parse_register_index(17u64)).contains("invalid register index")
+    assert debug_register_name(5u64) == "r5"
+    assert debug_register_name(13u64) == "sp"
+    assert debug_register_name(14u64) == "lr"
+    assert debug_register_name(15u64) == "pc"
+    assert debug_register_name(16u64) == "cpsr"
+    assert debug_register_name(17u64) == "?"
+
+    assert expect_ok_u64(parse_hex_u64("0x1F")) == 31u64
+    assert expect_ok_u64(parse_hex_u64("ff")) == 255u64
+    assert expect_ok_u64(parse_hex_u64("0XDEADBEEF")) == 0xDEAD_BEEFu64
+    assert expect_ok_u64(parse_hex_u64(" FFFFFFFF ")) == 0xFFFF_FFFFu64
+    assert expect_ok_u64(parse_hex_u64("FFFFFFFFFFFFFFFF")) == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert expect_err_u64(parse_hex_u64("")).contains("empty hex value")
+    assert expect_err_u64(parse_hex_u64("0x")).contains("missing hex digits")
+    assert expect_err_u64(parse_hex_u64("-1")).contains("negative value")
+    assert expect_err_u64(parse_hex_u64("xyz")).contains("invalid hex digit")
+    assert expect_err_u64(parse_hex_u64("10000000000000000")).contains("hex value too large")
+    assert expect_ok_u32(parse_hex_u32("0x02000100")) == 0x0200_0100u32
+    assert expect_err_u32(parse_hex_u32("1FFFFFFFF")).contains("out of 32-bit range")
+    assert expect_err_u32(parse_hex_u32("nope")).contains("invalid hex digit")
+}
+
+test "debug memory read write main ram roundtrip and hex view" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let data: [u8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+    match debug_write_bytes(mut core, 0x0200_0400u64, data) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let got: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0200_0400u64, 8u64))
+    assert got.len() == 8u64
+    for i in 0u64..8u64 {
+        assert got[i] == data[i]
+    }
+
+    match debug_write_u8(mut core, 0x0200_0410u64, 0xAAu8) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_write_u16(mut core, 0x0200_0412u64, 0xBEEFu16) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_write_u32(mut core, 0x0200_0414u64, 0x1234_5678u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let typed: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0200_0410u64, 8u64))
+    assert typed[0] == 0xAAu8
+    assert typed[1] == 0x00u8
+    assert typed[2] == 0xEFu8
+    assert typed[3] == 0xBEu8
+    assert typed[4] == 0x78u8
+    assert typed[5] == 0x56u8
+    assert typed[6] == 0x34u8
+    assert typed[7] == 0x12u8
+
+    let lines: Vec<str> = hex_lines(core, 0x0200_0400u64, 32u64, 0u64, 2u64)
+    assert lines.len() == 2u64
+    assert lines[0].contains("11 22 33 44 55 66 77 88")
+    assert lines[1].contains("aa 00 ef be 78 56 34 12")
+}
+
+test "debug memory writes vram palette and oam regions" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert core.write_memory(0x0400_0240u64, [0x81u8])
+    let before: VramSummary = vram_summary(core, true)
+    match debug_write_u32(mut core, 0x0600_0000u64, 0x1122_3344u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let vram_bytes: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0600_0000u64, 4u64))
+    assert vram_bytes[0] == 0x44u8
+    assert vram_bytes[1] == 0x33u8
+    assert vram_bytes[2] == 0x22u8
+    assert vram_bytes[3] == 0x11u8
+    {
+        let raw_vram: [u8] = core.mem.vram.view_of()
+        assert raw_vram[0] == 0x44u8
+        assert raw_vram[3] == 0x11u8
+    }
+    let after: VramSummary = vram_summary(core, true)
+    assert after.vram_hash != before.vram_hash
+
+    match debug_write_u16(mut core, 0x0500_0000u64, 0x7C1Fu16) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let pal: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0500_0000u64, 2u64))
+    assert pal[0] == 0x1Fu8
+    assert pal[1] == 0x7Cu8
+    let pal_after: VramSummary = vram_summary(core, true)
+    assert pal_after.palette_hash != after.palette_hash
+
+    let oam_data: [u8] = [0x10u8, 0x00u8, 0x14u8, 0x00u8]
+    match debug_write_bytes(mut core, 0x0700_0000u64, oam_data) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let oam: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0700_0000u64, 4u64))
+    assert oam[0] == 0x10u8 && oam[2] == 0x14u8
+    assert oam_used_count(core) >= 1u32
+
+    let err: str = expect_err_write(debug_write_u8(mut core, 0x0602_0000u64, 0x55u8))
+    assert err.contains("write verification failed")
+    let still: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0600_0000u64, 4u64))
+    assert still[0] == 0x44u8
+}
+
+priv fn oam_used_count(core: dust_ds.DsCore) -> u32 {
+    let s: VramSummary = vram_summary(core, true)
+    s.oam_used
+}
+
+test "debug memory rejects unmapped read only and misaligned edits" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let unmapped_read: str = expect_err_bytes(debug_read_bytes(core, 0x0100_0000u64, 4u64))
+    assert unmapped_read.contains("read rejected")
+    assert unmapped_read.contains("unmapped memory")
+    let unmapped_write: str = expect_err_write(debug_write_bytes(
+        mut core, 0x0100_0000u64, [1u8]
+    ))
+    assert unmapped_write.contains("write rejected")
+    assert unmapped_write.contains("unmapped memory")
+
+    let io_err: str = expect_err_write(debug_write_u8(mut core, 0x0400_0000u64, 0u8))
+    assert io_err.contains("read-only I/O registers")
+    let io_read: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0400_0000u64, 4u64))
+    assert io_read.len() == 4u64
+
+    assert expect_err_write(debug_write_u8(mut core, 0x0000_0000u64, 0u8)).contains("read-only BIOS")
+    assert expect_err_write(debug_write_u8(mut core, 0x0800_0000u64, 0u8)).contains("read-only ROM")
+    assert expect_err_write(debug_write_u8(mut core, 0xFFFF_0000u64, 0u8)).contains("read-only ARM9 high vector")
+
+    let cross: str = expect_err_write(debug_write_bytes(
+        mut core, 0x023F_FFFFu64, [0x11u8, 0x22u8]
+    ))
+    assert cross.contains("crosses main RAM region boundary")
+    let cross_read: str = expect_err_bytes(debug_read_bytes(core, 0x023F_FFFFu64, 2u64))
+    assert cross_read.contains("crosses main RAM region boundary")
+
+    match debug_write_u8(mut core, 0x023F_FFFFu64, 0x7Eu8) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let last: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x023F_FFFFu64, 1u64))
+    assert last[0] == 0x7Eu8
+
+    let over: str = expect_err_bytes(debug_read_bytes(core, 0x1_0000_0000u64, 1u64))
+    assert over.contains("exceeds 32-bit address space")
+    assert expect_err_write(debug_write_u8(mut core, 0x1_0000_0000u64, 0u8)).contains("exceeds 32-bit")
+
+    let align16: str = expect_err_write(debug_write_u16(mut core, 0x0200_0501u64, 0x1234u16))
+    assert align16.contains("not 2-byte aligned")
+    let align32: str = expect_err_write(debug_write_u32(mut core, 0x0200_0502u64, 0x1234_5678u32))
+    assert align32.contains("not 4-byte aligned")
+    let untouched: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0200_0500u64, 4u64))
+    for i in 0u64..4u64 {
+        assert untouched[i] == 0u8
+    }
+
+    match debug_write_bytes(mut core, 0x0200_0500u64, []) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+test "debug register get set all registers masks cpsr and validates pc" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    for cpu_idx in 0u64..2u64 {
+        let is_arm9: bool = cpu_idx == 0u64
+        for idx in 0u64..15u64 {
+            let value: u32 = 0x1000u32 + (idx * 4u64).to_u32()
+            match debug_set_register(mut core, is_arm9, idx, value) {
+                .Ok(_) => {}
+                .Err(_) => assert false
+            }
+        }
+        match debug_set_register(mut core, is_arm9, 15u64, 0x0200_0100u32) {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        match debug_set_register(mut core, is_arm9, 16u64, 0xFFFF_FFFFu32) {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        let snap: CpuSnapshot = debug_get_registers(core, is_arm9)
+        assert snap.is_arm9 == is_arm9
+        for idx in 0u64..15u64 {
+            assert snap.regs[idx] == 0x1000u32 + (idx * 4u64).to_u32()
+        }
+        assert snap.pc == 0x0200_0100u32
+        assert snap.cpsr == DEBUG_CPSR_WRITE_MASK
+        assert expect_ok_u32(debug_get_register(core, is_arm9, 16u64)) == DEBUG_CPSR_WRITE_MASK
+        assert snap.irq_disabled
+        assert snap.thumb
+    }
+
+    // arm9 and arm7 edits stay isolated.
+    match debug_set_register(mut core, true, 0u64, 0xAAAA_AAA1u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, false, 0u64, 0xBBBB_BBB2u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert debug_get_registers(core, true).regs[0] == 0xAAAA_AAA1u32
+    assert debug_get_registers(core, false).regs[0] == 0xBBBB_BBB2u32
+
+    // ARM PC must be word aligned; Thumb PC only needs halfword alignment.
+    match debug_set_register(mut core, true, 16u64, 0x1Fu32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert expect_err_write(debug_set_register(
+        mut core, true, 15u64, 0x0200_0102u32
+    )).contains("word aligned")
+    assert expect_err_write(debug_set_register(
+        mut core, true, 15u64, 0x0200_0103u32
+    )).contains("halfword aligned")
+    assert debug_get_registers(core, true).pc == 0x0200_0100u32
+    match debug_set_register(mut core, true, 16u64, 0x3Fu32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, true, 15u64, 0x0200_0102u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let thumb_snap: CpuSnapshot = debug_get_registers(core, true)
+    assert thumb_snap.pc == 0x0200_0102u32
+    assert thumb_snap.thumb
+    assert thumb_snap.cpsr == 0x3Fu32
+
+    assert expect_err_write(debug_set_register(
+        mut core, true, 17u64, 0u32
+    )).contains("invalid register index")
+    assert expect_err_u32(debug_get_register(core, true, 17u64)).contains("invalid register index")
+
+    match debug_set_register_by_name(mut core, true, "r5", 0xCAFE_BABEu32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register_by_name(mut core, true, "sp", 0x0300_2F00u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register_hex(mut core, true, "lr", "0xDEADBEEF") {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let named: CpuSnapshot = debug_get_registers(core, true)
+    assert named.regs[5] == 0xCAFE_BABEu32
+    assert named.sp == 0x0300_2F00u32
+    assert named.lr == 0xDEAD_BEEFu32
+    assert expect_err_write(debug_set_register_by_name(
+        mut core, true, "bogus", 0u32
+    )).contains("unknown register")
+    assert expect_err_write(debug_set_register_hex(
+        mut core, true, "r0", "0xZZ"
+    )).contains("invalid hex digit")
+}
+
+test "debug register and memory edits affect execution" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let addcode: [u8] = [0x05u8, 0x00u8, 0x81u8, 0xE2u8] // add r0, r1, #5
+    match debug_write_bytes(mut core, 0x0200_8000u64, addcode) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, true, 16u64, 0x1Fu32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, true, 15u64, 0x0200_8000u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, true, 1u64, 0x100u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, true, 0u64, 0u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    dust_ds.ds_cpu_run_cycles(mut core.arm9, mut core.mem, 1u64)
+    let after_add: CpuSnapshot = debug_get_registers(core, true)
+    assert after_add.regs[0] == 0x105u32
+    assert after_add.regs[1] == 0x100u32
+    assert after_add.pc == 0x0200_8004u32
+
+    // Overwrite the cached code page and re-run from the same PC.
+    let movcode: [u8] = [0x77u8, 0x00u8, 0xA0u8, 0xE3u8] // mov r0, #0x77
+    match debug_write_bytes(mut core, 0x0200_8000u64, movcode) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, true, 0u64, 0u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, true, 15u64, 0x0200_8000u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    dust_ds.ds_cpu_run_cycles(mut core.arm9, mut core.mem, 1u64)
+    let after_mov: CpuSnapshot = debug_get_registers(core, true)
+    assert after_mov.regs[0] == 0x77u32
+    assert after_mov.pc == 0x0200_8004u32
+
+    // Thumb mode selection comes from the edited CPSR T bit.
+    let thumb_code: [u8] = [0x01u8, 0x30u8] // add r0, #1
+    match debug_write_bytes(mut core, 0x0200_8010u64, thumb_code) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, true, 0u64, 0x40u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, true, 16u64, 0x3Fu32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, true, 15u64, 0x0200_8010u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    dust_ds.ds_cpu_run_cycles(mut core.arm9, mut core.mem, 1u64)
+    let after_thumb: CpuSnapshot = debug_get_registers(core, true)
+    assert after_thumb.thumb
+    assert after_thumb.regs[0] == 0x41u32
+    assert after_thumb.pc == 0x0200_8012u32
+
+    let code_check: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0200_8000u64, 4u64))
+    assert code_check[0] == 0x77u8
+    assert code_check[3] == 0xE3u8
+}
+
+test "debug memory read validates region boundaries and permits io reads" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let ram_start: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0200_0000u64, 4u64))
+    assert ram_start.len() == 4u64
+    assert ram_start[0] == 0x18u8
+    let io: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0400_0000u64, 4u64))
+    assert io.len() == 4u64
+    let last_io: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0400_0FFFu64, 1u64))
+    assert last_io.len() == 1u64
+    assert expect_err_bytes(debug_read_bytes(core, 0x0400_0FFFu64, 2u64))
+        .contains("crosses I/O registers region boundary")
+    let pal_last: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0500_07FFu64, 1u64))
+    assert pal_last.len() == 1u64
+    assert expect_err_bytes(debug_read_bytes(core, 0x0500_07FFu64, 2u64))
+        .contains("crosses palette region boundary")
+    let oam_last: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0700_07FFu64, 1u64))
+    assert oam_last.len() == 1u64
+    assert expect_err_bytes(debug_read_bytes(core, 0x0700_07FFu64, 2u64))
+        .contains("crosses OAM region boundary")
+    let vram_last: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x060A_3FFFu64, 1u64))
+    assert vram_last.len() == 1u64
+    assert expect_err_bytes(debug_read_bytes(core, 0x060A_3FFFu64, 2u64))
+        .contains("crosses VRAM region boundary")
+    assert expect_err_bytes(debug_read_bytes(core, 0x0240_0000u64, 1u64))
+        .contains("unmapped memory")
+    let bios: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0000_0000u64, 4u64))
+    assert bios.len() == 4u64
+    let high: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0xFFFF_0000u64, 4u64))
+    assert high.len() == 4u64
+}
+
+test "debug memory writes shared wram after remapping" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    assert core.write_memory(0x0400_0247u64, [0x00u8])
+    let data: [u8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    match debug_write_bytes(mut core, 0x0300_0000u64, data) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let got: Vec<u8> = expect_ok_bytes(debug_read_bytes(core, 0x0300_0000u64, 4u64))
+    assert got[0] == 0xDEu8
+    assert got[1] == 0xADu8
+    assert got[2] == 0xBEu8
+    assert got[3] == 0xEFu8
+    assert expect_err_write(debug_write_bytes(
+        mut core, 0x0300_7FFFu64, [0x11u8, 0x22u8]
+    )).contains("crosses shared WRAM region boundary")
+}
+
+test "debug arm7 register edits affect execution" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let arm9_r0_before: u32 = debug_get_registers(core, true).regs[0]
+    let code: [u8] = [0x99u8, 0x00u8, 0xA0u8, 0xE3u8] // mov r0, #0x99
+    match debug_write_bytes(mut core, 0x0200_9000u64, code) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, false, 16u64, 0x1Fu32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, false, 15u64, 0x0200_9000u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register(mut core, false, 0u64, 0u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    dust_ds.ds_cpu_run_cycles(mut core.arm7, mut core.mem, 1u64)
+    let a7: CpuSnapshot = debug_get_registers(core, false)
+    assert !a7.is_arm9
+    assert a7.regs[0] == 0x99u32
+    assert a7.pc == 0x0200_9004u32
+    assert debug_get_registers(core, true).regs[0] == arm9_r0_before
+}
+
+test "debug register hex setter handles named aliases and errors" {
+    let core: dust_ds.DsCore = match synthetic_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    match debug_set_register_hex(mut core, true, "r10", "0x00001234") {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register_hex(mut core, true, "cpsr", "0x1f") {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register_hex(mut core, true, "sp", "0x03002F00") {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register_hex(mut core, true, "lr", "0x02000010") {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match debug_set_register_hex(mut core, true, "pc", "0x02000100") {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let snap: CpuSnapshot = debug_get_registers(core, true)
+    assert snap.regs[10] == 0x1234u32
+    assert snap.regs[13] == 0x0300_2F00u32
+    assert snap.regs[14] == 0x0200_0010u32
+    assert snap.regs[15] == 0x0200_0100u32
+    assert snap.cpsr == 0x1Fu32
+    assert expect_ok_u32(debug_get_register(core, true, 10u64)) == 0x1234u32
+    assert expect_ok_u32(debug_get_register(core, true, 13u64)) == 0x0300_2F00u32
+    assert expect_ok_u32(debug_get_register(core, true, 14u64)) == 0x0200_0010u32
+    assert expect_ok_u32(debug_get_register(core, true, 15u64)) == 0x0200_0100u32
+    assert expect_ok_u32(debug_get_register(core, true, 16u64)) == 0x1Fu32
+
+    let pc_before: u32 = snap.pc
+    assert expect_err_write(debug_set_register_hex(
+        mut core, true, "pc", "0x02000101"
+    )).contains("halfword aligned")
+    assert debug_get_registers(core, true).pc == pc_before
+    assert expect_err_write(debug_set_register_hex(
+        mut core, true, "r5", "0x100000000"
+    )).contains("out of 32-bit range")
+    assert expect_err_write(debug_set_register_hex(
+        mut core, true, "r5", "0xGG"
+    )).contains("invalid hex digit")
+    assert expect_err_write(debug_set_register_hex(
+        mut core, true, "nope", "0x1"
+    )).contains("unknown register")
+    assert expect_err_write(debug_set_register_hex(
+        mut core, true, "r5", ""
+    )).contains("empty hex value")
+}

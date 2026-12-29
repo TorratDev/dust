@@ -1,0 +1,253 @@
+namespace desktop_gdb
+
+// Host-side GDB RSP server: CLI parsing, raw fd/socket I/O wrappers and the
+// accept/read/write loop. Protocol framing and emulator stepping stay in
+// codec.blood, stub.blood and target.blood.
+
+pub const DEFAULT_GDB_PORT: u32 = 3333u32
+pub const MAX_ROM_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+pub const IO_BUFFER_BYTES: u64 = 4096u64
+
+extern service GdbSocket {
+    fn gdb_socket_listen(port: u32) -> i32 = "gdb_socket_listen"
+    fn gdb_socket_accept(listen_fd: i32) -> i32 = "gdb_socket_accept"
+    fn gdb_fd_read_p(fd: i32, @ptr mut buf: [u8], cap: u64) -> i64 = "gdb_fd_read"
+    fn gdb_fd_write_p(fd: i32, @ptr buf: [u8], len: u64) -> i64 = "gdb_fd_write"
+    fn gdb_fd_close(fd: i32) = "gdb_fd_close"
+}
+
+pub struct ServerConfig {
+    pub rom_path: str = ""
+    pub port: u32 = DEFAULT_GDB_PORT
+    pub use_port: bool = false
+    pub use_stdio: bool = false
+    pub help: bool = false
+    pub error: str = ""
+}
+
+fn set_config_error(mut cfg: ServerConfig, msg: str) {
+    if cfg.error.len() == 0u64 {
+        cfg.error = msg.clone()
+    }
+}
+
+fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+fn set_config_port(mut cfg: ServerConfig, text: str) {
+    match parse_u64_strict(text) {
+        .None => set_config_error(mut cfg, "error: invalid --port value: ${text}")
+        .Some(value) => {
+            if value == 0u64 || value > 65535u64 {
+                set_config_error(mut cfg, "error: --port must be in 1..65535")
+            } else {
+                cfg.port = value.to_u32()
+                cfg.use_port = true
+            }
+        }
+    }
+}
+
+pub fn parse_server_args(args: [str]) -> ServerConfig {
+    let cfg: ServerConfig = ServerConfig {
+        rom_path: ""
+        port: DEFAULT_GDB_PORT
+        use_port: false
+        use_stdio: false
+        help: false
+        error: ""
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--rom" {
+            if i + 1u64 >= args.len() {
+                set_config_error(mut cfg, "error: missing value after --rom")
+            } else {
+                i = i + 1u64
+                let path: str = args[i].clone()
+                if path.len() == 0u64 {
+                    set_config_error(mut cfg, "error: empty --rom value")
+                } else {
+                    cfg.rom_path = path
+                }
+            }
+        } else if arg.starts_with("--rom=") {
+            let path: str = arg[6u64..arg.len()].clone()
+            if path.len() == 0u64 {
+                set_config_error(mut cfg, "error: empty --rom value")
+            } else {
+                cfg.rom_path = path
+            }
+        } else if arg == "--port" {
+            if i + 1u64 >= args.len() {
+                set_config_error(mut cfg, "error: missing value after --port")
+            } else {
+                i = i + 1u64
+                let text: str = args[i].clone()
+                set_config_port(mut cfg, text)
+            }
+        } else if arg.starts_with("--port=") {
+            let text: str = arg[7u64..arg.len()].clone()
+            set_config_port(mut cfg, text)
+        } else if arg == "--stdio" {
+            cfg.use_stdio = true
+        } else if arg == "--help" || arg == "-h" {
+            cfg.help = true
+        } else if arg.starts_with("-") {
+            set_config_error(mut cfg, "error: unknown argument: ${arg}")
+        } else {
+            set_config_error(mut cfg, "error: unexpected argument: ${arg}")
+        }
+        i = i + 1u64
+    }
+    if cfg.use_stdio && cfg.use_port {
+        set_config_error(mut cfg, "error: --stdio cannot be combined with --port")
+    }
+    if !cfg.help && cfg.rom_path.len() == 0u64 {
+        set_config_error(mut cfg, "error: missing required --rom <path>")
+    }
+    if !cfg.help && !cfg.use_stdio {
+        cfg.use_port = true
+    }
+    cfg
+}
+
+pub fn usage_text() -> str {
+    "usage: dust_desktop_gdb --rom <path> [--port <n> | --stdio]\n  --port <n>: listen on 127.0.0.1:<n> (default ${DEFAULT_GDB_PORT})\n  --stdio: GDB remote over stdin/stdout (target remote | ...)"
+}
+
+fn fd_read(fd: i32, mut buf: [u8]) -> i64 needs { GdbSocket } {
+    if buf.len() == 0u64 {
+        return 0i64
+    }
+    GdbSocket.gdb_fd_read_p(fd, mut buf, buf.len())
+}
+
+fn fd_write(fd: i32, data: [u8]) -> i64 needs { GdbSocket } {
+    if data.len() == 0u64 {
+        return 0i64
+    }
+    GdbSocket.gdb_fd_write_p(fd, data, data.len())
+}
+
+fn fd_close(fd: i32) needs { GdbSocket } {
+    GdbSocket.gdb_fd_close(fd)
+}
+
+fn write_all(fd: i32, data: [u8]) -> bool needs { GdbSocket } {
+    if data.len() == 0u64 {
+        return true
+    }
+    fd_write(fd, data) == data.len().to_i64()
+}
+
+fn print_line(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("${s}\n")?
+    } catch {
+        err => std.sys.Stdio.eprintln("write failed: ${err}")
+    }
+}
+
+fn serve_client(mut stub: GdbStub<DsGdbTarget>, client_fd: i32) needs { GdbSocket } {
+    let buf: Vec<u8> = Vec.filled(IO_BUFFER_BYTES, 0u8)
+    while !stub.killed {
+        let n: i64 = fd_read(client_fd, mut buf.slice_mut(0u64, IO_BUFFER_BYTES))
+        if n <= 0i64 {
+            break
+        }
+        let chunk: [u8] = buf.view_of()[0u64..n.to_u64()]
+        let out: Vec<u8> = GdbStub.feed(mut stub, chunk)
+        if out.len() > 0u64 && !write_all(client_fd, out.view_of()) {
+            break
+        }
+    }
+}
+
+pub fn run_stdio_server(mut stub: GdbStub<DsGdbTarget>) -> u8 needs { GdbSocket, std.sys.Stdio } {
+    let buf: Vec<u8> = Vec.filled(IO_BUFFER_BYTES, 0u8)
+    while !stub.killed {
+        let n: i64 = fd_read(0i32, mut buf.slice_mut(0u64, IO_BUFFER_BYTES))
+        if n == 0i64 {
+            break
+        }
+        if n < 0i64 {
+            std.sys.Stdio.eprintln("error: stdio read failed (code ${n})")
+            return 1u8
+        }
+        let chunk: [u8] = buf.view_of()[0u64..n.to_u64()]
+        let out: Vec<u8> = GdbStub.feed(mut stub, chunk)
+        if out.len() > 0u64 && !write_all(1i32, out.view_of()) {
+            std.sys.Stdio.eprintln("error: stdio write failed")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+pub fn run_socket_server(mut stub: GdbStub<DsGdbTarget>, port: u32) -> u8 needs { GdbSocket, std.sys.Stdio } {
+    let listen_fd: i32 = GdbSocket.gdb_socket_listen(port)
+    if listen_fd < 0i32 {
+        std.sys.Stdio.eprintln("error: failed to listen on 127.0.0.1:${port} (code ${listen_fd})")
+        return 1u8
+    }
+    while !stub.killed {
+        let client_fd: i32 = GdbSocket.gdb_socket_accept(listen_fd)
+        if client_fd < 0i32 {
+            std.sys.Stdio.eprintln("error: socket accept failed (code ${client_fd})")
+            fd_close(listen_fd)
+            return 1u8
+        }
+        GdbStub.reset_transport(mut stub)
+        serve_client(mut stub, client_fd)
+        fd_close(client_fd)
+    }
+    fd_close(listen_fd)
+    0u8
+}
+
+pub fn run_cli() -> u8 needs { GdbSocket, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    let cfg: ServerConfig = parse_server_args(args.view_of())
+    if cfg.error.len() > 0u64 {
+        std.sys.Stdio.eprintln(cfg.error)
+        return 1u8
+    }
+    if cfg.help {
+        print_line(usage_text())
+        return 0u8
+    }
+    let rom: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(cfg.rom_path, MAX_ROM_BYTES)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("error: failed to read ROM ${cfg.rom_path}: ${err}")
+            return 1u8
+        }
+    }
+    let target: DsGdbTarget = match DsGdbTarget.from_rom(rom.view_of()) {
+        .Ok(t) => t
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: failed to load ROM ${cfg.rom_path}: ${e}")
+            return 1u8
+        }
+    }
+    let stub: GdbStub<DsGdbTarget> = GdbStub.new(move target)
+    if cfg.use_stdio {
+        return run_stdio_server(mut stub)
+    }
+    run_socket_server(mut stub, cfg.port)
+}

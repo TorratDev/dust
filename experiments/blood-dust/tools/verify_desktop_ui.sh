@@ -9,14 +9,16 @@ cd "$ROOT"
 FRAMES=30
 ROM_PATH=""
 SKIP_BUILD=0
+SKIP_CONSOLES=0
 
 usage() {
   cat <<'EOF'
-usage: tools/verify_desktop_ui.sh [--rom <path>] [--frames N] [--skip-build]
+usage: tools/verify_desktop_ui.sh [--rom <path>] [--frames N] [--skip-build] [--skip-consoles]
 
-  --rom <path>   Verify one real ROM instead of the 5 homebrew ROMs.
-  --frames N     Frames per ROM (default: 30; known hashes are for 30 frames).
-  --skip-build   Skip dust_desktop_ui compile.
+  --rom <path>    Verify one real ROM instead of the 5 homebrew ROMs.
+  --frames N      Frames per ROM (default: 30; known hashes are for 30 frames).
+  --skip-build    Skip dust_desktop_ui compile.
+  --skip-consoles Skip 3DS/Switch homebrew checks (default: run when ROMs exist).
 EOF
 }
 
@@ -42,6 +44,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-build)
       SKIP_BUILD=1
+      shift
+      ;;
+    --skip-consoles)
+      SKIP_CONSOLES=1
       shift
       ;;
     -h|--help)
@@ -124,6 +130,13 @@ HOMEBREW_HASHES=(
   9a024109e3df4494
   4bb1203367c3b2b8
   bc52c854787b4034
+)
+CONSOLE_NAMES=(3ds switch)
+CONSOLE_ROMS=(homebrew_3ds.3dsx homebrew_nx.nro)
+CONSOLE_FRAMES=(5 5)
+CONSOLE_HASHES=(
+  119d609d8730178c
+  52bda05e66a4a325
 )
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
@@ -239,6 +252,44 @@ run_ui() {
   return 1
 }
 
+run_console_ui() {
+  local console="$1"
+  local rom="$2"
+  local frames="$3"
+  local out_file="$TMP_DIR/console-$console.out"
+  local rc=0
+  set +e
+  if command -v timeout >/dev/null 2>&1; then
+    SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy SDL_AUDIO_DRIVER=dummy \
+      timeout "${VERIFY_DESKTOP_UI_TIMEOUT:-180}" "$BIN" \
+      --console "$console" --rom "$rom" --headless-frames "$frames" >"$out_file" 2>&1
+    rc=$?
+  else
+    SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy SDL_AUDIO_DRIVER=dummy \
+      "$BIN" --console "$console" --rom "$rom" --headless-frames "$frames" >"$out_file" 2>&1
+    rc=$?
+  fi
+  set -e
+  if [[ "$rc" -ne 0 ]]; then
+    echo "error: dust_desktop_ui failed for $console $rom (rc=$rc):" >&2
+    tail -n 20 "$out_file" >&2 || true
+    return 1
+  fi
+  if ! grep -q 'backend=blood_ui_headless' "$out_file"; then
+    echo "error: dust_desktop_ui did not report backend=blood_ui_headless for $console $rom:" >&2
+    tail -n 20 "$out_file" >&2 || true
+    return 1
+  fi
+  local hash=""
+  hash="$(extract_fb_hash <"$out_file" || true)"
+  if [[ -z "$hash" ]]; then
+    echo "error: dust_desktop_ui did not emit fb_hash for $console $rom:" >&2
+    tail -n 20 "$out_file" >&2 || true
+    return 1
+  fi
+  printf '%s\n' "$hash"
+}
+
 oracle_fb_hash() {
   local rom="$1"
   if [[ ! -x "$BENCH_BIN" && "$SKIP_BUILD" -eq 0 && -x "$BLOOD026" ]]; then
@@ -295,6 +346,29 @@ verify_one() {
   fi
 }
 
+verify_console_one() {
+  local console="$1"
+  local rom="$2"
+  local frames="$3"
+  local expected="$4"
+  local label="$5"
+  TOTAL=$((TOTAL + 1))
+  local actual=""
+  if ! actual="$(run_console_ui "$console" "$rom" "$frames")"; then
+    printf 'FAIL  %-28s (%s, no fb_hash/backend)\n' "$label" "$console"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if [[ "$actual" == "$expected" ]]; then
+    printf 'PASS  %-28s fb_hash=%s backend=blood_ui_headless (%s, %sf)\n' \
+      "$label" "$actual" "$console" "$frames"
+  else
+    printf 'FAIL  %-28s fb_hash=%s expected=%s (%s, %sf)\n' \
+      "$label" "$actual" "$expected" "$console" "$frames"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
 echo "==> frames: $FRAMES"
 
 if [[ -n "$ROM_PATH" ]]; then
@@ -312,6 +386,11 @@ else
   for rom in "${HOMEBREW_ROMS[@]}"; do
     [[ -f "$ROMS_DIR/$rom" ]] || missing=1
   done
+  if [[ "$SKIP_CONSOLES" -eq 0 ]]; then
+    for rom in "${CONSOLE_ROMS[@]}"; do
+      [[ -f "$ROMS_DIR/$rom" ]] || missing=1
+    done
+  fi
   if [[ "$missing" -eq 1 ]]; then
     echo "==> Generating homebrew ROMs"
     python3 "$ROOT/tools/gen_homebrew_roms.py" "$ROMS_DIR" >/dev/null
@@ -338,6 +417,23 @@ else
     fi
     verify_one "$rom_path" "$expected" "$rom"
   done
+
+  if [[ "$SKIP_CONSOLES" -eq 0 ]]; then
+    echo "==> console checks (3DS/Switch, 5 frames)"
+    for i in "${!CONSOLE_ROMS[@]}"; do
+      console="${CONSOLE_NAMES[$i]}"
+      rom="${CONSOLE_ROMS[$i]}"
+      rom_path="$ROMS_DIR/$rom"
+      frames="${CONSOLE_FRAMES[$i]}"
+      if [[ ! -f "$rom_path" ]]; then
+        printf 'FAIL  %-28s (missing ROM)\n' "$rom"
+        FAILURES=$((FAILURES + 1))
+        TOTAL=$((TOTAL + 1))
+        continue
+      fi
+      verify_console_one "$console" "$rom_path" "$frames" "${CONSOLE_HASHES[$i]}" "$rom"
+    done
+  fi
 fi
 
 echo

@@ -1,0 +1,712 @@
+namespace desktop_log
+
+// Pure Blood logging model for the Dust desktop frontend: level filtering,
+// a bounded in-memory ring buffer for the console, and an optional bounded
+// file sink.
+
+pub const DEFAULT_CAPACITY: u64 = 256u64
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 512u64
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 1024u64 * 1024u64
+pub const TRUNCATION_SUFFIX: str = "..."
+
+@derive(std.Eq, std.Show, Copy)
+pub enum LogLevel {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+}
+
+pub fn LogLevel.rank(level: LogLevel) -> u8 {
+    match level {
+        .Trace => 0u8
+        .Debug => 1u8
+        .Info => 2u8
+        .Warn => 3u8
+        .Error => 4u8
+    }
+}
+
+pub fn LogLevel.label(level: LogLevel) -> str {
+    match level {
+        .Trace => "TRACE"
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Error => "ERROR"
+    }
+}
+
+// Inclusive min-level filter: the requested level and everything above it pass.
+pub fn level_allows(min_level: LogLevel, level: LogLevel) -> bool {
+    level.rank() >= min_level.rank()
+}
+
+pub struct LogEntry {
+    pub level: LogLevel
+    pub tag: str
+    pub message: str
+    pub timestamp: u64
+}
+
+@derive(Copy)
+pub struct LogCounts {
+    pub trace: u64 = 0u64
+    pub debug: u64 = 0u64
+    pub info: u64 = 0u64
+    pub warn: u64 = 0u64
+    pub error: u64 = 0u64
+}
+
+pub fn LogCounts.get(counts: LogCounts, level: LogLevel) -> u64 {
+    match level {
+        .Trace => counts.trace
+        .Debug => counts.debug
+        .Info => counts.info
+        .Warn => counts.warn
+        .Error => counts.error
+    }
+}
+
+pub fn LogCounts.total(counts: LogCounts) -> u64 {
+    counts.trace + counts.debug + counts.info + counts.warn + counts.error
+}
+
+pub fn truncate_message(message: str, max_bytes: u64) -> str {
+    if message.len <= max_bytes {
+        return message.clone()
+    }
+    if max_bytes == 0u64 {
+        return ""
+    }
+    if max_bytes <= TRUNCATION_SUFFIX.len {
+        let end: u64 = std.text.floor_char_boundary(message, max_bytes)
+        return message[0u64..end].clone()
+    }
+    let prefix_budget: u64 = max_bytes - TRUNCATION_SUFFIX.len
+    let end: u64 = std.text.floor_char_boundary(message, prefix_budget)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_bytes)
+    out.push_str(message[0u64..end])
+    out.push_str(TRUNCATION_SUFFIX)
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn format_line(entry: LogEntry) -> str {
+    let cap: u64 = 12u64 + entry.tag.len + entry.message.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    out.push_byte('[')
+    out.push_str(entry.level.label())
+    out.push_str("] ")
+    out.push_str(entry.tag)
+    out.push_str(": ")
+    out.push_str(entry.message)
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn format_file_line(entry: LogEntry) -> str {
+    let cap: u64 = 32u64 + entry.tag.len + entry.message.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    out.push_byte('[')
+    out.push_u64(entry.timestamp)
+    out.push_str("] [")
+    out.push_str(entry.level.label())
+    out.push_str("] ")
+    out.push_str(entry.tag)
+    out.push_str(": ")
+    out.push_str(entry.message)
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+// Fixed-slot ring: the backing vector only grows to capacity, then entries
+// are overwritten in place at `head` (the oldest slot).
+pub struct LogBuffer {
+    pub capacity: u64
+    pub min_level: LogLevel
+    pub max_message_bytes: u64
+    entries: Vec<LogEntry>
+    head: u64
+}
+
+pub fn LogBuffer.new(capacity: u64, min_level: LogLevel) -> LogBuffer {
+    let cap: u64 = if capacity == 0u64 { 1u64 } else { capacity }
+    LogBuffer {
+        capacity: cap
+        min_level: min_level
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES
+        entries: Vec.new<LogEntry>()
+        head: 0u64
+    }
+}
+
+pub fn LogBuffer.set_min_level(mut buf: LogBuffer, min_level: LogLevel) {
+    buf.min_level = min_level
+}
+
+pub fn LogBuffer.set_max_message_bytes(mut buf: LogBuffer, max_bytes: u64) {
+    buf.max_message_bytes = max_bytes
+}
+
+pub fn LogBuffer.len(buf: LogBuffer) -> u64 {
+    buf.entries.len()
+}
+
+pub fn LogBuffer.is_empty(buf: LogBuffer) -> bool {
+    buf.entries.len() == 0u64
+}
+
+pub fn LogBuffer.push(mut buf: LogBuffer, entry: LogEntry) -> bool {
+    if !level_allows(buf.min_level, entry.level) {
+        return false
+    }
+    let message: str = if buf.max_message_bytes == 0u64 {
+        entry.message.clone()
+    } else {
+        truncate_message(entry.message, buf.max_message_bytes)
+    }
+    let stored: LogEntry = LogEntry {
+        level: entry.level
+        tag: entry.tag.clone()
+        message: message
+        timestamp: entry.timestamp
+    }
+    if buf.entries.len() < buf.capacity {
+        buf.entries.push(stored)
+    } else {
+        buf.entries[buf.head] = stored
+        buf.head = (buf.head + 1u64) % buf.capacity
+    }
+    true
+}
+
+pub fn LogBuffer.clear(mut buf: LogBuffer) {
+    buf.entries.clear()
+    buf.head = 0u64
+}
+
+priv fn LogBuffer.entry_at(buf: LogBuffer, index: u64) -> LogEntry {
+    let n: u64 = buf.entries.len()
+    let slot: u64 = if n < buf.capacity {
+        index
+    } else {
+        (buf.head + index) % buf.capacity
+    }
+    buf.entries[slot].clone()
+}
+
+pub fn LogBuffer.snapshot(buf: LogBuffer) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = Vec.with_capacity<LogEntry>(buf.entries.len())
+    let n: u64 = buf.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(buf.entry_at(i))
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn entry_matches(entry: LogEntry, min_level: LogLevel, tag: str, needle: str) -> bool {
+    if !level_allows(min_level, entry.level) {
+        return false
+    }
+    if tag.len > 0u64 && entry.tag != tag {
+        return false
+    }
+    if needle.len > 0u64 && !entry.message.contains(needle) {
+        return false
+    }
+    true
+}
+
+pub fn LogBuffer.filter(
+    buf: LogBuffer,
+    min_level: LogLevel,
+    tag: str,
+    needle: str
+) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = Vec.new<LogEntry>()
+    let n: u64 = buf.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let e: LogEntry = buf.entry_at(i)
+        if entry_matches(e, min_level, tag, needle) {
+            out.push(e)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn LogBuffer.visible(buf: LogBuffer, min_level: LogLevel) -> Vec<LogEntry> {
+    buf.filter(min_level, "", "")
+}
+
+pub fn LogBuffer.search(buf: LogBuffer, needle: str) -> Vec<LogEntry> {
+    buf.filter(.Trace, "", needle)
+}
+
+pub fn LogBuffer.counts(buf: LogBuffer) -> LogCounts {
+    let result: LogCounts = LogCounts {}
+    let n: u64 = buf.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let entry: LogEntry = buf.entry_at(i)
+        match entry.level {
+            .Trace => result.trace = result.trace + 1u64
+            .Debug => result.debug = result.debug + 1u64
+            .Info => result.info = result.info + 1u64
+            .Warn => result.warn = result.warn + 1u64
+            .Error => result.error = result.error + 1u64
+        }
+        i = i + 1u64
+    }
+    result
+}
+
+// Keep the newest suffix of `text` that fits in `max_bytes`, starting on a
+// line boundary when possible so rotation only drops complete oldest lines.
+priv fn bound_log_text(text: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 || text.len <= max_bytes {
+        return text.clone()
+    }
+    let start: u64 = text.len - max_bytes
+    if start > 0u64 && text.byte(start - 1u64) != 10u8 {
+        let i: u64 = start
+        while i < text.len && text.byte(i) != 10u8 {
+            i = i + 1u64
+        }
+        if i < text.len {
+            start = i + 1u64
+        }
+    }
+    if start >= text.len {
+        start = std.text.floor_char_boundary(text, text.len - max_bytes)
+    }
+    text[start..text.len].clone()
+}
+
+pub fn append_log_line(
+    path: str,
+    line: str,
+    max_bytes: u64
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let old: str = try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.read_text(path)?
+        } else {
+            ""
+        }
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read log file: ${path}"),
+        std.Malformed { .. } => return .Err("log file is not valid UTF-8: ${path}"),
+    }
+    let capped_line: str = if max_bytes > 0u64 && line.len + 1u64 > max_bytes {
+        truncate_message(line, max_bytes - 1u64)
+    } else {
+        line.clone()
+    }
+    let prefix: str = if old.len > 0u64 && !old.ends_with("\n") {
+        "${old}\n"
+    } else {
+        old.clone()
+    }
+    let joined: str = "${prefix}${capped_line}\n"
+    let content: str = if max_bytes > 0u64 && joined.len > max_bytes {
+        bound_log_text(joined, max_bytes)
+    } else {
+        joined
+    }
+    try {
+        std.sys.write_text(path, content)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write log file: ${path}"),
+    }
+    .Ok(content.len)
+}
+
+pub fn append_log_entry(
+    path: str,
+    entry: LogEntry,
+    max_bytes: u64
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let line: str = format_file_line(entry)
+    append_log_line(path, line, max_bytes)
+}
+
+// UI-ready log viewer over a LogBuffer: filters by level/tag/message substring,
+// keeps a virtualized row window and selection cursor, and exposes pure helpers
+// for rendering, summary text, and export. Refresh is explicit so scrolling and
+// cursor movement only allocate when the filter or buffer changes.
+pub const DEFAULT_PAGE_SIZE: u64 = 16u64
+pub const SELECTED_MARKER: str = "> "
+pub const UNSELECTED_MARKER: str = "  "
+
+pub struct LogViewer {
+    pub buffer: LogBuffer
+    pub min_level: LogLevel = .Trace
+    pub tag: str = ""
+    pub query: str = ""
+    pub page_size: u64 = DEFAULT_PAGE_SIZE
+    pub first: u64 = 0u64
+    pub selected: u64 = 0u64
+    filtered: Vec<LogEntry>
+    rows: u64 = 0u64
+}
+
+pub struct LogViewState {
+    pub total: u64 = 0u64
+    pub matched: u64 = 0u64
+    pub first: u64 = 0u64
+    pub count: u64 = 0u64
+    pub selected: u64 = 0u64
+    pub has_selected: bool = false
+    pub summary: str = ""
+}
+
+pub fn LogViewer.new(move buffer: LogBuffer, page_size: u64) -> LogViewer {
+    let size: u64 = if page_size == 0u64 { 1u64 } else { page_size }
+    LogViewer {
+        buffer: buffer
+        min_level: .Trace
+        tag: ""
+        query: ""
+        page_size: size
+        first: 0u64
+        selected: 0u64
+        filtered: Vec.new<LogEntry>()
+        rows: 0u64
+    }
+}
+
+priv fn LogViewer.max_first(v: LogViewer) -> u64 {
+    if v.rows > v.page_size { v.rows - v.page_size } else { 0u64 }
+}
+
+priv fn LogViewer.reset_view(mut v: LogViewer) {
+    v.first = 0u64
+    v.selected = 0u64
+}
+
+priv fn LogViewer.keep_selected_visible(mut v: LogViewer) {
+    if v.rows == 0u64 {
+        return
+    }
+    if v.selected < v.first {
+        v.first = v.selected
+    } else if v.selected >= v.first + v.page_size {
+        v.first = v.selected - v.page_size + 1u64
+    }
+    let max: u64 = v.max_first()
+    if v.first > max {
+        v.first = max
+    }
+}
+
+pub fn LogViewer.refresh(mut v: LogViewer) {
+    v.filtered = v.buffer.filter(v.min_level, v.tag, v.query)
+    v.rows = v.filtered.len()
+    if v.rows == 0u64 {
+        v.reset_view()
+        return
+    }
+    if v.selected >= v.rows {
+        v.selected = v.rows - 1u64
+    }
+    let max: u64 = v.max_first()
+    if v.first > max {
+        v.first = max
+    }
+}
+
+pub fn LogViewer.sync(mut v: LogViewer, move buffer: LogBuffer) {
+    v.buffer = buffer
+    v.refresh()
+}
+
+pub fn LogViewer.push(mut v: LogViewer, entry: LogEntry) -> bool {
+    let accepted: bool = v.buffer.push(entry)
+    if accepted {
+        v.refresh()
+    }
+    accepted
+}
+
+pub fn LogViewer.clear(mut v: LogViewer) {
+    v.buffer.clear()
+    v.reset_view()
+    v.refresh()
+}
+
+pub fn LogViewer.set_level(mut v: LogViewer, min_level: LogLevel) {
+    v.min_level = min_level
+    v.reset_view()
+    v.refresh()
+}
+
+pub fn LogViewer.set_tag(mut v: LogViewer, tag: str) {
+    v.tag = tag.clone()
+    v.reset_view()
+    v.refresh()
+}
+
+pub fn LogViewer.set_query(mut v: LogViewer, query: str) {
+    v.query = query.clone()
+    v.reset_view()
+    v.refresh()
+}
+
+pub fn LogViewer.append_query(mut v: LogViewer, text: str) {
+    v.set_query("${v.query}${text}")
+}
+
+pub fn LogViewer.backspace_query(mut v: LogViewer) {
+    if v.query.len == 0u64 {
+        return
+    }
+    let at: u64 = v.query.len - 1u64
+    while at > 0u64 && (v.query.byte(at) & 0xC0u8) == 0x80u8 {
+        at = at - 1u64
+    }
+    v.set_query(v.query[0u64..at].clone())
+}
+
+pub fn LogViewer.clear_query(mut v: LogViewer) {
+    v.set_query("")
+}
+
+pub fn LogViewer.set_page_size(mut v: LogViewer, size: u64) {
+    v.page_size = if size == 0u64 { 1u64 } else { size }
+    v.keep_selected_visible()
+    let max: u64 = v.max_first()
+    if v.first > max {
+        v.first = max
+    }
+}
+
+pub fn LogViewer.row_count(v: LogViewer) -> u64 {
+    v.rows
+}
+
+pub fn LogViewer.matched_count(v: LogViewer) -> u64 {
+    v.rows
+}
+
+pub fn LogViewer.total_count(v: LogViewer) -> u64 {
+    v.buffer.len()
+}
+
+pub fn LogViewer.visible_count(v: LogViewer) -> u64 {
+    if v.first >= v.rows {
+        return 0u64
+    }
+    let remaining: u64 = v.rows - v.first
+    let count: u64 = if remaining < v.page_size { remaining } else { v.page_size }
+    count
+}
+
+pub fn LogViewer.visible_entries(v: LogViewer) -> Vec<LogEntry> {
+    let count: u64 = v.visible_count()
+    let out: Vec<LogEntry> = Vec.with_capacity<LogEntry>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(v.filtered[v.first + i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn LogViewer.matched_entries(v: LogViewer) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = Vec.with_capacity<LogEntry>(v.rows)
+    let i: u64 = 0u64
+    while i < v.rows {
+        out.push(v.filtered[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn LogViewer.counts(v: LogViewer) -> LogCounts {
+    let result: LogCounts = LogCounts {}
+    let i: u64 = 0u64
+    while i < v.rows {
+        let entry: LogEntry = v.filtered[i]
+        match entry.level {
+            .Trace => result.trace = result.trace + 1u64
+            .Debug => result.debug = result.debug + 1u64
+            .Info => result.info = result.info + 1u64
+            .Warn => result.warn = result.warn + 1u64
+            .Error => result.error = result.error + 1u64
+        }
+        i = i + 1u64
+    }
+    result
+}
+
+pub fn LogViewer.scroll_to(mut v: LogViewer, first: u64) {
+    let max: u64 = v.max_first()
+    v.first = if first > max { max } else { first }
+}
+
+pub fn LogViewer.scroll_up(mut v: LogViewer, rows: u64) {
+    if rows >= v.first {
+        v.first = 0u64
+    } else {
+        v.first = v.first - rows
+    }
+}
+
+pub fn LogViewer.scroll_down(mut v: LogViewer, rows: u64) {
+    v.scroll_to(v.first + rows)
+}
+
+pub fn LogViewer.page_up(mut v: LogViewer) {
+    v.scroll_up(v.page_size)
+}
+
+pub fn LogViewer.page_down(mut v: LogViewer) {
+    v.scroll_down(v.page_size)
+}
+
+pub fn LogViewer.scroll_to_top(mut v: LogViewer) {
+    v.first = 0u64
+}
+
+pub fn LogViewer.scroll_to_bottom(mut v: LogViewer) {
+    v.first = v.max_first()
+}
+
+pub fn LogViewer.select(mut v: LogViewer, row: u64) {
+    if v.rows == 0u64 {
+        v.selected = 0u64
+        v.first = 0u64
+        return
+    }
+    let target: u64 = if row >= v.rows { v.rows - 1u64 } else { row }
+    v.selected = target
+    v.keep_selected_visible()
+}
+
+pub fn LogViewer.select_next(mut v: LogViewer) {
+    if v.rows == 0u64 {
+        return
+    }
+    v.select(v.selected + 1u64)
+}
+
+pub fn LogViewer.select_prev(mut v: LogViewer) {
+    if v.rows == 0u64 || v.selected == 0u64 {
+        return
+    }
+    v.select(v.selected - 1u64)
+}
+
+pub fn LogViewer.select_first(mut v: LogViewer) {
+    v.select(0u64)
+}
+
+pub fn LogViewer.select_last(mut v: LogViewer) {
+    if v.rows == 0u64 {
+        return
+    }
+    v.select(v.rows - 1u64)
+}
+
+pub fn LogViewer.selected_line(v: LogViewer) -> str {
+    if v.rows == 0u64 || v.selected >= v.rows {
+        return ""
+    }
+    format_line(v.filtered[v.selected])
+}
+
+pub fn format_row(entry: LogEntry, selected: bool) -> str {
+    let marker: str = if selected { SELECTED_MARKER } else { UNSELECTED_MARKER }
+    "${marker}${format_line(entry)}"
+}
+
+pub fn LogViewer.row_text(v: LogViewer, row: u64) -> str {
+    if row >= v.rows {
+        return ""
+    }
+    format_row(v.filtered[row], row == v.selected)
+}
+
+pub fn LogViewer.visible_lines(v: LogViewer) -> Vec<str> {
+    let count: u64 = v.visible_count()
+    let lines: Vec<str> = Vec.with_capacity<str>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let row: u64 = v.first + i
+        lines.push(v.row_text(row))
+        i = i + 1u64
+    }
+    lines
+}
+
+pub fn LogViewer.summary(v: LogViewer) -> str {
+    "${v.rows} shown / ${v.buffer.len()} total, level >= ${v.min_level.label()}"
+}
+
+pub fn LogViewer.view_state(v: LogViewer) -> LogViewState {
+    LogViewState {
+        total: v.buffer.len()
+        matched: v.rows
+        first: v.first
+        count: v.visible_count()
+        selected: v.selected
+        has_selected: v.rows > 0u64
+        summary: v.summary()
+    }
+}
+
+pub fn format_jsonl(entry: LogEntry) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + entry.tag.len + entry.message.len)
+    out.push_byte('{')
+    out.push_str("\"level\":")
+    std.json.push_str(mut out, entry.level.label())
+    out.push_str(",\"tag\":")
+    std.json.push_str(mut out, entry.tag)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, entry.message)
+    out.push_str(",\"timestamp\":")
+    out.push_u64(entry.timestamp)
+    out.push_byte('}')
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn export_text(entries: Vec<LogEntry>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        out.push_str(format_file_line(entries[i]))
+        out.push_byte(10u8)
+        i = i + 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn export_jsonl(entries: Vec<LogEntry>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        out.push_str(format_jsonl(entries[i]))
+        out.push_byte(10u8)
+        i = i + 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn LogViewer.export_visible_text(v: LogViewer) -> str {
+    export_text(v.visible_entries())
+}
+
+pub fn LogViewer.export_all_text(v: LogViewer) -> str {
+    export_text(v.buffer.snapshot())
+}
+
+pub fn LogViewer.export_visible_jsonl(v: LogViewer) -> str {
+    export_jsonl(v.visible_entries())
+}
+
+pub fn LogViewer.export_all_jsonl(v: LogViewer) -> str {
+    export_jsonl(v.buffer.snapshot())
+}

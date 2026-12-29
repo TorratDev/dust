@@ -1,6 +1,11 @@
 namespace desktop_hub
 
 pub const SETTING_COUNT: u64 = 5u64
+pub const DEBUG_CATEGORY_COUNT: u64 = 6u64
+pub const DEBUG_VISIBLE_ROWS: u64 = 8u64
+pub const LOG_VISIBLE_ROWS: u64 = 10u64
+pub const LIBRARY_MAX_FILES: u64 = 512u64
+pub const LIBRARY_MAX_DEPTH: u64 = 2u64
 
 @derive(Eq, Show, Copy)
 pub enum Screen {
@@ -12,8 +17,12 @@ pub enum Screen {
 @derive(Eq, Show)
 pub enum HubAction {
     LaunchRom(str)
+    ScanLibrary
     OpenSettings
     OpenSaves
+    OpenDebug
+    OpenFirmware
+    OpenLog
     Quit
 }
 
@@ -24,6 +33,16 @@ pub enum SettingsAction {
     ToggleTheme
     ToggleAudio
     ToggleGamepad
+    SetScale(u8)
+    CycleScale(i64)
+    SetRotation(u16)
+    CycleRotation(i64)
+    ToggleShowFps
+    SetVolume(u8)
+    CycleVolume(i64)
+    ToggleDebugViews
+    ToggleAgent
+    OpenFirmware
     Back
 }
 
@@ -32,7 +51,74 @@ pub enum SavesAction {
     Select(u64)
     Save(u64)
     Load(u64)
+    Delete(u64)
     Back
+}
+
+@derive(Eq, Show, Copy)
+pub enum DebugAction {
+    Select(u64)
+    ScrollUp
+    ScrollDown
+    PageUp
+    PageDown
+    Back
+}
+
+@derive(Eq, Show, Copy)
+pub enum FirmwareAction {
+    Refresh
+    Rescan
+    Back
+}
+
+@derive(Eq, Show)
+pub enum LogAction {
+    Open
+    Close
+    ScrollUp
+    ScrollDown
+    PageUp
+    PageDown
+    Home
+    End
+    Select(u64)
+    Next
+    Prev
+    LevelNext
+    LevelPrev
+    SearchAppend(str)
+    SearchBackspace
+    SetSearch(str)
+    ClearSearch
+    Clear
+}
+
+@derive(Eq, Show, Copy)
+pub enum FirmwareFileStatus {
+    Found
+    Missing
+    Invalid
+    Truncated
+}
+
+@derive(Eq, Show, Copy)
+pub enum FirmwareOverallStatus {
+    Ready
+    Partial
+    Missing
+    Error
+}
+
+@derive(Eq, Show)
+pub enum RecentAction {
+    Select(u64)
+    Launch(u64)
+    Remove(u64)
+    RemoveSelected
+    Touch(u64, u64)
+    SetSearch(str)
+    ClearSearch
 }
 
 @derive(Eq, Show)
@@ -40,8 +126,12 @@ pub enum Msg {
     Hub(HubAction)
     Settings(SettingsAction)
     Saves(SavesAction)
+    Debug(DebugAction)
+    Firmware(FirmwareAction)
+    Log(LogAction)
     Move(i64)
     Activate
+    Recents(RecentAction)
 }
 
 @derive(Eq, Show)
@@ -52,11 +142,55 @@ pub struct RomEntry {
 }
 
 @derive(Eq, Show)
+pub struct RecentRomView {
+    pub title: str
+    pub path: str
+    pub console: str
+    pub last_played: str
+    pub play_count: u64
+    pub size_bytes: u64
+}
+
+@derive(Eq, Show)
 pub struct SaveSlot {
     pub index: u64
     pub name: str
     pub summary: str
     pub used: bool
+    pub slot_id: u32 = 0u32
+    pub title: str = ""
+    pub frame: u64 = 0u64
+    pub state_len: u64 = 0u64
+    pub rom_hash: u64 = 0u64
+    pub fb_hash: u64 = 0u64
+    pub timestamp: u64 = 0u64
+    pub has_preview: bool = false
+    pub preview_width: u32 = 0u32
+    pub preview_height: u32 = 0u32
+    pub preview_bytes: u64 = 0u64
+    pub preview_hash: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct FirmwareFileRow {
+    pub kind: desktop_firmware.FirmwareKind
+    pub label: str
+    pub file_name: str
+    pub path: str = ""
+    pub status: FirmwareFileStatus = .Missing
+    pub size_bytes: u64 = 0u64
+    pub expected_bytes: u64 = 0u64
+    pub hash: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct FirmwareViewModel {
+    pub loaded: bool = false
+    pub dir: str = ""
+    pub rows: Vec<FirmwareFileRow> = []
+    pub overall: FirmwareOverallStatus = .Missing
+    pub fingerprint: u64 = 0u64
+    pub error: str = ""
 }
 
 @derive(Copy, Eq, Show)
@@ -66,19 +200,48 @@ pub struct SettingsModel {
     pub dark_theme: bool = true
     pub audio: bool = true
     pub gamepad: bool = true
+    pub scale: u8 = desktop_config.DEFAULT_SCALE
+    pub rotation: u16 = 0u16
+    pub show_fps: bool = false
+    pub volume: u8 = desktop_config.VOLUME_MAX
+    pub debug_views: bool = false
+    pub agent_enabled: bool = false
 }
 
 pub struct HubState {
     pub screen: Screen = .Hub
     pub recents: Vec<RomEntry> = []
     pub selected_recent: u64 = 0u64
+    pub recent_entries: Vec<desktop_recents.RomEntry> = []
+    pub recent_query: str = ""
+    pub last_recent_action: Option<RecentAction> = .None
     pub settings: SettingsModel = SettingsModel {}
+    pub config: desktop_config.Config = desktop_config.Config {}
     pub selected_setting: u64 = 0u64
     pub saves: Vec<SaveSlot> = []
     pub selected_save: u64 = 0u64
     pub last_hub_action: Option<HubAction> = .None
     pub last_settings_action: Option<SettingsAction> = .None
     pub last_saves_action: Option<SavesAction> = .None
+    pub debug_open: bool = false
+    pub debug_data: desktop_debug.DebugViewModel = desktop_debug.DebugViewModel {}
+    pub debug_category: u64 = 0u64
+    pub debug_scroll: u64 = 0u64
+    pub last_debug_action: Option<DebugAction> = .None
+    pub firmware_open: bool = false
+    pub firmware_view: FirmwareViewModel = FirmwareViewModel {}
+    pub firmware_refresh_count: u64 = 0u64
+    pub last_firmware_action: Option<FirmwareAction> = .None
+    pub log_open: bool = false
+    pub log_viewer: desktop_log.LogViewer = default_log_viewer()
+    pub last_log_action: Option<LogAction> = .None
+    pub rom_dir: str = ""
+    pub firmware_dir: str = ""
+    pub library_scanned: bool = false
+    pub library_skipped: u64 = 0u64
+    pub library_error_count: u64 = 0u64
+    pub library_summary: str = ""
+    pub library_error: str = ""
 }
 
 pub struct HubApp {
@@ -87,6 +250,758 @@ pub struct HubApp {
 
 pub fn rom_fingerprint(path: str) -> u64 {
     dust_common.fnv1a_str(dust_common.fnv1a_init(), path)
+}
+
+pub fn recent_entries_to_view(entries: Vec<desktop_recents.RomEntry>) -> Vec<RecentRomView> {
+    let out: Vec<RecentRomView> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let e: desktop_recents.RomEntry = entries[i].clone()
+        out.push(RecentRomView {
+            title: e.title.clone()
+            path: e.path.clone()
+            console: e.console.short_name()
+            last_played: if e.last_played == 0u64 { "Never played" } else { "Last played ${e.last_played}" }
+            play_count: e.play_count
+            size_bytes: e.rom_size
+        })
+    }
+    out
+}
+
+pub fn library_status_label(entries: u64, skipped: u64, errors: u64) -> str {
+    let out: str = "${entries} ROMs"
+    if skipped > 0u64 { out = "${out}, ${skipped} skipped" }
+    if errors > 0u64 { out = "${out}, ${errors} errors" }
+    out
+}
+
+pub fn configured_rom_dir(s: HubState) -> str {
+    let explicit: str = std.text.trim(s.rom_dir)
+    if explicit.len > 0u64 {
+        return explicit
+    }
+    std.text.trim(effective_config(s).paths.rom_dir.clone())
+}
+
+pub fn configured_firmware_dir(s: HubState) -> str {
+    let explicit: str = std.text.trim(s.firmware_dir)
+    if explicit.len > 0u64 {
+        return explicit
+    }
+    std.text.trim(effective_config(s).paths.firmware_dir.clone())
+}
+
+// Accessibility labels/values and focus helpers shared by the draw code and headless tests.
+pub fn screen_a11y_title(screen: Screen) -> str {
+    match screen {
+        .Hub => "Dust Start Hub"
+        .Settings => "Settings"
+        .Saves => "Savestates"
+    }
+}
+
+// Keyboard focus model: the reducer owns one selected row per screen (selected_recent,
+// selected_setting, selected_save, debug_category); Up/Down wrap that selection, Enter
+// activates it, and action buttons are individually focusable via their unique keys.
+pub fn screen_a11y_hint(screen: Screen) -> str {
+    match screen {
+        .Hub => "Up and Down select a recent ROM; Enter launches it."
+        .Settings => "Up and Down select a setting; Enter toggles it."
+        .Saves => "Up and Down select a save slot; Enter saves to it."
+    }
+}
+
+pub fn default_log_viewer() -> desktop_log.LogViewer {
+    let buf: desktop_log.LogBuffer = desktop_log.LogBuffer.new(
+        desktop_log.DEFAULT_CAPACITY,
+        desktop_log.LogLevel.Trace,
+    )
+    desktop_log.LogViewer.new(move buf, LOG_VISIBLE_ROWS)
+}
+
+pub fn log_a11y_title() -> str {
+    "Log viewer"
+}
+
+pub fn log_a11y_hint() -> str {
+    "Up and Down select a log entry; Page Up and Page Down scroll; Escape closes."
+}
+
+pub fn log_filter_label(level: desktop_log.LogLevel) -> str {
+    "Level >= ${level.label()}"
+}
+
+pub fn log_counts_label(counts: desktop_log.LogCounts) -> str {
+    "TRACE ${counts.trace}  DEBUG ${counts.debug}  INFO ${counts.info}  WARN ${counts.warn}  ERROR ${counts.error}"
+}
+
+pub fn log_row_a11y_label(entry: desktop_log.LogEntry) -> str {
+    "${entry.level.label()} ${entry.tag}: ${entry.message}"
+}
+
+pub fn log_row_a11y_value(selected: bool) -> str {
+    if selected { "Selected" } else { "Not selected" }
+}
+
+pub fn log_push(mut s: HubState, entry: desktop_log.LogEntry) -> bool {
+    s.log_viewer.push(entry)
+}
+
+pub fn log_sync_buffer(mut s: HubState, move buffer: desktop_log.LogBuffer) {
+    s.log_viewer.sync(move buffer)
+}
+
+pub fn log_level_cycle(level: desktop_log.LogLevel, delta: i64) -> desktop_log.LogLevel {
+    let next: u64 = wrap_index(level.rank().to_u64(), 5u64, delta)
+    match next {
+        0u64 => .Trace
+        1u64 => .Debug
+        2u64 => .Info
+        3u64 => .Warn
+        _ => .Error
+    }
+}
+
+pub fn selection_flags(selected: bool) -> u8 {
+    let flags: u8 = ui.SELECTABLE
+    if selected { return flags | ui.SELECTED }
+    flags
+}
+
+pub fn recent_row_a11y_label(view: RecentRomView) -> str {
+    "${view.title}, ${view.console}"
+}
+
+pub fn recent_row_a11y_value(view: RecentRomView) -> str {
+    "${view.play_count} plays, ${view.size_bytes} B, ${view.last_played}"
+}
+
+pub fn save_slot_a11y_label(slot: SaveSlot) -> str {
+    slot.name.clone()
+}
+
+pub fn save_slot_a11y_value(slot: SaveSlot) -> str {
+    let state: str = if slot.used { "Used" } else { "Empty" }
+    let out: str = "${state}, ${slot.summary}"
+    if slot.has_preview {
+        return "${out}, Preview ${slot.preview_width}x${slot.preview_height}"
+    }
+    out
+}
+
+pub fn firmware_row_a11y_label(row: FirmwareFileRow) -> str {
+    row.label.clone()
+}
+
+pub fn firmware_row_a11y_value(row: FirmwareFileRow) -> str {
+    "${row.status.label()}, ${row.size_bytes} of ${row.expected_bytes} bytes"
+}
+
+pub fn debug_detail_a11y_value(s: HubState) -> str {
+    match s.debug_category {
+        1u64 => {
+            let total: u64 = s.debug_data.memory.lines.len()
+            let (first, end) = debug_visible_range(total, s.debug_scroll)
+            "Rows ${first}..${end} of ${total}"
+        }
+        5u64 => {
+            let total: u64 = s.debug_data.disasm.rows.len()
+            let (first, end) = debug_visible_range(total, s.debug_scroll)
+            "Rows ${first}..${end} of ${total}"
+        }
+        _ => debug_category_label(s.debug_category)
+    }
+}
+
+// Scans a ROM library directory and populates the Start Hub recent entries from the report.
+pub fn scan_library_into_state(
+    mut s: HubState,
+    path: str,
+    max_files: u64 = LIBRARY_MAX_FILES,
+    max_depth: u64 = LIBRARY_MAX_DEPTH,
+) needs { std.sys.Fs } {
+    let dir: str = std.text.trim(path)
+    s.library_scanned = true
+    if dir.len == 0u64 {
+        s.library_skipped = 0u64
+        s.library_error_count = 0u64
+        s.library_error = ""
+        s.library_summary = "No ROM directory configured"
+        return
+    }
+    match desktop_recents.scan_directory_report(dir, max_files, max_depth) {
+        .Ok(report) => {
+            s.recent_entries = report.entries.clone()
+            s.library_skipped = report.skipped
+            s.library_error_count = report.errors.len()
+            s.library_error = if report.errors.len() > 0u64 {
+                report.errors[0u64].clone()
+            } else {
+                ""
+            }
+            s.library_summary = library_status_label(
+                report.entries.len(),
+                report.skipped,
+                report.errors.len(),
+            )
+        }
+        .Err(message) => {
+            s.recent_entries = []
+            s.library_skipped = 0u64
+            s.library_error_count = 1u64
+            s.library_error = message.clone()
+            s.library_summary = "Scan failed"
+        }
+    }
+    let count: u64 = visible_recent_count(s)
+    if s.selected_recent >= count {
+        s.selected_recent = if count > 0u64 { count - 1u64 } else { 0u64 }
+    }
+}
+
+pub fn scan_library_for_state(
+    mut s: HubState,
+    max_files: u64 = LIBRARY_MAX_FILES,
+    max_depth: u64 = LIBRARY_MAX_DEPTH,
+) needs { std.sys.Fs } {
+    let dir: str = configured_rom_dir(s)
+    scan_library_into_state(mut s, dir, max_files, max_depth)
+}
+
+priv fn firmware_file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let info: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    match info.kind {
+        .File => .Some(info.len)
+        _ => .None
+    }
+}
+
+priv fn load_firmware_kind(
+    kind: desktop_firmware.FirmwareKind,
+    path: str,
+    mut set: desktop_firmware.FirmwareSet,
+) -> Option<str> needs { std.sys.Fs } {
+    let paths: desktop_firmware.FirmwarePaths = desktop_firmware.FirmwarePaths {}
+    match kind {
+        .Bios7 => { paths.bios7 = .Some(path.clone()) }
+        .Bios9 => { paths.bios9 = .Some(path.clone()) }
+        .Firmware => { paths.firmware = .Some(path.clone()) }
+    }
+    match desktop_firmware.load_paths(paths, desktop_firmware.FirmwareRequirements.none()) {
+        .Ok(loaded) => {
+            match kind {
+                .Bios7 => {
+                    set.found_bios7 = true
+                    set.bios7_size = loaded.bios7_size
+                    set.bios7_hash = loaded.bios7_hash
+                    set.bios7_path = loaded.bios7_path.clone()
+                }
+                .Bios9 => {
+                    set.found_bios9 = true
+                    set.bios9_size = loaded.bios9_size
+                    set.bios9_hash = loaded.bios9_hash
+                    set.bios9_path = loaded.bios9_path.clone()
+                }
+                .Firmware => {
+                    set.found_firmware = true
+                    set.firmware_size = loaded.firmware_size
+                    set.firmware_hash = loaded.firmware_hash
+                    set.firmware_path = loaded.firmware_path.clone()
+                }
+            }
+            .None
+        }
+        .Err(message) => {
+            let size: u64 = match firmware_file_size(path) {
+                .Some(n) => n
+                .None => 0u64
+            }
+            let _ = desktop_firmware.validate_size(kind, size)
+            match kind {
+                .Bios7 => {
+                    set.found_bios7 = true
+                    set.bios7_size = size
+                    set.bios7_path = path.clone()
+                }
+                .Bios9 => {
+                    set.found_bios9 = true
+                    set.bios9_size = size
+                    set.bios9_path = path.clone()
+                }
+                .Firmware => {
+                    set.found_firmware = true
+                    set.firmware_size = size
+                    set.firmware_path = path.clone()
+                }
+            }
+            .Some(message)
+        }
+    }
+}
+
+// Discovers, validates and loads BIOS/firmware files from `dir` into a view model.
+pub fn firmware_view_from_dir(dir: str) -> FirmwareViewModel needs { std.sys.Fs } {
+    let clean: str = std.text.trim(dir)
+    if clean.len == 0u64 {
+        return firmware_error_view("", "firmware directory is not configured")
+    }
+    let info: std.sys.Stat = try {
+        std.sys.Fs.stat(clean)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return firmware_error_view(clean, "failed to stat firmware directory: ${clean}")
+        }
+    }
+    match info.kind {
+        .Dir => {}
+        _ => return firmware_error_view(clean, "firmware path is not a directory: ${clean}"),
+    }
+    let paths: desktop_firmware.FirmwarePaths = match desktop_firmware.discover(clean) {
+        .Ok(found) => found.clone()
+        .Err(message) => return firmware_error_view(clean, message),
+    }
+    let set: desktop_firmware.FirmwareSet = desktop_firmware.FirmwareSet.empty()
+    match paths.bios7 {
+        .Some(p) => { let _ = load_firmware_kind(.Bios7, p, mut set) }
+        .None => {}
+    }
+    match paths.bios9 {
+        .Some(p) => { let _ = load_firmware_kind(.Bios9, p, mut set) }
+        .None => {}
+    }
+    match paths.firmware {
+        .Some(p) => { let _ = load_firmware_kind(.Firmware, p, mut set) }
+        .None => {}
+    }
+    firmware_view_from_set(set, clean)
+}
+
+pub fn refresh_firmware_from_disk(mut s: HubState) needs { std.sys.Fs } {
+    let dir: str = configured_firmware_dir(s)
+    s.firmware_view = firmware_view_from_dir(dir)
+}
+
+priv fn recent_models(s: HubState) -> Vec<desktop_recents.RomEntry> {
+    if s.recent_entries.len() == 0u64 {
+        let empty: Vec<desktop_recents.RomEntry> = []
+        return empty
+    }
+    let list: desktop_recents.RecentList = desktop_recents.RecentList {
+        entries: s.recent_entries.clone()
+    }
+    desktop_recents.search_titles(list, s.recent_query)
+}
+
+pub fn visible_recent_views(s: HubState) -> Vec<RecentRomView> {
+    recent_entries_to_view(recent_models(s))
+}
+
+priv fn visible_recent_count(s: HubState) -> u64 {
+    if s.recent_entries.len() > 0u64 {
+        recent_models(s).len()
+    } else {
+        s.recents.len()
+    }
+}
+
+pub fn settings_from_config(cfg: desktop_config.Config, gamepad_on: bool) -> SettingsModel {
+    SettingsModel {
+        integer_scale: cfg.ui.integer_scale
+        vsync: cfg.emulation.vsync
+        dark_theme: true
+        audio: cfg.audio.enabled
+        gamepad: gamepad_on
+        scale: cfg.ui.scale
+        rotation: cfg.ui.rotation
+        show_fps: cfg.ui.show_fps
+        volume: cfg.audio.volume_percent
+        debug_views: cfg.debug.debug_views
+        agent_enabled: cfg.agent.enabled
+    }
+}
+
+pub fn apply_settings_to_config(cfg: desktop_config.Config, s: SettingsModel) -> desktop_config.Config {
+    let out: desktop_config.Config = cfg.clone()
+    out.ui.scale = desktop_config.clamp_scale(s.scale)
+    out.ui.integer_scale = s.integer_scale
+    out.ui.rotation = desktop_config.clamp_rotation(s.rotation)
+    out.ui.show_fps = s.show_fps
+    out.audio.enabled = s.audio
+    out.audio.volume_percent = desktop_config.clamp_volume(s.volume)
+    out.emulation.vsync = s.vsync
+    out.debug.debug_views = s.debug_views
+    out.agent.enabled = s.agent_enabled
+    out
+}
+
+priv fn merge_bool(cfg_value: bool, default_value: bool, hub_value: bool) -> bool {
+    if cfg_value == default_value { hub_value } else { cfg_value }
+}
+
+priv fn merge_u8(cfg_value: u8, default_value: u8, hub_value: u8) -> u8 {
+    if cfg_value == default_value { hub_value } else { cfg_value }
+}
+
+priv fn merge_u16(cfg_value: u16, default_value: u16, hub_value: u16) -> u16 {
+    if cfg_value == default_value { hub_value } else { cfg_value }
+}
+
+// Compatibility merge: explicit non-default config wins, otherwise legacy hub settings fill in.
+pub fn effective_config(s: HubState) -> desktop_config.Config {
+    let out: desktop_config.Config = s.config.clone()
+    out.ui.scale = merge_u8(
+        out.ui.scale,
+        desktop_config.DEFAULT_SCALE,
+        desktop_config.clamp_scale(s.settings.scale),
+    )
+    out.ui.integer_scale = merge_bool(out.ui.integer_scale, true, s.settings.integer_scale)
+    out.ui.rotation = merge_u16(
+        out.ui.rotation,
+        0u16,
+        desktop_config.clamp_rotation(s.settings.rotation),
+    )
+    out.ui.show_fps = merge_bool(out.ui.show_fps, false, s.settings.show_fps)
+    out.audio.enabled = merge_bool(out.audio.enabled, true, s.settings.audio)
+    out.audio.volume_percent = merge_u8(
+        out.audio.volume_percent,
+        desktop_config.VOLUME_MAX,
+        desktop_config.clamp_volume(s.settings.volume),
+    )
+    out.emulation.vsync = merge_bool(out.emulation.vsync, true, s.settings.vsync)
+    out.debug.debug_views = merge_bool(out.debug.debug_views, false, s.settings.debug_views)
+    out.agent.enabled = merge_bool(out.agent.enabled, false, s.settings.agent_enabled)
+    out
+}
+
+pub fn save_slot_from_metadata(meta: desktop_saves.SaveMetadata) -> SaveSlot {
+    let name: str = if meta.name.len == 0u64 {
+        desktop_saves.default_slot_name(meta.slot_id)
+    } else {
+        meta.name.clone()
+    }
+    SaveSlot {
+        index: meta.slot_id.to_u64()
+        name: name
+        summary: if meta.title.len > 0u64 { meta.title.clone() } else { "Saved state" }
+        used: true
+        slot_id: meta.slot_id
+        title: meta.title.clone()
+        frame: meta.frame
+        state_len: meta.state_len
+        rom_hash: meta.rom_hash
+        fb_hash: meta.fb_hash
+        timestamp: meta.timestamp
+    }
+}
+
+pub fn save_slots_from_metadata(metas: Vec<desktop_saves.SaveMetadata>) -> Vec<SaveSlot> {
+    let out: Vec<SaveSlot> = Vec.with_capacity(metas.len())
+    for i in 0..metas.len() {
+        out.push(save_slot_from_metadata(metas[i].clone()))
+    }
+    out
+}
+
+pub fn apply_preview_info(slot: SaveSlot, preview: Option<desktop_saves.PreviewInfo>) -> SaveSlot {
+    let out: SaveSlot = slot.clone()
+    match preview {
+        .Some(info) => {
+            out.has_preview = true
+            out.preview_width = info.width
+            out.preview_height = info.height
+            out.preview_bytes = info.png_len
+            out.preview_hash = info.png_hash
+        }
+        .None => {
+            out.has_preview = false
+            out.preview_width = 0u32
+            out.preview_height = 0u32
+            out.preview_bytes = 0u64
+            out.preview_hash = 0u64
+        }
+    }
+    out
+}
+
+pub fn save_slot_from_slot_info(info: desktop_saves.SlotInfo) -> SaveSlot {
+    let slot: SaveSlot = save_slot_from_metadata(info.meta)
+    apply_preview_info(slot, info.preview)
+}
+
+pub fn save_slots_from_slot_infos(infos: Vec<desktop_saves.SlotInfo>) -> Vec<SaveSlot> {
+    let out: Vec<SaveSlot> = Vec.with_capacity(infos.len())
+    for i in 0..infos.len() {
+        out.push(save_slot_from_slot_info(infos[i].clone()))
+    }
+    out
+}
+
+// Merges preview metadata from list_slot_infos into slots already built from list_slots.
+pub fn merge_save_slots_with_infos(
+    slots: Vec<SaveSlot>,
+    infos: Vec<desktop_saves.SlotInfo>,
+) -> Vec<SaveSlot> {
+    let out: Vec<SaveSlot> = Vec.with_capacity(slots.len())
+    for i in 0..slots.len() {
+        let slot: SaveSlot = slots[i].clone()
+        for j in 0..infos.len() {
+            if infos[j].meta.slot_id == slot.slot_id {
+                slot = apply_preview_info(slot, infos[j].preview)
+                break
+            }
+        }
+        out.push(slot)
+    }
+    out
+}
+
+pub fn refresh_saves_from_dir(mut s: HubState, dir: str) needs { std.sys.Fs } {
+    let clean: str = std.text.trim(dir)
+    match desktop_saves.list_slot_infos(clean) {
+        .Ok(infos) => {
+            s.saves = save_slots_from_slot_infos(infos)
+            if s.saves.len() == 0u64 {
+                s.selected_save = 0u64
+            } else if s.selected_save >= s.saves.len() {
+                s.selected_save = s.saves.len() - 1u64
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+pub fn load_save_preview_dims(dir: str, slot_id: u32) -> Result<(u32, u32), str> needs { std.sys.Fs } {
+    match desktop_saves.load_slot_preview(dir, slot_id) {
+        .Ok(image) => .Ok((image.width, image.height))
+        .Err(message) => .Err(message)
+    }
+}
+
+priv fn slot_has_metadata(slot: SaveSlot) -> bool {
+    slot.state_len > 0u64 || slot.frame > 0u64 || slot.timestamp > 0u64
+}
+
+pub fn FirmwareFileStatus.label(status: FirmwareFileStatus) -> str {
+    match status {
+        .Found => "Found"
+        .Missing => "Missing"
+        .Invalid => "Invalid"
+        .Truncated => "Truncated"
+    }
+}
+
+pub fn FirmwareOverallStatus.label(status: FirmwareOverallStatus) -> str {
+    match status {
+        .Ready => "Ready"
+        .Partial => "Partial"
+        .Missing => "Missing"
+        .Error => "Error"
+    }
+}
+
+pub fn firmware_status_for(found: bool, size: u64, expected: u64) -> FirmwareFileStatus {
+    if !found { return .Missing }
+    if expected > 0u64 && size == expected { return .Found }
+    if size == 0u64 || size > expected { return .Invalid }
+    .Truncated
+}
+
+pub fn firmware_row_from_set(
+    kind: desktop_firmware.FirmwareKind,
+    set: desktop_firmware.FirmwareSet,
+) -> FirmwareFileRow {
+    let expected: u64 = kind.expected_size()
+    let found: bool = match kind {
+        .Bios7 => { set.found_bios7 }
+        .Bios9 => { set.found_bios9 }
+        .Firmware => { set.found_firmware }
+    }
+    let size: u64 = match kind {
+        .Bios7 => { set.bios7_size }
+        .Bios9 => { set.bios9_size }
+        .Firmware => { set.firmware_size }
+    }
+    let hash: u64 = match kind {
+        .Bios7 => { set.bios7_hash }
+        .Bios9 => { set.bios9_hash }
+        .Firmware => { set.firmware_hash }
+    }
+    let path: str = match kind {
+        .Bios7 => { set.bios7_path.clone() }
+        .Bios9 => { set.bios9_path.clone() }
+        .Firmware => { set.firmware_path.clone() }
+    }
+    FirmwareFileRow {
+        kind: kind
+        label: kind.label()
+        file_name: kind.file_name()
+        path: path
+        status: firmware_status_for(found, size, expected)
+        size_bytes: size
+        expected_bytes: expected
+        hash: hash
+    }
+}
+
+pub fn firmware_rows_from_set(set: desktop_firmware.FirmwareSet) -> Vec<FirmwareFileRow> {
+    let rows: Vec<FirmwareFileRow> = Vec.with_capacity(3u64)
+    rows.push(firmware_row_from_set(.Bios7, set))
+    rows.push(firmware_row_from_set(.Bios9, set))
+    rows.push(firmware_row_from_set(.Firmware, set))
+    rows
+}
+
+pub fn firmware_row_from_path(
+    kind: desktop_firmware.FirmwareKind,
+    path: Option<str>,
+) -> FirmwareFileRow {
+    let p: str = match path {
+        .Some(raw) => { std.text.trim(raw) }
+        .None => { "" }
+    }
+    let found: bool = p.len > 0u64
+    let expected: u64 = kind.expected_size()
+    FirmwareFileRow {
+        kind: kind
+        label: kind.label()
+        file_name: kind.file_name()
+        path: p
+        status: if found { .Found } else { .Missing }
+        size_bytes: 0u64
+        expected_bytes: expected
+        hash: 0u64
+    }
+}
+
+pub fn firmware_rows_from_paths(paths: desktop_firmware.FirmwarePaths) -> Vec<FirmwareFileRow> {
+    let rows: Vec<FirmwareFileRow> = Vec.with_capacity(3u64)
+    rows.push(firmware_row_from_path(.Bios7, paths.bios7))
+    rows.push(firmware_row_from_path(.Bios9, paths.bios9))
+    rows.push(firmware_row_from_path(.Firmware, paths.firmware))
+    rows
+}
+
+pub fn firmware_overall_from_rows(rows: Vec<FirmwareFileRow>) -> FirmwareOverallStatus {
+    if rows.len() == 0u64 { return .Missing }
+    let all_ready: bool = true
+    let all_missing: bool = true
+    for i in 0..rows.len() {
+        let st: FirmwareFileStatus = rows[i].status
+        if st != .Found { all_ready = false }
+        if st != .Missing { all_missing = false }
+    }
+    if all_ready { return .Ready }
+    if all_missing { return .Missing }
+    .Partial
+}
+
+pub fn firmware_view_from_set(
+    set: desktop_firmware.FirmwareSet,
+    dir: str,
+) -> FirmwareViewModel {
+    let fingerprint: u64 = set.fingerprint()
+    let rows: Vec<FirmwareFileRow> = firmware_rows_from_set(set)
+    let overall: FirmwareOverallStatus = firmware_overall_from_rows(rows)
+    FirmwareViewModel {
+        loaded: true
+        dir: dir.clone()
+        rows: rows
+        overall: overall
+        fingerprint: fingerprint
+    }
+}
+
+pub fn firmware_view_from_paths(
+    paths: desktop_firmware.FirmwarePaths,
+    dir: str,
+) -> FirmwareViewModel {
+    let rows: Vec<FirmwareFileRow> = firmware_rows_from_paths(paths)
+    let overall: FirmwareOverallStatus = firmware_overall_from_rows(rows)
+    FirmwareViewModel {
+        loaded: true
+        dir: dir.clone()
+        rows: rows
+        overall: overall
+    }
+}
+
+pub fn firmware_error_view(dir: str, message: str) -> FirmwareViewModel {
+    FirmwareViewModel {
+        loaded: true
+        dir: dir.clone()
+        overall: .Error
+        error: message.clone()
+    }
+}
+
+pub fn firmware_summary_label(view: FirmwareViewModel) -> str {
+    if !view.loaded { "Not scanned" } else { view.overall.label() }
+}
+
+pub fn set_firmware_view(mut s: HubState, view: FirmwareViewModel) {
+    s.firmware_view = view.clone()
+}
+
+pub fn set_firmware_from_set(mut s: HubState, set: desktop_firmware.FirmwareSet, dir: str) {
+    s.firmware_view = firmware_view_from_set(set, dir)
+}
+
+pub fn set_firmware_from_paths(mut s: HubState, paths: desktop_firmware.FirmwarePaths, dir: str) {
+    s.firmware_view = firmware_view_from_paths(paths, dir)
+}
+
+pub fn set_firmware_error(mut s: HubState, dir: str, message: str) {
+    s.firmware_view = firmware_error_view(dir, message)
+}
+
+pub fn debug_category_label(index: u64) -> str {
+    match index {
+        0u64 => "CPU ARM9/ARM7"
+        1u64 => "Memory Hex"
+        2u64 => "ROM Info"
+        3u64 => "VRAM/2D"
+        4u64 => "Audio"
+        5u64 => "Disassembler"
+        _ => "Unknown"
+    }
+}
+
+pub fn debug_visible_range(total: u64, scroll: u64) -> (u64, u64) {
+    if total == 0u64 { return (0u64, 0u64) }
+    let max_first: u64 = if total <= DEBUG_VISIBLE_ROWS { 0u64 } else { total - DEBUG_VISIBLE_ROWS }
+    let first: u64 = if scroll > max_first { max_first } else { scroll }
+    let remaining: u64 = total - first
+    let count: u64 = if remaining < DEBUG_VISIBLE_ROWS { remaining } else { DEBUG_VISIBLE_ROWS }
+    (first, first + count)
+}
+
+priv fn debug_scroll_total(s: HubState) -> u64 {
+    match s.debug_category {
+        1u64 => s.debug_data.memory.lines.len()
+        5u64 => s.debug_data.disasm.rows.len()
+        _ => 0u64
+    }
+}
+
+priv fn scroll_debug(mut s: HubState, delta: i64) {
+    let total: u64 = debug_scroll_total(s)
+    if total == 0u64 {
+        s.debug_scroll = 0u64
+        return
+    }
+    let max_first: u64 = if total <= DEBUG_VISIBLE_ROWS { 0u64 } else { total - DEBUG_VISIBLE_ROWS }
+    let cur: u64 = if s.debug_scroll > max_first { max_first } else { s.debug_scroll }
+    if delta < 0i64 {
+        let mag: u64 = (0i64 - delta).to_u64()
+        s.debug_scroll = if cur >= mag { cur - mag } else { 0u64 }
+    } else {
+        let next: u64 = cur + delta.to_u64()
+        s.debug_scroll = if next > max_first { max_first } else { next }
+    }
 }
 
 priv fn wrap_index(current: u64, len: u64, delta: i64) -> u64 {
@@ -104,25 +1019,99 @@ priv fn wrap_index(current: u64, len: u64, delta: i64) -> u64 {
     }
 }
 
+pub fn selection_next(current: u64, len: u64, delta: i64) -> u64 {
+    wrap_index(current, len, delta)
+}
+
 priv fn selected_slot_used(s: HubState) -> bool {
     if s.saves.len() == 0u64 || s.selected_save >= s.saves.len() { return false }
     s.saves[s.selected_save].used
 }
 
 priv fn launch_selected(mut s: HubState) {
+    if s.recent_entries.len() > 0u64 {
+        let entries: Vec<desktop_recents.RomEntry> = recent_models(s)
+        if entries.len() == 0u64 || s.selected_recent >= entries.len() { return }
+        let path: str = entries[s.selected_recent].path.clone()
+        s.last_hub_action = .Some(HubAction.LaunchRom(path))
+        return
+    }
     if s.recents.len() == 0u64 || s.selected_recent >= s.recents.len() { return }
     let path: str = s.recents[s.selected_recent].path.clone()
     s.last_hub_action = .Some(HubAction.LaunchRom(path))
 }
 
+priv fn select_recent(mut s: HubState, index: u64) {
+    if index >= visible_recent_count(s) { return }
+    s.selected_recent = index
+    s.last_recent_action = .Some(RecentAction.Select(index))
+}
+
+priv fn launch_recent(mut s: HubState, index: u64) {
+    let entries: Vec<desktop_recents.RomEntry> = recent_models(s)
+    if index >= entries.len() { return }
+    let path: str = entries[index].path.clone()
+    s.selected_recent = index
+    s.last_hub_action = .Some(HubAction.LaunchRom(path))
+    s.last_recent_action = .Some(RecentAction.Launch(index))
+}
+
+priv fn remove_recent(mut s: HubState, index: u64) {
+    let entries: Vec<desktop_recents.RomEntry> = recent_models(s)
+    if index >= entries.len() { return }
+    let path: str = entries[index].path.clone()
+    let list: desktop_recents.RecentList = desktop_recents.RecentList {
+        entries: s.recent_entries.clone()
+    }
+    if desktop_recents.remove(mut list, path) {
+        s.recent_entries = list.entries
+        let count: u64 = visible_recent_count(s)
+        if s.selected_recent >= count {
+            s.selected_recent = if count > 0u64 { count - 1u64 } else { 0u64 }
+        }
+        s.last_recent_action = .Some(RecentAction.Remove(index))
+    }
+}
+
+priv fn touch_recent(mut s: HubState, index: u64, now: u64) {
+    let entries: Vec<desktop_recents.RomEntry> = recent_models(s)
+    if index >= entries.len() { return }
+    let path: str = entries[index].path.clone()
+    let list: desktop_recents.RecentList = desktop_recents.RecentList {
+        entries: s.recent_entries.clone()
+    }
+    if desktop_recents.touch(mut list, path, now) {
+        s.recent_entries = list.entries
+        s.selected_recent = 0u64
+        s.last_recent_action = .Some(RecentAction.Touch(index, now))
+    }
+}
+
+priv fn set_recent_search(mut s: HubState, query: str) {
+    s.recent_query = query.clone()
+    s.selected_recent = 0u64
+    s.last_recent_action = .Some(RecentAction.SetSearch(query.clone()))
+}
+
+priv fn clear_recent_search(mut s: HubState) {
+    s.recent_query = ""
+    s.selected_recent = 0u64
+    s.last_recent_action = .Some(RecentAction.ClearSearch)
+}
+
 priv fn toggle_setting(mut s: HubState, index: u64) {
+    let cfg: desktop_config.Config = effective_config(s)
     match index {
         0u64 => {
-            s.settings.integer_scale = !s.settings.integer_scale
+            let value: bool = !cfg.ui.integer_scale
+            s.config.ui.integer_scale = value
+            s.settings.integer_scale = value
             s.last_settings_action = .Some(SettingsAction.ToggleIntegerScale)
         }
         1u64 => {
-            s.settings.vsync = !s.settings.vsync
+            let value: bool = !cfg.emulation.vsync
+            s.config.emulation.vsync = value
+            s.settings.vsync = value
             s.last_settings_action = .Some(SettingsAction.ToggleVsync)
         }
         2u64 => {
@@ -130,7 +1119,9 @@ priv fn toggle_setting(mut s: HubState, index: u64) {
             s.last_settings_action = .Some(SettingsAction.ToggleTheme)
         }
         3u64 => {
-            s.settings.audio = !s.settings.audio
+            let value: bool = !cfg.audio.enabled
+            s.config.audio.enabled = value
+            s.settings.audio = value
             s.last_settings_action = .Some(SettingsAction.ToggleAudio)
         }
         4u64 => {
@@ -139,6 +1130,85 @@ priv fn toggle_setting(mut s: HubState, index: u64) {
         }
         _ => {}
     }
+}
+
+priv fn clamp_step(value: i64, lo: i64, hi: i64) -> i64 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+priv fn set_scale(mut s: HubState, value: u8) {
+    let clamped: u8 = desktop_config.clamp_scale(value)
+    s.config.ui.scale = clamped
+    s.settings.scale = clamped
+    s.last_settings_action = .Some(SettingsAction.SetScale(clamped))
+}
+
+priv fn cycle_scale(mut s: HubState, delta: i64) {
+    let cur: i64 = effective_config(s).ui.scale.to_i64()
+    let next: u8 = clamp_step(
+        cur + delta,
+        desktop_config.SCALE_MIN.to_i64(),
+        desktop_config.SCALE_MAX.to_i64(),
+    ).to_u8()
+    s.config.ui.scale = next
+    s.settings.scale = next
+    s.last_settings_action = .Some(SettingsAction.CycleScale(delta))
+}
+
+priv fn set_rotation(mut s: HubState, value: u16) {
+    let clamped: u16 = desktop_config.clamp_rotation(value)
+    s.config.ui.rotation = clamped
+    s.settings.rotation = clamped
+    s.last_settings_action = .Some(SettingsAction.SetRotation(clamped))
+}
+
+priv fn cycle_rotation(mut s: HubState, delta: i64) {
+    let cur: u64 = effective_config(s).ui.rotation.to_u64() / 90u64
+    let next_q: u64 = wrap_index(cur, 4u64, delta)
+    let next: u16 = (next_q * 90u64).to_u16()
+    s.config.ui.rotation = next
+    s.settings.rotation = next
+    s.last_settings_action = .Some(SettingsAction.CycleRotation(delta))
+}
+
+priv fn toggle_show_fps(mut s: HubState) {
+    let value: bool = !effective_config(s).ui.show_fps
+    s.config.ui.show_fps = value
+    s.settings.show_fps = value
+    s.last_settings_action = .Some(SettingsAction.ToggleShowFps)
+}
+
+priv fn set_volume(mut s: HubState, value: u8) {
+    let clamped: u8 = desktop_config.clamp_volume(value)
+    s.config.audio.volume_percent = clamped
+    s.settings.volume = clamped
+    s.last_settings_action = .Some(SettingsAction.SetVolume(clamped))
+}
+
+priv fn cycle_volume(mut s: HubState, delta: i64) {
+    let cur: i64 = effective_config(s).audio.volume_percent.to_i64()
+    let next: u8 = clamp_step(
+        cur + delta * 10i64,
+        desktop_config.VOLUME_MIN.to_i64(),
+        desktop_config.VOLUME_MAX.to_i64(),
+    ).to_u8()
+    s.config.audio.volume_percent = next
+    s.settings.volume = next
+    s.last_settings_action = .Some(SettingsAction.CycleVolume(delta))
+}
+
+priv fn toggle_debug_views(mut s: HubState) {
+    let value: bool = !effective_config(s).debug.debug_views
+    s.config.debug.debug_views = value
+    s.settings.debug_views = value
+    s.last_settings_action = .Some(SettingsAction.ToggleDebugViews)
+}
+
+priv fn toggle_agent(mut s: HubState) {
+    let value: bool = !effective_config(s).agent.enabled
+    s.config.agent.enabled = value
+    s.settings.agent_enabled = value
+    s.last_settings_action = .Some(SettingsAction.ToggleAgent)
 }
 
 priv fn save_slot(mut s: HubState, index: u64) {
@@ -153,13 +1223,40 @@ priv fn load_slot(mut s: HubState, index: u64) {
     s.last_saves_action = .Some(SavesAction.Load(index))
 }
 
+priv fn delete_slot(mut s: HubState, index: u64) {
+    if index >= s.saves.len() { return }
+    s.saves[index].used = false
+    s.saves[index].summary = "Empty"
+    s.saves[index].title = ""
+    s.saves[index].frame = 0u64
+    s.saves[index].state_len = 0u64
+    s.saves[index].rom_hash = 0u64
+    s.saves[index].fb_hash = 0u64
+    s.saves[index].timestamp = 0u64
+    s.saves[index].has_preview = false
+    s.saves[index].preview_width = 0u32
+    s.saves[index].preview_height = 0u32
+    s.saves[index].preview_bytes = 0u64
+    s.saves[index].preview_hash = 0u64
+    s.last_saves_action = .Some(SavesAction.Delete(index))
+}
+
+priv fn refresh_firmware(mut s: HubState) {
+    s.firmware_refresh_count += 1u64
+}
+
 priv fn apply_hub(mut s: HubState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     s.last_hub_action = .None
     s.last_settings_action = .None
     s.last_saves_action = .None
+    s.last_debug_action = .None
+    s.last_recent_action = .None
+    s.last_firmware_action = .None
+    s.last_log_action = .None
     match msg {
         .Hub(action) => match action {
             .LaunchRom(path) => { s.last_hub_action = .Some(HubAction.LaunchRom(path.clone())) }
+            .ScanLibrary => { s.last_hub_action = .Some(HubAction.ScanLibrary) }
             .OpenSettings => {
                 s.screen = .Settings
                 s.selected_setting = 0u64
@@ -169,6 +1266,27 @@ priv fn apply_hub(mut s: HubState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.screen = .Saves
                 s.selected_save = 0u64
                 s.last_hub_action = .Some(HubAction.OpenSaves)
+            }
+            .OpenDebug => {
+                s.debug_open = true
+                s.firmware_open = false
+                s.log_open = false
+                s.debug_category = 0u64
+                s.debug_scroll = 0u64
+                s.last_hub_action = .Some(HubAction.OpenDebug)
+            }
+            .OpenFirmware => {
+                s.firmware_open = true
+                s.debug_open = false
+                s.log_open = false
+                s.last_hub_action = .Some(HubAction.OpenFirmware)
+            }
+            .OpenLog => {
+                s.log_open = true
+                s.debug_open = false
+                s.firmware_open = false
+                s.log_viewer.refresh()
+                s.last_hub_action = .Some(HubAction.OpenLog)
             }
             .Quit => {
                 s.last_hub_action = .Some(HubAction.Quit)
@@ -181,6 +1299,21 @@ priv fn apply_hub(mut s: HubState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             .ToggleTheme => toggle_setting(mut s, 2u64)
             .ToggleAudio => toggle_setting(mut s, 3u64)
             .ToggleGamepad => toggle_setting(mut s, 4u64)
+            .SetScale(value) => set_scale(mut s, value)
+            .CycleScale(delta) => cycle_scale(mut s, delta)
+            .SetRotation(value) => set_rotation(mut s, value)
+            .CycleRotation(delta) => cycle_rotation(mut s, delta)
+            .ToggleShowFps => toggle_show_fps(mut s)
+            .SetVolume(value) => set_volume(mut s, value)
+            .CycleVolume(delta) => cycle_volume(mut s, delta)
+            .ToggleDebugViews => toggle_debug_views(mut s)
+            .ToggleAgent => toggle_agent(mut s)
+            .OpenFirmware => {
+                s.firmware_open = true
+                s.debug_open = false
+                s.log_open = false
+                s.last_settings_action = .Some(SettingsAction.OpenFirmware)
+            }
             .Back => {
                 s.screen = .Hub
                 s.last_settings_action = .Some(SettingsAction.Back)
@@ -195,30 +1328,186 @@ priv fn apply_hub(mut s: HubState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
             .Save(i) => save_slot(mut s, i)
             .Load(i) => load_slot(mut s, i)
+            .Delete(i) => delete_slot(mut s, i)
             .Back => {
                 s.screen = .Hub
                 s.last_saves_action = .Some(SavesAction.Back)
             }
         }
-        .Move(delta) => match s.screen {
-            .Hub => {
-                if s.recents.len() > 0u64 {
-                    s.selected_recent = wrap_index(s.selected_recent, s.recents.len(), delta)
+        .Debug(action) => match action {
+            .Select(i) => {
+                if i < DEBUG_CATEGORY_COUNT {
+                    s.debug_category = i
+                    s.debug_scroll = 0u64
+                    s.last_debug_action = .Some(DebugAction.Select(i))
                 }
             }
-            .Settings => {
-                s.selected_setting = wrap_index(s.selected_setting, SETTING_COUNT, delta)
+            .ScrollUp => {
+                scroll_debug(mut s, -1i64)
+                s.last_debug_action = .Some(DebugAction.ScrollUp)
             }
-            .Saves => {
-                if s.saves.len() > 0u64 {
-                    s.selected_save = wrap_index(s.selected_save, s.saves.len(), delta)
+            .ScrollDown => {
+                scroll_debug(mut s, 1i64)
+                s.last_debug_action = .Some(DebugAction.ScrollDown)
+            }
+            .PageUp => {
+                scroll_debug(mut s, -DEBUG_VISIBLE_ROWS.to_i64())
+                s.last_debug_action = .Some(DebugAction.PageUp)
+            }
+            .PageDown => {
+                scroll_debug(mut s, DEBUG_VISIBLE_ROWS.to_i64())
+                s.last_debug_action = .Some(DebugAction.PageDown)
+            }
+            .Back => {
+                s.debug_open = false
+                s.screen = .Hub
+                s.last_debug_action = .Some(DebugAction.Back)
+            }
+        }
+        .Firmware(action) => match action {
+            .Refresh => {
+                refresh_firmware(mut s)
+                s.last_firmware_action = .Some(FirmwareAction.Refresh)
+            }
+            .Rescan => {
+                refresh_firmware(mut s)
+                s.last_firmware_action = .Some(FirmwareAction.Rescan)
+            }
+            .Back => {
+                s.firmware_open = false
+                s.last_firmware_action = .Some(FirmwareAction.Back)
+            }
+        }
+        .Log(action) => match action {
+            .Open => {
+                s.log_open = true
+                s.debug_open = false
+                s.firmware_open = false
+                s.log_viewer.refresh()
+                s.last_log_action = .Some(LogAction.Open)
+            }
+            .Close => {
+                s.log_open = false
+                s.last_log_action = .Some(LogAction.Close)
+            }
+            .ScrollUp => {
+                s.log_viewer.scroll_up(1u64)
+                s.last_log_action = .Some(LogAction.ScrollUp)
+            }
+            .ScrollDown => {
+                s.log_viewer.scroll_down(1u64)
+                s.last_log_action = .Some(LogAction.ScrollDown)
+            }
+            .PageUp => {
+                s.log_viewer.page_up()
+                s.last_log_action = .Some(LogAction.PageUp)
+            }
+            .PageDown => {
+                s.log_viewer.page_down()
+                s.last_log_action = .Some(LogAction.PageDown)
+            }
+            .Home => {
+                s.log_viewer.scroll_to_top()
+                s.log_viewer.select_first()
+                s.last_log_action = .Some(LogAction.Home)
+            }
+            .End => {
+                s.log_viewer.scroll_to_bottom()
+                s.log_viewer.select_last()
+                s.last_log_action = .Some(LogAction.End)
+            }
+            .Select(i) => {
+                s.log_viewer.select(i)
+                s.last_log_action = .Some(LogAction.Select(i))
+            }
+            .Next => {
+                s.log_viewer.select_next()
+                s.last_log_action = .Some(LogAction.Next)
+            }
+            .Prev => {
+                s.log_viewer.select_prev()
+                s.last_log_action = .Some(LogAction.Prev)
+            }
+            .LevelNext => {
+                s.log_viewer.set_level(log_level_cycle(s.log_viewer.min_level, 1i64))
+                s.last_log_action = .Some(LogAction.LevelNext)
+            }
+            .LevelPrev => {
+                s.log_viewer.set_level(log_level_cycle(s.log_viewer.min_level, -1i64))
+                s.last_log_action = .Some(LogAction.LevelPrev)
+            }
+            .SearchAppend(text) => {
+                s.log_viewer.append_query(text)
+                s.last_log_action = .Some(LogAction.SearchAppend(text.clone()))
+            }
+            .SearchBackspace => {
+                s.log_viewer.backspace_query()
+                s.last_log_action = .Some(LogAction.SearchBackspace)
+            }
+            .SetSearch(text) => {
+                s.log_viewer.set_query(text)
+                s.last_log_action = .Some(LogAction.SetSearch(text.clone()))
+            }
+            .ClearSearch => {
+                s.log_viewer.clear_query()
+                s.last_log_action = .Some(LogAction.ClearSearch)
+            }
+            .Clear => {
+                s.log_viewer.clear()
+                s.last_log_action = .Some(LogAction.Clear)
+            }
+        }
+        .Recents(action) => match action {
+            .Select(index) => select_recent(mut s, index)
+            .Launch(index) => launch_recent(mut s, index)
+            .Remove(index) => remove_recent(mut s, index)
+            .RemoveSelected => remove_recent(mut s, s.selected_recent)
+            .Touch(index, now) => touch_recent(mut s, index, now)
+            .SetSearch(query) => set_recent_search(mut s, query)
+            .ClearSearch => clear_recent_search(mut s)
+        }
+        .Move(delta) => {
+            if s.firmware_open {
+                return
+            }
+            if s.log_open {
+                if delta < 0i64 {
+                    s.log_viewer.select_prev()
+                } else if delta > 0i64 {
+                    s.log_viewer.select_next()
+                }
+                return
+            }
+            if s.debug_open {
+                s.debug_category = wrap_index(s.debug_category, DEBUG_CATEGORY_COUNT, delta)
+                s.debug_scroll = 0u64
+            } else {
+                match s.screen {
+                    .Hub => {
+                        let count: u64 = visible_recent_count(s)
+                        if count > 0u64 {
+                            s.selected_recent = wrap_index(s.selected_recent, count, delta)
+                        }
+                    }
+                    .Settings => {
+                        s.selected_setting = wrap_index(s.selected_setting, SETTING_COUNT, delta)
+                    }
+                    .Saves => {
+                        if s.saves.len() > 0u64 {
+                            s.selected_save = wrap_index(s.selected_save, s.saves.len(), delta)
+                        }
+                    }
                 }
             }
         }
-        .Activate => match s.screen {
-            .Hub => launch_selected(mut s)
-            .Settings => toggle_setting(mut s, s.selected_setting)
-            .Saves => save_slot(mut s, s.selected_save)
+        .Activate => {
+            if !s.debug_open && !s.firmware_open && !s.log_open {
+                match s.screen {
+                    .Hub => launch_selected(mut s)
+                    .Settings => toggle_setting(mut s, s.selected_setting)
+                    .Saves => save_slot(mut s, s.selected_save)
+                }
+            }
         }
     }
 }
@@ -226,6 +1515,32 @@ priv fn apply_hub(mut s: HubState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
 pub fn on(mut s: HubState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     apply_hub(mut s, msg, mut cmds)
     move cmds
+}
+
+// FS-aware reducer: handles the same messages as `on`, then executes disk-backed
+// library scans and firmware refreshes requested by those messages.
+pub fn on_fs(
+    mut s: HubState,
+    move msg: Msg,
+    move cmds: ui.Cmds<Msg>,
+) -> ui.Cmds<Msg> needs { std.sys.Fs } {
+    let out: ui.Cmds<Msg> = on(mut s, move msg, move cmds)
+    let scan_requested: bool = match s.last_hub_action {
+        .Some(.ScanLibrary) => true
+        _ => false
+    }
+    if scan_requested {
+        scan_library_for_state(mut s)
+    }
+    let firmware_requested: bool = match s.last_firmware_action {
+        .Some(.Refresh) => true
+        .Some(.Rescan) => true
+        _ => false
+    }
+    if firmware_requested {
+        refresh_firmware_from_disk(mut s)
+    }
+    move out
 }
 
 impl ui.App<Msg> for HubApp {
@@ -254,6 +1569,21 @@ priv fn text_style(mut v: ui.View<Msg>, color: ui.Color, size: f32, face: u8) ->
     })
 }
 
+priv fn setting_row_style(mut v: ui.View<Msg>, t: ui.Theme, selected: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 3.0)
+        radius: 6.0
+        bg: .Some(if selected { ui.Color.over_srgb(t.surface, t.text, 0.08) } else { t.surface })
+        border_w: 1.0
+        border: .Some(if selected { t.accent } else { t.border })
+    })
+}
+
+priv fn hub_section_heading(mut v: ui.View<Msg>, key: str, title: str, theme: ui.tokens.Theme) {
+    ui.kit.section_heading(mut v, key, title, theme)
+    v.describe_heading()
+}
+
 priv fn setting_row(
     mut v: ui.View<Msg>,
     key: str,
@@ -262,19 +1592,76 @@ priv fn setting_row(
     selected: bool,
     t: ui.Theme,
     move msg: Msg,
+    switch_state: Option<bool> = Option.None,
 ) {
-    let row = row_style(mut v, t, selected)
-    let label_st = text_style(mut v, t.text, 13.0, ui.FACE_MEDIUM)
-    let value_st = text_style(mut v, t.muted, 12.0, ui.FACE_MONO)
-    v.row(key, ui.Box { style: row, h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+    let row = setting_row_style(mut v, t, selected)
+    let label_st = text_style(mut v, t.text, 12.0, ui.FACE_MEDIUM)
+    let value_st = text_style(mut v, t.muted, 11.0, ui.FACE_MONO)
+    v.row(key, ui.Box { style: row, h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
         v.on_click(move msg)
+        v.describe_label(label)
+        match switch_state {
+            .Some(checked) => {
+                v.describe_switch(checked)
+                v.describe(selection_flags(selected), value)
+            }
+            .None => v.describe(selection_flags(selected), value)
+        }
         v.text("label", label, label_st)
         v.spacer("gap", .Fill, .Fill)
         v.text("value", value, value_st)
     }
 }
 
+priv fn info_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    t: ui.Theme,
+) {
+    let row = setting_row_style(mut v, t, false)
+    let label_st = text_style(mut v, t.text, 12.0, ui.FACE_MEDIUM)
+    let value_st = text_style(mut v, t.muted, 11.0, ui.FACE_MONO)
+    v.row(key, ui.Box { style: row, h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.describe_label(label)
+        v.describe(0u8, value)
+        v.text("label", label, label_st)
+        v.spacer("gap", .Fill, .Fill)
+        v.text("value", value, value_st)
+    }
+}
+
+priv fn labeled_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    a11y_label: str,
+    spec: ui.kit.ButtonStyle,
+    theme: ui.tokens.Theme,
+    move msg: Msg,
+) {
+    ui.kit.button(mut v, key, label, spec, theme, move msg)
+    v.describe_label(a11y_label)
+}
+
+priv fn on_off(value: bool) -> str {
+    if value { "On" } else { "Off" }
+}
+
 pub fn draw(s: HubState, mut v: ui.View<Msg>) {
+    if s.log_open {
+        draw_log(s, mut v)
+        return
+    }
+    if s.firmware_open {
+        draw_firmware(s, mut v)
+        return
+    }
+    if s.debug_open {
+        draw_debug(s, mut v)
+        return
+    }
     match s.screen {
         .Hub => draw_hub(s, mut v)
         .Settings => draw_settings(s, mut v)
@@ -290,20 +1677,70 @@ pub fn draw_hub(s: HubState, mut v: ui.View<Msg>) {
     let subtitle_st = text_style(mut v, t.muted, 13.0, ui.FACE_REGULAR)
     let name_st = text_style(mut v, t.text, 13.5, ui.FACE_MEDIUM)
     let muted_st = text_style(mut v, t.muted, 11.5, ui.FACE_REGULAR)
-    let launch_btn = ui.kit.ButtonStyle { kind: .Primary, disabled: s.recents.len() == 0u64 }
+    let has_real: bool = s.recent_entries.len() > 0u64
+    let views: Vec<RecentRomView> = if has_real {
+        recent_entries_to_view(recent_models(s))
+    } else {
+        []
+    }
+    let has_launch: bool = if has_real { views.len() > 0u64 } else { s.recents.len() > 0u64 }
+    let launch_btn = ui.kit.ButtonStyle { kind: .Primary, disabled: !has_launch }
+    let remove_btn = ui.kit.ButtonStyle { kind: .Secondary, disabled: views.len() == 0u64 }
     let secondary = ui.kit.ButtonStyle { kind: .Secondary }
     let ghost = ui.kit.ButtonStyle { kind: .Ghost }
     v.col("root", ui.Box { style: root, h: .Fill, gap: 16.0 }) { mut v =>
+        v.describe_label(screen_a11y_title(.Hub))
+        v.describe_pane_title(screen_a11y_title(.Hub))
         v.key(ui.KeyIn.Up, ui.Mods {}, .Move(-1i64))
         v.key(ui.KeyIn.Down, ui.Mods {}, .Move(1i64))
         v.key(ui.KeyIn.Enter, ui.Mods {}, .Activate)
+        if has_real {
+            v.key(ui.KeyIn.Delete, ui.Mods {}, .Recents(.RemoveSelected))
+        }
         v.col("header", ui.Box { gap: 2.0 }) { mut v =>
             v.text("title", "Dust", title_st)
+            v.describe_heading()
             v.text("subtitle", "Start Hub", subtitle_st)
+            if s.library_summary.len > 0u64 {
+                v.text("library_status", s.library_summary, muted_st)
+                v.describe_live_polite()
+            }
+            if s.library_error.len > 0u64 {
+                v.text("library_error", s.library_error, muted_st)
+                v.describe_live_polite()
+            }
         }
         v.col("recents", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-            ui.kit.section_heading(mut v, "heading", "Recent ROMs", theme)
-            if s.recents.len() == 0u64 {
+            hub_section_heading(mut v, "heading", "Recent ROMs", theme)
+            if has_real {
+                if s.recent_query.len() > 0u64 {
+                    v.text("search", "Search: ${s.recent_query}", muted_st)
+                }
+                if views.len() == 0u64 {
+                    v.text("no_matches", "No matching ROMs.", muted_st)
+                } else {
+                    for i in 0..views.len() {
+                        let selected = i == s.selected_recent
+                        let row = row_style(mut v, t, selected)
+                        v.row_ix(i, ui.Box { style: row, gap: 12.0, align: .Center }) { mut v =>
+                            v.on_click(.Recents(.Select(i)))
+                            v.describe_label(recent_row_a11y_label(views[i]))
+                            v.describe(selection_flags(selected), recent_row_a11y_value(views[i]))
+                            v.describe_click_label("Select ${views[i].title}")
+                            v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                v.text("name", views[i].title, name_st)
+                                v.text("path", views[i].path, muted_st)
+                            }
+                            v.col("meta", ui.Box { gap: 2.0 }) { mut v =>
+                                v.text("console", views[i].console, muted_st)
+                                v.text("plays", "${views[i].play_count} plays", muted_st)
+                                v.text("size", "${views[i].size_bytes} B", muted_st)
+                            }
+                            v.text("played", views[i].last_played, muted_st)
+                        }
+                    }
+                }
+            } else if s.recents.len() == 0u64 {
                 v.text("empty", "No recent ROMs. Open a ROM to get started.", muted_st)
             } else {
                 for i in 0..s.recents.len() {
@@ -311,6 +1748,9 @@ pub fn draw_hub(s: HubState, mut v: ui.View<Msg>) {
                     let row = row_style(mut v, t, selected)
                     v.row_ix(i, ui.Box { style: row, gap: 12.0, align: .Center }) { mut v =>
                         v.on_click(.Hub(.LaunchRom(s.recents[i].path.clone())))
+                        v.describe_label(s.recents[i].name)
+                        v.describe(selection_flags(selected), s.recents[i].last_played)
+                        v.describe_click_label("Launch ${s.recents[i].name}")
                         v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                             v.text("name", s.recents[i].name, name_st)
                             v.text("path", s.recents[i].path, muted_st)
@@ -321,42 +1761,91 @@ pub fn draw_hub(s: HubState, mut v: ui.View<Msg>) {
             }
         }
         v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            ui.kit.button(mut v, "launch", "Launch", launch_btn, theme, .Activate)
-            ui.kit.button(mut v, "saves", "Saves", secondary, theme, .Hub(.OpenSaves))
-            ui.kit.button(mut v, "settings", "Settings", secondary, theme, .Hub(.OpenSettings))
-            ui.kit.button(mut v, "quit", "Quit", ghost, theme, .Hub(.Quit))
+            labeled_button(mut v, "launch", "Launch", "Launch selected ROM", launch_btn, theme, .Activate)
+            if has_real {
+                labeled_button(mut v, "remove", "Remove", "Remove selected recent ROM", remove_btn, theme, .Recents(.RemoveSelected))
+            }
+            labeled_button(mut v, "scan", "Scan Library", "Scan ROM library", secondary, theme, .Hub(.ScanLibrary))
+            labeled_button(mut v, "saves", "Saves", "Open save slots", secondary, theme, .Hub(.OpenSaves))
+            labeled_button(mut v, "settings", "Settings", "Open settings", secondary, theme, .Hub(.OpenSettings))
+            labeled_button(mut v, "firmware", "Firmware", "Inspect firmware files", secondary, theme, .Hub(.OpenFirmware))
+            labeled_button(mut v, "debug", "Debug", "Open debug views", secondary, theme, .Hub(.OpenDebug))
+            labeled_button(mut v, "log", "Log", "Open log viewer", secondary, theme, .Hub(.OpenLog))
+            labeled_button(mut v, "quit", "Quit", "Quit Dust", ghost, theme, .Hub(.Quit))
         }
     }
 }
 
 pub fn draw_settings(s: HubState, mut v: ui.View<Msg>) {
+    let cfg: desktop_config.Config = effective_config(s)
     let theme: ui.tokens.Theme = if s.settings.dark_theme { .Dark } else { .Light }
     let t: ui.Theme = if s.settings.dark_theme { ui.Theme.dark() } else { ui.Theme.light() }
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
-    let title_st = text_style(mut v, t.text, 24.0, ui.FACE_SEMIBOLD)
-    let subtitle_st = text_style(mut v, t.muted, 13.0, ui.FACE_REGULAR)
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(14.0) })
+    let title_st = text_style(mut v, t.text, 22.0, ui.FACE_SEMIBOLD)
+    let subtitle_st = text_style(mut v, t.muted, 12.0, ui.FACE_REGULAR)
     let back_btn = ui.kit.ButtonStyle { kind: .Ghost }
-    v.col("root", ui.Box { style: root, h: .Fill, gap: 16.0 }) { mut v =>
+    v.col("root", ui.Box { style: root, h: .Fill, gap: 6.0 }) { mut v =>
+        v.describe_label(screen_a11y_title(.Settings))
+        v.describe_pane_title(screen_a11y_title(.Settings))
         v.key(ui.KeyIn.Up, ui.Mods {}, .Move(-1i64))
         v.key(ui.KeyIn.Down, ui.Mods {}, .Move(1i64))
         v.key(ui.KeyIn.Enter, ui.Mods {}, .Activate)
-        v.col("header", ui.Box { gap: 2.0 }) { mut v =>
+        v.col("header", ui.Box { gap: 1.0 }) { mut v =>
             v.text("title", "Settings", title_st)
+            v.describe_heading()
             v.text("subtitle", "Desktop settings", subtitle_st)
         }
-        v.col("display", ui.Box { gap: 8.0 }) { mut v =>
-            ui.kit.section_heading(mut v, "heading", "Display", theme)
-            setting_row(mut v, "scale", "Integer scale", if s.settings.integer_scale { "On" } else { "Off" }, s.selected_setting == 0u64, t, .Settings(.ToggleIntegerScale))
-            setting_row(mut v, "vsync", "VSync", if s.settings.vsync { "On" } else { "Off" }, s.selected_setting == 1u64, t, .Settings(.ToggleVsync))
+        v.col("display", ui.Box { gap: 2.0 }) { mut v =>
+            hub_section_heading(mut v, "heading", "Display", theme)
+            setting_row(mut v, "scale", "Integer scale", on_off(cfg.ui.integer_scale), s.selected_setting == 0u64, t, .Settings(.ToggleIntegerScale), .Some(cfg.ui.integer_scale))
+            setting_row(mut v, "vsync", "VSync", on_off(cfg.emulation.vsync), s.selected_setting == 1u64, t, .Settings(.ToggleVsync), .Some(cfg.emulation.vsync))
             setting_row(mut v, "theme", "Theme", if s.settings.dark_theme { "Dark" } else { "Light" }, s.selected_setting == 2u64, t, .Settings(.ToggleTheme))
         }
-        v.col("input", ui.Box { gap: 8.0 }) { mut v =>
-            ui.kit.section_heading(mut v, "heading", "Input and sound", theme)
-            setting_row(mut v, "audio", "Audio", if s.settings.audio { "On" } else { "Off" }, s.selected_setting == 3u64, t, .Settings(.ToggleAudio))
-            setting_row(mut v, "gamepad", "Gamepad", if s.settings.gamepad { "On" } else { "Off" }, s.selected_setting == 4u64, t, .Settings(.ToggleGamepad))
+        v.row("main", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            v.col("left", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.col("ui", ui.Box { gap: 2.0 }) { mut v =>
+                    hub_section_heading(mut v, "heading", "UI", theme)
+                    setting_row(mut v, "ui_scale", "UI scale", "${cfg.ui.scale}x", false, t, .Settings(.CycleScale(1i64)))
+                    setting_row(mut v, "rotation", "Rotation", "${cfg.ui.rotation}°", false, t, .Settings(.CycleRotation(1i64)))
+                    setting_row(mut v, "show_fps", "Show FPS", on_off(cfg.ui.show_fps), false, t, .Settings(.ToggleShowFps), .Some(cfg.ui.show_fps))
+                }
+                v.col("audio", ui.Box { gap: 2.0 }) { mut v =>
+                    hub_section_heading(mut v, "heading", "Audio", theme)
+                    setting_row(mut v, "audio_enabled", "Audio", on_off(cfg.audio.enabled), s.selected_setting == 3u64, t, .Settings(.ToggleAudio), .Some(cfg.audio.enabled))
+                    setting_row(mut v, "volume", "Volume", "${cfg.audio.volume_percent}%", false, t, .Settings(.CycleVolume(-1i64)))
+                }
+                v.col("input", ui.Box { gap: 2.0 }) { mut v =>
+                    hub_section_heading(mut v, "heading", "Input", theme)
+                    setting_row(mut v, "gamepad", "Gamepad", on_off(s.settings.gamepad), s.selected_setting == 4u64, t, .Settings(.ToggleGamepad), .Some(s.settings.gamepad))
+                }
+            }
+            v.col("right", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.col("paths", ui.Box { gap: 2.0 }) { mut v =>
+                    hub_section_heading(mut v, "heading", "Paths", theme)
+                    info_row(mut v, "rom_dir", "ROMs", cfg.paths.rom_dir, t)
+                    info_row(mut v, "saves_dir", "Saves", cfg.paths.saves_dir, t)
+                    info_row(mut v, "states_dir", "States", cfg.paths.states_dir, t)
+                    info_row(mut v, "firmware_dir", "Firmware", cfg.paths.firmware_dir, t)
+                    setting_row(mut v, "firmware_status", "Firmware status", firmware_summary_label(s.firmware_view), false, t, .Settings(.OpenFirmware))
+                }
+                v.col("emulation", ui.Box { gap: 2.0 }) { mut v =>
+                    hub_section_heading(mut v, "heading", "Emulation", theme)
+                    info_row(mut v, "frame_limit", "Frame limit", "${cfg.emulation.frame_limit_hz} Hz", t)
+                    info_row(mut v, "pause_on_blur", "Pause on blur", on_off(cfg.emulation.pause_on_focus_loss), t)
+                }
+                v.col("debug", ui.Box { gap: 2.0 }) { mut v =>
+                    hub_section_heading(mut v, "heading", "Debug", theme)
+                    setting_row(mut v, "debug_views", "Debug views", on_off(cfg.debug.debug_views), false, t, .Settings(.ToggleDebugViews), .Some(cfg.debug.debug_views))
+                }
+                v.col("agent", ui.Box { gap: 2.0 }) { mut v =>
+                    hub_section_heading(mut v, "heading", "Agent", theme)
+                    setting_row(mut v, "agent_enabled", "Agent", on_off(cfg.agent.enabled), false, t, .Settings(.ToggleAgent), .Some(cfg.agent.enabled))
+                    info_row(mut v, "agent_socket", "Socket", cfg.agent.socket_path, t)
+                }
+            }
         }
         v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            ui.kit.button(mut v, "back", "Back", back_btn, theme, .Settings(.Back))
+            labeled_button(mut v, "back", "Back", "Back to Start Hub", back_btn, theme, .Settings(.Back))
         }
     }
 }
@@ -372,17 +1861,28 @@ pub fn draw_saves(s: HubState, mut v: ui.View<Msg>) {
     let value_st = text_style(mut v, t.accent, 11.5, ui.FACE_MONO)
     let save_btn = ui.kit.ButtonStyle { kind: .Primary, disabled: s.saves.len() == 0u64 }
     let load_btn = ui.kit.ButtonStyle { kind: .Secondary, disabled: !selected_slot_used(s) }
+    let delete_btn = ui.kit.ButtonStyle { kind: .Secondary, disabled: !selected_slot_used(s) }
     let ghost = ui.kit.ButtonStyle { kind: .Ghost }
+    let preview_panel = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0)
+        radius: 6.0
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+    })
     v.col("root", ui.Box { style: root, h: .Fill, gap: 16.0 }) { mut v =>
+        v.describe_label(screen_a11y_title(.Saves))
+        v.describe_pane_title(screen_a11y_title(.Saves))
         v.key(ui.KeyIn.Up, ui.Mods {}, .Move(-1i64))
         v.key(ui.KeyIn.Down, ui.Mods {}, .Move(1i64))
         v.key(ui.KeyIn.Enter, ui.Mods {}, .Activate)
         v.col("header", ui.Box { gap: 2.0 }) { mut v =>
             v.text("title", "Savestates", title_st)
+            v.describe_heading()
             v.text("subtitle", "Choose a slot to save or load", subtitle_st)
         }
         v.col("slots", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-            ui.kit.section_heading(mut v, "heading", "Save slots", theme)
+            hub_section_heading(mut v, "heading", "Save slots", theme)
             if s.saves.len() == 0u64 {
                 v.text("empty", "No save slots available.", muted_st)
             } else {
@@ -391,19 +1891,397 @@ pub fn draw_saves(s: HubState, mut v: ui.View<Msg>) {
                     let row = row_style(mut v, t, selected)
                     v.row_ix(i, ui.Box { style: row, gap: 12.0, align: .Center }) { mut v =>
                         v.on_click(.Saves(.Select(i)))
+                        v.describe_label(save_slot_a11y_label(s.saves[i]))
+                        v.describe(selection_flags(selected), save_slot_a11y_value(s.saves[i]))
+                        v.describe_click_label("Select ${s.saves[i].name}")
                         v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                             v.text("name", s.saves[i].name, name_st)
                             v.text("summary", s.saves[i].summary, muted_st)
+                            if slot_has_metadata(s.saves[i]) {
+                                v.row("meta", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                                    v.text("frame", "Frame ${s.saves[i].frame}", muted_st)
+                                    v.text("size", "Size ${s.saves[i].state_len} B", muted_st)
+                                    v.text("hash", "Hash ${std.text.fmt_hex_u64(s.saves[i].fb_hash, 16u64)}", muted_st)
+                                    v.text("rom_hash", "ROM ${std.text.fmt_hex_u64(s.saves[i].rom_hash, 16u64)}", muted_st)
+                                    v.text("timestamp", "Time ${s.saves[i].timestamp}", muted_st)
+                                }
+                            }
                         }
                         v.text("state", if s.saves[i].used { "Used" } else { "Empty" }, value_st)
                     }
                 }
             }
         }
+        // Preview metadata only; thumbnail image upload is handled by desktop_ui.
+        if s.selected_save < s.saves.len() {
+            let preview_desc: str = if s.saves[s.selected_save].has_preview {
+                "${s.saves[s.selected_save].preview_width}x${s.saves[s.selected_save].preview_height}, ${s.saves[s.selected_save].preview_bytes} B"
+            } else {
+                "No preview"
+            }
+            v.row("preview", ui.Box { style: preview_panel, gap: 8.0, align: .Center }) { mut v =>
+                v.describe_label("Selected save preview")
+                v.describe(0u8, preview_desc)
+                if s.saves[s.selected_save].has_preview {
+                    v.text("preview_status", "Preview ${s.saves[s.selected_save].preview_width}x${s.saves[s.selected_save].preview_height}", value_st)
+                    v.text("preview_hash", "Preview hash ${std.text.fmt_hex_u64(s.saves[s.selected_save].preview_hash, 16u64)}", muted_st)
+                    v.text("preview_bytes", "Preview ${s.saves[s.selected_save].preview_bytes} B", muted_st)
+                } else {
+                    v.text("preview_status", "No preview", muted_st)
+                }
+            }
+        }
         v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            ui.kit.button(mut v, "save", "Save", save_btn, theme, .Saves(.Save(s.selected_save)))
-            ui.kit.button(mut v, "load", "Load", load_btn, theme, .Saves(.Load(s.selected_save)))
-            ui.kit.button(mut v, "back", "Back", ghost, theme, .Saves(.Back))
+            labeled_button(mut v, "save", "Save", "Save to selected slot", save_btn, theme, .Saves(.Save(s.selected_save)))
+            labeled_button(mut v, "load", "Load", "Load selected slot", load_btn, theme, .Saves(.Load(s.selected_save)))
+            labeled_button(mut v, "delete", "Delete", "Delete selected slot", delete_btn, theme, .Saves(.Delete(s.selected_save)))
+            labeled_button(mut v, "back", "Back", "Back to Start Hub", ghost, theme, .Saves(.Back))
+        }
+    }
+}
+
+priv fn draw_debug_detail(
+    s: HubState,
+    mut v: ui.View<Msg>,
+    muted_st: ui.StyleId,
+    mono_st: ui.StyleId,
+    body_st: ui.StyleId,
+) {
+    v.text("current", debug_category_label(s.debug_category), body_st)
+    v.describe_heading()
+    match s.debug_category {
+        0u64 => {
+            if s.debug_data.arm9.pc_line.len() == 0u64 {
+                v.text("empty", "No CPU snapshot.", muted_st)
+            } else {
+                v.text("arm9_pc", s.debug_data.arm9.pc_line, mono_st)
+                v.text("arm9_status", s.debug_data.arm9.status_line, mono_st)
+                v.text("arm7_pc", s.debug_data.arm7.pc_line, mono_st)
+                v.text("arm7_status", s.debug_data.arm7.status_line, mono_st)
+                v.col("arm9_regs", ui.Box { gap: 1.0 }) { mut v =>
+                    for i in 0..s.debug_data.arm9.regs.len() {
+                        v.text("r_${i}", s.debug_data.arm9.regs[i], mono_st)
+                    }
+                }
+                v.col("arm7_regs", ui.Box { gap: 1.0 }) { mut v =>
+                    for i in 0..s.debug_data.arm7.regs.len() {
+                        v.text("r_${i}", s.debug_data.arm7.regs[i], mono_st)
+                    }
+                }
+            }
+        }
+        1u64 => {
+            let total: u64 = s.debug_data.memory.lines.len()
+            let (first, end) = debug_visible_range(total, s.debug_scroll)
+            v.text("range", "Rows ${first}..${end} of ${total}", muted_st)
+            v.describe_live_polite()
+            if total == 0u64 {
+                v.text("empty", "No memory snapshot.", muted_st)
+            } else {
+                v.col("rows", ui.Box { gap: 2.0 }) { mut v =>
+                    for i in first..end {
+                        v.text("row_${i}", s.debug_data.memory.lines[i], mono_st)
+                    }
+                }
+            }
+        }
+        2u64 => {
+            if s.debug_data.rom.lines.len() == 0u64 {
+                v.text("empty", "No ROM snapshot.", muted_st)
+            } else {
+                v.text("rom_title", s.debug_data.rom.title_line, body_st)
+                v.col("rom_lines", ui.Box { gap: 2.0 }) { mut v =>
+                    for i in 0..s.debug_data.rom.lines.len() {
+                        v.text("line_${i}", s.debug_data.rom.lines[i], mono_st)
+                    }
+                }
+            }
+        }
+        3u64 => {
+            if s.debug_data.vram.header_line.len() == 0u64 {
+                v.text("empty", "No VRAM snapshot.", muted_st)
+            } else {
+                v.text("vram_header", s.debug_data.vram.header_line, mono_st)
+                v.col("vram_bgs", ui.Box { gap: 2.0 }) { mut v =>
+                    for i in 0..s.debug_data.vram.bg_lines.len() {
+                        v.text("bg_${i}", s.debug_data.vram.bg_lines[i], mono_st)
+                    }
+                }
+                v.col("vram_hashes", ui.Box { gap: 2.0 }) { mut v =>
+                    for i in 0..s.debug_data.vram.hash_lines.len() {
+                        v.text("hash_${i}", s.debug_data.vram.hash_lines[i], mono_st)
+                    }
+                }
+            }
+        }
+        4u64 => {
+            if s.debug_data.audio.header_line.len() == 0u64 {
+                v.text("empty", "No audio snapshot.", muted_st)
+            } else {
+                v.text("audio_header", s.debug_data.audio.header_line, mono_st)
+                v.col("audio_channels", ui.Box { gap: 2.0 }) { mut v =>
+                    for i in 0..s.debug_data.audio.channel_lines.len() {
+                        v.text("ch_${i}", s.debug_data.audio.channel_lines[i], mono_st)
+                    }
+                }
+            }
+        }
+        5u64 => {
+            let total: u64 = s.debug_data.disasm.rows.len()
+            let (first, end) = debug_visible_range(total, s.debug_scroll)
+            v.text("range", "Rows ${first}..${end} of ${total}", muted_st)
+            if total == 0u64 {
+                v.text("empty", "No disassembly snapshot.", muted_st)
+            } else {
+                v.col("rows", ui.Box { gap: 2.0 }) { mut v =>
+                    for i in first..end {
+                        v.text("row_${i}", desktop_debug.disasm_row_line(s.debug_data.disasm.rows[i]), mono_st)
+                    }
+                }
+            }
+        }
+        _ => {
+            v.text("empty", "Unknown debug view.", muted_st)
+        }
+    }
+}
+
+pub fn draw_debug(s: HubState, mut v: ui.View<Msg>) {
+    let theme: ui.tokens.Theme = if s.settings.dark_theme { .Dark } else { .Light }
+    let t: ui.Theme = if s.settings.dark_theme { ui.Theme.dark() } else { ui.Theme.light() }
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title_st = text_style(mut v, t.text, 24.0, ui.FACE_SEMIBOLD)
+    let subtitle_st = text_style(mut v, t.muted, 13.0, ui.FACE_REGULAR)
+    let name_st = text_style(mut v, t.text, 13.5, ui.FACE_MEDIUM)
+    let muted_st = text_style(mut v, t.muted, 11.5, ui.FACE_REGULAR)
+    let mono_st = text_style(mut v, t.text, 11.5, ui.FACE_MONO)
+    let body_st = text_style(mut v, t.text, 13.5, ui.FACE_MEDIUM)
+    let secondary = ui.kit.ButtonStyle { kind: .Secondary }
+    let ghost = ui.kit.ButtonStyle { kind: .Ghost }
+    v.col("root", ui.Box { style: root, h: .Fill, gap: 16.0 }) { mut v =>
+        v.describe_label("Debug")
+        v.describe_pane_title("Debug")
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Move(-1i64))
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Move(1i64))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Activate)
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, .Debug(.PageUp))
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, .Debug(.PageDown))
+        v.col("header", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("title", "Debug", title_st)
+            v.describe_heading()
+            v.text("subtitle", "Core debug views", subtitle_st)
+        }
+        v.row("body", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+            v.col("categories", ui.Box { w: .Fixed(190.0), gap: 6.0 }) { mut v =>
+                hub_section_heading(mut v, "heading", "Views", theme)
+                for i in 0..DEBUG_CATEGORY_COUNT {
+                    let selected = i == s.debug_category
+                    let row = row_style(mut v, t, selected)
+                    v.row_ix(i, ui.Box { style: row, gap: 8.0, align: .Center }) { mut v =>
+                        v.on_click(.Debug(.Select(i)))
+                        v.describe_label(debug_category_label(i))
+                        v.describe(selection_flags(selected), "")
+                        v.describe_click_label("Show ${debug_category_label(i)}")
+                        v.text("label", debug_category_label(i), name_st)
+                    }
+                }
+            }
+            v.col("detail", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                v.describe_label("Debug view: ${debug_category_label(s.debug_category)}")
+                v.describe(0u8, debug_detail_a11y_value(s))
+                hub_section_heading(mut v, "heading", "Debug view", theme)
+                draw_debug_detail(s, mut v, muted_st, mono_st, body_st)
+            }
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            labeled_button(mut v, "scroll_up", "Up", "Scroll up", secondary, theme, .Debug(.ScrollUp))
+            labeled_button(mut v, "page_up", "Page Up", "Page up", secondary, theme, .Debug(.PageUp))
+            labeled_button(mut v, "page_down", "Page Down", "Page down", secondary, theme, .Debug(.PageDown))
+            labeled_button(mut v, "scroll_down", "Down", "Scroll down", secondary, theme, .Debug(.ScrollDown))
+            labeled_button(mut v, "back", "Back", "Back to Start Hub", ghost, theme, .Debug(.Back))
+        }
+    }
+}
+
+pub fn draw_firmware(s: HubState, mut v: ui.View<Msg>) {
+    let theme: ui.tokens.Theme = if s.settings.dark_theme { .Dark } else { .Light }
+    let t: ui.Theme = if s.settings.dark_theme { ui.Theme.dark() } else { ui.Theme.light() }
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(14.0) })
+    let title_st = text_style(mut v, t.text, 22.0, ui.FACE_SEMIBOLD)
+    let subtitle_st = text_style(mut v, t.muted, 12.0, ui.FACE_REGULAR)
+    let name_st = text_style(mut v, t.text, 13.0, ui.FACE_MEDIUM)
+    let muted_st = text_style(mut v, t.muted, 11.0, ui.FACE_REGULAR)
+    let mono_st = text_style(mut v, t.text, 11.0, ui.FACE_MONO)
+    let status_st = text_style(mut v, t.accent, 11.5, ui.FACE_MONO)
+    let secondary = ui.kit.ButtonStyle { kind: .Secondary }
+    let ghost = ui.kit.ButtonStyle { kind: .Ghost }
+    let cfg: desktop_config.Config = effective_config(s)
+    let dir: str = if s.firmware_view.dir.len() > 0u64 {
+        s.firmware_view.dir.clone()
+    } else {
+        cfg.paths.firmware_dir.clone()
+    }
+    let summary: str = firmware_summary_label(s.firmware_view)
+    v.col("root", ui.Box { style: root, h: .Fill, gap: 6.0 }) { mut v =>
+        v.describe_label("Firmware")
+        v.describe_pane_title("Firmware")
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Firmware(.Back))
+        v.col("header", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("title", "Firmware", title_st)
+            v.describe_heading()
+            v.text("subtitle", "DS BIOS and firmware files", subtitle_st)
+        }
+        v.col("overview", ui.Box { gap: 2.0 }) { mut v =>
+            hub_section_heading(mut v, "heading", "Status", theme)
+            info_row(mut v, "status", "Status", summary, t)
+            info_row(mut v, "dir", "Directory", dir, t)
+            if s.firmware_view.loaded && s.firmware_view.error.len() == 0u64 {
+                let fp: str = if s.firmware_view.fingerprint != 0u64 {
+                    std.text.fmt_hex_u64(s.firmware_view.fingerprint, 16u64)
+                } else {
+                    "-"
+                }
+                info_row(mut v, "fingerprint", "Fingerprint", fp, t)
+            }
+        }
+        v.col("files", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+            hub_section_heading(mut v, "heading", "Firmware files", theme)
+            if !s.firmware_view.loaded {
+                v.text("empty", "No firmware data loaded. Refresh or rescan to check firmware files.", muted_st)
+            } else if s.firmware_view.error.len() > 0u64 {
+                v.text("error", s.firmware_view.error, muted_st)
+                v.describe_live_polite()
+            } else if s.firmware_view.rows.len() == 0u64 {
+                v.text("empty", "No firmware files found.", muted_st)
+            } else {
+                for i in 0..s.firmware_view.rows.len() {
+                    let fw = s.firmware_view.rows[i].clone()
+                    let row_st = v.style(ui.Style {
+                        pad: ui.Insets.xy(10.0, 5.0)
+                        radius: 6.0
+                        bg: .Some(t.surface)
+                        border_w: 1.0
+                        border: .Some(t.border)
+                    })
+                    v.row_ix(i, ui.Box { style: row_st, gap: 10.0, align: .Center }) { mut v =>
+                        v.describe_label(firmware_row_a11y_label(fw))
+                        v.describe(0u8, firmware_row_a11y_value(fw))
+                        v.col("info", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                            v.text("label", fw.label, name_st)
+                            v.text("file", fw.file_name, muted_st)
+                            if fw.path.len > 0u64 {
+                                v.text("path", fw.path, muted_st)
+                            }
+                        }
+                        v.col("meta", ui.Box { gap: 1.0 }) { mut v =>
+                            v.text("size", "Size ${fw.size_bytes} / ${fw.expected_bytes} B", muted_st)
+                            if fw.hash != 0u64 {
+                                v.text("hash", "Hash ${std.text.fmt_hex_u64(fw.hash, 16u64)}", mono_st)
+                            } else {
+                                v.text("hash", "Hash -", muted_st)
+                            }
+                        }
+                        v.text("status", fw.status.label(), status_st)
+                    }
+                }
+            }
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            labeled_button(mut v, "refresh", "Refresh", "Refresh firmware status", secondary, theme, .Firmware(.Refresh))
+            labeled_button(mut v, "rescan", "Rescan", "Rescan firmware files", secondary, theme, .Firmware(.Rescan))
+            labeled_button(mut v, "back", "Back", "Back to previous screen", ghost, theme, .Firmware(.Back))
+        }
+    }
+}
+
+pub fn draw_log(s: HubState, mut v: ui.View<Msg>) {
+    let theme: ui.tokens.Theme = if s.settings.dark_theme { .Dark } else { .Light }
+    let t: ui.Theme = if s.settings.dark_theme { ui.Theme.dark() } else { ui.Theme.light() }
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title_st = text_style(mut v, t.text, 24.0, ui.FACE_SEMIBOLD)
+    let subtitle_st = text_style(mut v, t.muted, 13.0, ui.FACE_REGULAR)
+    let muted_st = text_style(mut v, t.muted, 11.5, ui.FACE_REGULAR)
+    let mono_st = text_style(mut v, t.text, 11.0, ui.FACE_MONO)
+    let secondary = ui.kit.ButtonStyle { kind: .Secondary }
+    let clear_btn = ui.kit.ButtonStyle { kind: .Secondary, disabled: s.log_viewer.total_count() == 0u64 }
+    let ghost = ui.kit.ButtonStyle { kind: .Ghost }
+    let total: u64 = s.log_viewer.total_count()
+    let first: u64 = s.log_viewer.first
+    let selected_row: u64 = s.log_viewer.selected
+    let entries: Vec<desktop_log.LogEntry> = s.log_viewer.visible_entries()
+    let summary: str = s.log_viewer.summary()
+    let filter: str = log_filter_label(s.log_viewer.min_level)
+    let counts: str = log_counts_label(s.log_viewer.counts())
+    let query: str = s.log_viewer.query.clone()
+    let tag: str = s.log_viewer.tag.clone()
+    v.col("root", ui.Box { style: root, h: .Fill, gap: 12.0 }) { mut v =>
+        v.describe_label(log_a11y_title())
+        v.describe_pane_title(log_a11y_title())
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Move(-1i64))
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Move(1i64))
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, .Log(.PageUp))
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, .Log(.PageDown))
+        v.key(ui.KeyIn.Home, ui.Mods {}, .Log(.Home))
+        v.key(ui.KeyIn.End, ui.Mods {}, .Log(.End))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Log(.Close))
+        v.col("header", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("title", "Log", title_st)
+            v.describe_heading()
+            v.text("subtitle", "Runtime log", subtitle_st)
+        }
+        v.col("filters", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("summary", summary, muted_st)
+            v.describe_live_polite()
+            v.text("level", filter, muted_st)
+            v.text("counts", counts, muted_st)
+            if query.len > 0u64 {
+                v.text("search", "Search: ${query}", muted_st)
+            }
+            if tag.len > 0u64 {
+                v.text("tag", "Tag: ${tag}", muted_st)
+            }
+        }
+        v.col("entries", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+            hub_section_heading(mut v, "heading", "Entries", theme)
+            if entries.len() == 0u64 {
+                let empty_text: str = if total == 0u64 {
+                    "No log entries."
+                } else if query.len > 0u64 {
+                    "No log entries match the search."
+                } else {
+                    "No log entries match the filter."
+                }
+                v.text("empty", empty_text, muted_st)
+                v.describe_live_polite()
+            } else {
+                for i in 0..entries.len() {
+                    let abs_row: u64 = first + i
+                    let selected = abs_row == selected_row
+                    let entry: desktop_log.LogEntry = entries[i].clone()
+                    let row = row_style(mut v, t, selected)
+                    v.row_ix(abs_row, ui.Box { style: row, gap: 8.0, align: .Center }) { mut v =>
+                        v.on_click(.Log(.Select(abs_row)))
+                        v.describe_label(log_row_a11y_label(entry))
+                        v.describe(selection_flags(selected), log_row_a11y_value(selected))
+                        v.describe_click_label("Select log entry ${abs_row}")
+                        v.text("row", desktop_log.format_row(entry, selected), mono_st)
+                    }
+                }
+            }
+        }
+        v.row("nav", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            labeled_button(mut v, "scroll_up", "Up", "Scroll up", secondary, theme, .Log(.ScrollUp))
+            labeled_button(mut v, "page_up", "Page Up", "Page up", secondary, theme, .Log(.PageUp))
+            labeled_button(mut v, "page_down", "Page Down", "Page down", secondary, theme, .Log(.PageDown))
+            labeled_button(mut v, "scroll_down", "Down", "Scroll down", secondary, theme, .Log(.ScrollDown))
+            labeled_button(mut v, "top", "Top", "Scroll to top", secondary, theme, .Log(.Home))
+            labeled_button(mut v, "bottom", "Bottom", "Scroll to bottom", secondary, theme, .Log(.End))
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            labeled_button(mut v, "level_prev", "Level -", "Previous level filter", secondary, theme, .Log(.LevelPrev))
+            labeled_button(mut v, "level_next", "Level +", "Next level filter", secondary, theme, .Log(.LevelNext))
+            labeled_button(mut v, "clear", "Clear", "Clear log entries", clear_btn, theme, .Log(.Clear))
+            labeled_button(mut v, "back", "Back", "Close log viewer", ghost, theme, .Log(.Close))
         }
     }
 }

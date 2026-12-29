@@ -1,0 +1,124 @@
+namespace desktop_gdb
+
+// Minimal GDB Remote Serial Protocol packet codec.
+// Frame: '$' <escaped payload> '#' <two lowercase hex checksum digits>.
+// The checksum is the sum of the transmitted bytes between '$' and '#',
+// including binary escape sequences, modulo 256.
+
+pub const FRAME_START: u8 = 0x24u8 // '$'
+pub const FRAME_END: u8 = 0x23u8 // '#'
+pub const ESCAPE: u8 = 0x7du8 // '}'
+pub const ACK: u8 = 0x2bu8 // '+'
+pub const NAK: u8 = 0x2du8 // '-'
+pub const MAX_PACKET_BYTES: u64 = 1_048_576u64
+
+pub fn hex_digit(v: u8) -> u8 {
+    let n: u8 = v & 0x0Fu8
+    if n < 10u8 {
+        48u8 + n
+    } else {
+        87u8 + n
+    }
+}
+
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 87u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b - 55u8)
+    }
+    .None
+}
+
+pub fn checksum(data: [u8]) -> u8 {
+    let sum: u32 = 0u32
+    for i in 0u64..data.len() {
+        sum = (sum + data[i].to_u32()) & 0xFFu32
+    }
+    sum.to_u8()
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(hex_digit(b >> 4u8))
+    out.push_byte(hex_digit(b))
+}
+
+priv fn encode_hex(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        push_hex_byte(mut out, data[i])
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn is_escaped_byte(b: u8) -> bool {
+    b == FRAME_START || b == FRAME_END || b == ESCAPE || b == 0x2au8 // '*'
+}
+
+pub fn encode_packet(payload: [u8]) -> Vec<u8> {
+    let wire: Vec<u8> = Vec.with_capacity(payload.len() + payload.len() / 4u64 + 4u64)
+    for i in 0u64..payload.len() {
+        let b: u8 = payload[i]
+        if is_escaped_byte(b) {
+            wire.push(ESCAPE)
+            wire.push(b ^ 0x20u8)
+        } else {
+            wire.push(b)
+        }
+    }
+    let sum: u8 = checksum(wire.view_of())
+    let frame: Vec<u8> = Vec.with_capacity(wire.len() + 4u64)
+    frame.push(FRAME_START)
+    frame.push_bytes(wire.view_of())
+    frame.push(FRAME_END)
+    frame.push(hex_digit(sum >> 4u8))
+    frame.push(hex_digit(sum))
+    frame
+}
+
+priv fn encode_str_packet(s: str) -> Vec<u8> {
+    let payload: Vec<u8> = std.bytes.of_str(s)
+    encode_packet(payload.view_of())
+}
+
+// Strict single-frame decoder for tests, clients, and framing self-checks.
+priv fn decode_packet(frame: [u8]) -> Result<Vec<u8>, str> {
+    if frame.len() < 4u64 || frame[0u64] != FRAME_START
+        || frame[frame.len() - 3u64] != FRAME_END {
+        return .Err("E01")
+    }
+    let hi: u8 = match hex_nibble(frame[frame.len() - 2u64]) {
+        .Some(v) => v
+        .None => return .Err("E01")
+    }
+    let lo: u8 = match hex_nibble(frame[frame.len() - 1u64]) {
+        .Some(v) => v
+        .None => return .Err("E01")
+    }
+    let expected: u8 = (hi << 4u8) | lo
+    let wire: [u8] = frame[1u64..frame.len() - 3u64]
+    if checksum(wire) != expected {
+        return .Err("E01")
+    }
+    let out: Vec<u8> = Vec.with_capacity(wire.len())
+    let escaped: bool = false
+    for i in 0u64..wire.len() {
+        let b: u8 = wire[i]
+        if escaped {
+            out.push(b ^ 0x20u8)
+            escaped = false
+        } else if b == ESCAPE {
+            escaped = true
+        } else {
+            out.push(b)
+        }
+    }
+    if escaped {
+        return .Err("E01")
+    }
+    .Ok(out)
+}

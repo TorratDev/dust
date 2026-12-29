@@ -197,3 +197,200 @@ pub fn DriftController.correction_ppm(c: DriftController, fill_frames: u64) -> i
 pub fn DriftController.ratio_q32(c: DriftController, in_rate: u32, out_rate: u32, fill_frames: u64) -> u64 {
     effective_ratio_q32(in_rate, out_rate, c.drift_ppm, fill_frames, c.target_frames)
 }
+
+// Pure sync-to-audio pacing helpers. Frame budget defaults to the existing
+// DRC target (DRIFT_TARGET_FRAMES = 256 frames, ~7.8 ms at 32768 Hz).
+pub const PACING_TARGET_FRAMES: u64 = DRIFT_TARGET_FRAMES
+pub const PACING_MAX_SLEEP_NS: u64 = 100_000_000u64
+const PACING_SAFE_MUL_MAX: u64 = 18_446_744_073u64
+
+pub fn frames_queued_from_bytes(bytes: u64, channels: u32) -> u64 {
+    if channels == 0u32 {
+        return 0u64
+    }
+    bytes / (channels.to_u64() * 2u64)
+}
+
+pub fn buffered_ms(queued_frames: u64, sample_rate: u32) -> u32 {
+    estimate_latency_ms(queued_frames, sample_rate)
+}
+
+// Time to wait when the queue is above its target fill; 0 on underflow or
+// stable fill. Capped at 100 ms.
+pub fn pacing_sleep_ns(queued_frames: u64, frame_budget_frames: u64, sample_rate: u32) -> u64 {
+    if sample_rate == 0u32 || frame_budget_frames == 0u64 || queued_frames <= frame_budget_frames {
+        return 0u64
+    }
+    let excess: u64 = queued_frames - frame_budget_frames
+    if excess > PACING_SAFE_MUL_MAX {
+        return PACING_MAX_SLEEP_NS
+    }
+    let ns: u64 = (excess * 1_000_000_000u64) / sample_rate.to_u64()
+    if ns > PACING_MAX_SLEEP_NS { PACING_MAX_SLEEP_NS } else { ns }
+}
+
+@derive(Copy)
+pub struct SyncController {
+    pub target_frames: u64
+    pub sample_rate: u32
+    pub channels: u32
+    pub paused: bool
+    pub fast_forward: bool
+}
+
+pub fn SyncController.new() -> SyncController {
+    SyncController {
+        target_frames: PACING_TARGET_FRAMES
+        sample_rate: SAMPLE_RATE_DS
+        channels: CHANNELS_STEREO
+        paused: false
+        fast_forward: false
+    }
+}
+
+pub fn SyncController.with_target(
+    target_frames: u64,
+    sample_rate: u32,
+    channels: u32,
+) -> SyncController {
+    let target: u64 = if target_frames == 0u64 { PACING_TARGET_FRAMES } else { target_frames }
+    SyncController {
+        target_frames: target
+        sample_rate: sample_rate
+        channels: channels
+        paused: false
+        fast_forward: false
+    }
+}
+
+pub fn SyncController.with_paused(c: SyncController) -> SyncController {
+    SyncController {
+        target_frames: c.target_frames
+        sample_rate: c.sample_rate
+        channels: c.channels
+        paused: true
+        fast_forward: c.fast_forward
+    }
+}
+
+pub fn SyncController.with_fast_forward(c: SyncController) -> SyncController {
+    SyncController {
+        target_frames: c.target_frames
+        sample_rate: c.sample_rate
+        channels: c.channels
+        paused: c.paused
+        fast_forward: true
+    }
+}
+
+pub fn SyncController.buffered_frames(c: SyncController, queued_bytes: u64) -> u64 {
+    frames_queued_from_bytes(queued_bytes, c.channels)
+}
+
+pub fn SyncController.buffered_ms(c: SyncController, queued_frames: u64) -> u32 {
+    buffered_ms(queued_frames, c.sample_rate)
+}
+
+pub fn SyncController.mute_output(c: SyncController) -> bool {
+    c.paused || c.fast_forward
+}
+
+pub fn SyncController.sleep_ns(c: SyncController, queued_frames: u64) -> u64 {
+    if c.paused || c.fast_forward {
+        return 0u64
+    }
+    pacing_sleep_ns(queued_frames, c.target_frames, c.sample_rate)
+}
+
+pub fn SyncController.should_wait(c: SyncController, queued_frames: u64) -> bool {
+    if c.paused || c.fast_forward {
+        return false
+    }
+    queued_frames > c.target_frames
+}
+
+pub fn SyncController.drc_ppm(c: SyncController, queued_frames: u64) -> i32 {
+    if c.paused || c.fast_forward {
+        return 0i32
+    }
+    drift_correction_ppm(queued_frames, c.target_frames, DRIFT_MAX_CORRECTION_PPM)
+}
+
+pub const VOLUME_MILLI_MIN: i32 = 0i32
+pub const VOLUME_MILLI_MAX: i32 = 2000i32
+pub const VOLUME_UNITY_MILLI: i32 = 1000i32
+pub const VOLUME_GAIN_ONE_Q16: u32 = 65536u32
+pub const VOLUME_GAIN_STEP_Q16: u32 = 1024u32
+pub const MAX_LATENCY_MS: u32 = 4294967295u32
+
+pub fn clamp_volume_milli(volume_milli: i32) -> i32 {
+    clamp_i32(volume_milli, VOLUME_MILLI_MIN, VOLUME_MILLI_MAX)
+}
+
+pub fn volume_gain_q16(volume_milli: i32, muted: bool) -> u32 {
+    if muted {
+        return 0u32
+    }
+    let v: i64 = clamp_volume_milli(volume_milli).to_i64()
+    ((v * VOLUME_GAIN_ONE_Q16.to_i64()) / 1000i64).to_u32()
+}
+
+pub fn ramp_gain_q16(current_q16: u32, volume_milli: i32, muted: bool) -> u32 {
+    let target: u32 = volume_gain_q16(volume_milli, muted)
+    if current_q16 < target {
+        let next: u32 = current_q16 + VOLUME_GAIN_STEP_Q16
+        if next > target { target } else { next }
+    } else if current_q16 > target {
+        if current_q16 > target + VOLUME_GAIN_STEP_Q16 {
+            current_q16 - VOLUME_GAIN_STEP_Q16
+        } else {
+            target
+        }
+    } else {
+        current_q16
+    }
+}
+
+pub fn apply_gain_q16(sample: i16, gain_q16: u32) -> i16 {
+    let scaled: i64 = (sample.to_i64() * gain_q16.to_i64()) / VOLUME_GAIN_ONE_Q16.to_i64()
+    clamp_i64(scaled, -32768i64, 32767i64).to_i16()
+}
+
+pub fn apply_volume(sample: i16, volume_milli: i32, muted: bool) -> i16 {
+    apply_gain_q16(sample, volume_gain_q16(volume_milli, muted))
+}
+
+@derive(Copy)
+pub struct AudioStats {
+    pub queued_frames: u64
+    pub capacity_frames: u64
+    pub underruns: u64
+    pub overflows: u64
+    pub dropped_frames: u64
+    pub latency_ms: u32
+    pub sample_rate: u32
+    pub volume_milli: i32
+    pub muted: bool
+    pub drift_ppm: i32
+    pub paused: bool
+    pub fast_forward: bool
+}
+
+pub fn estimate_latency_ms(queued_frames: u64, sample_rate: u32) -> u32 {
+    if sample_rate == 0u32 {
+        return 0u32
+    }
+    let ms: u64 = (queued_frames * 1000u64) / sample_rate.to_u64()
+    if ms > MAX_LATENCY_MS.to_u64() {
+        MAX_LATENCY_MS
+    } else {
+        ms.to_u32()
+    }
+}
+
+pub fn format_stats(s: AudioStats) -> str {
+    let muted: i32 = if s.muted { 1i32 } else { 0i32 }
+    let paused: i32 = if s.paused { 1i32 } else { 0i32 }
+    let fast_forward: i32 = if s.fast_forward { 1i32 } else { 0i32 }
+    "frames=${s.queued_frames}/${s.capacity_frames} underruns=${s.underruns} overflows=${s.overflows} dropped=${s.dropped_frames} latency_ms=${s.latency_ms} rate=${s.sample_rate} volume_milli=${s.volume_milli} muted=${muted} drift_ppm=${s.drift_ppm} paused=${paused} fast_forward=${fast_forward}"
+}

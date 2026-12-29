@@ -8,6 +8,7 @@ cd "$ROOT"
 FRAMES=30
 FRAMES_EXPLICIT=0
 SKIP_WASM=0
+SKIP_ORACLE=0
 QUICK=0
 
 while [[ $# -gt 0 ]]; do
@@ -27,16 +28,21 @@ while [[ $# -gt 0 ]]; do
       SKIP_WASM=1
       shift
       ;;
+    --skip-oracle)
+      SKIP_ORACLE=1
+      shift
+      ;;
     --quick)
       QUICK=1
       shift
       ;;
     -h|--help)
-      echo "usage: tools/verify_all.sh [--skip-wasm] [--frames N] [--quick]"
+      echo "usage: tools/verify_all.sh [--skip-wasm] [--skip-oracle] [--frames N] [--quick]"
       echo
-      echo "  --frames N   Frames per ROM parity run (default: 30)."
-      echo "  --skip-wasm  Skip the WASM build and Node E2E checks."
-      echo "  --quick      Fast pass: 5 frames (unless --frames given) and skip WASM."
+      echo "  --frames N     Frames per ROM parity run (default: 30)."
+      echo "  --skip-wasm    Skip the WASM build and Node E2E checks."
+      echo "  --skip-oracle  Skip the frozen golden oracle (Blood vs golden_oracle.json)."
+      echo "  --quick        Fast pass: 5 frames (unless --frames given) and skip WASM."
       exit 0
       ;;
     *)
@@ -200,12 +206,47 @@ else
   done
 fi
 
-# 7. WASM build and E2E.
+# 7. Frozen golden oracle (Blood vs Rust baseline, no Rust required).
+if [[ "$SKIP_ORACLE" -eq 1 ]]; then
+  echo "==> skipping oracle golden (--skip-oracle)"
+  record "oracle golden" SKIP
+elif [[ ! -f tools/verify_oracle.sh || ! -f tools/golden_oracle.json ]]; then
+  echo "==> skipping oracle golden (tools/verify_oracle.sh or tools/golden_oracle.json missing)"
+  record "oracle golden" SKIP
+elif [[ "$FRAMES" -ne 30 ]]; then
+  echo "==> skipping oracle golden (golden baseline frozen at 30 frames; requested $FRAMES)"
+  record "oracle golden" SKIP
+elif [[ "$BLOOD_BUILT" -ne 1 || ! -x "$BLOOD_BIN" ]]; then
+  echo "==> oracle golden (Blood bench binary unavailable)"
+  record "oracle golden" FAIL
+else
+  ORACLE_BLOOD="${BLOOD_026_BIN:-}"
+  if [[ -z "$ORACLE_BLOOD" ]]; then
+    if [[ -x /tmp/opencode/bloodtc/.toolchain/0.0.26/blood ]]; then
+      ORACLE_BLOOD=/tmp/opencode/bloodtc/.toolchain/0.0.26/blood
+    else
+      ORACLE_BLOOD="$(command -v blood)"
+    fi
+  fi
+  if [[ -z "${BLOOD_STD_STORE:-}" && -d /tmp/opencode/bloodtc/.toolchain/0.0.26/std-store ]]; then
+    BLOOD_STD_STORE=/tmp/opencode/bloodtc/.toolchain/0.0.26/std-store
+  fi
+  run_stage "oracle golden" env \
+    BLOOD_026_BIN="$ORACLE_BLOOD" \
+    BLOOD_STD_STORE="${BLOOD_STD_STORE:-}" \
+    BLOOD_CC="${BLOOD_CC:-}" \
+    PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-}" \
+    DUST_BLOOD_BENCH_BIN="$BLOOD_BIN" \
+    DUST_RUST_BENCH_BIN=/nonexistent/dust-rust-bench \
+    tools/verify_oracle.sh --skip-build || true
+fi
+
+# 8. WASM build and E2E.
 if [[ "$SKIP_WASM" -eq 1 ]]; then
   echo "==> skipping WASM (--skip-wasm/--quick)"
   record "WASM build + E2E" SKIP
 else
-  if run_stage "build dust_wasm" blood build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt z -o "$WASM_BIN"; then
+  if run_stage "build dust_wasm" blood build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full -o "$WASM_BIN"; then
     cp "$WASM_BIN" packages/wasm/web/dust_blood.wasm
     run_stage "E2E WASM core" node packages/wasm/run_e2e_wasm.mjs "$WASM_BIN" || true
     run_stage "E2E WASM ROMs" node packages/wasm/run_e2e_wasm_rom.mjs "$WASM_BIN" || true

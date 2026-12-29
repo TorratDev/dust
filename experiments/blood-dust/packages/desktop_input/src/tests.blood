@@ -1,0 +1,426 @@
+namespace desktop_input
+
+priv fn press_spec(mut kb: RawKeyboard, spec: str) {
+    let trimmed: str = std.text.trim(spec)
+    if trimmed.contains("+") {
+        let parts = trimmed.split("+")
+        for i in 0u64..parts.len() {
+            let _ = RawKeyboard.press_name(mut kb, std.text.trim(parts[i]))
+        }
+    } else {
+        let _ = RawKeyboard.press_name(mut kb, trimmed)
+    }
+}
+
+priv fn kb_with(names: [str]) -> RawKeyboard {
+    let kb: RawKeyboard = RawKeyboard.new()
+    for i in 0u64..names.len() {
+        press_spec(mut kb, names[i])
+    }
+    kb
+}
+
+priv fn kb_of(name: str) -> RawKeyboard {
+    kb_with([name.clone()])
+}
+
+priv fn expect_kb(table: BindingTable, names: [str]) -> Resolution {
+    resolve_keyboard(table, kb_with(names))
+}
+
+priv fn expect_json(text: str) -> BindingTable {
+    match parse_json(text) {
+        .Ok(t) => t
+        .Err(_) => {
+            assert false
+            BindingTable.default()
+        }
+    }
+}
+
+priv fn expect_text(text: str) -> BindingTable {
+    match parse_text(text) {
+        .Ok(t) => t
+        .Err(_) => {
+            assert false
+            BindingTable.default()
+        }
+    }
+}
+
+test "defaults match structured desktop input layout" {
+    let t: BindingTable = BindingTable.default()
+    assert expect_kb(t, ["x"]).buttons == dust_common.BTN_A
+    assert expect_kb(t, ["z"]).buttons == dust_common.BTN_B
+    assert expect_kb(t, ["s"]).buttons == dust_common.BTN_X
+    assert expect_kb(t, ["a"]).buttons == dust_common.BTN_Y
+    assert expect_kb(t, ["q"]).buttons == dust_common.BTN_L
+    assert expect_kb(t, ["w"]).buttons == dust_common.BTN_R
+    assert expect_kb(t, ["Up"]).buttons == dust_common.BTN_UP
+    assert expect_kb(t, ["Down"]).buttons == dust_common.BTN_DOWN
+    assert expect_kb(t, ["Left"]).buttons == dust_common.BTN_LEFT
+    assert expect_kb(t, ["Right"]).buttons == dust_common.BTN_RIGHT
+    assert expect_kb(t, ["Enter"]).buttons == dust_common.BTN_START
+    assert expect_kb(t, ["Tab"]).buttons == dust_common.BTN_SELECT
+    assert expect_kb(t, ["X"]).buttons == dust_common.BTN_A
+    assert expect_kb(t, ["Shift+x"]).buttons == 0u32
+    assert Validation.is_ok(validate(t))
+    assert !Validation.has_warnings(validate(t))
+}
+
+test "default hotkeys align with desktop_ui and sdl shim" {
+    let t: BindingTable = BindingTable.default()
+    let f5: Resolution = expect_kb(t, ["F5"])
+    assert f5.hotkey_mask == HotkeyAction.bit(.QuickSave)
+    assert f5.hotkeys.len() == 1u64 && f5.hotkeys[0u64] is .QuickSave
+    assert expect_kb(t, ["F9"]).hotkey_mask == HotkeyAction.bit(.QuickLoad)
+    assert expect_kb(t, ["F2"]).hotkey_mask == HotkeyAction.bit(.ToggleMenu)
+    assert expect_kb(t, ["Escape"]).hotkey_mask == HotkeyAction.bit(.Quit)
+    assert expect_kb(t, ["P"]).hotkey_mask == HotkeyAction.bit(.TogglePause)
+    assert expect_kb(t, ["Space"]).hotkey_mask == HotkeyAction.bit(.FastForward)
+    assert expect_kb(t, ["V"]).hotkey_mask == HotkeyAction.bit(.ToggleVsync)
+    assert expect_kb(t, ["F8"]).hotkey_mask == 0u32
+    let all: [HotkeyAction; 10] = HotkeyAction.all()
+    assert all.len() == 10u64
+}
+
+test "remap merge overlays actions and keeps untouched defaults" {
+    let base: BindingTable = BindingTable.default()
+    let overrides: BindingTable = BindingTable { keyboard: std.Map.new(), gamepad: std.Map.new() }
+    match BindingTable.set_keyboard(mut overrides, "a", "Shift+Q") {
+        .Ok(()) => {}
+        .Err(_) => assert false
+    }
+    match BindingTable.set_gamepad(mut overrides, "b", "button:Y") {
+        .Ok(()) => {}
+        .Err(_) => assert false
+    }
+    let merged: BindingTable = merge(base, overrides)
+    assert expect_kb(merged, ["Shift+Q"]).buttons == dust_common.BTN_A
+    assert expect_kb(merged, ["x"]).buttons == 0u32
+    assert expect_kb(base, ["x"]).buttons == dust_common.BTN_A
+    assert expect_kb(merged, ["z"]).buttons == dust_common.BTN_B
+    let pad: GamepadInput = GamepadInput.default()
+    pad.buttons = dust_common.BTN_Y
+    assert (resolve_gamepad(merged, pad).buttons & dust_common.BTN_B) != 0u32
+    assert resolve_gamepad(base, pad).buttons == dust_common.BTN_Y
+    assert expect_kb(base, ["Shift+Q"]).buttons == 0u32
+
+    match BindingTable.set_keyboard(mut overrides, "nope", "x") {
+        .Err(msg) => assert msg.contains("unknown action"),
+        .Ok(_) => assert false,
+    }
+    match BindingTable.set_keyboard(mut overrides, "a", "NotAKey") {
+        .Err(msg) => assert msg.contains("invalid keyboard"),
+        .Ok(_) => assert false,
+    }
+    match BindingTable.set_gamepad(mut overrides, "quick_save", "button:a") {
+        .Err(msg) => assert msg.contains("button action"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "validation rejects unknown actions keys and duplicate actions" {
+    let table: BindingTable = BindingTable { keyboard: std.Map.new(), gamepad: std.Map.new() }
+    table.keyboard.insert("nope", "x")
+    table.keyboard.insert("a", "NotARealKey")
+    table.keyboard.insert("quick_save", "F5")
+    table.keyboard.insert("Quick_Save", "F6")
+    table.gamepad.insert("toggle_menu", "button:a")
+    table.gamepad.insert("b", "dpad:lefty")
+    let v: Validation = validate(table)
+    assert !Validation.is_ok(v)
+    assert v.errors.len() >= 5u64
+    let saw_unknown_action: bool = false
+    let saw_bad_key: bool = false
+    let saw_duplicate: bool = false
+    let saw_gamepad_hotkey: bool = false
+    for i in 0u64..v.errors.len() {
+        let e: str = v.errors[i]
+        if e.contains("unknown action") { saw_unknown_action = true }
+        if e.contains("invalid keyboard") { saw_bad_key = true }
+        if e.contains("duplicate assignment") { saw_duplicate = true }
+        if e.contains("button action") { saw_gamepad_hotkey = true }
+    }
+    assert saw_unknown_action && saw_bad_key && saw_duplicate && saw_gamepad_hotkey
+}
+
+test "conflict detection warns on duplicate sources without failing" {
+    let table: BindingTable = BindingTable { keyboard: std.Map.new(), gamepad: std.Map.new() }
+    table.keyboard.insert("a", "x")
+    table.keyboard.insert("b", "X")
+    table.keyboard.insert("quick_save", "Shift+F5")
+    table.keyboard.insert("quick_load", "Shift+F5")
+    table.gamepad.insert("a", "button:y")
+    table.gamepad.insert("b", "BUTTON:Y")
+    let v: Validation = validate(table)
+    assert Validation.is_ok(v)
+    assert v.warnings.len() == 3u64
+    for i in 0u64..v.warnings.len() {
+        assert v.warnings[i].contains("conflict")
+    }
+    assert parse_json(encode_json(table)) is .Ok
+}
+
+test "text parse rejects unknown duplicate and malformed lines" {
+    match parse_text("a=x\nnope=y\n") {
+        .Err(msg) => assert msg.contains("unknown action"),
+        .Ok(_) => assert false,
+    }
+    match parse_text("a=NotAKey\n") {
+        .Err(msg) => assert msg.contains("invalid keyboard"),
+        .Ok(_) => assert false,
+    }
+    match parse_text("a=x\na=z\n") {
+        .Err(msg) => assert msg.contains("duplicate assignment"),
+        .Ok(_) => assert false,
+    }
+    match parse_text("a=x\na=x\n") {
+        .Err(msg) => assert msg.contains("duplicate assignment"),
+        .Ok(_) => assert false,
+    }
+    match parse_text("not a binding\n") {
+        .Err(msg) => assert msg.contains("malformed"),
+        .Ok(_) => assert false,
+    }
+    match parse_text("[joystick]\na=x\n") {
+        .Err(msg) => assert msg.contains("unknown binding section"),
+        .Ok(_) => assert false,
+    }
+    match parse_text("[gamepad]\nquick_save=button:a\n") {
+        .Err(msg) => assert msg.contains("button action"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "json and text roundtrip defaults empty and single binding" {
+    let def: BindingTable = BindingTable.default()
+    let back_json: BindingTable = expect_json(encode_json(def))
+    assert expect_kb(back_json, ["x"]).buttons == dust_common.BTN_A
+    assert expect_kb(back_json, ["F5"]).hotkey_mask == HotkeyAction.bit(.QuickSave)
+    let back_text: BindingTable = expect_text(encode_text(def))
+    assert expect_kb(back_text, ["z"]).buttons == dust_common.BTN_B
+    assert expect_kb(back_text, ["F9"]).hotkey_mask == HotkeyAction.bit(.QuickLoad)
+    assert back_text.gamepad.get_cloned_str("a") == .Some("button:a")
+
+    let empty: BindingTable = expect_text("")
+    assert empty.keyboard.len() == 0u64 && empty.gamepad.len() == 0u64
+    let empty_back: BindingTable = expect_text(encode_text(empty))
+    assert empty_back.keyboard.len() == 0u64 && empty_back.gamepad.len() == 0u64
+
+    let single: BindingTable = expect_text("# comment\n[keyboard]\na = Shift + x\n[gamepad]\nb=axis:rx+\n")
+    assert expect_kb(single, ["Shift+x"]).buttons == dust_common.BTN_A
+    let pad: GamepadInput = GamepadInput.default()
+    pad.rx = 12000i16
+    assert resolve_gamepad(single, pad).buttons == dust_common.BTN_B
+    let round: BindingTable = expect_text(encode_text(single))
+    assert round.keyboard.get_cloned_str("a") == .Some("Shift+x")
+    assert round.gamepad.get_cloned_str("b") == .Some("axis:rx+")
+    assert parse_text("garbage") is .Err
+    assert parse_json("{\"keyboard\":{\"nope\":\"x\"},\"gamepad\":{}}") is .Err
+}
+
+test "desktop config keyboard map compatibility" {
+    let cfg_map: std.Map<str, str> = std.Map.new()
+    cfg_map.insert("a", "x")
+    cfg_map.insert("start", "Enter")
+    cfg_map.insert("quick_save", "F5")
+    cfg_map.insert("fast_forward", "Tab")
+    match from_keyboard_map(cfg_map) {
+        .Ok(table) => {
+            assert expect_kb(table, ["x"]).buttons == dust_common.BTN_A
+            assert expect_kb(table, ["Enter"]).buttons == dust_common.BTN_START
+            assert table.to_keyboard_map().get_cloned_str("quick_save") == .Some("F5")
+        }
+        .Err(_) => assert false,
+    }
+    let bad: std.Map<str, str> = std.Map.new()
+    bad.insert("nope", "x")
+    match from_keyboard_map(bad) {
+        .Err(msg) => assert msg.contains("unknown action"),
+        .Ok(_) => assert false,
+    }
+    let min_json: BindingTable = expect_json("{\"keyboard\":{\"a\":\"x\"},\"gamepad\":{}}")
+    assert expect_kb(min_json, ["x"]).buttons == dust_common.BTN_A
+}
+
+test "edge detection triggers buttons and hotkeys only on press" {
+    let router: InputRouter = InputRouter.new(BindingTable.default())
+    let x_down: RawKeyboard = kb_of("x")
+    let none: RawKeyboard = RawKeyboard.new()
+    let pad: GamepadInput = GamepadInput.default()
+
+    let f1: InputFrame = router.poll(x_down, pad)
+    assert f1.input.buttons == dust_common.BTN_A
+    assert f1.pressed_buttons == dust_common.BTN_A
+    assert f1.released_buttons == 0u32
+    let f2: InputFrame = router.poll(x_down, pad)
+    assert f2.input.buttons == dust_common.BTN_A
+    assert f2.pressed_buttons == 0u32
+    assert f2.released_buttons == 0u32
+    let f3: InputFrame = router.poll(none, pad)
+    assert f3.input.buttons == 0u32
+    assert f3.pressed_buttons == 0u32
+    assert f3.released_buttons == dust_common.BTN_A
+    let f4: InputFrame = router.poll(x_down, pad)
+    assert f4.pressed_buttons == dust_common.BTN_A
+
+    let f5: RawKeyboard = kb_of("F5")
+    let h1: InputFrame = router.poll(f5, pad)
+    assert h1.hotkeys.len() == 1u64 && h1.hotkeys[0u64] is .QuickSave
+    let h2: InputFrame = router.poll(f5, pad)
+    assert h2.hotkeys.len() == 0u64
+    let h3: InputFrame = router.poll(none, pad)
+    assert h3.hotkeys.len() == 0u64
+    let h4: InputFrame = router.poll(f5, pad)
+    assert h4.hotkeys.len() == 1u64 && h4.hotkeys[0u64] is .QuickSave
+}
+
+test "chords require matching modifiers and support ctrl and meta" {
+    let table: BindingTable = BindingTable.default()
+    match BindingTable.set_keyboard(mut table, "quick_save", "Shift+F5") {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    match BindingTable.set_keyboard(mut table, "quick_load", "Ctrl+F9") {
+        .Ok(()) => {}
+        .Err(_) => assert false
+    }
+    match BindingTable.set_keyboard(mut table, "toggle_menu", "Meta+Ctrl+M") {
+        .Ok(()) => {}
+        .Err(_) => assert false
+    }
+    assert expect_kb(table, ["F5"]).hotkey_mask == 0u32
+    assert expect_kb(table, ["Shift+F5"]).hotkey_mask == HotkeyAction.bit(.QuickSave)
+    assert expect_kb(table, ["Shift+F5"]).hotkey_mask != 0u32
+    assert expect_kb(table, ["Ctrl+Shift+F5"]).hotkey_mask == 0u32
+    assert expect_kb(table, ["Ctrl+F9"]).hotkey_mask == HotkeyAction.bit(.QuickLoad)
+    assert expect_kb(table, ["Ctrl+Meta+M"]).hotkey_mask == HotkeyAction.bit(.ToggleMenu)
+    assert parse_chord("Shift+Shift+A").is_some()
+    assert parse_chord("Ctrl+").is_none()
+    assert parse_chord("nope+a").is_none()
+    assert parse_chord("Shift").is_none()
+    assert parse_chord("F25").is_none()
+    match parse_chord("meta+ctrl+shift+alt+X") {
+        .Some(chord) => assert Chord.format(chord) == "Shift+Ctrl+Alt+Meta+x"
+        .None => assert false
+    }
+}
+
+test "gamepad default mapping covers buttons dpad triggers and reject remap" {
+    let table: BindingTable = BindingTable.default()
+    let pad: GamepadInput = GamepadInput.default()
+    pad.buttons = dust_common.BTN_A | dust_common.BTN_Y | dust_common.BTN_UP | dust_common.BTN_START
+    let r: Resolution = resolve_gamepad(table, pad)
+    assert (r.buttons & dust_common.BTN_A) != 0u32
+    assert (r.buttons & dust_common.BTN_Y) != 0u32
+    assert (r.buttons & dust_common.BTN_UP) != 0u32
+    assert (r.buttons & dust_common.BTN_START) != 0u32
+    assert (r.buttons & dust_common.BTN_B) == 0u32
+
+    let trig: GamepadInput = GamepadInput.default()
+    trig.lt = 15000i16
+    assert resolve_gamepad(table, trig).buttons == 0u32
+    trig.lt = 16384i16
+    assert resolve_gamepad(table, trig).buttons == dust_common.BTN_ZL
+    trig.lt = 0i16
+    trig.rt = 20000i16
+    assert resolve_gamepad(table, trig).buttons == dust_common.BTN_ZR
+    trig.rt = 0i16
+    trig.buttons = dust_common.BTN_ZR
+    assert resolve_gamepad(table, trig).buttons == dust_common.BTN_ZR
+
+    let remapped: BindingTable = BindingTable.default()
+    match BindingTable.set_gamepad(mut remapped, "a", "button:y") {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    match BindingTable.set_gamepad(mut remapped, "b", "trigger:zr") {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    let p2: GamepadInput = GamepadInput.default()
+    p2.buttons = dust_common.BTN_Y
+    assert (resolve_gamepad(remapped, p2).buttons & dust_common.BTN_A) != 0u32
+    let p3: GamepadInput = GamepadInput.default()
+    p3.rt = 20000i16
+    assert (resolve_gamepad(remapped, p3).buttons & dust_common.BTN_B) != 0u32
+}
+
+test "gamepad axes deadzone and input state axes" {
+    let table: BindingTable = BindingTable.default()
+    match BindingTable.set_gamepad(mut table, "a", "axis:lx-") {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    match BindingTable.set_gamepad(mut table, "b", "axis:ly+") {
+        .Ok(()) => {}
+        .Err(_) => assert false,
+    }
+    let pad: GamepadInput = GamepadInput.default()
+    pad.lx = -4000i16
+    pad.ly = 4000i16
+    assert resolve_gamepad(table, pad).buttons == 0u32
+    pad.lx = -4001i16
+    pad.ly = 4001i16
+    assert resolve_gamepad(table, pad).buttons == (dust_common.BTN_A | dust_common.BTN_B)
+    pad.lx = 8000i16
+    pad.ly = -8000i16
+    assert resolve_gamepad(table, pad).buttons == 0u32
+    assert resolve_gamepad_deadzone(table, pad, 10000i16).buttons == 0u32
+
+    let router: InputRouter = InputRouter.new(table)
+    let p: GamepadInput = GamepadInput { lx: 3000i16, ly: 20000i16, rx: -5000i16, ry: 4000i16 }
+    let f: InputFrame = router.poll(RawKeyboard.new(), p)
+    assert f.input.lx == 0i16
+    assert f.input.ly == 20000i16
+    assert f.input.rx == -5000i16
+    assert f.input.ry == 0i16
+    assert apply_deadzone(4000i16, 4000i16) == 0i16
+    assert apply_deadzone(-4001i16, 4000i16) == -4001i16
+    assert apply_deadzone(1234i16, -5i16) == 1234i16
+}
+
+test "router combines keyboard gamepad and resets edge state" {
+    let router: InputRouter = InputRouter.new(BindingTable.default())
+    let keys: RawKeyboard = kb_with(["x", "F5"])
+    let pad: GamepadInput = GamepadInput.default()
+    pad.buttons = dust_common.BTN_B
+    pad.rx = 9000i16
+    let f: InputFrame = router.poll(keys, pad)
+    assert f.input.buttons == (dust_common.BTN_A | dust_common.BTN_B)
+    assert f.pressed_buttons == (dust_common.BTN_A | dust_common.BTN_B)
+    assert f.hotkeys.len() == 1u64 && f.hotkeys[0u64] is .QuickSave
+    assert f.input.rx == 9000i16
+    router.reset()
+    let again: InputFrame = router.poll(keys, pad)
+    assert again.pressed_buttons == (dust_common.BTN_A | dust_common.BTN_B)
+    assert again.hotkeys.len() == 1u64 && again.hotkeys[0u64] is .QuickSave
+}
+
+test "key parsing normalizes names and rejects bad keys" {
+    assert Key.from_name("ENTER") is .Some(.Enter)
+    assert Key.from_name("esc") is .Some(.Escape)
+    assert Key.from_name("F5") is .Some(.F { n: 5u8 })
+    assert Key.from_name("f24") is .Some(.F { n: 24u8 })
+    assert Key.from_name("A").is_some()
+    assert Key.from_name("space") is .Some(.Space)
+    assert Key.from_name("super") is .Some(.Meta)
+    assert Key.from_name("Ctrl").is_some()
+    assert Key.from_name("").is_none()
+    assert Key.from_name("bogus").is_none()
+    assert DsButton.from_name("ZL") is .Some(.ZL)
+    assert DsButton.from_name("debug") is .Some(.Debug)
+    assert DsButton.from_name("nope").is_none()
+    assert Action.from_name("quick_save") is .Some(.Hotkey { hotkey: .QuickSave })
+    assert Action.from_name("A") is .Some(.Button { button: .A })
+    assert Action.from_name("nope").is_none()
+    assert parse_gamepad_source("button:Y") is .Some(.Button { button: .Y })
+    assert parse_gamepad_source("dpad:left") is .Some(.Dpad { dir: .Left })
+    assert parse_gamepad_source("dpad:a").is_none()
+    assert parse_gamepad_source("axis:ry-") is .Some(.Axis { axis: .RightY, positive: false })
+    assert parse_gamepad_source("axis:zz+").is_none()
+    assert parse_gamepad_source("trigger:zr") is .Some(.Trigger { trigger: .Right })
+    assert parse_gamepad_source("trigger:z").is_none()
+    assert parse_gamepad_source("bogus:a").is_none()
+}

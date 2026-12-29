@@ -1,11 +1,15 @@
 namespace dust_desktop_control
 
-// Headless host: JSON-RPC 2.0 line-framed over stdio by default, or an AF_UNIX
-// stream socket when --socket <path> / DUST_CONTROL_SOCKET is configured.
+// Headless host: JSON-RPC 2.0 line-framed over stdio by default, an AF_UNIX
+// stream socket with --socket <path> / DUST_CONTROL_SOCKET, MCP over stdio
+// with --mcp, or an HTTP/1.1 loopback server with --http <port>.
 
 pub struct ServerConfig {
     pub socket_path: str = ""
     pub use_socket: bool = false
+    pub use_mcp: bool = false
+    pub use_http: bool = false
+    pub http_port: u32 = 0u32
     pub help: bool = false
     pub error: str = ""
 }
@@ -20,6 +24,9 @@ pub fn parse_server_args(args: [str], env_socket: Option<str>) -> ServerConfig {
     let cfg: ServerConfig = ServerConfig {
         socket_path: ""
         use_socket: false
+        use_mcp: false
+        use_http: false
+        http_port: 0u32
         help: false
         error: ""
     }
@@ -56,6 +63,35 @@ pub fn parse_server_args(args: [str], env_socket: Option<str>) -> ServerConfig {
                 cfg.socket_path = path
                 cfg.use_socket = true
             }
+        } else if arg == "--mcp" || arg == "--mcp-stdio" {
+            cfg.use_mcp = true
+        } else if arg == "--http" {
+            if i + 1u64 >= args.len() {
+                set_config_error(mut cfg, "error: missing value after --http")
+            } else {
+                i = i + 1u64
+                let raw: str = args[i].clone()
+                match parse_http_port(raw) {
+                    .Some(port) => {
+                        cfg.http_port = port
+                        cfg.use_http = true
+                    }
+                    .None => {
+                        set_config_error(mut cfg, "error: invalid --http port: ${raw}")
+                    }
+                }
+            }
+        } else if arg.starts_with("--http=") {
+            let raw: str = arg[7u64..arg.len()].clone()
+            match parse_http_port(raw) {
+                .Some(port) => {
+                    cfg.http_port = port
+                    cfg.use_http = true
+                }
+                .None => {
+                    set_config_error(mut cfg, "error: invalid --http port: ${raw}")
+                }
+            }
         } else if arg == "--help" || arg == "-h" {
             cfg.help = true
         } else if arg.starts_with("-") {
@@ -65,22 +101,33 @@ pub fn parse_server_args(args: [str], env_socket: Option<str>) -> ServerConfig {
         }
         i = i + 1u64
     }
+    if cfg.use_mcp && cfg.use_socket {
+        set_config_error(mut cfg, "error: --mcp cannot be combined with --socket")
+    }
+    if cfg.use_http && cfg.use_socket {
+        set_config_error(mut cfg, "error: --http cannot be combined with --socket")
+    }
+    if cfg.use_http && cfg.use_mcp {
+        set_config_error(mut cfg, "error: --http cannot be combined with --mcp")
+    }
     cfg
 }
 
 pub fn usage_text() -> str {
-    "usage: dust_desktop_control [--socket <path>]\n  default: JSON-RPC 2.0 over stdio\n  --socket <path> or DUST_CONTROL_SOCKET=<path>: AF_UNIX line-framed server"
+    "usage: dust_desktop_control [--socket <path>] [--mcp|--mcp-stdio] [--http <port>]\n  default: JSON-RPC 2.0 over stdio\n  --mcp or --mcp-stdio: MCP (Model Context Protocol) over stdio\n  --socket <path> or DUST_CONTROL_SOCKET=<path>: AF_UNIX line-framed server\n  --http <port>: HTTP/1.1 loopback server (POST /rpc, GET /health, GET /events)"
 }
 
 pub struct LineFramer {
     pub buf: std.bytes.Bytes
     pub pos: u64
+    pub scan: u64
 }
 
 pub fn LineFramer.new() -> LineFramer {
     LineFramer {
         buf: std.bytes.Bytes.with_capacity(4096u64)
         pos: 0u64
+        scan: 0u64
     }
 }
 
@@ -92,11 +139,14 @@ pub fn LineFramer.push(mut f: LineFramer, data: [u8]) {
 
 pub fn LineFramer.pop(mut f: LineFramer) -> Option<str> {
     let view: [u8] = f.buf.view_of()
-    match find_newline(view, f.pos) {
+    let from: u64 = if f.scan > f.pos { f.scan } else { f.pos }
+    match find_newline(view, from) {
         .None => {
+            f.scan = view.len()
             if f.pos > 65536u64 && f.pos < f.buf.len() {
                 let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(f.buf.len() - f.pos)
                 rest.push_bytes(view[f.pos..f.buf.len()])
+                f.scan = f.scan - f.pos
                 f.buf = rest
                 f.pos = 0u64
             }
@@ -106,14 +156,17 @@ pub fn LineFramer.pop(mut f: LineFramer) -> Option<str> {
             let end: u64 = if nl > f.pos && view[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
             let line: str = decode_line(view[f.pos..end])
             f.pos = nl + 1u64
+            f.scan = f.pos
             if f.pos >= f.buf.len() {
                 f.buf.clear()
                 f.pos = 0u64
+                f.scan = 0u64
             } else if f.pos > 65536u64 {
                 let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(f.buf.len() - f.pos)
                 rest.push_bytes(view[f.pos..f.buf.len()])
                 f.buf = rest
                 f.pos = 0u64
+                f.scan = 0u64
             }
             .Some(line)
         }
@@ -124,12 +177,19 @@ pub fn LineFramer.take_final(mut f: LineFramer) -> Option<str> {
     if f.pos >= f.buf.len() {
         f.buf.clear()
         f.pos = 0u64
+        f.scan = 0u64
         return .None
     }
     let view: [u8] = f.buf.view_of()
-    let line: str = decode_line(view[f.pos..f.buf.len()])
+    let end: u64 = if f.buf.len() > f.pos && view[f.buf.len() - 1u64] == 13u8 {
+        f.buf.len() - 1u64
+    } else {
+        f.buf.len()
+    }
+    let line: str = decode_line(view[f.pos..end])
     f.buf.clear()
     f.pos = 0u64
+    f.scan = 0u64
     .Some(line)
 }
 
@@ -161,11 +221,19 @@ fn write_socket_line(client_fd: i32, s: str) -> bool needs { UdsHost } {
     uds_write(client_fd, bytes.view_of()) == bytes.len().to_i64()
 }
 
-pub fn run_stdio<T: Session>(mut session: T) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+fn handle_stdio_line<T: Session>(mut session: T, line: str, mcp: bool) -> Option<str> needs { std.sys.Fs } {
+    if mcp {
+        handle_mcp_line(mut session, line)
+    } else {
+        handle_line(mut session, line)
+    }
+}
+
+fn run_stdio_mode<T: Session>(mut session: T, mcp: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let framer: LineFramer = LineFramer.new()
     while Session.is_running(session) {
         while framer.pop() is .Some(line) {
-            let reply: Option<str> = handle_line(mut session, line)
+            let reply: Option<str> = handle_stdio_line(mut session, line, mcp)
             if reply is .Some(out) {
                 let _ = write_line(out)
             }
@@ -183,7 +251,7 @@ pub fn run_stdio<T: Session>(mut session: T) -> u8 needs { std.sys.Stdio, std.sy
         }
         if got == 0u64 {
             if framer.take_final() is .Some(line) {
-                let reply: Option<str> = handle_line(mut session, line)
+                let reply: Option<str> = handle_stdio_line(mut session, line, mcp)
                 if reply is .Some(out) {
                     let _ = write_line(out)
                 }
@@ -191,7 +259,7 @@ pub fn run_stdio<T: Session>(mut session: T) -> u8 needs { std.sys.Stdio, std.sy
             return 0u8
         }
         while framer.pop() is .Some(line) {
-            let reply: Option<str> = handle_line(mut session, line)
+            let reply: Option<str> = handle_stdio_line(mut session, line, mcp)
             if reply is .Some(out) {
                 let _ = write_line(out)
             }
@@ -201,6 +269,14 @@ pub fn run_stdio<T: Session>(mut session: T) -> u8 needs { std.sys.Stdio, std.sy
         }
     }
     0u8
+}
+
+pub fn run_stdio<T: Session>(mut session: T) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    run_stdio_mode(mut session, false)
+}
+
+pub fn run_mcp_stdio<T: Session>(mut session: T) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    run_stdio_mode(mut session, true)
 }
 
 fn serve_socket_client<T: Session>(mut session: T, client_fd: i32) needs { UdsHost, std.sys.Fs } {
@@ -254,7 +330,7 @@ pub fn run_socket<T: Session>(mut session: T, path: str) -> u8 needs { UdsHost, 
     if failed { 1u8 } else { 0u8 }
 }
 
-fn run_cli() -> u8 needs { UdsHost, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+fn run_cli() -> u8 needs { UdsHost, HttpHost, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args: Vec<str> = std.os.args()
     let env_socket: Option<str> = std.sys.Env.var("DUST_CONTROL_SOCKET")
     let cfg: ServerConfig = parse_server_args(args.view_of(), env_socket)
@@ -267,8 +343,14 @@ fn run_cli() -> u8 needs { UdsHost, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0u8
     }
     let session: DustSession = DustSession.new()
+    if cfg.use_http {
+        return run_http(mut session, cfg.http_port)
+    }
     if cfg.use_socket {
         return run_socket(mut session, cfg.socket_path)
+    }
+    if cfg.use_mcp {
+        return run_mcp_stdio(mut session)
     }
     run_stdio(mut session)
 }
@@ -278,7 +360,9 @@ pub fn main() -> u8 {
         provide { std.sys.SystemStdio } {
             provide { std.sys.SystemEnv } {
                 provide { UdsHost } {
-                    run_cli()
+                    provide { HttpHost } {
+                        run_cli()
+                    }
                 }
             }
         }

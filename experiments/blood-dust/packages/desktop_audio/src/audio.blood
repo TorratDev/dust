@@ -6,8 +6,23 @@ pub extern service DesktopAudio {
     fn desktop_audio_queue_p(@ptr samples: [i16], sample_count: u64) -> i32 = "desktop_audio_queue"
     fn desktop_audio_queued_bytes() -> u64 = "desktop_audio_queued_bytes"
     fn desktop_audio_underrun_count() -> u64 = "desktop_audio_underrun_count"
+    fn desktop_audio_set_volume(volume_milli: i32) = "desktop_audio_set_volume"
+    fn desktop_audio_set_muted(muted: i32) = "desktop_audio_set_muted"
+    fn desktop_audio_set_paused(paused: i32) = "desktop_audio_set_paused"
+    fn desktop_audio_paused() -> i32 = "desktop_audio_paused"
+    fn desktop_audio_set_fast_forward(fast: i32) = "desktop_audio_set_fast_forward"
+    fn desktop_audio_fast_forward() -> i32 = "desktop_audio_fast_forward"
     fn desktop_audio_set_drift_ppm(ppm: i32) = "desktop_audio_set_drift_ppm"
     fn desktop_audio_set_adjust(dc_offset: i32, gain_shift: i32) = "desktop_audio_set_adjust"
+    fn desktop_audio_queued_frames() -> u64 = "desktop_audio_queued_frames"
+    fn desktop_audio_capacity_frames() -> u64 = "desktop_audio_capacity_frames"
+    fn desktop_audio_overflow_count() -> u64 = "desktop_audio_overflow_count"
+    fn desktop_audio_dropped_frames() -> u64 = "desktop_audio_dropped_frames"
+    fn desktop_audio_latency_ms() -> u32 = "desktop_audio_latency_ms"
+    fn desktop_audio_sample_rate() -> u32 = "desktop_audio_sample_rate"
+    fn desktop_audio_volume_milli() -> i32 = "desktop_audio_volume_milli"
+    fn desktop_audio_muted() -> i32 = "desktop_audio_muted"
+    fn desktop_audio_drift_ppm() -> i32 = "desktop_audio_drift_ppm"
 }
 
 // Opens the host stream. Returns 0 on success or a negative error code.
@@ -40,6 +55,44 @@ pub fn underrun_count() -> u64 needs { DesktopAudio } {
     DesktopAudio.desktop_audio_underrun_count()
 }
 
+// Sets output volume in milli-units (0..2000 = 0..200%), clamped. The C writer
+// ramps gain to avoid clicks. Mute overrides volume with the same ramp.
+pub fn set_volume(volume_milli: i32) needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_set_volume(clamp_volume_milli(volume_milli))
+}
+
+pub fn set_muted(muted: bool) needs { DesktopAudio } {
+    let flag: i32 = if muted { 1i32 } else { 0i32 }
+    DesktopAudio.desktop_audio_set_muted(flag)
+}
+
+pub fn volume_milli() -> i32 needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_volume_milli()
+}
+
+pub fn muted() -> bool needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_muted() != 0i32
+}
+
+pub fn set_paused(paused: bool) needs { DesktopAudio } {
+    let flag: i32 = if paused { 1i32 } else { 0i32 }
+    DesktopAudio.desktop_audio_set_paused(flag)
+}
+
+pub fn paused() -> bool needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_paused() != 0i32
+}
+
+// Fast-forward mutes output while continuing to drain queued frames.
+pub fn set_fast_forward(fast: bool) needs { DesktopAudio } {
+    let flag: i32 = if fast { 1i32 } else { 0i32 }
+    DesktopAudio.desktop_audio_set_fast_forward(flag)
+}
+
+pub fn fast_forward() -> bool needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_fast_forward() != 0i32
+}
+
 pub fn set_drift_ppm(ppm: i32) needs { DesktopAudio } {
     DesktopAudio.desktop_audio_set_drift_ppm(ppm)
 }
@@ -52,4 +105,21 @@ pub fn set_adjust(dc_offset: i32, gain_shift: i32) needs { DesktopAudio } {
 // into centred S16 by subtracting 512 and shifting left 6.
 pub fn set_ds_adjust() needs { DesktopAudio } {
     DesktopAudio.desktop_audio_set_adjust(DS_DC_OFFSET, DS_GAIN_SHIFT)
+}
+
+pub fn stats() -> AudioStats needs { DesktopAudio } {
+    AudioStats {
+        queued_frames: DesktopAudio.desktop_audio_queued_frames()
+        capacity_frames: DesktopAudio.desktop_audio_capacity_frames()
+        underruns: DesktopAudio.desktop_audio_underrun_count()
+        overflows: DesktopAudio.desktop_audio_overflow_count()
+        dropped_frames: DesktopAudio.desktop_audio_dropped_frames()
+        latency_ms: DesktopAudio.desktop_audio_latency_ms()
+        sample_rate: DesktopAudio.desktop_audio_sample_rate()
+        volume_milli: DesktopAudio.desktop_audio_volume_milli()
+        muted: DesktopAudio.desktop_audio_muted() != 0i32
+        drift_ppm: DesktopAudio.desktop_audio_drift_ppm()
+        paused: DesktopAudio.desktop_audio_paused() != 0i32
+        fast_forward: DesktopAudio.desktop_audio_fast_forward() != 0i32
+    }
 }

@@ -183,6 +183,9 @@ fn fill_slot_at(slots: TripleShared, idx: u64, mut core: dust_ds.DsCore, input: 
     }
 }
 
+// Bound pacing sleeps so a stop request wakes the worker promptly even at low frame caps.
+priv const WORKER_WAIT_SLICE_NS: u64 = 1_000_000u64
+
 pub fn worker_main(move args: WorkerArgs) -> u64 needs { std.sys.Clock } {
     let core: dust_ds.DsCore = args.core
     let slots: TripleShared = args.slots
@@ -192,12 +195,13 @@ pub fn worker_main(move args: WorkerArgs) -> u64 needs { std.sys.Clock } {
     let seq: u64 = 0u64
     let next_tick: u64 = std.sys.Clock.now()
     while !done {
-        let stop: bool = std.sync.Shared.with_mutex(slots.ctrl, { c => c.stop })
+        let (stop, inp, back): (bool, dust_common.InputState, u64) =
+            std.sync.Shared.with_mutex(slots.ctrl, { c =>
+                (c.stop, c.input, c.indices.worker_back())
+            })
         if stop {
             done = true
         } else {
-            let inp: dust_common.InputState = std.sync.Shared.with_mutex(slots.ctrl, { c => c.input })
-            let back: u64 = std.sync.Shared.with_mutex(slots.ctrl, { c => c.indices.worker_back() })
             seq = seq + 1u64
             fill_slot_at(slots, back, mut core, inp, seq)
             std.sync.Shared.with_mutex(slots.ctrl, { mut c => c.indices.worker_publish() })
@@ -206,7 +210,20 @@ pub fn worker_main(move args: WorkerArgs) -> u64 needs { std.sys.Clock } {
                 next_tick = next_tick + interval_ns
                 let now: u64 = std.sys.Clock.now()
                 if now < next_tick {
-                    std.sys.Clock.sleep(std.time.nanos(next_tick - now))
+                    let cur: u64 = now
+                    while cur < next_tick {
+                        let stop_now: bool = std.sync.Shared.with_mutex(slots.ctrl, { c => c.stop })
+                        if stop_now {
+                            break
+                        }
+                        let remain: u64 = next_tick - cur
+                        let slice: u64 = if remain > WORKER_WAIT_SLICE_NS { WORKER_WAIT_SLICE_NS } else { remain }
+                        std.sys.Clock.sleep(std.time.nanos(slice))
+                        cur = std.sys.Clock.now()
+                    }
+                    if cur >= next_tick && cur - next_tick > interval_ns {
+                        next_tick = cur
+                    }
                 } else if now - next_tick > interval_ns {
                     next_tick = now
                 }

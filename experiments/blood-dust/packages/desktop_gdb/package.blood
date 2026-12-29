@@ -1,0 +1,23 @@
+Package {
+    name: "desktop_gdb"
+    version: "0.1.0"
+    entry: "dust_desktop_gdb.main"
+    caps: [.Fs, .Stdio, .Env]
+    ffi: Ffi {
+        symbols: [
+            "gdb_socket_listen",
+            "gdb_socket_accept",
+            "gdb_fd_read",
+            "gdb_fd_write",
+            "gdb_fd_close",
+        ]
+        common: Link {
+            c_sources: ["c/gdb_socket.c"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+    deps: [
+        Dep { name: "dust_common" }
+        Dep { name: "dust_ds" }
+    ]
+}

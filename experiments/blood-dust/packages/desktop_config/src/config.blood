@@ -18,6 +18,10 @@ pub const DEFAULT_SAVES_DIR: str = "saves"
 pub const DEFAULT_STATES_DIR: str = "states"
 pub const DEFAULT_FIRMWARE_DIR: str = "firmware"
 pub const DEFAULT_AGENT_SOCKET: str = "/tmp/dust-agent.sock"
+pub const CONFIG_VERSION: u32 = 1u32
+pub const GAME_CONFIGS_SUBDIR: str = "configs"
+pub const GAME_CONFIG_FILE_EXT: str = ".json"
+pub const GAME_CONFIG_KEY_MAX_BYTES: u64 = 128u64
 
 @derive(std.Eq, std.Show, Copy)
 pub enum Origin {
@@ -28,6 +32,7 @@ pub enum Origin {
 
 @derive(std.Json)
 pub struct Config {
+    pub version: u32 = CONFIG_VERSION
     pub paths: PathsConfig = PathsConfig {}
     pub ui: UiConfig = UiConfig {}
     pub audio: AudioConfig = AudioConfig {}
@@ -86,6 +91,7 @@ pub struct AgentConfig {
 
 @derive(std.Json)
 pub struct GameOverride {
+    pub version: u32 = CONFIG_VERSION
     @std.Json(omit_empty: true) pub paths: Option<PathsOverride> = .None
     @std.Json(omit_empty: true) pub ui: Option<UiOverride> = .None
     @std.Json(omit_empty: true) pub audio: Option<AudioOverride> = .None
@@ -224,6 +230,7 @@ fn clean_bindings(src: std.Map<str, str>) -> std.Map<str, str> {
 
 pub fn Config.validated(c: Config) -> Config {
     Config {
+        version: CONFIG_VERSION
         paths: PathsConfig {
             rom_dir: path_or_default(c.paths.rom_dir, DEFAULT_ROM_DIR)
             saves_dir: path_or_default(c.paths.saves_dir, DEFAULT_SAVES_DIR)
@@ -478,21 +485,91 @@ pub fn ResolvedConfig.key_binding_origin(c: ResolvedConfig, action: str) -> Opti
     c.input.origins.get_cloned_str(action)
 }
 
+pub fn migrate_config(config: Config) -> Result<Config, str> {
+    if config.version > CONFIG_VERSION {
+        return .Err("unsupported config version ${config.version}; latest supported is ${CONFIG_VERSION}")
+    }
+    let out: Config = config.clone()
+    out.version = CONFIG_VERSION
+    .Ok(out)
+}
+
 pub fn encode_config(config: Config) -> str {
     std.json.encode_pretty(config.validated())
 }
 
 pub fn parse_config(text: str) -> Result<Config, str> {
-    let config: Config = try {
+    let raw: Config = try {
         std.json.decode<Config>(text)?
     } catch {
         e => return .Err(e.format())
     }
+    let config: Config = match migrate_config(raw) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
     .Ok(config.validated())
 }
 
+pub fn expand_path(path: str, home: str, cwd: str) -> str {
+    let p: str = std.text.trim(path)
+    if p.len == 0u64 {
+        return ""
+    }
+    let h: str = std.text.trim(home)
+    let expanded: str = p.clone()
+    if p == "~" {
+        if h.len == 0u64 { return p }
+        expanded = h.clone()
+    } else if p.starts_with("~/") {
+        if h.len == 0u64 { return p }
+        let rest: str = p[2u64..p.len()].clone()
+        expanded = std.path.join(h, rest)
+    }
+    if expanded.starts_with("/") {
+        return std.path.normalize(expanded)
+    }
+    let base: str = std.text.trim(cwd)
+    if base.len == 0u64 {
+        return std.path.normalize(expanded)
+    }
+    std.path.normalize(std.path.join(base, expanded))
+}
+
+pub fn resolve_config_paths(cfg: Config, home: str, base_dir: str) -> PathsConfig {
+    PathsConfig {
+        rom_dir: expand_path(cfg.paths.rom_dir, home, base_dir)
+        saves_dir: expand_path(cfg.paths.saves_dir, home, base_dir)
+        states_dir: expand_path(cfg.paths.states_dir, home, base_dir)
+        firmware_dir: expand_path(cfg.paths.firmware_dir, home, base_dir)
+    }
+}
+
+pub fn config_dir_for(env_home: str, xdg_config_home: str) -> str {
+    let xdg: str = std.text.trim(xdg_config_home)
+    if xdg.len > 0u64 {
+        return std.path.normalize(std.path.join(xdg, "dust"))
+    }
+    let home: str = std.text.trim(env_home)
+    if home.len > 0u64 {
+        return std.path.normalize(std.path.join(home, ".config/dust"))
+    }
+    "dust"
+}
+
 pub fn encode_game_override(game: GameOverride) -> str {
-    std.json.encode_pretty(game)
+    let out: GameOverride = game.clone()
+    out.version = CONFIG_VERSION
+    std.json.encode_pretty(out)
+}
+
+pub fn migrate_game_override(game: GameOverride) -> Result<GameOverride, str> {
+    if game.version > CONFIG_VERSION {
+        return .Err("unsupported game override version ${game.version}; latest supported is ${CONFIG_VERSION}")
+    }
+    let out: GameOverride = game.clone()
+    out.version = CONFIG_VERSION
+    .Ok(out)
 }
 
 pub fn parse_game_override(text: str) -> Result<GameOverride, str> {
@@ -501,7 +578,7 @@ pub fn parse_game_override(text: str) -> Result<GameOverride, str> {
     } catch {
         e => return .Err(e.format())
     }
-    .Ok(game)
+    migrate_game_override(game)
 }
 
 priv fn read_config_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
@@ -536,15 +613,498 @@ pub fn load_config(path: str) -> Result<Config, str> needs { std.sys.Fs } {
     parse_config(text)
 }
 
-pub fn save_game_override(path: str, game: GameOverride) -> Result<(), str> needs { std.sys.Fs } {
+pub struct LoadOutcome {
+    pub config: Config
+    pub error: Option<str>
+    pub backup_path: Option<str>
+}
+
+pub fn load_with_recovery(path: str) -> LoadOutcome needs { std.sys.Fs } {
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return LoadOutcome {
+            config: Config.default()
+            error: .Some("failed to access config file: ${path}")
+            backup_path: .None
+        },
+    }
+    if !present {
+        return LoadOutcome {
+            config: Config.default()
+            error: .None
+            backup_path: .None
+        }
+    }
+    match load_config(path) {
+        .Ok(cfg) => LoadOutcome {
+            config: cfg
+            error: .None
+            backup_path: .None
+        }
+        .Err(message) => {
+            let raw: Vec<u8> = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                std.sys.IoError { .. } => return LoadOutcome {
+                    config: Config.default()
+                    error: .Some(message)
+                    backup_path: .None
+                },
+            }
+            let backup: str = "${path}.bak"
+            try {
+                std.sys.Fs.write_atomic(backup, raw.view_of())?
+            } catch {
+                std.sys.IoError { .. } => return LoadOutcome {
+                    config: Config.default()
+                    error: .Some(message)
+                    backup_path: .None
+                },
+            }
+            let cleanup_error: Option<str> = try {
+                std.sys.Fs.remove(path)?
+                .None
+            } catch {
+                std.sys.IoError { .. } => .Some("failed to remove corrupt config file: ${path}")
+            }
+            let error_text: str = match cleanup_error {
+                .Some(extra) => "${message}; ${extra}"
+                .None => message
+            }
+            LoadOutcome {
+                config: Config.default()
+                error: .Some(error_text)
+                backup_path: .Some(backup)
+            }
+        }
+    }
+}
+
+pub fn resolve_config_for_game(global_cfg: Config, game: GameOverride) -> ResolvedConfig {
+    resolve(global_cfg, game)
+}
+
+@derive(std.Eq, std.Show)
+pub struct GameConfigKey {
+    pub value: str
+}
+
+pub fn GameConfigKey.file_name(k: GameConfigKey) -> str {
+    "${k.value}${GAME_CONFIG_FILE_EXT}"
+}
+
+priv fn key_has_traversal(path: str) -> bool {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= path.len() {
+        let at_end: bool = i == path.len()
+        let sep: bool = !at_end && (path.byte(i) == 47u8 || path.byte(i) == 92u8)
+        if at_end || sep {
+            let seg_len: u64 = i - start
+            if seg_len == 2u64 && path.byte(start) == 46u8 && path.byte(start + 1u64) == 46u8 {
+                return true
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sanitize_key_component(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let pending_sep: bool = false
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        let keep: bool = (lower >= 97u8 && lower <= 122u8)
+            || (lower >= 48u8 && lower <= 57u8)
+            || lower == 45u8
+            || lower == 95u8
+        if keep {
+            if pending_sep && out.len() > 0u64 {
+                let prev: u8 = out.view_of()[out.len() - 1u64]
+                if prev != 95u8 && prev != 45u8 {
+                    out.push_byte(95u8)
+                }
+            }
+            pending_sep = false
+            out.push_byte(lower)
+        } else {
+            pending_sep = out.len() > 0u64
+        }
+    }
+    let raw_out: [u8] = out.view_of()
+    let start: u64 = 0u64
+    while start < raw_out.len() && (raw_out[start] == 95u8 || raw_out[start] == 45u8) {
+        start = start + 1u64
+    }
+    let last: u64 = raw_out.len()
+    while last > start && (raw_out[last - 1u64] == 95u8 || raw_out[last - 1u64] == 45u8) {
+        last = last - 1u64
+    }
+    if last <= start {
+        return ""
+    }
+    let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(last - start)
+    for i in start..last {
+        clean.push_byte(raw_out[i])
+    }
+    std.bytes.to_str(clean.view_of()) ?? ""
+}
+
+pub fn GameConfigKey.parse(raw: str) -> Result<GameConfigKey, str> {
+    if raw.len == 0u64 {
+        return .Err("game config key is empty")
+    }
+    if raw.len > GAME_CONFIG_KEY_MAX_BYTES {
+        return .Err("game config key is too long")
+    }
+    if raw.contains("/") || raw.contains("\\") || raw.contains("..") {
+        return .Err("game config key must not contain path separators or '..'")
+    }
+    let first: u8 = raw.byte(0u64)
+    let last: u8 = raw.byte(raw.len - 1u64)
+    if first == 95u8 || first == 45u8 || last == 95u8 || last == 45u8 {
+        return .Err("game config key must not start or end with '_' or '-'")
+    }
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        let ok: bool = (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+        if !ok {
+            return .Err("game config key contains invalid character")
+        }
+    }
+    .Ok(GameConfigKey { value: raw.clone() })
+}
+
+pub fn GameConfigKey.from_game_code(code: str) -> Result<GameConfigKey, str> {
+    let raw: str = std.text.trim(code)
+    if raw.len == 0u64 {
+        return .Err("game config key is empty")
+    }
+    if has_nul(raw) || raw.contains("/") || raw.contains("\\") || key_has_traversal(raw) {
+        return .Err("game config key must not contain path separators or '..'")
+    }
+    let clean: str = sanitize_key_component(raw)
+    if clean.len == 0u64 {
+        return .Err("game config key has no usable characters")
+    }
+    if clean.len > GAME_CONFIG_KEY_MAX_BYTES {
+        return .Err("game config key is too long")
+    }
+    .Ok(GameConfigKey { value: clean })
+}
+
+pub fn GameConfigKey.from_rom_path(path: str) -> Result<GameConfigKey, str> {
+    let raw: str = std.text.trim(path)
+    if raw.len == 0u64 {
+        return .Err("rom path is empty")
+    }
+    if has_nul(raw) {
+        return .Err("rom path contains NUL")
+    }
+    if key_has_traversal(raw) {
+        return .Err("rom path must not contain '..' segments")
+    }
+    let name_start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 47u8 || b == 92u8 {
+            name_start = i + 1u64
+        }
+    }
+    let name: str = raw[name_start..raw.len()].clone()
+    if name.len == 0u64 || name == "." {
+        return .Err("rom path has no file name")
+    }
+    let stem_end: u64 = name.len()
+    let i: u64 = name.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if name.byte(i) == 46u8 {
+            if i > 0u64 {
+                stem_end = i
+            }
+            break
+        }
+    }
+    let stem: str = name[0u64..stem_end].clone()
+    let clean: str = sanitize_key_component(stem)
+    if clean.len == 0u64 {
+        return .Err("rom path has no usable key characters")
+    }
+    if clean.len > GAME_CONFIG_KEY_MAX_BYTES {
+        return .Err("game config key is too long")
+    }
+    .Ok(GameConfigKey { value: clean })
+}
+
+priv fn opt_text_present(value: Option<str>) -> bool {
+    match value {
+        .Some(s) => std.text.trim(s).len > 0u64
+        .None => false
+    }
+}
+
+priv fn paths_override_present(o: PathsOverride) -> bool {
+    opt_text_present(o.rom_dir)
+        || opt_text_present(o.saves_dir)
+        || opt_text_present(o.states_dir)
+        || opt_text_present(o.firmware_dir)
+}
+
+priv fn ui_override_present(o: UiOverride) -> bool {
+    o.scale.is_some() || o.integer_scale.is_some() || o.rotation.is_some() || o.show_fps.is_some()
+}
+
+priv fn audio_override_present(o: AudioOverride) -> bool {
+    o.enabled.is_some() || o.volume_percent.is_some() || o.buffer_ms.is_some()
+}
+
+priv fn emulation_override_present(o: EmulationOverride) -> bool {
+    o.vsync.is_some()
+        || o.frame_limit_hz.is_some()
+        || o.fast_forward.is_some()
+        || o.pause_on_focus_loss.is_some()
+}
+
+priv fn input_override_present(o: InputOverride) -> bool {
+    let keys = o.keyboard.keys_view()
+    let vals = o.keyboard.values_view()
+    for i in 0u64..keys.len() {
+        if std.text.trim(keys[i]).len > 0u64 && std.text.trim(vals[i]).len > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn debug_override_present(o: DebugOverride) -> bool {
+    o.debug_views.is_some()
+}
+
+priv fn agent_override_present(o: AgentOverride) -> bool {
+    o.enabled.is_some() || opt_text_present(o.socket_path)
+}
+
+pub fn game_override_is_empty(game: GameOverride) -> bool {
+    let has_paths: bool = match game.paths.clone() {
+        .Some(o) => paths_override_present(o)
+        .None => false
+    }
+    let has_ui: bool = match game.ui {
+        .Some(o) => ui_override_present(o)
+        .None => false
+    }
+    let has_audio: bool = match game.audio {
+        .Some(o) => audio_override_present(o)
+        .None => false
+    }
+    let has_emulation: bool = match game.emulation {
+        .Some(o) => emulation_override_present(o)
+        .None => false
+    }
+    let has_input: bool = match game.input.clone() {
+        .Some(o) => input_override_present(o)
+        .None => false
+    }
+    let has_debug: bool = match game.debug {
+        .Some(o) => debug_override_present(o)
+        .None => false
+    }
+    let has_agent: bool = match game.agent.clone() {
+        .Some(o) => agent_override_present(o)
+        .None => false
+    }
+    !(has_paths || has_ui || has_audio || has_emulation || has_input || has_debug || has_agent)
+}
+
+priv fn game_configs_dir(dir: str) -> Result<str, str> {
+    let root: str = std.text.trim(dir)
+    if root.len == 0u64 {
+        return .Err("game config directory is empty")
+    }
+    .Ok(std.path.join(root, GAME_CONFIGS_SUBDIR))
+}
+
+pub fn game_override_path(dir: str, key: GameConfigKey) -> Result<str, str> {
+    let valid: GameConfigKey = GameConfigKey.parse(key.value)?
+    let root: str = game_configs_dir(dir)?
+    .Ok(std.path.join(root, valid.file_name()))
+}
+
+pub fn save_game_override(dir: str, key: GameConfigKey, game: GameOverride) -> Result<(), str> needs { std.sys.Fs } {
+    let valid: GameConfigKey = GameConfigKey.parse(key.value)?
+    if game_override_is_empty(game) {
+        return delete_game_override(dir, valid)
+    }
+    let configs_dir: str = game_configs_dir(dir)?
+    try {
+        std.sys.Fs.make_dir_all(configs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create game config directory: ${configs_dir}"),
+    }
+    let path: str = std.path.join(configs_dir, valid.file_name())
     let text: str = encode_game_override(game)
     write_config_text(path, text)
 }
 
-pub fn load_game_override(path: str) -> Result<GameOverride, str> needs { std.sys.Fs } {
+pub fn load_game_override(dir: str, key: GameConfigKey) -> Result<GameOverride, str> needs { std.sys.Fs } {
+    let path: str = game_override_path(dir, key)?
     let text: str = match read_config_text(path) {
         .Ok(t) => t
         .Err(e) => return .Err(e)
     }
     parse_game_override(text)
+}
+
+pub fn delete_game_override(dir: str, key: GameConfigKey) -> Result<(), str> needs { std.sys.Fs } {
+    let path: str = game_override_path(dir, key)?
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to access game override file: ${path}"),
+    }
+    if !present {
+        return .Ok(())
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to delete game override file: ${path}"),
+    }
+    .Ok(())
+}
+
+pub struct GameOverrideEntry {
+    pub key: GameConfigKey
+    pub game: GameOverride
+}
+
+pub struct GameOverrideSkip {
+    pub file_name: str
+    pub error: str
+}
+
+pub struct GameOverrideList {
+    pub overrides: Vec<GameOverrideEntry>
+    pub skipped: Vec<GameOverrideSkip>
+}
+
+priv fn compare_str(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0u64
+    while i < n {
+        if ab[i] < bb[i] {
+            return .Less
+        }
+        if ab[i] > bb[i] {
+            return .Greater
+        }
+        i = i + 1u64
+    }
+    if ab.len < bb.len {
+        .Less
+    } else if ab.len > bb.len {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn list_game_overrides(dir: str) -> Result<GameOverrideList, str> needs { std.sys.Fs } {
+    let configs_dir: str = game_configs_dir(dir)?
+    let present: bool = try {
+        std.sys.Fs.exists(configs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to access game config directory: ${configs_dir}"),
+    }
+    let overrides: Vec<GameOverrideEntry> = []
+    let skipped: Vec<GameOverrideSkip> = []
+    if !present {
+        return .Ok(GameOverrideList { overrides: overrides, skipped: skipped })
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(configs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to list game config directory: ${configs_dir}"),
+    }
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name.clone()
+        if entries[i].hidden || name.starts_with(".") {
+            continue
+        }
+        if !name.ends_with(GAME_CONFIG_FILE_EXT) {
+            continue
+        }
+        match entries[i].kind {
+            .File => {}
+            _ => {
+                skipped.push(GameOverrideSkip {
+                    file_name: name.clone()
+                    error: "not a regular file"
+                })
+                continue
+            }
+        }
+        let stem: str = name[0u64..name.len() - GAME_CONFIG_FILE_EXT.len()].clone()
+        let key: GameConfigKey = match GameConfigKey.parse(stem) {
+            .Ok(k) => k
+            .Err(message) => {
+                skipped.push(GameOverrideSkip {
+                    file_name: name.clone()
+                    error: message
+                })
+                continue
+            }
+        }
+        let path: str = std.path.join(configs_dir, name)
+        let text: str = match read_config_text(path) {
+            .Ok(t) => t
+            .Err(message) => {
+                skipped.push(GameOverrideSkip {
+                    file_name: name.clone()
+                    error: message
+                })
+                continue
+            }
+        }
+        match parse_game_override(text) {
+            .Ok(game) => {
+                if !game_override_is_empty(game) {
+                    overrides.push(GameOverrideEntry {
+                        key: key
+                        game: game
+                    })
+                }
+            }
+            .Err(message) => skipped.push(GameOverrideSkip {
+                file_name: name.clone()
+                error: message
+            }),
+        }
+    }
+    overrides.sort_by(|a: GameOverrideEntry, b: GameOverrideEntry| -> std.Ordering {
+        compare_str(a.key.value, b.key.value)
+    })
+    skipped.sort_by(|a: GameOverrideSkip, b: GameOverrideSkip| -> std.Ordering {
+        compare_str(a.file_name, b.file_name)
+    })
+    .Ok(GameOverrideList { overrides: overrides, skipped: skipped })
 }

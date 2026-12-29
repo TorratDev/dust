@@ -1,0 +1,406 @@
+namespace desktop_debug
+
+// Safe debug editing over DsCore memory and CPU register state. Debug UI and
+// GDB-like clients use these validated wrappers instead of raw memory access.
+
+pub const DS_BIOS_BASE: u64 = 0x0000_0000u64
+pub const DS_BIOS_END: u64 = 0x0000_4000u64
+pub const DS_MAIN_RAM_END: u64 = DS_MAIN_RAM_BASE + dust_ds.DS_MAIN_RAM_SIZE
+pub const DS_SHARED_WRAM_BASE: u64 = 0x0300_0000u64
+pub const DS_SHARED_WRAM_END: u64 = 0x0300_8000u64
+pub const DS_ARM7_WRAM_BASE: u64 = 0x0380_0000u64
+pub const DS_ARM7_WRAM_END: u64 = 0x0381_0000u64
+pub const DS_IO_BASE: u64 = 0x0400_0000u64
+pub const DS_IO_END: u64 = 0x0400_1000u64
+pub const DS_ROM_BASE: u64 = 0x0800_0000u64
+pub const DS_ROM_END: u64 = 0x0A00_0000u64
+pub const DS_VRAM_END: u64 = DS_VRAM_BASE + dust_ds.DS_VRAM_SIZE
+pub const DS_OAM_END: u64 = DS_OAM_BASE + dust_ds.DS_OAM_SIZE
+pub const DS_HIGH_VECTOR_BASE: u64 = 0xFFFF_0000u64
+pub const DS_HIGH_VECTOR_END: u64 = 0xFFFF_1000u64
+
+pub const DEBUG_REG_COUNT: u64 = 17u64
+pub const DEBUG_REG_CPSR: u64 = 16u64
+// NZCVQ + I/F/T + mode bits; undefined CPSR bits are forced to zero.
+pub const DEBUG_CPSR_WRITE_MASK: u32 = 0xF800_00FFu32
+
+priv fn hex_fmt(v: u64, width: u64) -> str {
+    std.text.fmt_hex_u64(v, width)
+}
+
+priv fn in_region(addr: u64, len: u64, base: u64, end: u64) -> bool {
+    if addr < base || addr > end {
+        return false
+    }
+    len <= end - addr
+}
+
+priv fn check_32bit_range(addr: u64, len: u64) -> Result<(), str> {
+    if addr > 0xFFFF_FFFFu64 || len > 0x1_0000_0000u64
+        || len > 0x1_0000_0000u64 - addr {
+        return .Err("memory range 0x${hex_fmt(addr, 8u64)} len ${len} exceeds 32-bit address space")
+    }
+    .Ok(())
+}
+
+priv fn is_writable_region(addr: u64, len: u64) -> bool {
+    in_region(addr, len, DS_MAIN_RAM_BASE, DS_MAIN_RAM_END)
+        || in_region(addr, len, DS_SHARED_WRAM_BASE, DS_SHARED_WRAM_END)
+        || in_region(addr, len, DS_ARM7_WRAM_BASE, DS_ARM7_WRAM_END)
+        || in_region(addr, len, DS_PALETTE_BASE, DS_PALETTE_BASE + dust_ds.DS_PALETTE_SIZE)
+        || in_region(addr, len, DS_VRAM_BASE, DS_VRAM_END)
+        || in_region(addr, len, DS_OAM_BASE, DS_OAM_END)
+}
+
+priv fn in_span(addr: u64, base: u64, end: u64) -> bool {
+    addr >= base && addr < end
+}
+
+priv fn is_writable_span(addr: u64) -> bool {
+    in_span(addr, DS_MAIN_RAM_BASE, DS_MAIN_RAM_END)
+        || in_span(addr, DS_SHARED_WRAM_BASE, DS_SHARED_WRAM_END)
+        || in_span(addr, DS_ARM7_WRAM_BASE, DS_ARM7_WRAM_END)
+        || in_span(addr, DS_PALETTE_BASE, DS_PALETTE_BASE + dust_ds.DS_PALETTE_SIZE)
+        || in_span(addr, DS_VRAM_BASE, DS_VRAM_END)
+        || in_span(addr, DS_OAM_BASE, DS_OAM_END)
+}
+
+priv fn is_readable_span(addr: u64) -> bool {
+    is_writable_span(addr)
+        || in_span(addr, DS_BIOS_BASE, DS_BIOS_END)
+        || in_span(addr, DS_IO_BASE, DS_IO_END)
+        || in_span(addr, DS_HIGH_VECTOR_BASE, DS_HIGH_VECTOR_END)
+}
+
+priv fn is_readable_region(addr: u64, len: u64) -> bool {
+    is_writable_region(addr, len)
+        || in_region(addr, len, DS_BIOS_BASE, DS_BIOS_END)
+        || in_region(addr, len, DS_IO_BASE, DS_IO_END)
+        || in_region(addr, len, DS_HIGH_VECTOR_BASE, DS_HIGH_VECTOR_END)
+}
+
+priv fn region_label(addr: u64) -> str {
+    if addr >= DS_BIOS_BASE && addr < DS_BIOS_END { return "BIOS" }
+    if addr >= DS_MAIN_RAM_BASE && addr < DS_MAIN_RAM_END { return "main RAM" }
+    if addr >= DS_SHARED_WRAM_BASE && addr < DS_SHARED_WRAM_END { return "shared WRAM" }
+    if addr >= DS_ARM7_WRAM_BASE && addr < DS_ARM7_WRAM_END { return "ARM7 WRAM" }
+    if addr >= DS_IO_BASE && addr < DS_IO_END { return "I/O registers" }
+    if addr >= DS_PALETTE_BASE && addr < DS_PALETTE_BASE + dust_ds.DS_PALETTE_SIZE {
+        return "palette"
+    }
+    if addr >= DS_VRAM_BASE && addr < DS_VRAM_END { return "VRAM" }
+    if addr >= DS_OAM_BASE && addr < DS_OAM_END { return "OAM" }
+    if addr >= DS_ROM_BASE && addr < DS_ROM_END { return "ROM" }
+    if addr >= DS_HIGH_VECTOR_BASE && addr < DS_HIGH_VECTOR_END {
+        return "ARM9 high vector"
+    }
+    "unmapped memory"
+}
+
+priv fn validate_write(addr: u64, len: u64) -> Result<(), str> {
+    match check_32bit_range(addr, len) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if is_writable_region(addr, len) {
+        return .Ok(())
+    }
+    if is_writable_span(addr) {
+        return .Err("write rejected: range 0x${hex_fmt(addr, 8u64)} (len ${len}) crosses ${region_label(addr)} region boundary")
+    }
+    let label: str = region_label(addr)
+    if label == "unmapped memory" {
+        return .Err("write rejected: address 0x${hex_fmt(addr, 8u64)} (len ${len}) is ${label}")
+    }
+    .Err("write rejected: address 0x${hex_fmt(addr, 8u64)} (len ${len}) is read-only ${label}")
+}
+
+priv fn validate_read(addr: u64, len: u64) -> Result<(), str> {
+    match check_32bit_range(addr, len) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if is_readable_region(addr, len) {
+        return .Ok(())
+    }
+    if is_readable_span(addr) {
+        return .Err("read rejected: range 0x${hex_fmt(addr, 8u64)} (len ${len}) crosses ${region_label(addr)} region boundary")
+    }
+    let label: str = region_label(addr)
+    .Err("read rejected: address 0x${hex_fmt(addr, 8u64)} (len ${len}) is ${label}")
+}
+
+pub fn debug_read_bytes(core: dust_ds.DsCore, addr: u64, len: u64) -> Result<Vec<u8>, str> {
+    match validate_read(addr, len) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    if len > 0u64 {
+        {
+            let dst: [u8] = out.slice_mut(0u64, len)
+            if !core.read_memory(addr, mut dst) {
+                return .Err("read failed at 0x${hex_fmt(addr, 8u64)}")
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn debug_write_bytes(mut core: dust_ds.DsCore, addr: u64, data: [u8]) -> Result<(), str> {
+    let len: u64 = data.len()
+    match validate_write(addr, len) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if len == 0u64 {
+        return .Ok(())
+    }
+    if !core.write_memory(addr, data) {
+        return .Err("write failed at 0x${hex_fmt(addr, 8u64)}")
+    }
+    let readback: Vec<u8> = match debug_read_bytes(core, addr, len) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..len {
+        if readback[i] != data[i] {
+            return .Err("write verification failed at 0x${hex_fmt(addr + i, 8u64)}: expected 0x${hex_fmt(data[i].to_u64(), 2u64)} got 0x${hex_fmt(readback[i].to_u64(), 2u64)}")
+        }
+    }
+    .Ok(())
+}
+
+pub fn debug_write_u8(mut core: dust_ds.DsCore, addr: u64, value: u8) -> Result<(), str> {
+    let data: [u8] = [value]
+    debug_write_bytes(mut core, addr, data)
+}
+
+pub fn debug_write_u16(mut core: dust_ds.DsCore, addr: u64, value: u16) -> Result<(), str> {
+    if (addr & 1u64) != 0u64 {
+        return .Err("address 0x${hex_fmt(addr, 8u64)} is not 2-byte aligned for 16-bit write")
+    }
+    let data: [u8] = [
+        value.to_u8(),
+        (value >> 8u16).to_u8()
+    ]
+    debug_write_bytes(mut core, addr, data)
+}
+
+pub fn debug_write_u32(mut core: dust_ds.DsCore, addr: u64, value: u32) -> Result<(), str> {
+    if (addr & 3u64) != 0u64 {
+        return .Err("address 0x${hex_fmt(addr, 8u64)} is not 4-byte aligned for 32-bit write")
+    }
+    let data: [u8] = [
+        value.to_u8(),
+        (value >> 8u32).to_u8(),
+        (value >> 16u32).to_u8(),
+        (value >> 24u32).to_u8()
+    ]
+    debug_write_bytes(mut core, addr, data)
+}
+
+pub fn debug_get_registers(core: dust_ds.DsCore, is_arm9: bool) -> CpuSnapshot {
+    cpu_snapshot(core, is_arm9)
+}
+
+pub fn debug_register_name(index: u64) -> str {
+    if index == 13u64 { return "sp" }
+    if index == 14u64 { return "lr" }
+    if index == 15u64 { return "pc" }
+    if index == DEBUG_REG_CPSR { return "cpsr" }
+    if index <= 12u64 { return "r${index}" }
+    "?"
+}
+
+pub fn parse_register_index(index: u64) -> Result<u64, str> {
+    if index < DEBUG_REG_COUNT {
+        return .Ok(index)
+    }
+    .Err("invalid register index ${index} (expected 0..${DEBUG_REG_CPSR})")
+}
+
+pub fn parse_register_name(name: str) -> Result<u64, str> {
+    let raw: str = std.text.trim(name)
+    if raw.len == 0u64 {
+        return .Err("empty register name")
+    }
+    let lower: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    for i in 0u64..raw.len {
+        let b: u8 = raw.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            lower.push_byte(b + 32u8)
+        } else {
+            lower.push_byte(b)
+        }
+    }
+    let s: str = std.bytes.to_str(lower.view_of()) ?? ""
+    if s == "sp" { return .Ok(13u64) }
+    if s == "lr" { return .Ok(14u64) }
+    if s == "pc" { return .Ok(15u64) }
+    if s == "cpsr" { return .Ok(DEBUG_REG_CPSR) }
+    if s.len >= 2u64 && s.byte(0u64) == 114u8 {
+        if s.len > 3u64 {
+            return .Err("unknown register '${raw}'")
+        }
+        let first: u8 = s.byte(1u64)
+        if first < 48u8 || first > 57u8 {
+            return .Err("unknown register '${raw}'")
+        }
+        if s.len == 3u64 && first == 48u8 {
+            // Keep r0 canonical; reject r00-style aliases.
+            return .Err("unknown register '${raw}'")
+        }
+        let value_start: u64 = (first - 48u8).to_u64()
+        let value: u64 = if s.len == 3u64 {
+            let second: u8 = s.byte(2u64)
+            if second < 48u8 || second > 57u8 {
+                return .Err("unknown register '${raw}'")
+            }
+            value_start * 10u64 + (second - 48u8).to_u64()
+        } else {
+            value_start
+        }
+        if value <= 15u64 {
+            return .Ok(value)
+        }
+    }
+    .Err("unknown register '${raw}'")
+}
+
+pub fn parse_hex_u64(text: str) -> Result<u64, str> {
+    let s: str = std.text.trim(text)
+    if s.len == 0u64 {
+        return .Err("empty hex value")
+    }
+    if s.byte(0u64) == 45u8 {
+        return .Err("negative value not allowed: '${s}'")
+    }
+    let start: u64 = if s.len >= 2u64 && s.byte(0u64) == 48u8
+        && (s.byte(1u64) == 120u8 || s.byte(1u64) == 88u8) {
+        2u64
+    } else {
+        0u64
+    }
+    let digits: u64 = s.len - start
+    if digits == 0u64 {
+        return .Err("missing hex digits in '${s}'")
+    }
+    if digits > 16u64 {
+        return .Err("hex value too large: '${s}'")
+    }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        let nib: u8 = if b >= 48u8 && b <= 57u8 {
+            b - 48u8
+        } else if b >= 97u8 && b <= 102u8 {
+            b - 87u8
+        } else if b >= 65u8 && b <= 70u8 {
+            b - 55u8
+        } else {
+            return .Err("invalid hex digit in '${s}'")
+        }
+        acc = (acc << 4u64) | nib.to_u64()
+        i = i + 1u64
+    }
+    .Ok(acc)
+}
+
+pub fn parse_hex_u32(text: str) -> Result<u32, str> {
+    let v: u64 = match parse_hex_u64(text) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    if v > 0xFFFF_FFFFu64 {
+        return .Err("hex value out of 32-bit range: '${text}'")
+    }
+    .Ok(v.to_u32())
+}
+
+pub fn debug_get_register(
+    core: dust_ds.DsCore,
+    is_arm9: bool,
+    index: u64
+) -> Result<u32, str> {
+    match parse_register_index(index) {
+        .Ok(idx) => {
+            if idx == DEBUG_REG_CPSR {
+                return .Ok(if is_arm9 { core.arm9.cpsr } else { core.arm7.cpsr })
+            }
+            .Ok(if is_arm9 { core.arm9.regs[idx] } else { core.arm7.regs[idx] })
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn debug_set_register(
+    mut core: dust_ds.DsCore,
+    is_arm9: bool,
+    index: u64,
+    value: u32
+) -> Result<(), str> {
+    let idx: u64 = match parse_register_index(index) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    if idx == DEBUG_REG_CPSR {
+        let masked: u32 = value & DEBUG_CPSR_WRITE_MASK
+        if is_arm9 {
+            core.arm9.cpsr = masked
+        } else {
+            core.arm7.cpsr = masked
+        }
+        return .Ok(())
+    }
+    if idx == 15u64 {
+        let thumb: bool = if is_arm9 {
+            (core.arm9.cpsr & dust_ds.DS_CPSR_T) != 0u32
+        } else {
+            (core.arm7.cpsr & dust_ds.DS_CPSR_T) != 0u32
+        }
+        if (value & 1u32) != 0u32 {
+            return .Err("pc 0x${hex_fmt(value.to_u64(), 8u64)} must be halfword aligned (bit 0 clear)")
+        }
+        if !thumb && (value & 3u32) != 0u32 {
+            return .Err("pc 0x${hex_fmt(value.to_u64(), 8u64)} must be word aligned in ARM state")
+        }
+    }
+    if is_arm9 {
+        core.arm9.regs[idx] = value
+    } else {
+        core.arm7.regs[idx] = value
+    }
+    .Ok(())
+}
+
+pub fn debug_set_register_by_name(
+    mut core: dust_ds.DsCore,
+    is_arm9: bool,
+    name: str,
+    value: u32
+) -> Result<(), str> {
+    let idx: u64 = match parse_register_name(name) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    debug_set_register(mut core, is_arm9, idx, value)
+}
+
+pub fn debug_set_register_hex(
+    mut core: dust_ds.DsCore,
+    is_arm9: bool,
+    name: str,
+    hex_value: str
+) -> Result<(), str> {
+    let idx: u64 = match parse_register_name(name) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let value: u32 = match parse_hex_u32(hex_value) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    debug_set_register(mut core, is_arm9, idx, value)
+}

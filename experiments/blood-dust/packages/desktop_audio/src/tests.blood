@@ -94,3 +94,156 @@ test "drift controller mixes proportional fill and external ppm" {
     assert resampled < 6_300_000_000u64
     assert effective_ratio_q32(0u32, 32768u32, 0i32, 0u64, 0u64) == 0u64
 }
+
+test "volume mute scaling clamps and ramps" {
+    assert clamp_volume_milli(-10i32) == 0i32
+    assert clamp_volume_milli(0i32) == 0i32
+    assert clamp_volume_milli(1000i32) == 1000i32
+    assert clamp_volume_milli(2000i32) == 2000i32
+    assert clamp_volume_milli(9999i32) == 2000i32
+
+    assert volume_gain_q16(1000i32, false) == VOLUME_GAIN_ONE_Q16
+    assert volume_gain_q16(2000i32, false) == VOLUME_GAIN_ONE_Q16 * 2u32
+    assert volume_gain_q16(9999i32, false) == VOLUME_GAIN_ONE_Q16 * 2u32
+    assert volume_gain_q16(1000i32, true) == 0u32
+
+    assert apply_volume(1000i16, 500i32, false) == 500i16
+    assert apply_volume(1000i16, 1500i32, false) == 1500i16
+    assert apply_volume(-1000i16, 1500i32, false) == -1500i16
+    assert apply_volume(32767i16, 2000i32, false) == 32767i16
+    assert apply_volume(-32768i16, 2000i32, false) == -32768i16
+    assert apply_volume(32767i16, 9999i32, false) == 32767i16
+    assert apply_volume(1234i16, 1000i32, true) == 0i16
+    assert apply_volume(1234i16, 500i32, true) == 0i16
+
+    let first_step: u32 = ramp_gain_q16(0u32, 1000i32, false)
+    assert first_step == VOLUME_GAIN_STEP_Q16
+    let snaps_up: u32 = ramp_gain_q16(VOLUME_GAIN_ONE_Q16 - (VOLUME_GAIN_STEP_Q16 / 2u32), 1000i32, false)
+    assert snaps_up == VOLUME_GAIN_ONE_Q16
+    let mutes_down: u32 = ramp_gain_q16(VOLUME_GAIN_ONE_Q16, 1000i32, true)
+    assert mutes_down == VOLUME_GAIN_ONE_Q16 - VOLUME_GAIN_STEP_Q16
+    assert ramp_gain_q16(VOLUME_GAIN_STEP_Q16 / 2u32, 1000i32, true) == 0u32
+
+    let steps: u32 = 0u32
+    let cur: u32 = 0u32
+    while cur < VOLUME_GAIN_ONE_Q16 * 2u32 {
+        cur = ramp_gain_q16(cur, 2000i32, false)
+        steps = steps + 1u32
+    }
+    assert steps == 128u32
+}
+
+test "audio stats latency and formatting" {
+    assert estimate_latency_ms(0u64, SAMPLE_RATE_DS) == 0u32
+    assert estimate_latency_ms(32768u64, SAMPLE_RATE_DS) == 1000u32
+    assert estimate_latency_ms(256u64, SAMPLE_RATE_DS) == 7u32
+    assert estimate_latency_ms(100u64, 0u32) == 0u32
+    assert estimate_latency_ms(1_000_000_000_000u64, 1u32) == MAX_LATENCY_MS
+
+    let s: AudioStats = AudioStats {
+        queued_frames: 256u64
+        capacity_frames: 4096u64
+        underruns: 1u64
+        overflows: 2u64
+        dropped_frames: 3u64
+        latency_ms: 7u32
+        sample_rate: 32768u32
+        volume_milli: 1250i32
+        muted: true
+        drift_ppm: -50i32
+        paused: false
+        fast_forward: true
+    }
+    assert format_stats(s) == "frames=256/4096 underruns=1 overflows=2 dropped=3 latency_ms=7 rate=32768 volume_milli=1250 muted=1 drift_ppm=-50 paused=0 fast_forward=1"
+
+    let s2: AudioStats = AudioStats {
+        queued_frames: 0u64
+        capacity_frames: 4096u64
+        underruns: 0u64
+        overflows: 0u64
+        dropped_frames: 0u64
+        latency_ms: 0u32
+        sample_rate: 32768u32
+        volume_milli: 1000i32
+        muted: false
+        drift_ppm: 0i32
+        paused: false
+        fast_forward: false
+    }
+    assert format_stats(s2) == "frames=0/4096 underruns=0 overflows=0 dropped=0 latency_ms=0 rate=32768 volume_milli=1000 muted=0 drift_ppm=0 paused=0 fast_forward=0"
+}
+
+test "sync pacing frames bytes latency and sleep bounds" {
+    assert frames_queued_from_bytes(0u64, 2u32) == 0u64
+    assert frames_queued_from_bytes(4u64, 2u32) == 1u64
+    assert frames_queued_from_bytes(4096u64 * 4u64, 2u32) == 4096u64
+    assert frames_queued_from_bytes(4096u64, 0u32) == 0u64
+    assert frames_queued_from_bytes(3u64, 2u32) == 0u64
+
+    assert buffered_ms(256u64, SAMPLE_RATE_DS) == 7u32
+    assert buffered_ms(32768u64, SAMPLE_RATE_DS) == 1000u32
+    assert buffered_ms(256u64, 0u32) == 0u32
+
+    // Underflow: no wait, produce immediately.
+    assert pacing_sleep_ns(0u64, PACING_TARGET_FRAMES, SAMPLE_RATE_DS) == 0u64
+    assert pacing_sleep_ns(255u64, PACING_TARGET_FRAMES, SAMPLE_RATE_DS) == 0u64
+    // Stable: at target means no wait.
+    assert pacing_sleep_ns(256u64, PACING_TARGET_FRAMES, SAMPLE_RATE_DS) == 0u64
+    // Overflow: wait for excess frames at the sample rate, capped at 100 ms.
+    assert pacing_sleep_ns(512u64, PACING_TARGET_FRAMES, SAMPLE_RATE_DS) == 7_812_500u64
+    assert pacing_sleep_ns(256u64 + 32768u64, PACING_TARGET_FRAMES, SAMPLE_RATE_DS) == PACING_MAX_SLEEP_NS
+    assert pacing_sleep_ns(512u64, PACING_TARGET_FRAMES, 0u32) == 0u64
+    assert pacing_sleep_ns(512u64, 0u64, SAMPLE_RATE_DS) == 0u64
+    // Configurable 512-frame budget: 640 queued = 128 excess frames.
+    assert pacing_sleep_ns(640u64, 512u64, 32768u32) == 3_906_250u64
+}
+
+test "sync controller stable underflow overflow and drc" {
+    let c: SyncController = SyncController.new()
+    assert c.target_frames == DRIFT_TARGET_FRAMES
+    assert c.sample_rate == SAMPLE_RATE_DS
+    assert c.channels == CHANNELS_STEREO
+    assert !c.mute_output()
+    assert c.buffered_frames(1024u64) == 256u64
+    assert c.buffered_ms(256u64) == 7u32
+
+    // Underflow: below target, no wait and DRC asks to consume slower.
+    assert !c.should_wait(0u64)
+    assert c.sleep_ns(0u64) == 0u64
+    assert c.drc_ppm(0u64) < 0i32
+    // Stable: at target, no wait and no DRC correction.
+    assert !c.should_wait(256u64)
+    assert c.sleep_ns(256u64) == 0u64
+    assert c.drc_ppm(256u64) == 0i32
+    // Overflow: above target, wait and DRC asks to consume faster.
+    assert c.should_wait(512u64)
+    assert c.sleep_ns(512u64) == 7_812_500u64
+    assert c.drc_ppm(512u64) > 0i32
+
+    let wide: SyncController = SyncController.with_target(512u64, 32768u32, 2u32)
+    assert wide.target_frames == 512u64
+    assert !wide.should_wait(512u64)
+    assert wide.should_wait(640u64)
+    assert wide.sleep_ns(640u64) == 3_906_250u64
+    let fallback: SyncController = SyncController.with_target(0u64, 0u32, 2u32)
+    assert fallback.target_frames == PACING_TARGET_FRAMES
+}
+
+test "sync controller fast-forward mutes and skips pacing" {
+    let ff: SyncController = SyncController.with_fast_forward(SyncController.new())
+    assert ff.mute_output()
+    assert !ff.should_wait(512u64)
+    assert ff.sleep_ns(512u64) == 0u64
+    assert ff.drc_ppm(512u64) == 0i32
+}
+
+test "sync controller pause mutes and skips pacing" {
+    let paused: SyncController = SyncController.with_paused(SyncController.new())
+    assert paused.mute_output()
+    assert !paused.should_wait(512u64)
+    assert paused.sleep_ns(512u64) == 0u64
+    assert paused.drc_ppm(512u64) == 0i32
+    let both: SyncController = SyncController.with_fast_forward(paused)
+    assert both.mute_output()
+    assert both.sleep_ns(512u64) == 0u64
+}

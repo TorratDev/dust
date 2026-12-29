@@ -1,0 +1,610 @@
+namespace dust_desktop_web
+
+priv fn live_controller(kind: u32) -> WebController {
+    let c: WebController = WebController.new(kind, false)
+    let ok: bool = c.load_rom(1u64)
+    assert ok
+    c
+}
+
+priv fn saving_transfer_controller(expected: u64) -> WebController {
+    let c: WebController = live_controller(0u32)
+    let _ = c.begin_save()
+    match c.save_size_queried(SAVE_STATE_TOO_SMALL, expected) {
+        .Allocate { bytes } => assert bytes == expected
+        _ => assert false
+    }
+    match c.save_allocated(true) {
+        .Transfer { bytes } => assert bytes == expected
+        _ => assert false
+    }
+    c
+}
+
+priv fn saved_controller(kind: u32, data: [u8]) -> WebController {
+    let c: WebController = live_controller(kind)
+    let _ = c.begin_save()
+    let n: u64 = data.len()
+    match c.save_size_queried(SAVE_STATE_TOO_SMALL, n) {
+        .Allocate { bytes } => assert bytes == n
+        _ => assert false
+    }
+    match c.save_allocated(true) {
+        .Transfer { bytes } => assert bytes == n
+        _ => assert false
+    }
+    match c.save_copied(SAVE_STATE_OK, data) {
+        .Done { bytes } => assert bytes == n
+        _ => assert false
+    }
+    c
+}
+
+test "shell state survives pause reset and failure" {
+    let s: ShellState = ShellState.start(0u32, false)
+    assert s.phase is .Booting
+    assert !s.reduced_motion
+    s = s.apply(.Ready)
+    assert s.phase is .Running
+    s = s.apply(.Tick)
+    s = s.apply(.Tick)
+    assert s.frame == 2u64
+    s = s.apply(.TogglePause)
+    assert s.phase is .Paused
+    s = s.apply(.Tick)
+    assert s.frame == 2u64
+    s = s.apply(.TogglePause)
+    assert s.phase is .Running
+    s = s.apply(.Tick)
+    assert s.frame == 3u64
+    s = s.apply(.Reset)
+    assert s.phase is .Booting && s.frame == 0u64
+    s = s.apply(.Fail)
+    assert s.phase is .Failed
+    s = s.apply(.Ready)
+    assert s.phase is .Failed
+}
+
+test "input packet layout is fixed little endian and round trips" {
+    let inp: dust_common.InputState = dust_common.InputState {
+        buttons: dust_common.BTN_A | dust_common.BTN_START
+        lx: -1234i16
+        ly: 32767i16
+        rx: -32768i16
+        ry: 0i16
+        touch_down: 1u8
+        touch_x: 0x0FFFu16
+        touch_y: 0x0BFFu16
+    }
+    let p: Vec<u8> = encode_input(inp)
+    assert p.len() == INPUT_PACKET_LEN
+    assert p[0u64] == 0x01u8 && p[1u64] == 0x10u8 && p[2u64] == 0u8 && p[3u64] == 0u8
+    // 0x1001 buttons, -1234 = 0xFB2E, 32767 = 0x7FFF, -32768 = 0x8000
+    assert p[4u64] == 0x2Eu8 && p[5u64] == 0xFBu8
+    assert p[6u64] == 0xFFu8 && p[7u64] == 0x7Fu8
+    assert p[8u64] == 0x00u8 && p[9u64] == 0x80u8
+    assert p[10u64] == 0u8 && p[11u64] == 0u8
+    assert p[12u64] == 1u8
+    assert p[13u64] == 0xFFu8 && p[14u64] == 0x0Fu8
+    assert p[15u64] == 0xFFu8 && p[16u64] == 0x0Bu8
+    let back: Option<dust_common.InputState> = decode_input(p.view_of())
+    let .Some(d) = back else {
+        assert false
+        return ()
+    }
+    assert d.buttons == inp.buttons
+    assert d.lx == inp.lx && d.ly == inp.ly && d.rx == inp.rx && d.ry == inp.ry
+    assert d.touch_down == inp.touch_down
+    assert d.touch_x == inp.touch_x && d.touch_y == inp.touch_y
+}
+
+test "truncated input packet is rejected" {
+    let p: Vec<u8> = encode_input(dust_common.InputState.default())
+    assert p.len() == 17u64
+    assert decode_input(p.view_of()[0u64..16u64]) is .None
+}
+
+test "controller lifecycle tracks handle rom and reset eligibility" {
+    let c: WebController = WebController.new(0u32, true)
+    assert c.phase is .Booting
+    assert c.handle_lifecycle is .Absent
+    assert c.reduced_motion
+    assert !c.is_live() && !c.has_rom()
+    assert !c.tick()
+    assert !c.load_rom(0u64)
+    assert c.phase is .Failed && !c.is_live() && !c.has_rom()
+    assert c.handle_lifecycle is .Absent && c.handle == 0u64
+
+    let c2: WebController = WebController.new(0u32, false)
+    assert c2.load_rom(0x1234u64)
+    assert c2.is_live() && c2.has_rom() && c2.handle == 0x1234u64
+    assert c2.handle_lifecycle is .Live && c2.phase is .Running
+    assert c2.destroy()
+    assert !c2.is_live() && !c2.has_rom() && c2.handle == 0u64
+    assert c2.handle_lifecycle is .Destroyed && c2.phase is .Booting
+    assert !c2.destroy()
+    assert !c2.reset()
+    assert !c2.tick()
+    assert c2.console_kind == 0u32
+}
+
+test "controller pause resume tick and soft reset" {
+    let c: WebController = live_controller(0u32)
+    assert c.tick() && c.frame == 1u64
+    assert c.pause() && c.phase is .Paused
+    assert !c.tick() && c.frame == 1u64
+    assert !c.pause()
+    assert c.resume() && c.phase is .Running
+    assert !c.resume()
+    assert c.toggle_pause() && c.phase is .Paused
+    assert c.toggle_pause() && c.phase is .Running
+    assert c.tick() && c.frame == 2u64
+    c.fail()
+    assert c.phase is .Failed
+    assert c.is_live() && !c.tick() && !c.pause() && !c.resume()
+    assert c.reset() && c.phase is .Running && c.frame == 0u64
+    assert c.reset()
+}
+
+test "keyboard mapping matches desktop layout and DOM codes" {
+    let keys: [WebKey; 14] = [
+        .X, .Z, .S, .A, .Q, .W, .Up, .Down, .Left, .Right,
+        .Enter, .Space, .Tab, .RightShift,
+    ]
+    let bits: [u32; 14] = [
+        dust_common.BTN_A, dust_common.BTN_B, dust_common.BTN_X, dust_common.BTN_Y,
+        dust_common.BTN_L, dust_common.BTN_R,
+        dust_common.BTN_UP, dust_common.BTN_DOWN, dust_common.BTN_LEFT, dust_common.BTN_RIGHT,
+        dust_common.BTN_START, dust_common.BTN_START, dust_common.BTN_SELECT, dust_common.BTN_SELECT,
+    ]
+    for i in 0u64..14u64 {
+        assert button_for_key(keys[i]) == bits[i]
+    }
+    assert key_from_dom_code("KeyX") is .Some(.X)
+    assert key_from_dom_code("KeyZ") is .Some(.Z)
+    assert key_from_dom_code("KeyS") is .Some(.S)
+    assert key_from_dom_code("KeyA") is .Some(.A)
+    assert key_from_dom_code("KeyQ") is .Some(.Q)
+    assert key_from_dom_code("KeyW") is .Some(.W)
+    assert key_from_dom_code("ArrowUp") is .Some(.Up)
+    assert key_from_dom_code("ArrowDown") is .Some(.Down)
+    assert key_from_dom_code("ArrowLeft") is .Some(.Left)
+    assert key_from_dom_code("ArrowRight") is .Some(.Right)
+    assert key_from_dom_code("Enter") is .Some(.Enter)
+    assert key_from_dom_code("Space") is .Some(.Space)
+    assert key_from_dom_code("Tab") is .Some(.Tab)
+    assert key_from_dom_code("ShiftRight") is .Some(.RightShift)
+    assert key_from_dom_code("Keyx") is .None
+    assert key_from_dom_code("Bogus") is .None
+}
+
+test "keyboard controller tracks presses releases aliases and blur" {
+    let c: WebController = live_controller(0u32)
+    assert c.key_down(.Q) == dust_common.BTN_L
+    assert c.key_code_down("KeyX")
+    assert c.key_code_down("ArrowUp")
+    assert c.keyboard_buttons == (dust_common.BTN_L | dust_common.BTN_A | dust_common.BTN_UP)
+    assert c.key_code_up("KeyX")
+    assert c.keyboard_buttons == (dust_common.BTN_L | dust_common.BTN_UP)
+    assert !c.key_code_down("Bogus")
+    assert !c.key_code_up("Keyx")
+    assert c.key_code_down("Enter")
+    assert (c.keyboard_buttons & dust_common.BTN_START) != 0u32
+    assert c.key_code_down("Space")
+    // Alias keys share a bitmask, matching app.js KEY_MAP behavior.
+    assert c.key_code_up("Space")
+    assert (c.keyboard_buttons & dust_common.BTN_START) == 0u32
+    assert c.key_up(.Q) == dust_common.BTN_L
+    assert c.keyboard_buttons == dust_common.BTN_UP
+    c.on_blur()
+    assert c.keyboard_buttons == 0u32
+}
+
+test "gamepad standard buttons map including trigger aliases" {
+    assert gamepad_button_bit(0u32) == dust_common.BTN_A
+    assert gamepad_button_bit(1u32) == dust_common.BTN_B
+    assert gamepad_button_bit(2u32) == dust_common.BTN_X
+    assert gamepad_button_bit(3u32) == dust_common.BTN_Y
+    assert gamepad_button_bit(4u32) == dust_common.BTN_L
+    assert gamepad_button_bit(5u32) == dust_common.BTN_R
+    assert gamepad_button_bit(6u32) == dust_common.BTN_L
+    assert gamepad_button_bit(7u32) == dust_common.BTN_R
+    assert gamepad_button_bit(8u32) == dust_common.BTN_SELECT
+    assert gamepad_button_bit(9u32) == dust_common.BTN_START
+    assert gamepad_button_bit(10u32) == 0u32
+    assert gamepad_button_bit(11u32) == 0u32
+    assert gamepad_button_bit(12u32) == dust_common.BTN_UP
+    assert gamepad_button_bit(13u32) == dust_common.BTN_DOWN
+    assert gamepad_button_bit(14u32) == dust_common.BTN_LEFT
+    assert gamepad_button_bit(15u32) == dust_common.BTN_RIGHT
+    assert gamepad_button_bit(16u32) == 0u32
+    let pressed: u32 = (1u32 << 0u32) | (1u32 << 6u32) | (1u32 << 9u32)
+        | (1u32 << 10u32) | (1u32 << 15u32)
+    assert gamepad_button_mask(pressed) == (dust_common.BTN_A | dust_common.BTN_L
+        | dust_common.BTN_START | dust_common.BTN_RIGHT)
+}
+
+test "gamepad axis deadzone clamping and rounding" {
+    assert gamepad_axis_to_i16(0.0f64) == 0i16
+    assert gamepad_axis_to_i16(0.24f64) == 0i16
+    assert gamepad_axis_to_i16(-0.24f64) == 0i16
+    assert gamepad_axis_to_i16(0.25f64) == 0i16
+    assert gamepad_axis_to_i16(1.0f64) == 32767i16
+    assert gamepad_axis_to_i16(-1.0f64) == -32768i16
+    assert gamepad_axis_to_i16(2.0f64) == 32767i16
+    assert gamepad_axis_to_i16(-3.0f64) == -32768i16
+    assert gamepad_axis_to_i16(0.5f64) == 10923i16
+    assert gamepad_axis_to_i16(-0.5f64) == -10923i16
+    assert gamepad_axis_to_i16(0.75f64) == 21845i16
+    assert gamepad_axis_to_i16(-0.75f64) == -21845i16
+}
+
+test "gamepad mapping maps sticks buttons and left stick d-pad" {
+    let sample: GamepadSample = GamepadSample {
+        connected: true
+        pressed_mask: (1u32 << 1u32) | (1u32 << 9u32)
+        lx_raw: 0.9f64
+        ly_raw: -0.9f64
+        rx_raw: -0.5f64
+        ry_raw: 0.5f64
+    }
+    let ds: WebGamepad = map_gamepad(sample, true)
+    assert ds.buttons == (dust_common.BTN_B | dust_common.BTN_START
+        | dust_common.BTN_RIGHT | dust_common.BTN_UP)
+    assert ds.lx > 16384i16 && ds.ly < -16384i16
+    assert ds.rx == -10923i16 && ds.ry == 10923i16
+
+    let other: WebGamepad = map_gamepad(sample, false)
+    assert other.buttons == (dust_common.BTN_B | dust_common.BTN_START)
+    assert other.lx == ds.lx && other.rx == ds.rx
+
+    let edge: WebGamepad = map_gamepad(GamepadSample {
+        connected: true
+        lx_raw: 0.625f64
+    }, true)
+    assert edge.lx == 16384i16
+    assert (edge.buttons & dust_common.BTN_RIGHT) == 0u32
+    let over: WebGamepad = map_gamepad(GamepadSample {
+        connected: true
+        lx_raw: 0.63f64
+    }, true)
+    assert over.lx > 16384i16
+    assert (over.buttons & dust_common.BTN_RIGHT) != 0u32
+
+    let gone: WebGamepad = map_gamepad(GamepadSample {
+        connected: false
+        pressed_mask: 0xFFFFu32
+        lx_raw: 1.0f64
+    }, true)
+    assert gone.buttons == 0u32
+    assert gone.lx == 0i16 && gone.ly == 0i16 && gone.rx == 0i16 && gone.ry == 0i16
+}
+
+test "controller combines keyboard gamepad and touch input" {
+    let c: WebController = live_controller(0u32)
+    let _ = c.key_down(.X)
+    let _ = c.update_gamepad(GamepadSample {
+        connected: true
+        pressed_mask: (1u32 << 0u32) | (1u32 << 1u32)
+        lx_raw: 1.0f64
+        ly_raw: -1.0f64
+    })
+    let box: CanvasBox = CanvasBox {}
+    assert c.touch_down(1i64, 128.0f64, 288.0f64, box)
+    let inp: dust_common.InputState = c.input_state()
+    // DS left stick at full right/up also folds into D-pad bits.
+    assert inp.buttons == (dust_common.BTN_A | dust_common.BTN_B
+        | dust_common.BTN_RIGHT | dust_common.BTN_UP)
+    assert inp.lx == 32767i16 && inp.ly == -32768i16
+    assert inp.touch_down == 1u8 && inp.touch_x == 2048u16 && inp.touch_y == 1536u16
+    // Keyboard-held A survives a gamepad update that releases A.
+    let _ = c.update_gamepad(GamepadSample { connected: true })
+    assert (c.input_state().buttons & dust_common.BTN_A) != 0u32
+    let _ = c.key_up(.X)
+    assert c.input_state().buttons == 0u32
+    // Touch is reported only while down and on DS.
+    c.reset_touch()
+    assert c.input_state().touch_down == 0u8
+}
+
+test "touch maps lower DS screen and rejects outside or non-DS" {
+    let box: CanvasBox = CanvasBox {}
+    let hit: Option<(u16, u16)> = touch_from_client(0u32, 128.0f64, 288.0f64, box, false)
+    if hit is .Some(pt) {
+        let (tx, ty): (u16, u16) = pt
+        assert tx == 2048u16 && ty == 1536u16
+    } else {
+        assert false
+    }
+    assert touch_from_client(0u32, 128.0f64, 100.0f64, box, false) is .None
+    assert touch_from_client(0u32, -1.0f64, 288.0f64, box, false) is .None
+    assert touch_from_client(0u32, 256.0f64, 288.0f64, box, false) is .None
+    assert touch_from_client(0u32, 128.0f64, 384.0f64, box, false) is .None
+    assert touch_from_client(1u32, 128.0f64, 288.0f64, box, false) is .None
+    let clamped: Option<(u16, u16)> = touch_from_client(0u32, 500.0f64, 500.0f64, box, true)
+    if clamped is .Some(pt2) {
+        let (tx2, ty2): (u16, u16) = pt2
+        assert tx2 == 4080u16 && ty2 == 3056u16
+    } else {
+        assert false
+    }
+    let zero_box: CanvasBox = CanvasBox { width: 0.0f64, height: 0.0f64 }
+    assert touch_from_client(0u32, 0.0f64, 200.0f64, zero_box, false) is .None
+}
+
+test "touch pointer tracks active id clamps moves and rejects second pointer" {
+    let c: WebController = live_controller(0u32)
+    let box: CanvasBox = CanvasBox {}
+    assert !c.touch_down(1i64, 128.0f64, 100.0f64, box)
+    assert c.touch.active_id == -1i64 && !c.touch.down
+    assert c.touch_down(7i64, 128.0f64, 288.0f64, box)
+    assert c.touch.down && c.touch.active_id == 7i64
+    assert !c.touch_down(8i64, 10.0f64, 300.0f64, box)
+    assert c.touch.x == 2048u16 && c.touch.active_id == 7i64
+    assert !c.touch_move(8i64, 50.0f64, 200.0f64, box)
+    assert c.touch_move(7i64, -100.0f64, 100.0f64, box)
+    assert c.touch.x == 0u16 && c.touch.y == 0u16
+    assert !c.touch_up(8i64)
+    assert c.touch_up(7i64)
+    assert !c.touch.down && c.touch.active_id == -1i64
+
+    let c2: WebController = live_controller(1u32)
+    assert !c2.touch_down(1i64, 128.0f64, 288.0f64, box)
+    let c3: WebController = WebController.new(0u32, false)
+    assert !c3.touch_down(1i64, 128.0f64, 288.0f64, box)
+    let c4: WebController = live_controller(0u32)
+    let _ = c4.touch_down(1i64, 128.0f64, 288.0f64, box)
+    let _ = c4.key_code_down("KeyX")
+    c4.on_blur()
+    assert !c4.touch.down && c4.touch.active_id == -1i64 && c4.keyboard_buttons == 0u32
+}
+
+test "WASM two-phase savestate ABI helpers" {
+    assert wasm_save_state_result(0u64, 0u64, 128u64) == SAVE_STATE_BAD_HANDLE
+    assert wasm_save_state_result(0u64, 128u64, 128u64) == SAVE_STATE_BAD_HANDLE
+    assert wasm_save_state_result(1u64, 0u64, 128u64) == SAVE_STATE_TOO_SMALL
+    assert wasm_save_state_result(1u64, 127u64, 128u64) == SAVE_STATE_TOO_SMALL
+    assert wasm_save_state_result(1u64, 128u64, 128u64) == SAVE_STATE_OK
+    assert wasm_save_state_result(1u64, 256u64, 128u64) == SAVE_STATE_OK
+    match save_state_alloc_size(SAVE_STATE_TOO_SMALL, 128u64) {
+        .Some(bytes) => assert bytes == 128u64
+        .None => assert false
+    }
+    assert save_state_alloc_size(SAVE_STATE_TOO_SMALL, 0u64) is .None
+    assert save_state_alloc_size(SAVE_STATE_OK, 128u64) is .None
+    assert save_state_alloc_size(SAVE_STATE_BAD_HANDLE, 128u64) is .None
+    assert wasm_load_state_result(0u64, 4u64) == LOAD_STATE_INVALID
+    assert wasm_load_state_result(1u64, 0u64) == LOAD_STATE_INVALID
+    assert wasm_load_state_result(1u64, 4u64) == LOAD_STATE_OK
+}
+
+test "save flow stores slot metadata bytes hash and frame" {
+    let c: WebController = live_controller(0u32)
+    assert c.tick() && c.tick()
+    assert c.begin_save() is .QuerySize
+    match c.save_size_queried(SAVE_STATE_TOO_SMALL, 4u64) {
+        .Allocate { bytes } => assert bytes == 4u64
+        _ => assert false
+    }
+    match c.save_allocated(true) {
+        .Transfer { bytes } => assert bytes == 4u64
+        _ => assert false
+    }
+    let data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    match c.save_copied(SAVE_STATE_OK, data) {
+        .Done { bytes } => assert bytes == 4u64
+        _ => assert false
+    }
+    assert c.save_slot.present
+    assert c.save_slot.console_kind == 0u32
+    assert c.save_slot.size == 4u64
+    assert c.save_slot.frame == 2u64
+    assert c.save_slot.hash == dust_common.fnv1a_bytes(dust_common.fnv1a_init(), data)
+    assert c.save_slot.bytes.len() == 4u64
+    assert c.save_slot.bytes[0u64] == 1u8 && c.save_slot.bytes[3u64] == 4u8
+}
+
+test "save flow reports bad handles unsupported and phase errors" {
+    let c0: WebController = WebController.new(0u32, false)
+    match c0.begin_save() {
+        .Failed { error } => assert error is .BadHandle
+        _ => assert false
+    }
+
+    let c: WebController = live_controller(0u32)
+    c.set_save_state_supported(false)
+    match c.begin_save() {
+        .Failed { error } => assert error is .Unsupported
+        _ => assert false
+    }
+    c.set_save_state_supported(true)
+    assert c.begin_save() is .QuerySize
+    assert c.save_allocated(true) is .QuerySize
+    match c.save_size_queried(SAVE_STATE_BAD_HANDLE, 0u64) {
+        .Failed { error } => assert error is .BadHandle
+        _ => assert false
+    }
+
+    let e1: WebController = live_controller(0u32)
+    let _ = e1.begin_save()
+    match e1.save_size_queried(SAVE_STATE_BAD_HANDLE, 10u64) {
+        .Failed { error } => assert error is .BadHandle
+        _ => assert false
+    }
+
+    let e2: WebController = live_controller(0u32)
+    let _ = e2.begin_save()
+    match e2.save_size_queried(SAVE_STATE_TOO_SMALL, 0u64) {
+        .Failed { error } => assert error is .Empty
+        _ => assert false
+    }
+
+    let e3: WebController = live_controller(0u32)
+    let _ = e3.begin_save()
+    match e3.save_size_queried(SAVE_STATE_OK, 10u64) {
+        .Failed { error } => assert error is .CopyFailed
+        _ => assert false
+    }
+
+    let e4: WebController = live_controller(0u32)
+    let _ = e4.begin_save()
+    match e4.save_size_queried(SAVE_STATE_TOO_SMALL, 2u64) {
+        .Allocate { bytes } => assert bytes == 2u64
+        _ => assert false
+    }
+    match e4.save_allocated(false) {
+        .Failed { error } => assert error is .OutOfMemory
+        _ => assert false
+    }
+}
+
+test "save copy errors preserve existing slot until next success" {
+    let c: WebController = saved_controller(0u32, [7u8, 8u8, 9u8])
+    let old_hash: u64 = c.save_slot.hash
+
+    let e0: WebController = saving_transfer_controller(2u64)
+    match e0.save_copied(SAVE_STATE_BAD_HANDLE, [1u8, 2u8]) {
+        .Failed { error } => assert error is .BadHandle
+        _ => assert false
+    }
+    let e1: WebController = saving_transfer_controller(2u64)
+    match e1.save_copied(SAVE_STATE_TOO_SMALL, [1u8, 2u8]) {
+        .Failed { error } => assert error is .TooSmall
+        _ => assert false
+    }
+    let e2: WebController = saving_transfer_controller(2u64)
+    match e2.save_copied(SAVE_STATE_OK, [1u8]) {
+        .Failed { error } => assert error is .CopyFailed
+        _ => assert false
+    }
+    let e3: WebController = saving_transfer_controller(2u64)
+    match e3.save_copied(99i32, [1u8, 2u8]) {
+        .Failed { error } => assert error is .CopyFailed
+        _ => assert false
+    }
+    let e4: WebController = saving_transfer_controller(2u64)
+    match e4.save_copied(SAVE_STATE_OK, []) {
+        .Failed { error } => assert error is .Empty
+        _ => assert false
+    }
+
+    // A failed new save must not overwrite a previously stored slot.
+    let _ = c.begin_save()
+    match c.save_size_queried(SAVE_STATE_TOO_SMALL, 3u64) {
+        .Allocate { bytes } => assert bytes == 3u64
+        _ => assert false
+    }
+    match c.save_allocated(true) {
+        .Transfer { bytes } => assert bytes == 3u64
+        _ => assert false
+    }
+    match c.save_copied(SAVE_STATE_OK, [1u8]) {
+        .Failed { error } => assert error is .CopyFailed
+        _ => assert false
+    }
+    assert c.save_slot.present && c.save_slot.size == 3u64
+    assert c.save_slot.hash == old_hash
+    assert c.save_slot.bytes[0u64] == 7u8 && c.save_slot.bytes[2u64] == 9u8
+}
+
+test "load flow validates slot console allocates and clears touch" {
+    let c: WebController = live_controller(0u32)
+    match c.begin_load() {
+        .Failed { error } => assert error is .Empty
+        _ => assert false
+    }
+
+    let c2: WebController = live_controller(0u32)
+    c2.set_save_state_supported(false)
+    match c2.begin_load() {
+        .Failed { error } => assert error is .Unsupported
+        _ => assert false
+    }
+
+    let c3: WebController = saved_controller(0u32, [5u8, 6u8, 7u8])
+    let box: CanvasBox = CanvasBox {}
+    assert c3.touch_down(1i64, 128.0f64, 288.0f64, box)
+    match c3.begin_load() {
+        .Allocate { bytes } => assert bytes == 3u64
+        _ => assert false
+    }
+    match c3.load_allocated(true) {
+        .Transfer { bytes } => assert bytes == 3u64
+        _ => assert false
+    }
+    match c3.load_copied(LOAD_STATE_INVALID) {
+        .Failed { error } => assert error is .InvalidData
+        _ => assert false
+    }
+    assert c3.touch.down
+    // Retry after invalid data; successful load clears touch.
+    assert c3.begin_load() is .Allocate { bytes: 3u64 }
+    match c3.load_allocated(true) {
+        .Transfer { bytes } => assert bytes == 3u64
+        _ => assert false
+    }
+    match c3.load_copied(LOAD_STATE_OK) {
+        .Done { bytes } => assert bytes == 3u64
+        _ => assert false
+    }
+    assert !c3.touch.down && c3.touch.active_id == -1i64
+
+    let wrong: WebController = saved_controller(0u32, [1u8, 2u8])
+    wrong.console_kind = 1u32
+    match wrong.begin_load() {
+        .Failed { error } => assert error is .WrongConsole
+        _ => assert false
+    }
+
+    let oom: WebController = saved_controller(0u32, [1u8, 2u8])
+    match oom.begin_load() {
+        .Allocate { bytes } => assert bytes == 2u64
+        _ => assert false
+    }
+    match oom.load_allocated(false) {
+        .Failed { error } => assert error is .OutOfMemory
+        _ => assert false
+    }
+
+    let corrupt: WebController = saved_controller(0u32, [1u8, 2u8])
+    corrupt.save_slot.size = 99u64
+    match corrupt.begin_load() {
+        .Failed { error } => assert error is .InvalidData
+        _ => assert false
+    }
+    let empty_slot: WebController = saved_controller(0u32, [1u8, 2u8])
+    empty_slot.save_slot.size = 0u64
+    match empty_slot.begin_load() {
+        .Failed { error } => assert error is .Empty
+        _ => assert false
+    }
+    let bad_reply: WebController = saved_controller(0u32, [1u8])
+    let _ = bad_reply.begin_load()
+    match bad_reply.load_allocated(true) {
+        .Transfer { bytes } => assert bytes == 1u64
+        _ => assert false
+    }
+    match bad_reply.load_copied(42i32) {
+        .Failed { error } => assert error is .CopyFailed
+        _ => assert false
+    }
+}
+
+test "savestate slot survives reset but clears on new rom or destroy" {
+    let c: WebController = saved_controller(0u32, [9u8, 8u8])
+    assert c.tick()
+    assert c.reset()
+    assert c.save_slot.present && c.save_slot.size == 2u64 && c.frame == 0u64
+    assert c.load_rom(20u64)
+    assert !c.save_slot.present && c.save_slot.size == 0u64
+    assert c.save_slot.bytes.len() == 0u64
+    assert c.frame == 0u64 && c.keyboard_buttons == 0u32
+
+    let d: WebController = saved_controller(0u32, [1u8])
+    assert d.destroy()
+    assert !d.save_slot.present && d.save_slot.bytes.len() == 0u64
+    match d.begin_save() {
+        .Failed { error } => assert error is .BadHandle
+        _ => assert false
+    }
+}

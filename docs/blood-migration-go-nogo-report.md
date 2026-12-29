@@ -262,7 +262,7 @@ Paridad Blood vs Rust con `python3 tools/compare_roms.py --require-all --frames 
 | 1200 | `0x649bc2506503483f` | `0x0a93260846fa9afe` | `0x382df330d2c984ba` | 1312944 | `0x21351dfda97b5cc9` |
 | 1218 | `0xa34368612471701d` | `0xa95cedfbf9de1c4c` | `0x6b5371c37fc98826` | 1332638 | `0x0d88dee32a211b5b` |
 
-Rendimiento final medido con `taskset -c 0,2 ./bench.sh --rom-only --rom /home/torrat/rescue-re/baselines/660/ref660.nds --rom-frames N --runs R` (mismo build release y entorno que §10.1; 5 rondas intercaladas para 120f y 3 rondas para 1200f, mediana):
+Rendimiento final medido con `taskset -c 0,2 ./bench.sh --rom-only --rom /ruta/ref660.nds --rom-frames N --runs R` (mismo build release y entorno que §10.1; 5 rondas intercaladas para 120f y 3 rondas para 1200f, mediana):
 
 | Frames | Runs | Blood ms/frame | Rust ms/frame | Blood FPS | Rust FPS | Blood/Rust | Paridad |
 |---:|---:|---:|---:|---:|---:|---:|---|

@@ -1,0 +1,323 @@
+namespace desktop_console_ui
+
+// Minimal synthetic ROM builders mirror the core packages so this package keeps its
+// declared deps to desktop_console/dust_common/ui/ui.tokens.
+
+@overflow(wrap)
+priv fn set_u16_le(mut buf: [u8], off: u64, v: u16) {
+    std.bytes.store_u16_le_slice(mut buf, off, v)
+}
+
+@overflow(wrap)
+priv fn set_u32_le(mut buf: [u8], off: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut buf, off, v)
+}
+
+@overflow(wrap)
+priv fn header_crc16(b: [u8]) -> u16 {
+    let crc: u16 = 0xFFFFu16
+    let end: u64 = if b.len() < 0x15Eu64 { b.len() } else { 0x15Eu64 }
+    for i in 0u64..end {
+        crc = crc ^ b[i].to_u16()
+        for _ in 0u32..8u32 {
+            if (crc & 1u16) != 0u16 {
+                crc = (crc >> 1u16) ^ 0xA001u16
+            } else {
+                crc = crc >> 1u16
+            }
+        }
+    }
+    crc
+}
+
+@overflow(wrap)
+priv fn build_synthetic_nds() -> Vec<u8> {
+    let rom_size: u64 = 0x20000u64
+    let arm9_offset: u64 = 0x200u64
+    let arm9_addr: u32 = 0x0200_0000u32
+    let arm7_offset: u64 = 0x280u64
+    let arm7_addr: u32 = 0x0238_0000u32
+    let code: [u32; 25] = [
+        0xE59F_0018u32, 0xE3A0_105Au32, 0xE580_1000u32,
+        0xE59F_2010u32, 0xE280_3004u32, 0xE59F_400Cu32,
+        0xE882_0019u32,
+        0xEA00_0002u32,
+        0x0200_1000u32, 0x0400_00D4u32, 0x8400_0001u32,
+        0xE3A0_5301u32, 0xE3A0_6801u32, 0xE585_6000u32,
+        0xE59F_6020u32, 0xE585_6304u32,
+        0xE595_6130u32, 0xE1E0_6006u32,
+        0xE1A0_6B06u32, 0xE1A0_6B26u32, 0xE066_6286u32,
+        0xE3A0_7405u32, 0xE1C7_60B0u32,
+        0xEAFF_FFEEu32,
+        0x0000_8003u32,
+    ]
+    let out: Vec<u8> = Vec.filled(rom_size, 0u8)
+    let title: str = "DUSTTEST"
+    for i in 0u64..title.len() { out[i] = title.byte(i) }
+    out[0x0Cu64] = 68u8; out[0x0Du64] = 85u8; out[0x0Eu64] = 83u8; out[0x0Fu64] = 84u8
+    out[0x10u64] = 48u8; out[0x11u64] = 48u8
+    out[0x1Eu64] = 3u8
+    let d: [u8] = out.slice_mut(0u64, rom_size)
+    set_u32_le(mut d, 0x20u64, arm9_offset.to_u32())
+    set_u32_le(mut d, 0x24u64, arm9_addr)
+    set_u32_le(mut d, 0x28u64, arm9_addr)
+    set_u32_le(mut d, 0x2Cu64, 100u32)
+    set_u32_le(mut d, 0x30u64, arm7_offset.to_u32())
+    set_u32_le(mut d, 0x34u64, arm7_addr)
+    set_u32_le(mut d, 0x38u64, arm7_addr)
+    set_u32_le(mut d, 0x3Cu64, 4u32)
+    set_u32_le(mut d, 0x80u64, (arm7_offset + 4u64).to_u32())
+    set_u32_le(mut d, 0x84u64, 0x4000u32)
+    for i in 0u64..25u64 {
+        set_u32_le(mut d, arm9_offset + i * 4u64, code[i])
+    }
+    set_u32_le(mut d, arm7_offset, 0xEAFF_FFFEu32)
+    let crc: u16 = header_crc16(d)
+    set_u16_le(mut d, 0x15Eu64, crc)
+    out
+}
+
+@overflow(wrap)
+priv fn build_synthetic_3dsx() -> Vec<u8> {
+    let code: [u32; 64] = [
+        0xE3A04201u32, 0xE3A0241Fu32, 0xE3A0C201u32, 0xE28CCB10u32, 0xE28CCC02u32, 0xE3A00000u32, 0xE58C0000u32, 0xE58C0004u32,
+        0xE58C2008u32, 0xE58C000Cu32, 0xE3A01D0Fu32, 0xE58C1010u32, 0xE58C0014u32, 0xE58C0018u32, 0xE3A005FEu32, 0xEE000A10u32,
+        0xE3A0043Fu32, 0xEE000A90u32, 0xE3A00101u32, 0xEE010A10u32, 0xE3A05412u32, 0xE3855834u32, 0xE3855C56u32, 0xE3855078u32,
+        0xE3A0749Eu32, 0xE3877837u32, 0xE3877C79u32, 0xE38770B1u32, 0xE50D5004u32, 0xE3A0E801u32, 0xE24EE004u32, 0xE3A08000u32,
+        0xE594301Cu32, 0xE2888001u32, 0xE0255003u32, 0xE0855008u32, 0xE0050795u32, 0xE51D9004u32, 0xE0899005u32, 0xE50D9004u32,
+        0xEE302A20u32, 0xEE622A01u32, 0xEE320AC0u32, 0xEE120A90u32, 0xE0256000u32, 0xE38660FFu32, 0xE00AA00Eu32, 0xE082B00Au32,
+        0xE58B6000u32, 0xE0866009u32, 0xE38660FFu32, 0xE58B6004u32, 0xE0266003u32, 0xE38660FFu32, 0xE58B6008u32, 0xE0866008u32,
+        0xE38660FFu32, 0xE58B600Cu32, 0xE28AA010u32, 0xE0455009u32, 0xE3A00000u32, 0xE3A01000u32, 0xEF00000Au32, 0xEAFFFFDFu32
+    ]
+    let smdh_off: u64 = 0x144u64
+    let smdh_sz: u64 = 0x36C0u64
+    let out: Vec<u8> = Vec.filled(smdh_off + smdh_sz, 0u8)
+    out[0u64] = 51u8
+    out[1u64] = 68u8
+    out[2u64] = 83u8
+    out[3u64] = 88u8
+    out[4u64] = 0x2Cu8
+    out[6u64] = 0x08u8
+    out[0x10u64] = 0x00u8
+    out[0x11u64] = 0x01u8
+    out[0x20u64] = 0x44u8
+    out[0x21u64] = 0x01u8
+    out[0x24u64] = 0xC0u8
+    out[0x25u64] = 0x36u8
+    for i in 0u64..64u64 {
+        let w: u32 = code[i]
+        let off: u64 = 0x44u64 + i * 4u64
+        out[off] = (w & 0xFFu32).to_u8()
+        out[off + 1u64] = ((w >> 8u32) & 0xFFu32).to_u8()
+        out[off + 2u64] = ((w >> 16u32) & 0xFFu32).to_u8()
+        out[off + 3u64] = ((w >> 24u32) & 0xFFu32).to_u8()
+    }
+    out[smdh_off] = 83u8
+    out[smdh_off + 1u64] = 77u8
+    out[smdh_off + 2u64] = 68u8
+    out[smdh_off + 3u64] = 72u8
+    let title: str = "DustBench3DS"
+    for i in 0u64..title.len() {
+        out[smdh_off + 0x208u64 + i * 2u64] = title.byte(i)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn build_synthetic_nro() -> Vec<u8> {
+    let code: [u32; 105] = [
+        0xD2800001u32, 0xF2A30001u32, 0xD29E000Bu32, 0xF2A1DFEBu32, 0xD28ACF04u32, 0xF2A24684u32, 0xD2800005u32, 0xD28F3627u32,
+        0xF2B3C6E7u32, 0xD297DDE8u32, 0xF2B95FC8u32, 0xF9000168u32, 0x4E040C80u32, 0x4E040CE1u32, 0xD2800009u32, 0xD280000Au32,
+        0xF9400422u32, 0xF9400823u32, 0x910004A5u32, 0xCA020084u32, 0x8B030084u32, 0x8B050084u32, 0xCB070088u32, 0xAA020109u32,
+        0x8A07012Au32, 0xF9400166u32, 0x8B0A00C6u32, 0xF9000166u32, 0x4E040C80u32, 0x4EA18402u32, 0xD40003C1u32, 0x9400001Cu32,
+        0x9400001Bu32, 0x9400001Au32, 0x94000019u32, 0x94000018u32, 0x94000017u32, 0x94000016u32, 0x8B080084u32, 0xCA090084u32,
+        0x8B0A0084u32, 0xCB050084u32, 0x14000001u32, 0x8B080084u32, 0xCA090084u32, 0xCB0A0108u32, 0x91001D08u32, 0xCA040129u32,
+        0x8B080129u32, 0xAA09014Au32, 0x9100354Au32, 0xD1000D29u32, 0xCA04014Au32, 0x8B0A0084u32, 0xD1000484u32, 0x8B040108u32,
+        0xCA0A0108u32, 0x91001484u32, 0x17FFFFD6u32, 0xAA1F03D6u32, 0x9400000Cu32, 0x9400000Bu32, 0x9400000Au32, 0x94000009u32,
+        0x94000008u32, 0x94000007u32, 0x94000006u32, 0x94000005u32, 0x94000004u32, 0x94000003u32, 0x94000002u32, 0xD61F02C0u32,
+        0xAA1F03D5u32, 0x94000011u32, 0x94000010u32, 0x9400000Fu32, 0x9400000Eu32, 0x9400000Du32, 0x9400000Cu32, 0x9400000Bu32,
+        0x9400000Au32, 0x94000009u32, 0x94000008u32, 0x94000007u32, 0x94000006u32, 0x94000005u32, 0x94000004u32, 0x94000003u32,
+        0x94000002u32, 0xD61F02A0u32, 0x8B080084u32, 0xCA090084u32, 0xCB0A0108u32, 0x91001D08u32, 0xCA040129u32, 0x8B080129u32,
+        0xAA09014Au32, 0x9100354Au32, 0xD1000D29u32, 0xCA04014Au32, 0x8B0A0084u32, 0xD1000484u32, 0x8B040108u32, 0xCA0A0108u32,
+        0xD61F03C0u32
+    ]
+    let nro_size: u64 = 0x1080u64
+    let total: u64 = 0x13B8u64
+    let out: Vec<u8> = Vec.filled(total, 0u8)
+    out[0x10u64] = 78u8
+    out[0x11u64] = 82u8
+    out[0x12u64] = 79u8
+    out[0x13u64] = 48u8
+    out[0x18u64] = 0x80u8
+    out[0x19u64] = 0x10u8
+    out[0x20u64] = 0x80u8
+    out[0x25u64] = 0x10u8
+    for i in 0u64..105u64 {
+        let w: u32 = code[i]
+        let off: u64 = 0x80u64 + i * 4u64
+        out[off] = (w & 0xFFu32).to_u8()
+        out[off + 1u64] = ((w >> 8u32) & 0xFFu32).to_u8()
+        out[off + 2u64] = ((w >> 16u32) & 0xFFu32).to_u8()
+        out[off + 3u64] = ((w >> 24u32) & 0xFFu32).to_u8()
+    }
+    out[nro_size] = 65u8
+    out[nro_size + 1u64] = 83u8
+    out[nro_size + 2u64] = 69u8
+    out[nro_size + 3u64] = 84u8
+    out[nro_size + 0x18u64] = 0x38u8
+    out[nro_size + 0x21u64] = 0x03u8
+    let title: str = "DustBenchNX"
+    for i in 0u64..title.len() {
+        out[nro_size + 0x38u64 + i] = title.byte(i)
+    }
+    out
+}
+
+priv fn synthetic_rom(kind: desktop_console.ConsoleKind) -> Vec<u8> {
+    match kind {
+        .Ds => build_synthetic_nds()
+        .Ctr => build_synthetic_3dsx()
+        .Nx => build_synthetic_nro()
+    }
+}
+
+priv fn open_state(kind: desktop_console.ConsoleKind) -> Option<ConsoleUiState> {
+    let rom: Vec<u8> = synthetic_rom(kind)
+    match desktop_console.from_bytes(kind, rom.view_of()) {
+        .Ok(session) => .Some(ConsoleUiState.new(move session))
+        .Err(_) => .None
+    }
+}
+
+priv fn hash_rgba(bytes: [u8]) -> u64 {
+    dust_common.fnv1a_bytes(dust_common.fnv1a_init(), bytes)
+}
+
+test "console ui layout sizes layouts and titles cover ds ctr nx" {
+    assert render_size(.Ds) == (256u32, 384u32)
+    assert render_size(.Ctr) == (400u32, 480u32)
+    assert render_size(.Nx) == (1280u32, 720u32)
+    assert view_title(.Ds) == "Dust DS"
+    assert view_title(.Ctr) == "Dust 3DS"
+    assert view_title(.Nx) == "Dust Switch"
+
+    let ds = desktop_console.new_framebuffer(.Ds)
+    let ctr = desktop_console.new_framebuffer(.Ctr)
+    let nx = desktop_console.new_framebuffer(.Nx)
+    assert ds.layout.canvas_size() == render_size(.Ds)
+    assert ctr.layout.canvas_size() == render_size(.Ctr)
+    assert nx.layout.canvas_size() == render_size(.Nx)
+    assert ds.pixel_count() == 256u64 * 384u64
+    assert ctr.pixel_count() == 400u64 * 240u64 + 320u64 * 240u64
+    assert nx.pixel_count() == 1280u64 * 720u64
+
+    let .Some(ds_state) = open_state(.Ds) else { assert false; return }
+    assert ds_state.kind == .Ds
+    assert ds_state.view_title == "Dust DS"
+    assert ds_state.framebuffer_size() == render_size(.Ds)
+    assert ds_state.layout == desktop_console.screen_layout(.Ds)
+    assert ds_state.frames == 0u64
+}
+
+test "console ui ds session steps deterministic frames and canvas" {
+    let .Some(a) = open_state(.Ds) else { assert false; return }
+    let .Some(b) = open_state(.Ds) else { assert false; return }
+    let fa: ConsoleFrame = a.step()
+    let fb: ConsoleFrame = b.step()
+    assert a.frames == 1u64 && b.frames == 1u64
+    assert fa.width == 256u32 && fa.height == 384u32
+    assert fa.rgba.len() == 256u64 * 384u64 * 4u64
+    assert !fa.is_empty()
+    assert hash_rgba(fa.rgba.view_of()) == hash_rgba(fb.rgba.view_of())
+    assert hash_rgba(fa.rgba.view_of()) != 0u64
+}
+
+test "console ui ctr session steps deterministic canvas with pillarbox" {
+    let .Some(a) = open_state(.Ctr) else { assert false; return }
+    let .Some(b) = open_state(.Ctr) else { assert false; return }
+    let fa: ConsoleFrame = a.step()
+    let fb: ConsoleFrame = b.step()
+    assert a.kind == .Ctr
+    assert a.view_title == "Dust 3DS"
+    assert a.framebuffer_size() == (400u32, 480u32)
+    assert fa.width == 400u32 && fa.height == 480u32
+    assert fa.rgba.len() == 400u64 * 480u64 * 4u64
+    assert !fa.is_empty()
+    assert hash_rgba(fa.rgba.view_of()) == hash_rgba(fb.rgba.view_of())
+    assert hash_rgba(fa.rgba.view_of()) != 0u64
+}
+
+test "console ui nx session steps deterministic canvas" {
+    let .Some(a) = open_state(.Nx) else { assert false; return }
+    let .Some(b) = open_state(.Nx) else { assert false; return }
+    let fa: ConsoleFrame = a.step()
+    let fb: ConsoleFrame = b.step()
+    assert a.kind == .Nx
+    assert a.view_title == "Dust Switch"
+    assert a.framebuffer_size() == (1280u32, 720u32)
+    assert fa.width == 1280u32 && fa.height == 720u32
+    assert fa.rgba.len() == 1280u64 * 720u64 * 4u64
+    assert !fa.is_empty()
+    assert hash_rgba(fa.rgba.view_of()) == hash_rgba(fb.rgba.view_of())
+    assert hash_rgba(fa.rgba.view_of()) != 0u64
+}
+
+test "console ui state accepts input and run_console_frame steps" {
+    let .Some(state) = open_state(.Ds) else { assert false; return }
+    let input: dust_common.InputState = dust_common.InputState.default()
+    input.buttons = dust_common.BTN_A | dust_common.BTN_START
+    let frame: ConsoleFrame = run_console_frame(mut state, input)
+    assert state.frames == 1u64
+    assert state.input.buttons == (dust_common.BTN_A | dust_common.BTN_START)
+    assert frame.width == 256u32 && frame.height == 384u32
+    assert !frame.is_empty()
+}
+
+test "console ui headless view encodes images for ds ctr nx" {
+    provide { ui.WindowHost } {
+        let kinds: [desktop_console.ConsoleKind; 3] = [.Ds, .Ctr, .Nx]
+        for kind in kinds {
+            let .Some(state) = open_state(kind) else { assert false; return }
+            let frame: ConsoleFrame = state.step()
+            let (w, h) = state.framebuffer_size()
+            assert frame.width == w && frame.height == h
+            let image: ui.ImageId = ui.ImageId { raw: 1u32 }
+            let view: ConsoleView = state.view(image)
+            assert view.width == w && view.height == h
+            let scene: ui.Scene<u32> = ui.Scene.open<u32>(16u64, w.to_f32(), h.to_f32())
+            let sh: ui.Window = ui.Window.headless(ui.tokens.Theme.Dark)
+            let _ = scene.step_host(view, mut sh)
+            assert sh.core.fb.images.len() == 1u64
+            assert sh.core.fb.images[0u64].image == 1u32
+            let rect: [f32; 4] = std.simd.f32x4.to_array(sh.core.fb.images[0u64].rect)
+            assert rect[2u64] == w.to_f32()
+            assert rect[3u64] == h.to_f32()
+        }
+    }
+}
+
+test "console ui rejects invalid roms and empty frames" {
+    let empty: [u8; 0] = []
+    assert desktop_console.from_bytes(.Ds, empty).is_err()
+    assert desktop_console.from_bytes(.Ctr, empty).is_err()
+    assert desktop_console.from_bytes(.Nx, empty).is_err()
+
+    let ds_rom: Vec<u8> = build_synthetic_nds()
+    assert desktop_console.from_bytes(.Ctr, ds_rom.view_of()).is_err()
+    assert desktop_console.from_bytes(.Nx, ds_rom.view_of()).is_err()
+
+    let blank_layout: dust_common.ScreenLayout = dust_common.ScreenLayout {
+        top_w: 0u32
+        top_h: 0u32
+        bottom_w: 0u32
+        bottom_h: 0u32
+        screen_count: 1u32
+    }
+    let blank_fb: dust_common.FrameBuffer = dust_common.FrameBuffer.new(blank_layout)
+    let frame: ConsoleFrame = prepare_frame(blank_fb)
+    assert frame.width == 0u32 && frame.height == 0u32
+    assert frame.rgba.len() == 0u64
+    assert frame.is_empty()
+    let frame2: ConsoleFrame = frame_to_image(dust_common.FrameBuffer.new(blank_layout))
+    assert frame2.is_empty()
+}

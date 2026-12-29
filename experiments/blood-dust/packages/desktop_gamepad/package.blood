@@ -10,8 +10,16 @@ Package {
             "dust_gamepad_connected",
         ]
         common: Link {
-            c_sources: ["c/evdev_gamepad.c"]
             c_flags: ["-O2", "-std=c11"]
+        }
+        linux: Link {
+            c_sources: ["c/evdev_gamepad.c"]
+        }
+        macos: Link {
+            c_sources: ["c/gamepad_null.c"]
+        }
+        windows: Link {
+            c_sources: ["c/gamepad_null.c"]
         }
     }
     deps: [

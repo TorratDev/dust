@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Blood drop kept inside the 66dp adaptive-icon safe zone. -->
+    <path
+        android:fillColor="#D93F48"
+        android:pathData="M54,26C49,35 37,49 37,61a17,17 0,0,0 34,0C71,49 59,35 54,26Z" />
+    <path
+        android:fillColor="#FF8A8F"
+        android:fillAlpha="0.85"
+        android:pathData="M47,57C44,61 42,64 42,68a8,8 0,0,0 3,6c-2,-6 2,-11 4,-17Z" />
+</vector>

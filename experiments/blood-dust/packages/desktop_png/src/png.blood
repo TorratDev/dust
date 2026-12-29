@@ -1,0 +1,844 @@
+namespace desktop_png
+
+// Pure Blood PNG encoder/decoder for desktop screenshots and thumbnails.
+// Encoder writes RGBA8 (color type 6, bit depth 8, filter None), using stored
+// deflate blocks by default and optional fixed-Huffman LZ77 compression.
+// Decoder accepts stored and fixed-Huffman deflate streams and validates CRCs.
+
+pub const MAX_DIMENSION: u32 = 16384u32
+pub const MAX_RAW_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+const ADLER_MOD: u32 = 65521u32
+const HASH_SIZE: u64 = 32768u64
+const NO_POS: u32 = 0xFFFF_FFFFu32
+const MAX_CHAIN: u32 = 32u32
+
+pub struct PngImage {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+@overflow(wrap)
+fn crc32_update(crc: u32, byte: u8) -> u32 {
+    let c: u32 = crc ^ byte.to_u32()
+    for _ in 0u64..8u64 {
+        if (c & 1u32) != 0u32 {
+            c = (c >> 1u32) ^ 0xEDB8_8320u32
+        } else {
+            c = c >> 1u32
+        }
+    }
+    c
+}
+
+pub fn crc32(data: [u8]) -> u32 {
+    let state: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        state = crc32_update(state, b)
+    }
+    state ^ 0xFFFF_FFFFu32
+}
+
+pub fn adler32(data: [u8]) -> u32 {
+    let a: u32 = 1u32
+    let b: u32 = 0u32
+    for byte in data {
+        a = a + byte.to_u32()
+        if a >= ADLER_MOD {
+            a = a - ADLER_MOD
+        }
+        b = b + a
+        if b >= ADLER_MOD {
+            b = b - ADLER_MOD
+        }
+    }
+    (b << 16u32) | a
+}
+
+fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+fn read_be32(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn push_chunk_len(mut out: Vec<u8>, kind: str, data: [u8], data_len: u64) {
+    push_be32(mut out, data_len.to_u32())
+    let st: u32 = 0xFFFF_FFFFu32
+    for i in 0u64..4u64 {
+        st = crc32_update(st, kind.byte(i))
+    }
+    for i in 0u64..data_len {
+        st = crc32_update(st, data[i])
+    }
+    for i in 0u64..4u64 {
+        out.push_byte(kind.byte(i))
+    }
+    for i in 0u64..data_len {
+        out.push_byte(data[i])
+    }
+    push_be32(mut out, st ^ 0xFFFF_FFFFu32)
+}
+
+priv fn push_chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
+    push_chunk_len(mut out, kind, data, data.len())
+}
+
+priv fn checked_pixels(width: u32, height: u32) -> Result<u64, str> {
+    if width == 0u32 || height == 0u32 {
+        return .Err("invalid PNG dimensions")
+    }
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return .Err("PNG dimensions too large")
+    }
+    let w: u64 = width.to_u64()
+    let h: u64 = height.to_u64()
+    let stride: u64 = w * 4u64 + 1u64
+    let raw_len: u64 = stride * h
+    if raw_len > MAX_RAW_BYTES {
+        return .Err("PNG image too large")
+    }
+    .Ok(w * h)
+}
+
+fn zlib_stored(raw: [u8]) -> Vec<u8> {
+    let n: u64 = raw.len()
+    let out: Vec<u8> = Vec.with_capacity(n + 16u64 + (n / 65535u64) * 5u64)
+    out.push_byte(0x78u8)
+    out.push_byte(0x01u8)
+    let pos: u64 = 0u64
+    while pos < n {
+        let rem: u64 = n - pos
+        let block_len: u64 = if rem > 65535u64 { 65535u64 } else { rem }
+        let last: u8 = if pos + block_len >= n { 1u8 } else { 0u8 }
+        let len: u32 = block_len.to_u32()
+        out.push_byte(last)
+        out.push_byte((len & 0xFFu32).to_u8())
+        out.push_byte(((len >> 8u32) & 0xFFu32).to_u8())
+        let nlen: u32 = len ^ 0xFFFFu32
+        out.push_byte((nlen & 0xFFu32).to_u8())
+        out.push_byte(((nlen >> 8u32) & 0xFFu32).to_u8())
+        for i in pos..pos + block_len {
+            out.push_byte(raw[i])
+        }
+        pos = pos + block_len
+    }
+    push_be32(mut out, adler32(raw))
+    out
+}
+
+struct BitWriter {
+    out: Vec<u8>
+    bitbuf: u32
+    bitcount: u32
+}
+
+@overflow(wrap)
+fn reverse_bits(code: u32, nbits: u32) -> u32 {
+    let r: u32 = 0u32
+    let c: u32 = code
+    for _ in 0u64..nbits.to_u64() {
+        r = (r << 1u32) | (c & 1u32)
+        c = c >> 1u32
+    }
+    r
+}
+
+@overflow(wrap)
+fn bw_put_bits(mut w: BitWriter, value: u32, nbits: u32) {
+    w.bitbuf = w.bitbuf | ((value & ((1u32 << nbits) - 1u32)) << w.bitcount)
+    w.bitcount = w.bitcount + nbits
+    while w.bitcount >= 8u32 {
+        w.out.push_byte((w.bitbuf & 0xFFu32).to_u8())
+        w.bitbuf = w.bitbuf >> 8u32
+        w.bitcount = w.bitcount - 8u32
+    }
+}
+
+fn bw_put_code(mut w: BitWriter, code: u32, nbits: u32) {
+    bw_put_bits(mut w, reverse_bits(code, nbits), nbits)
+}
+
+@overflow(wrap)
+fn bw_put_litlen(mut w: BitWriter, sym: u32) {
+    if sym <= 143u32 {
+        bw_put_code(mut w, 0x30u32 + sym, 8u32)
+    } else if sym <= 255u32 {
+        bw_put_code(mut w, 0x190u32 + (sym - 144u32), 9u32)
+    } else if sym <= 279u32 {
+        bw_put_code(mut w, sym - 256u32, 7u32)
+    } else {
+        bw_put_code(mut w, 0xC0u32 + (sym - 280u32), 8u32)
+    }
+}
+
+@overflow(wrap)
+fn bw_put_length(mut w: BitWriter, length: u32) {
+    let sym: u32 = 285u32
+    let eb: u32 = 0u32
+    let base: u32 = 0u32
+    if length <= 10u32 {
+        sym = 257u32 + (length - 3u32)
+    } else if length <= 18u32 {
+        sym = 265u32 + (length - 11u32) / 2u32
+        eb = 1u32
+        base = 11u32
+    } else if length <= 34u32 {
+        sym = 269u32 + (length - 19u32) / 4u32
+        eb = 2u32
+        base = 19u32
+    } else if length <= 66u32 {
+        sym = 273u32 + (length - 35u32) / 8u32
+        eb = 3u32
+        base = 35u32
+    } else if length <= 130u32 {
+        sym = 277u32 + (length - 67u32) / 16u32
+        eb = 4u32
+        base = 67u32
+    } else if length <= 257u32 {
+        sym = 281u32 + (length - 131u32) / 32u32
+        eb = 5u32
+        base = 131u32
+    }
+    bw_put_litlen(mut w, sym)
+    if eb != 0u32 {
+        let extra: u32 = (length - base) & ((1u32 << eb) - 1u32)
+        bw_put_bits(mut w, extra, eb)
+    }
+}
+
+@overflow(wrap)
+fn bw_put_distance(mut w: BitWriter, dist: u32) {
+    let sym: u32 = 0u32
+    let eb: u32 = 0u32
+    let extra: u32 = 0u32
+    if dist <= 4u32 {
+        sym = dist - 1u32
+    } else if dist <= 6u32 {
+        sym = 4u32
+        eb = 1u32
+        extra = dist - 5u32
+    } else if dist <= 8u32 {
+        sym = 5u32
+        eb = 1u32
+        extra = dist - 7u32
+    } else if dist <= 12u32 {
+        sym = 6u32
+        eb = 2u32
+        extra = dist - 9u32
+    } else if dist <= 16u32 {
+        sym = 7u32
+        eb = 2u32
+        extra = dist - 13u32
+    } else if dist <= 24u32 {
+        sym = 8u32
+        eb = 3u32
+        extra = dist - 17u32
+    } else if dist <= 32u32 {
+        sym = 9u32
+        eb = 3u32
+        extra = dist - 25u32
+    } else if dist <= 48u32 {
+        sym = 10u32
+        eb = 4u32
+        extra = dist - 33u32
+    } else if dist <= 64u32 {
+        sym = 11u32
+        eb = 4u32
+        extra = dist - 49u32
+    } else if dist <= 96u32 {
+        sym = 12u32
+        eb = 5u32
+        extra = dist - 65u32
+    } else if dist <= 128u32 {
+        sym = 13u32
+        eb = 5u32
+        extra = dist - 97u32
+    } else if dist <= 192u32 {
+        sym = 14u32
+        eb = 6u32
+        extra = dist - 129u32
+    } else if dist <= 256u32 {
+        sym = 15u32
+        eb = 6u32
+        extra = dist - 193u32
+    } else if dist <= 384u32 {
+        sym = 16u32
+        eb = 7u32
+        extra = dist - 257u32
+    } else if dist <= 512u32 {
+        sym = 17u32
+        eb = 7u32
+        extra = dist - 385u32
+    } else if dist <= 768u32 {
+        sym = 18u32
+        eb = 8u32
+        extra = dist - 513u32
+    } else if dist <= 1024u32 {
+        sym = 19u32
+        eb = 8u32
+        extra = dist - 769u32
+    } else if dist <= 1536u32 {
+        sym = 20u32
+        eb = 9u32
+        extra = dist - 1025u32
+    } else if dist <= 2048u32 {
+        sym = 21u32
+        eb = 9u32
+        extra = dist - 1537u32
+    } else if dist <= 3072u32 {
+        sym = 22u32
+        eb = 10u32
+        extra = dist - 2049u32
+    } else if dist <= 4096u32 {
+        sym = 23u32
+        eb = 10u32
+        extra = dist - 3073u32
+    } else if dist <= 6144u32 {
+        sym = 24u32
+        eb = 11u32
+        extra = dist - 4097u32
+    } else if dist <= 8192u32 {
+        sym = 25u32
+        eb = 11u32
+        extra = dist - 6145u32
+    } else if dist <= 12288u32 {
+        sym = 26u32
+        eb = 12u32
+        extra = dist - 8193u32
+    } else if dist <= 16384u32 {
+        sym = 27u32
+        eb = 12u32
+        extra = dist - 12289u32
+    } else if dist <= 24576u32 {
+        sym = 28u32
+        eb = 13u32
+        extra = dist - 16385u32
+    } else {
+        sym = 29u32
+        eb = 13u32
+        extra = dist - 24577u32
+    }
+    bw_put_code(mut w, sym, 5u32)
+    if eb != 0u32 {
+        bw_put_bits(mut w, extra, eb)
+    }
+}
+
+@overflow(wrap)
+fn lz_hash(data: [u8], pos: u64) -> u64 {
+    let h: u32 = data[pos].to_u32() * 251u32
+        + data[pos + 1u64].to_u32() * 31u32
+        + data[pos + 2u64].to_u32()
+    (h & 0x7FFFu32).to_u64()
+}
+
+fn lz_insert(mut head: Vec<u32>, mut prev: Vec<u32>, data: [u8], pos: u64) {
+    if pos + 2u64 >= data.len() {
+        return
+    }
+    let h: u64 = lz_hash(data, pos)
+    prev[pos] = head[h]
+    head[h] = pos.to_u32()
+}
+
+// Fixed-Huffman deflate block with greedy LZ77 (32 KiB window, 258 max match).
+// shortcut: single fixed block, greedy 32-step hash chain; upgrade if encode time
+// on large screenshots or ratio needs dynamic Huffman or lazy matching.
+fn zlib_fixed(raw: [u8]) -> Vec<u8> {
+    let n: u64 = raw.len()
+    let head: Vec<u32> = Vec.filled<u32>(HASH_SIZE, NO_POS)
+    let prev: Vec<u32> = Vec.filled<u32>(n, NO_POS)
+    let w: BitWriter = BitWriter {
+        out: Vec.with_capacity(n + 64u64)
+        bitbuf: 0u32
+        bitcount: 0u32
+    }
+    w.out.push_byte(0x78u8)
+    w.out.push_byte(0x01u8)
+    // BFINAL=1, BTYPE=01 (fixed Huffman).
+    bw_put_bits(mut w, 3u32, 3u32)
+    let pos: u64 = 0u64
+    while pos < n {
+        let best_len: u64 = 0u64
+        let best_dist: u64 = 0u64
+        if pos + 2u64 < n {
+            let h: u64 = lz_hash(raw, pos)
+            let cand: u32 = head[h]
+            let max_len: u64 = if n - pos > 258u64 { 258u64 } else { n - pos }
+            let chain: u32 = 0u32
+            while cand != NO_POS && chain < MAX_CHAIN {
+                let c: u64 = cand.to_u64()
+                let dist: u64 = pos - c
+                if dist > 32768u64 {
+                    break
+                }
+                let l: u64 = 0u64
+                while l < max_len && raw[c + l] == raw[pos + l] {
+                    l = l + 1u64
+                }
+                if l > best_len {
+                    best_len = l
+                    best_dist = dist
+                }
+                if best_len >= max_len {
+                    break
+                }
+                cand = prev[c]
+                chain = chain + 1u32
+            }
+        }
+        lz_insert(mut head, mut prev, raw, pos)
+        if best_len >= 3u64 {
+            bw_put_length(mut w, best_len.to_u32())
+            bw_put_distance(mut w, best_dist.to_u32())
+            let k: u64 = 1u64
+            while k < best_len {
+                lz_insert(mut head, mut prev, raw, pos + k)
+                k = k + 1u64
+            }
+            pos = pos + best_len
+        } else {
+            bw_put_litlen(mut w, raw[pos].to_u32())
+            pos = pos + 1u64
+        }
+    }
+    // End-of-block symbol 256.
+    bw_put_litlen(mut w, 256u32)
+    if w.bitcount > 0u32 {
+        w.out.push_byte((w.bitbuf & 0xFFu32).to_u8())
+        w.bitbuf = 0u32
+        w.bitcount = 0u32
+    }
+    push_be32(mut w.out, adler32(raw))
+    w.out
+}
+
+// Compressed encoding falls back to stored blocks when fixed Huffman is not
+// smaller, so incompressible images never grow.
+fn zlib_compressed(raw: [u8]) -> Vec<u8> {
+    let fixed: Vec<u8> = zlib_fixed(raw)
+    let stored: Vec<u8> = zlib_stored(raw)
+    if fixed.len() < stored.len() {
+        return fixed
+    }
+    stored
+}
+
+fn encode_rgba_impl(width: u32, height: u32, pixels: [u8], compressed: bool) -> Result<Vec<u8>, str> {
+    let px_count: u64 = checked_pixels(width, height)?
+    if pixels.len() != px_count * 4u64 {
+        return .Err("PNG pixel length mismatch")
+    }
+    let row_bytes: u64 = width.to_u64() * 4u64
+    let raw_len: u64 = (row_bytes + 1u64) * height.to_u64()
+    let raw: Vec<u8> = Vec.with_capacity(raw_len)
+    for y in 0u64..height.to_u64() {
+        raw.push_byte(0u8)
+        let row_start: u64 = y * row_bytes
+        for i in 0u64..row_bytes {
+            raw.push_byte(pixels[row_start + i])
+        }
+    }
+    let idat: Vec<u8> = if compressed {
+        zlib_compressed(raw.view_of())
+    } else {
+        zlib_stored(raw.view_of())
+    }
+    let ihdr: Vec<u8> = Vec.with_capacity(13u64)
+    push_be32(mut ihdr, width)
+    push_be32(mut ihdr, height)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+
+    let out: Vec<u8> = Vec.with_capacity(idat.len() + 64u64)
+    out.push_byte(0x89u8)
+    out.push_byte(0x50u8)
+    out.push_byte(0x4Eu8)
+    out.push_byte(0x47u8)
+    out.push_byte(0x0Du8)
+    out.push_byte(0x0Au8)
+    out.push_byte(0x1Au8)
+    out.push_byte(0x0Au8)
+    push_chunk(mut out, "IHDR", ihdr.view_of())
+    push_chunk(mut out, "IDAT", idat.view_of())
+    push_chunk_len(mut out, "IEND", ihdr.view_of(), 0u64)
+    .Ok(out)
+}
+
+pub fn encode_rgba(width: u32, height: u32, pixels: [u8]) -> Result<Vec<u8>, str> {
+    encode_rgba_impl(width, height, pixels, false)
+}
+
+pub fn encode_rgba_compressed(width: u32, height: u32, pixels: [u8]) -> Result<Vec<u8>, str> {
+    encode_rgba_impl(width, height, pixels, true)
+}
+
+pub fn encode_bgra(width: u32, height: u32, pixels: [u8]) -> Result<Vec<u8>, str> {
+    let px_count: u64 = checked_pixels(width, height)?
+    if pixels.len() != px_count * 4u64 {
+        return .Err("PNG pixel length mismatch")
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(px_count * 4u64)
+    for i in 0u64..px_count {
+        let off: u64 = i * 4u64
+        rgba.push_byte(pixels[off + 2u64])
+        rgba.push_byte(pixels[off + 1u64])
+        rgba.push_byte(pixels[off])
+        rgba.push_byte(pixels[off + 3u64])
+    }
+    encode_rgba(width, height, rgba.view_of())
+}
+
+pub fn encode_abgr(width: u32, height: u32, pixels: [u8]) -> Result<Vec<u8>, str> {
+    let px_count: u64 = checked_pixels(width, height)?
+    if pixels.len() != px_count * 4u64 {
+        return .Err("PNG pixel length mismatch")
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(px_count * 4u64)
+    for i in 0u64..px_count {
+        let off: u64 = i * 4u64
+        rgba.push_byte(pixels[off + 3u64])
+        rgba.push_byte(pixels[off + 2u64])
+        rgba.push_byte(pixels[off + 1u64])
+        rgba.push_byte(pixels[off])
+    }
+    encode_rgba(width, height, rgba.view_of())
+}
+
+// Packed framebuffer pixels use 0xAABBGGRR (LE bytes = R,G,B,A).
+pub fn encode_rgba_u32(width: u32, height: u32, pixels: [u32]) -> Result<Vec<u8>, str> {
+    let px_count: u64 = checked_pixels(width, height)?
+    if pixels.len() != px_count {
+        return .Err("PNG pixel length mismatch")
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(px_count * 4u64)
+    for i in 0u64..px_count {
+        let px: u32 = pixels[i]
+        rgba.push_byte((px & 0xFFu32).to_u8())
+        rgba.push_byte(((px >> 8u32) & 0xFFu32).to_u8())
+        rgba.push_byte(((px >> 16u32) & 0xFFu32).to_u8())
+        rgba.push_byte(((px >> 24u32) & 0xFFu32).to_u8())
+    }
+    encode_rgba(width, height, rgba.view_of())
+}
+
+pub fn encode_frame_buffer(fb: dust_common.FrameBuffer) -> Result<Vec<u8>, str> {
+    let (cw, ch) = fb.layout.canvas_size()
+    let _ = checked_pixels(cw, ch)?
+    let canvas: Vec<u8> = Vec.with_capacity<u8>(0u64)
+    let (w, h) = fb.write_to_rgba_canvas(mut canvas)
+    encode_rgba(w, h, canvas.view_of())
+}
+
+priv fn chunk_is(data: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    data[off] == a && data[off + 1u64] == b && data[off + 2u64] == c && data[off + 3u64] == d
+}
+
+@derive(Copy)
+struct BitReader {
+    byte_pos: u64
+    bitbuf: u32
+    bitcount: u32
+}
+
+@overflow(wrap)
+fn br_read_bits(mut br: BitReader, zlib: [u8], limit: u64, count: u32) -> Result<u32, str> {
+    if count == 0u32 {
+        return .Ok(0u32)
+    }
+    while br.bitcount < count {
+        if br.byte_pos >= limit {
+            return .Err("truncated deflate stream")
+        }
+        br.bitbuf = br.bitbuf | (zlib[br.byte_pos].to_u32() << br.bitcount)
+        br.byte_pos = br.byte_pos + 1u64
+        br.bitcount = br.bitcount + 8u32
+    }
+    let value: u32 = br.bitbuf & ((1u32 << count) - 1u32)
+    br.bitbuf = br.bitbuf >> count
+    br.bitcount = br.bitcount - count
+    .Ok(value)
+}
+
+fn br_read_huff(mut br: BitReader, zlib: [u8], limit: u64) -> Result<u32, str> {
+    let v7: u32 = reverse_bits(br_read_bits(mut br, zlib, limit, 7u32)?, 7u32)
+    if v7 <= 0x17u32 {
+        return .Ok(256u32 + v7)
+    }
+    let v8: u32 = (v7 << 1u32) | br_read_bits(mut br, zlib, limit, 1u32)?
+    if v8 >= 0x30u32 && v8 <= 0xBFu32 {
+        return .Ok(v8 - 0x30u32)
+    }
+    if v8 >= 0xC0u32 && v8 <= 0xC7u32 {
+        return .Ok(280u32 + (v8 - 0xC0u32))
+    }
+    if v8 >= 0xC8u32 {
+        let v9: u32 = (v8 << 1u32) | br_read_bits(mut br, zlib, limit, 1u32)?
+        if v9 >= 0x190u32 && v9 <= 0x1FFu32 {
+            return .Ok(144u32 + (v9 - 0x190u32))
+        }
+    }
+    .Err("invalid deflate Huffman code")
+}
+
+fn decode_length(mut br: BitReader, zlib: [u8], limit: u64, sym: u32) -> Result<u64, str> {
+    if sym < 257u32 || sym > 285u32 {
+        return .Err("invalid deflate length code")
+    }
+    let base: u64 = 258u64
+    let eb: u32 = 0u32
+    if sym <= 264u32 {
+        base = 3u64 + (sym - 257u32).to_u64()
+    } else if sym <= 268u32 {
+        base = 11u64 + (sym - 265u32).to_u64() * 2u64
+        eb = 1u32
+    } else if sym <= 272u32 {
+        base = 19u64 + (sym - 269u32).to_u64() * 4u64
+        eb = 2u32
+    } else if sym <= 276u32 {
+        base = 35u64 + (sym - 273u32).to_u64() * 8u64
+        eb = 3u32
+    } else if sym <= 280u32 {
+        base = 67u64 + (sym - 277u32).to_u64() * 16u64
+        eb = 4u32
+    } else if sym <= 284u32 {
+        base = 131u64 + (sym - 281u32).to_u64() * 32u64
+        eb = 5u32
+    }
+    let extra: u64 = br_read_bits(mut br, zlib, limit, eb)?.to_u64()
+    .Ok(base + extra)
+}
+
+@overflow(wrap)
+fn decode_distance(mut br: BitReader, zlib: [u8], limit: u64) -> Result<u64, str> {
+    let sym: u32 = reverse_bits(br_read_bits(mut br, zlib, limit, 5u32)?, 5u32)
+    if sym > 29u32 {
+        return .Err("invalid deflate distance code")
+    }
+    if sym < 4u32 {
+        return .Ok((sym + 1u32).to_u64())
+    }
+    let g: u32 = sym - 4u32
+    let eb: u32 = g / 2u32 + 1u32
+    let base: u32 = ((2u32 + (sym & 1u32)) << eb) + 1u32
+    let extra: u64 = br_read_bits(mut br, zlib, limit, eb)?.to_u64()
+    .Ok(base.to_u64() + extra)
+}
+
+priv fn decode_zlib(zlib: [u8], expected_raw: u64) -> Result<Vec<u8>, str> {
+    let n: u64 = zlib.len()
+    if n < 6u64 {
+        return .Err("truncated zlib stream")
+    }
+    let cmf: u32 = zlib[0].to_u32()
+    let flg: u32 = zlib[1].to_u32()
+    if (cmf & 0x0Fu32) != 8u32 {
+        return .Err("unsupported zlib compression method")
+    }
+    if (cmf >> 4u32) != 7u32 {
+        return .Err("unsupported zlib window size")
+    }
+    if ((cmf << 8u32) | flg) % 31u32 != 0u32 {
+        return .Err("invalid zlib header checksum")
+    }
+    if (flg & 0x20u32) != 0u32 {
+        return .Err("unsupported zlib preset dictionary")
+    }
+    let data_end: u64 = n - 4u64
+    let cap: u64 = if expected_raw < n { expected_raw } else { n }
+    let out: Vec<u8> = Vec.with_capacity(cap)
+    let br: BitReader = BitReader { byte_pos: 2u64, bitbuf: 0u32, bitcount: 0u32 }
+    let done: bool = false
+    while !done {
+        let head: u32 = br_read_bits(mut br, zlib, data_end, 3u32)?
+        let final: bool = (head & 1u32) != 0u32
+        let btype: u32 = (head >> 1u32) & 3u32
+        if btype == 0u32 {
+            br.bitbuf = 0u32
+            br.bitcount = 0u32
+            if data_end - br.byte_pos < 4u64 {
+                return .Err("truncated stored deflate block")
+            }
+            let len: u32 = zlib[br.byte_pos].to_u32() | (zlib[br.byte_pos + 1u64].to_u32() << 8u32)
+            let nlen: u32 = zlib[br.byte_pos + 2u64].to_u32()
+                | (zlib[br.byte_pos + 3u64].to_u32() << 8u32)
+            br.byte_pos = br.byte_pos + 4u64
+            if (len ^ 0xFFFFu32) != nlen {
+                return .Err("invalid stored block lengths")
+            }
+            let block_len: u64 = len.to_u64()
+            if data_end - br.byte_pos < block_len {
+                return .Err("truncated stored block data")
+            }
+            if out.len() + block_len > expected_raw {
+                return .Err("PNG scanline length mismatch")
+            }
+            for i in br.byte_pos..br.byte_pos + block_len {
+                out.push_byte(zlib[i])
+            }
+            br.byte_pos = br.byte_pos + block_len
+        } else if btype == 1u32 {
+            let block_done: bool = false
+            while !block_done {
+                let sym: u32 = br_read_huff(mut br, zlib, data_end)?
+                if sym < 256u32 {
+                    if out.len() >= expected_raw {
+                        return .Err("PNG scanline length mismatch")
+                    }
+                    out.push_byte(sym.to_u8())
+                } else if sym == 256u32 {
+                    block_done = true
+                } else if sym <= 285u32 {
+                    let length: u64 = decode_length(mut br, zlib, data_end, sym)?
+                    let dist: u64 = decode_distance(mut br, zlib, data_end)?
+                    if dist == 0u64 || dist > out.len() {
+                        return .Err("invalid deflate distance")
+                    }
+                    if out.len() + length > expected_raw {
+                        return .Err("PNG scanline length mismatch")
+                    }
+                    for _ in 0u64..length {
+                        out.push_byte(out[out.len() - dist])
+                    }
+                } else {
+                    return .Err("invalid deflate length code")
+                }
+            }
+        } else {
+            return .Err("unsupported deflate compression")
+        }
+        if final {
+            done = true
+        }
+    }
+    if br.byte_pos != data_end {
+        return .Err("trailing data in zlib stream")
+    }
+    if adler32(out.view_of()) != read_be32(zlib, data_end) {
+        return .Err("invalid zlib Adler-32 checksum")
+    }
+    .Ok(out)
+}
+
+pub fn decode_png(bytes: [u8]) -> Result<PngImage, str> {
+    let n: u64 = bytes.len()
+    if n < 8u64 {
+        return .Err("truncated PNG signature")
+    }
+    if bytes[0u64] != 0x89u8 || bytes[1u64] != 0x50u8 || bytes[2u64] != 0x4Eu8
+        || bytes[3u64] != 0x47u8 || bytes[4u64] != 0x0Du8 || bytes[5u64] != 0x0Au8
+        || bytes[6u64] != 0x1Au8 || bytes[7u64] != 0x0Au8 {
+        return .Err("invalid PNG signature")
+    }
+    let pos: u64 = 8u64
+    let has_ihdr: bool = false
+    let seen_idat: bool = false
+    let seen_iend: bool = false
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let px_count: u64 = 0u64
+    let idat: Vec<u8> = Vec.with_capacity(n)
+    while pos < n {
+        if seen_iend {
+            return .Err("trailing bytes after IEND")
+        }
+        if n - pos < 12u64 {
+            return .Err("truncated PNG chunk")
+        }
+        let len: u32 = read_be32(bytes, pos)
+        pos = pos + 4u64
+        let len64: u64 = len.to_u64()
+        if len64 > n - pos - 8u64 {
+            return .Err("truncated PNG chunk data")
+        }
+        let type_off: u64 = pos
+        let data_off: u64 = pos + 4u64
+        let crc_off: u64 = data_off + len64
+        let stored_crc: u32 = read_be32(bytes, crc_off)
+        let crc_state: u32 = 0xFFFF_FFFFu32
+        for i in type_off..crc_off {
+            crc_state = crc32_update(crc_state, bytes[i])
+        }
+        if (crc_state ^ 0xFFFF_FFFFu32) != stored_crc {
+            return .Err("invalid PNG chunk CRC")
+        }
+        if !has_ihdr {
+            if !chunk_is(bytes, type_off, 0x49u8, 0x48u8, 0x44u8, 0x52u8) {
+                return .Err("missing IHDR chunk")
+            }
+            if len64 != 13u64 {
+                return .Err("invalid IHDR length")
+            }
+            width = read_be32(bytes, data_off)
+            height = read_be32(bytes, data_off + 4u64)
+            px_count = checked_pixels(width, height)?
+            if bytes[data_off + 8u64] != 8u8 {
+                return .Err("unsupported PNG bit depth")
+            }
+            if bytes[data_off + 9u64] != 6u8 {
+                return .Err("unsupported PNG color type")
+            }
+            if bytes[data_off + 10u64] != 0u8 || bytes[data_off + 11u64] != 0u8
+                || bytes[data_off + 12u64] != 0u8 {
+                return .Err("unsupported PNG format")
+            }
+            has_ihdr = true
+        } else if chunk_is(bytes, type_off, 0x49u8, 0x48u8, 0x44u8, 0x52u8) {
+            return .Err("duplicate IHDR chunk")
+        } else if chunk_is(bytes, type_off, 0x49u8, 0x44u8, 0x41u8, 0x54u8) {
+            seen_idat = true
+            for i in data_off..crc_off {
+                idat.push_byte(bytes[i])
+            }
+        } else if chunk_is(bytes, type_off, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8) {
+            if len64 != 0u64 {
+                return .Err("invalid IEND length")
+            }
+            if !seen_idat {
+                return .Err("missing IDAT chunk")
+            }
+            seen_iend = true
+        } else {
+            return .Err("unsupported PNG chunk")
+        }
+        pos = crc_off + 4u64
+    }
+    if !has_ihdr {
+        return .Err("missing IHDR chunk")
+    }
+    if !seen_idat {
+        return .Err("missing IDAT chunk")
+    }
+    if !seen_iend {
+        return .Err("missing IEND chunk")
+    }
+    let row_bytes: u64 = width.to_u64() * 4u64
+    let stride: u64 = row_bytes + 1u64
+    let raw_len: u64 = stride * height.to_u64()
+    let raw: Vec<u8> = decode_zlib(idat.view_of(), raw_len)?
+    if raw.len() != raw_len {
+        return .Err("PNG scanline length mismatch")
+    }
+    let pixels: Vec<u8> = Vec.with_capacity(px_count * 4u64)
+    for y in 0u64..height.to_u64() {
+        let row_start: u64 = y * stride
+        if raw[row_start] != 0u8 {
+            return .Err("unsupported PNG filter")
+        }
+        for i in 0u64..row_bytes {
+            pixels.push_byte(raw[row_start + 1u64 + i])
+        }
+    }
+    .Ok(PngImage { width: width, height: height, pixels: pixels })
+}

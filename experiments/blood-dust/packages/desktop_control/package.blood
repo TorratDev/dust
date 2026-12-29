@@ -11,14 +11,22 @@ Package {
             "dust_uds_write",
             "dust_uds_close",
             "dust_uds_cleanup",
+            "dust_http_listen",
+            "dust_http_accept",
+            "dust_http_read",
+            "dust_http_write",
+            "dust_http_close",
+            "dust_http_finish",
         ]
         common: Link {
-            c_sources: ["c/uds_server.c"]
+            c_sources: ["c/uds_server.c", "c/http_server.c"]
             c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra"]
         }
     }
     deps: [
         Dep { name: "dust_common" }
         Dep { name: "dust_ds" }
+        Dep { name: "desktop_debug" }
+        Dep { name: "desktop_png" }
     ]
 }

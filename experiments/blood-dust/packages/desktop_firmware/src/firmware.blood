@@ -1,0 +1,468 @@
+namespace desktop_firmware
+
+// DS BIOS/firmware file discovery, validation, path resolution and bounded
+// loading for the desktop frontend. All files are optional by default; the DS
+// core can run on HLE BIOS and its built-in default firmware.
+
+pub const DEFAULT_FIRMWARE_DIR: str = "firmware"
+pub const BIOS7_FILE_NAME: str = "bios7.bin"
+pub const BIOS9_FILE_NAME: str = "bios9.bin"
+pub const FIRMWARE_FILE_NAME: str = "firmware.bin"
+pub const BIOS7_ALT_FILE_NAME: str = "nds7.bin"
+pub const BIOS9_ALT_FILE_NAME: str = "nds9.bin"
+
+pub const BIOS7_SIZE: u64 = 16u64 * 1024u64
+pub const BIOS9_SIZE: u64 = 16u64 * 1024u64
+pub const FIRMWARE_SIZE: u64 = 256u64 * 1024u64
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum FirmwareKind {
+    Bios7
+    Bios9
+    Firmware
+}
+
+pub fn FirmwareKind.expected_size(kind: FirmwareKind) -> u64 {
+    match kind {
+        .Bios7 => BIOS7_SIZE
+        .Bios9 => BIOS9_SIZE
+        .Firmware => FIRMWARE_SIZE
+    }
+}
+
+pub fn FirmwareKind.file_name(kind: FirmwareKind) -> str {
+    match kind {
+        .Bios7 => BIOS7_FILE_NAME
+        .Bios9 => BIOS9_FILE_NAME
+        .Firmware => FIRMWARE_FILE_NAME
+    }
+}
+
+pub fn FirmwareKind.alt_file_name(kind: FirmwareKind) -> str {
+    match kind {
+        .Bios7 => BIOS7_ALT_FILE_NAME
+        .Bios9 => BIOS9_ALT_FILE_NAME
+        .Firmware => ""
+    }
+}
+
+pub fn FirmwareKind.label(kind: FirmwareKind) -> str {
+    match kind {
+        .Bios7 => "BIOS7"
+        .Bios9 => "BIOS9"
+        .Firmware => "Firmware"
+    }
+}
+
+// Explicit per-file overrides. `None` means discover the file in the selected
+// firmware directory.
+@derive(std.Json, std.Eq, std.Show)
+pub struct FirmwarePaths {
+    @std.Json(omit_empty: true) pub bios7: Option<str> = .None
+    @std.Json(omit_empty: true) pub bios9: Option<str> = .None
+    @std.Json(omit_empty: true) pub firmware: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FirmwareConfig {
+    pub dir: str = DEFAULT_FIRMWARE_DIR
+    @std.Json(omit_empty: true) pub game_dir: Option<str> = .None
+    pub paths: FirmwarePaths = FirmwarePaths {}
+}
+
+pub fn FirmwareConfig.default() -> FirmwareConfig { FirmwareConfig {} }
+
+pub fn FirmwarePaths.default() -> FirmwarePaths { FirmwarePaths {} }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum FirmwareOrigin {
+    Default
+    Global
+    Game
+    Explicit
+}
+
+@derive(std.Eq, std.Show)
+pub struct FirmwarePath {
+    pub path: str
+    pub dir: str
+    pub origin: FirmwareOrigin
+}
+
+@derive(std.Eq, std.Show)
+pub struct ResolvedFirmwarePaths {
+    pub bios7: FirmwarePath
+    pub bios9: FirmwarePath
+    pub firmware: FirmwarePath
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct FirmwareRequirements {
+    pub bios7: bool = false
+    pub bios9: bool = false
+    pub firmware: bool = false
+}
+
+pub fn FirmwareRequirements.none() -> FirmwareRequirements {
+    FirmwareRequirements {}
+}
+
+pub fn FirmwareRequirements.all() -> FirmwareRequirements {
+    FirmwareRequirements { bios7: true, bios9: true, firmware: true }
+}
+
+pub struct FirmwareSet {
+    pub bios7: Vec<u8>
+    pub bios9: Vec<u8>
+    pub firmware: Vec<u8>
+    pub found_bios7: bool
+    pub found_bios9: bool
+    pub found_firmware: bool
+    pub bios7_size: u64
+    pub bios9_size: u64
+    pub firmware_size: u64
+    pub bios7_hash: u64
+    pub bios9_hash: u64
+    pub firmware_hash: u64
+    pub bios7_path: str
+    pub bios9_path: str
+    pub firmware_path: str
+}
+
+pub fn FirmwareSet.empty() -> FirmwareSet {
+    FirmwareSet {
+        bios7: Vec.with_capacity<u8>(0u64)
+        bios9: Vec.with_capacity<u8>(0u64)
+        firmware: Vec.with_capacity<u8>(0u64)
+        found_bios7: false
+        found_bios9: false
+        found_firmware: false
+        bios7_size: 0u64
+        bios9_size: 0u64
+        firmware_size: 0u64
+        bios7_hash: 0u64
+        bios9_hash: 0u64
+        firmware_hash: 0u64
+        bios7_path: ""
+        bios9_path: ""
+        firmware_path: ""
+    }
+}
+
+pub fn FirmwareSet.is_empty(s: FirmwareSet) -> bool {
+    !s.found_bios7 && !s.found_bios9 && !s.found_firmware
+}
+
+pub fn FirmwareSet.is_complete(s: FirmwareSet) -> bool {
+    s.found_bios7 && s.found_bios9 && s.found_firmware
+}
+
+pub fn FirmwareSet.fingerprint(s: FirmwareSet) -> u64 {
+    let h: u64 = dust_common.fnv1a_init()
+    h = dust_common.fnv1a_u64(h, if s.found_bios7 { 1u64 } else { 0u64 })
+    h = dust_common.fnv1a_u64(h, s.bios7_hash)
+    h = dust_common.fnv1a_u64(h, if s.found_bios9 { 1u64 } else { 0u64 })
+    h = dust_common.fnv1a_u64(h, s.bios9_hash)
+    h = dust_common.fnv1a_u64(h, if s.found_firmware { 1u64 } else { 0u64 })
+    h = dust_common.fnv1a_u64(h, s.firmware_hash)
+    h
+}
+
+pub fn fingerprint_bytes(data: [u8]) -> u64 {
+    dust_common.fnv1a_bytes(dust_common.fnv1a_init(), data)
+}
+
+pub fn validate_size(kind: FirmwareKind, size: u64) -> Result<(), str> {
+    let expected: u64 = kind.expected_size()
+    if size == 0u64 {
+        return .Err("empty ${kind.file_name()} file: expected ${expected} bytes")
+    }
+    if size != expected {
+        return .Err("${kind.file_name()} file must be ${expected} bytes, got ${size}")
+    }
+    .Ok(())
+}
+
+// Rejects empty paths, NUL bytes, backslashes and `..` components.
+pub fn is_safe_path(path: str) -> bool {
+    let p: str = std.text.trim(path)
+    if p.len == 0u64 {
+        return false
+    }
+    for i in 0u64..p.len {
+        let b: u8 = p.byte(i)
+        if b == 0u8 || b == 92u8 {
+            return false
+        }
+    }
+    let parts = p.split("/")
+    for i in 0u64..parts.len() {
+        if parts[i] == ".." {
+            return false
+        }
+    }
+    true
+}
+
+pub fn normalize_path(path: str) -> Result<str, str> {
+    let trimmed: str = std.text.trim(path)
+    if !is_safe_path(trimmed) {
+        return .Err("invalid firmware path: ${path}")
+    }
+    .Ok(std.path.normalize(trimmed))
+}
+
+pub fn resolve_under(dir: str, relative: str) -> Result<str, str> {
+    let base: str = normalize_path(dir)?
+    let rel: str = normalize_path(relative)?
+    if rel.starts_with("/") {
+        return .Err("firmware path must be relative: ${relative}")
+    }
+    .Ok(std.path.normalize(std.path.join(base, rel)))
+}
+
+priv fn nonempty_override(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => {
+            let trimmed: str = std.text.trim(v)
+            if trimmed.len == 0u64 {
+                .None
+            } else {
+                .Some(trimmed)
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn resolve_kind(
+    kind: FirmwareKind,
+    explicit: Option<str>,
+    game_dir: Option<str>,
+    global_dir: str,
+) -> Result<FirmwarePath, str> {
+    match nonempty_override(explicit) {
+        .Some(raw) => {
+            let path: str = normalize_path(raw)?
+            return .Ok(FirmwarePath { path: path, dir: "", origin: .Explicit })
+        }
+        .None => {}
+    }
+    match nonempty_override(game_dir) {
+        .Some(raw) => {
+            let dir: str = normalize_path(raw)?
+            let path: str = std.path.normalize(std.path.join(dir, kind.file_name()))
+            return .Ok(FirmwarePath { path: path, dir: dir, origin: .Game })
+        }
+        .None => {}
+    }
+    let raw_global: str = std.text.trim(global_dir)
+    if raw_global.len == 0u64 {
+        let dir: str = DEFAULT_FIRMWARE_DIR
+        let path: str = std.path.normalize(std.path.join(dir, kind.file_name()))
+        return .Ok(FirmwarePath { path: path, dir: dir, origin: .Default })
+    }
+    let dir: str = normalize_path(raw_global)?
+    let path: str = std.path.normalize(std.path.join(dir, kind.file_name()))
+    if dir == DEFAULT_FIRMWARE_DIR {
+        return .Ok(FirmwarePath { path: path, dir: dir, origin: .Default })
+    }
+    .Ok(FirmwarePath { path: path, dir: dir, origin: .Global })
+}
+
+pub fn resolve_paths(config: FirmwareConfig) -> Result<ResolvedFirmwarePaths, str> {
+    let bios7: FirmwarePath = resolve_kind(.Bios7, config.paths.bios7, config.game_dir, config.dir)?
+    let bios9: FirmwarePath = resolve_kind(.Bios9, config.paths.bios9, config.game_dir, config.dir)?
+    let firmware: FirmwarePath = resolve_kind(.Firmware, config.paths.firmware, config.game_dir, config.dir)?
+    .Ok(ResolvedFirmwarePaths {
+        bios7: bios7
+        bios9: bios9
+        firmware: firmware
+    })
+}
+
+pub fn discover_file(dir: str, kind: FirmwareKind) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let clean_dir: str = normalize_path(dir)?
+    let exists: bool = try {
+        std.sys.Fs.exists(clean_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to stat firmware directory: ${clean_dir}")
+    }
+    if !exists {
+        return .Ok(.None)
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(clean_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to list firmware directory: ${clean_dir}")
+    }
+    let canonical: str = kind.file_name()
+    let alias: str = kind.alt_file_name()
+    let best_name: str = ""
+    let best_rank: u8 = 2u8
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name.clone()
+        let lower: str = std.text.ascii_lower_str(name)
+        let rank: u8 = if lower == canonical {
+            0u8
+        } else if alias.len > 0u64 && lower == alias {
+            1u8
+        } else {
+            2u8
+        }
+        if rank < best_rank {
+            best_rank = rank
+            best_name = name
+        }
+    }
+    if best_rank < 2u8 {
+        return .Ok(.Some(std.path.normalize(std.path.join(clean_dir, best_name))))
+    }
+    .Ok(.None)
+}
+
+pub fn discover(dir: str) -> Result<FirmwarePaths, str> needs { std.sys.Fs } {
+    let bios7: Option<str> = discover_file(dir, .Bios7)?
+    let bios9: Option<str> = discover_file(dir, .Bios9)?
+    let firmware: Option<str> = discover_file(dir, .Firmware)?
+    .Ok(FirmwarePaths {
+        bios7: bios7
+        bios9: bios9
+        firmware: firmware
+    })
+}
+
+priv struct LoadedFirmware {
+    bytes: Vec<u8>
+    size: u64
+    hash: u64
+    path: str
+}
+
+priv fn load_checked(kind: FirmwareKind, path: str) -> Result<LoadedFirmware, str> needs { std.sys.Fs } {
+    let clean: str = normalize_path(path)?
+    let expected: u64 = kind.expected_size()
+    let data: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(clean, expected)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return .Err("failed to read ${kind.file_name()} file (expected ${expected} bytes): ${clean}")
+        }
+    }
+    validate_size(kind, data.len())?
+    let bytes: Vec<u8> = Vec.with_capacity(data.len())
+    bytes.push_bytes(data.view_of())
+    let hash: u64 = fingerprint_bytes(bytes.view_of())
+    .Ok(LoadedFirmware {
+        bytes: bytes
+        size: data.len()
+        hash: hash
+        path: clean
+    })
+}
+
+pub fn load_paths(paths: FirmwarePaths, requirements: FirmwareRequirements) -> Result<FirmwareSet, str> needs { std.sys.Fs } {
+    let set: FirmwareSet = FirmwareSet.empty()
+    match paths.bios7 {
+        .Some(p) => {
+            let loaded: LoadedFirmware = load_checked(.Bios7, p)?
+            set.bios7 = loaded.bytes.clone()
+            set.bios7_size = loaded.size
+            set.bios7_hash = loaded.hash
+            set.bios7_path = loaded.path.clone()
+            set.found_bios7 = true
+        }
+        .None => {
+            if requirements.bios7 {
+                return .Err("missing required ${BIOS7_FILE_NAME}")
+            }
+        }
+    }
+    match paths.bios9 {
+        .Some(p) => {
+            let loaded: LoadedFirmware = load_checked(.Bios9, p)?
+            set.bios9 = loaded.bytes.clone()
+            set.bios9_size = loaded.size
+            set.bios9_hash = loaded.hash
+            set.bios9_path = loaded.path.clone()
+            set.found_bios9 = true
+        }
+        .None => {
+            if requirements.bios9 {
+                return .Err("missing required ${BIOS9_FILE_NAME}")
+            }
+        }
+    }
+    match paths.firmware {
+        .Some(p) => {
+            let loaded: LoadedFirmware = load_checked(.Firmware, p)?
+            set.firmware = loaded.bytes.clone()
+            set.firmware_size = loaded.size
+            set.firmware_hash = loaded.hash
+            set.firmware_path = loaded.path.clone()
+            set.found_firmware = true
+        }
+        .None => {
+            if requirements.firmware {
+                return .Err("missing required ${FIRMWARE_FILE_NAME}")
+            }
+        }
+    }
+    .Ok(set)
+}
+
+pub fn load_dir(dir: str, requirements: FirmwareRequirements) -> Result<FirmwareSet, str> needs { std.sys.Fs } {
+    let found: FirmwarePaths = discover(dir)?
+    load_paths(found, requirements)
+}
+
+pub fn load_set(config: FirmwareConfig, requirements: FirmwareRequirements) -> Result<FirmwareSet, str> needs { std.sys.Fs } {
+    let resolved: ResolvedFirmwarePaths = resolve_paths(config)?
+    let paths: FirmwarePaths = FirmwarePaths {}
+    match resolved.bios7.origin {
+        .Explicit => { paths.bios7 = .Some(resolved.bios7.path.clone()) }
+        _ => { paths.bios7 = discover_file(resolved.bios7.dir, .Bios7)? }
+    }
+    match resolved.bios9.origin {
+        .Explicit => { paths.bios9 = .Some(resolved.bios9.path.clone()) }
+        _ => { paths.bios9 = discover_file(resolved.bios9.dir, .Bios9)? }
+    }
+    match resolved.firmware.origin {
+        .Explicit => { paths.firmware = .Some(resolved.firmware.path.clone()) }
+        _ => { paths.firmware = discover_file(resolved.firmware.dir, .Firmware)? }
+    }
+    load_paths(paths, requirements)
+}
+
+pub fn encode_config(config: FirmwareConfig) -> str {
+    std.json.encode_pretty(config)
+}
+
+pub fn parse_config(text: str) -> Result<FirmwareConfig, str> {
+    let config: FirmwareConfig = try {
+        std.json.decode<FirmwareConfig>(text)?
+    } catch {
+        e => return .Err(e.format())
+    }
+    .Ok(config)
+}
+
+pub fn save_config(path: str, config: FirmwareConfig) -> Result<(), str> needs { std.sys.Fs } {
+    let text: str = encode_config(config)
+    try {
+        std.sys.Fs.write_atomic(path, text)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write firmware config: ${path}")
+    }
+    .Ok(())
+}
+
+pub fn load_config(path: str) -> Result<FirmwareConfig, str> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read firmware config: ${path}"),
+        std.Malformed { .. } => return .Err("firmware config is not valid UTF-8: ${path}"),
+    }
+    parse_config(text)
+}

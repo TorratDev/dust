@@ -10,19 +10,77 @@ struct FakeSession {
     pub saved: Vec<u8>
     pub audio: Vec<i16>
     pub input: dust_common.InputState
+    pub regs9: [u32; 16]
+    pub cpsr9: u32
+    pub regs7: [u32; 16]
+    pub cpsr7: u32
+    pub cycles9: u64
+    pub cycles7: u64
+    pub halted9: bool
+    pub halted7: bool
 }
 
 fn FakeSession.new() -> FakeSession {
+    let memory: Vec<u8> = Vec.filled(256u64, 0u8)
+    memory[0u64] = 1u8
+    memory[1u64] = 2u8
+    memory[2u64] = 3u8
+    memory[3u64] = 4u8
     FakeSession {
         loaded: false
         running: true
         title: ""
         frames: 0u64
         path: ""
-        memory: [1u8, 2u8, 3u8, 4u8]
+        memory: memory
         saved: [7u8, 8u8, 9u8]
         audio: [100i16, -200i16, 300i16]
         input: dust_common.InputState.default()
+        regs9: [0u32; 16]
+        cpsr9: 0x1Fu32
+        regs7: [0u32; 16]
+        cpsr7: 0x1Fu32
+        cycles9: 0u64
+        cycles7: 0u64
+        halted9: false
+        halted7: false
+    }
+}
+
+priv fn fake_read_u16(mem: [u8], addr: u64) -> u16 {
+    if addr + 1u64 >= mem.len() {
+        return 0u16
+    }
+    mem[addr].to_u16() | (mem[addr + 1u64].to_u16() << 8u16)
+}
+
+priv fn fake_read_u32(mem: [u8], addr: u64) -> u32 {
+    if addr + 3u64 >= mem.len() {
+        return 0u32
+    }
+    mem[addr].to_u32()
+        | (mem[addr + 1u64].to_u32() << 8u32)
+        | (mem[addr + 2u64].to_u32() << 16u32)
+        | (mem[addr + 3u64].to_u32() << 24u32)
+}
+
+priv fn fake_cpu_snapshot(s: FakeSession, is_arm9: bool) -> desktop_debug.CpuSnapshot {
+    let regs: [u32; 16] = if is_arm9 { s.regs9 } else { s.regs7 }
+    let cpsr: u32 = if is_arm9 { s.cpsr9 } else { s.cpsr7 }
+    let cycles: u64 = if is_arm9 { s.cycles9 } else { s.cycles7 }
+    let halted: bool = if is_arm9 { s.halted9 } else { s.halted7 }
+    desktop_debug.CpuSnapshot {
+        is_arm9: is_arm9
+        regs: regs
+        cpsr: cpsr
+        pc: regs[15]
+        sp: regs[13]
+        lr: regs[14]
+        thumb: (cpsr & dust_ds.DS_CPSR_T) != 0u32
+        mode: cpsr & 0x1Fu32
+        halted: halted
+        irq_disabled: (cpsr & dust_ds.DS_CPSR_I) != 0u32
+        cycles: cycles
     }
 }
 
@@ -83,6 +141,111 @@ impl Session for FakeSession {
             out.push(s.memory[addr + i])
         }
         .Ok(out)
+    }
+
+    fn memory_write(mut s: FakeSession, addr: u64, data: [u8], width: u8) -> Result<(), str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        if width == 2u8 && (addr & 1u64) != 0u64 {
+            return .Err("address not 2-byte aligned")
+        }
+        if width == 4u8 && (addr & 3u64) != 0u64 {
+            return .Err("address not 4-byte aligned")
+        }
+        if addr > s.memory.len() || data.len() > s.memory.len() - addr {
+            return .Err("out of range")
+        }
+        for i in 0u64..data.len() {
+            s.memory[addr + i] = data[i]
+        }
+        .Ok(())
+    }
+
+    fn register_read(mut s: FakeSession, is_arm9: bool, index: u64) -> Result<u32, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let idx: u64 = match desktop_debug.parse_register_index(index) {
+            .Ok(i) => i
+            .Err(e) => return .Err(e)
+        }
+        if idx == desktop_debug.DEBUG_REG_CPSR {
+            return .Ok(if is_arm9 { s.cpsr9 } else { s.cpsr7 })
+        }
+        .Ok(if is_arm9 { s.regs9[idx] } else { s.regs7[idx] })
+    }
+
+    fn register_write(mut s: FakeSession, is_arm9: bool, index: u64, value: u32) -> Result<(), str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let idx: u64 = match desktop_debug.parse_register_index(index) {
+            .Ok(i) => i
+            .Err(e) => return .Err(e)
+        }
+        if idx == desktop_debug.DEBUG_REG_CPSR {
+            let masked: u32 = value & desktop_debug.DEBUG_CPSR_WRITE_MASK
+            if is_arm9 {
+                s.cpsr9 = masked
+            } else {
+                s.cpsr7 = masked
+            }
+            return .Ok(())
+        }
+        if idx == 15u64 {
+            let cpsr: u32 = if is_arm9 { s.cpsr9 } else { s.cpsr7 }
+            let thumb: bool = (cpsr & dust_ds.DS_CPSR_T) != 0u32
+            if (value & 1u32) != 0u32 {
+                return .Err("pc must be halfword aligned (bit 0 clear)")
+            }
+            if !thumb && (value & 3u32) != 0u32 {
+                return .Err("pc must be word aligned in ARM state")
+            }
+        }
+        if is_arm9 {
+            s.regs9[idx] = value
+        } else {
+            s.regs7[idx] = value
+        }
+        .Ok(())
+    }
+
+    fn cpu_state(mut s: FakeSession, is_arm9: bool) -> Result<desktop_debug.CpuSnapshot, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        .Ok(fake_cpu_snapshot(s, is_arm9))
+    }
+
+    fn disasm(mut s: FakeSession, addr: u32, count: u64, thumb: bool) -> Result<Vec<desktop_debug.DisasmRow>, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let rows: Vec<desktop_debug.DisasmRow> = Vec.with_capacity(count)
+        let mem: [u8] = s.memory.view_of()
+        let off: u64 = 0u64
+        let i: u64 = 0u64
+        while i < count {
+            let cur: u64 = (addr.to_u64() + off) & 0xFFFF_FFFFu64
+            if thumb {
+                let hw1: u16 = fake_read_u16(mem, cur)
+                if desktop_debug.thumb_insn_size(hw1) == 4u8 {
+                    let hw2: u16 = fake_read_u16(mem, (cur + 2u64) & 0xFFFF_FFFFu64)
+                    rows.push(desktop_debug.thumb_disasm_pair_row(cur.to_u32(), hw1, hw2))
+                    off = off + 4u64
+                } else {
+                    rows.push(desktop_debug.thumb_disasm_row(cur.to_u32(), hw1))
+                    off = off + 2u64
+                }
+            } else {
+                let word: u32 = fake_read_u32(mem, cur)
+                rows.push(desktop_debug.disasm_row(cur.to_u32(), word))
+                off = off + 4u64
+            }
+            i = i + 1u64
+        }
+        .Ok(rows)
     }
 
     fn reset(mut s: FakeSession) -> Result<SessionStatus, str> {
@@ -155,6 +318,11 @@ fn field(v: std.json.Value, key: str) -> std.json.Value {
 fn error_code(reply: str) -> i64 {
     let v: std.json.Value = parse_reply(reply)
     field(field(v, "error"), "code").as_i64() ?? 0i64
+}
+
+fn error_message(reply: str) -> str {
+    let v: std.json.Value = parse_reply(reply)
+    field(field(v, "error"), "message").as_str() ?? ""
 }
 
 test "jsonrpc parses requests, notifications, and rejects malformed envelopes" {
@@ -255,6 +423,147 @@ test "ppm encoder writes P6 header and strips alpha" {
     let ppm: Vec<u8> = encode_ppm(img)
     let text: str = ppm.to_str() ?? ""
     assert text == "P6\n2 1\n255\nABCDEF"
+}
+
+test "dispatch screenshot png writes file and decodes roundtrip" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}")
+        let rgba: Vec<u8> = [65u8, 66u8, 67u8, 255u8, 68u8, 69u8, 70u8, 128u8]
+        let expected: Vec<u8> = match desktop_png.encode_rgba(2u32, 1u32, rgba.view_of()) {
+            .Ok(b) => b
+            .Err(_) => { assert false; return }
+        }
+        assert expected[0u64] == 0x89u8 && expected[1u64] == 0x50u8 && expected[2u64] == 0x4Eu8 && expected[3u64] == 0x47u8
+
+        let png_path_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"screenshot\",\"params\":{\"path\":\"/shot.png\",\"format\":\"png\"}}") ?? ""
+        let png_path_res = field(parse_reply(png_path_reply), "result")
+        assert field(png_path_res, "path").as_str() == .Some("/shot.png")
+        assert field(png_path_res, "format").as_str() == .Some("png")
+        assert field(png_path_res, "width").as_u64() == .Some(2u64)
+        assert field(png_path_res, "height").as_u64() == .Some(1u64)
+        assert field(png_path_res, "bytes").as_u64() == .Some(expected.len())
+        let png_bytes: Vec<u8> = std.sys.Fs.read("/shot.png")?
+        assert png_bytes.len() == expected.len()
+        for i in 0u64..expected.len() {
+            assert png_bytes[i] == expected[i]
+        }
+        assert png_bytes[8u64] == 0u8 && png_bytes[9u64] == 0u8 && png_bytes[10u64] == 0u8 && png_bytes[11u64] == 13u8
+        assert png_bytes[12u64] == 73u8 && png_bytes[13u64] == 72u8 && png_bytes[14u64] == 68u8 && png_bytes[15u64] == 82u8
+        let decoded = match desktop_png.decode_png(png_bytes.view_of()) {
+            .Ok(d) => d
+            .Err(_) => { assert false; return }
+        }
+        assert decoded.width == 2u32 && decoded.height == 1u32
+        assert decoded.pixels.len() == 8u64
+        for i in 0u64..8u64 {
+            assert decoded.pixels[i] == rgba[i]
+        }
+    }
+}
+
+test "dispatch screenshot ppm default matches explicit format" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}")
+
+        let default_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"screenshot\",\"params\":{\"path\":\"/shot.ppm\"}}") ?? ""
+        let default_res = field(parse_reply(default_reply), "result")
+        assert field(default_res, "path").as_str() == .Some("/shot.ppm")
+        assert field(default_res, "format").as_str() == .Some("ppm")
+        assert field(default_res, "bytes").as_u64() == .Some(17u64)
+        let ppm_bytes: Vec<u8> = std.sys.Fs.read("/shot.ppm")?
+        assert (ppm_bytes.to_str() ?? "") == "P6\n2 1\n255\nABCDEF"
+
+        let explicit_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"screenshot\",\"params\":{\"path\":\"/shot2.ppm\",\"format\":\"ppm\"}}") ?? ""
+        let explicit_res = field(parse_reply(explicit_reply), "result")
+        assert field(explicit_res, "path").as_str() == .Some("/shot2.ppm")
+        assert field(explicit_res, "format").as_str() == .Some("ppm")
+        assert field(explicit_res, "width").as_u64() == .Some(2u64)
+        assert field(explicit_res, "height").as_u64() == .Some(1u64)
+        assert field(explicit_res, "bytes").as_u64() == .Some(17u64)
+        let ppm_bytes2: Vec<u8> = std.sys.Fs.read("/shot2.ppm")?
+        assert ppm_bytes2.len() == ppm_bytes.len()
+        for i in 0u64..ppm_bytes.len() {
+            assert ppm_bytes2[i] == ppm_bytes[i]
+        }
+    }
+}
+
+test "dispatch screenshot inline returns base64 png and ppm" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}")
+        let rgba: Vec<u8> = [65u8, 66u8, 67u8, 255u8, 68u8, 69u8, 70u8, 128u8]
+        let expected: Vec<u8> = match desktop_png.encode_rgba(2u32, 1u32, rgba.view_of()) {
+            .Ok(b) => b
+            .Err(_) => { assert false; return }
+        }
+        let inline_png: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"screenshot\",\"params\":{\"format\":\"png\"}}") ?? ""
+        let inline_res = field(parse_reply(inline_png), "result")
+        assert field(inline_res, "format").as_str() == .Some("png")
+        assert field(inline_res, "width").as_u64() == .Some(2u64)
+        assert field(inline_res, "height").as_u64() == .Some(1u64)
+        assert field(inline_res, "bytes").as_u64() == .Some(expected.len())
+        assert field(inline_res, "base64").as_str() == .Some(std.enc.base64_str(expected.view_of(), .Standard))
+        assert json_get(inline_res, "path") is .None
+
+        let inline_ppm: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"screenshot\",\"params\":{}}") ?? ""
+        let inline_ppm_res = field(parse_reply(inline_ppm), "result")
+        assert field(inline_ppm_res, "format").as_str() == .Some("ppm")
+        assert field(inline_ppm_res, "bytes").as_u64() == .Some(17u64)
+        let ppm: Vec<u8> = std.bytes.of_str("P6\n2 1\n255\nABCDEF")
+        assert field(inline_ppm_res, "base64").as_str() == .Some(std.enc.base64_str(ppm.view_of(), .Standard))
+        assert json_get(inline_ppm_res, "path") is .None
+    }
+}
+
+test "dispatch screenshot rejects malformed format and path params" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+        let bad_format: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\",\"params\":{\"path\":\"/bad.img\",\"format\":\"gif\"}}") ?? ""
+        assert error_code(bad_format) == RPC_INVALID_PARAMS
+        let empty_format: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"screenshot\",\"params\":{\"path\":\"/bad.img\",\"format\":\"\"}}") ?? ""
+        assert error_code(empty_format) == RPC_INVALID_PARAMS
+        let bad_format_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"screenshot\",\"params\":{\"path\":\"/bad.img\",\"format\":5}}") ?? ""
+        assert error_code(bad_format_type) == RPC_INVALID_PARAMS
+        let empty_path: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"screenshot\",\"params\":{\"path\":\"\"}}") ?? ""
+        assert error_code(empty_path) == RPC_INVALID_PARAMS
+        let bad_path_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"screenshot\",\"params\":{\"path\":5}}") ?? ""
+        assert error_code(bad_path_type) == RPC_INVALID_PARAMS
+        let no_rom: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"screenshot\",\"params\":{\"format\":\"png\"}}") ?? ""
+        assert error_code(no_rom) == RPC_SERVER_ERROR
+    }
+}
+
+test "real DustSession dispatch screenshot encodes decodable png" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = dust_ds.build_synthetic_nds()
+        std.sys.Fs.write("/synthetic.nds", rom)?
+        let session: DustSession = DustSession.new()
+        let load_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"load_rom\",\"params\":{\"path\":\"/synthetic.nds\"}}") ?? ""
+        assert field(field(parse_reply(load_reply), "result"), "loaded").as_bool() == .Some(true)
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"run_frames\",\"params\":{\"frames\":1}}")
+        let png_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"screenshot\",\"params\":{\"path\":\"/real.png\",\"format\":\"png\"}}") ?? ""
+        let res = field(parse_reply(png_reply), "result")
+        assert field(res, "format").as_str() == .Some("png")
+        assert field(res, "width").as_u64() == .Some(256u64)
+        assert field(res, "height").as_u64() == .Some(384u64)
+        let png: Vec<u8> = std.sys.Fs.read("/real.png")?
+        assert field(res, "bytes").as_u64() == .Some(png.len())
+        let decoded = match desktop_png.decode_png(png.view_of()) {
+            .Ok(d) => d
+            .Err(_) => { assert false; return }
+        }
+        assert decoded.width == 256u32 && decoded.height == 384u32
+        assert decoded.pixels.len() == 256u64 * 384u64 * 4u64
+    }
 }
 
 test "dispatch status load_rom run_frames memory_read screenshot quit via fake session" {
@@ -445,6 +754,65 @@ test "line framer splits partial CRLF lines and final chunk" {
     assert framer.pop() is .None
 }
 
+test "line framer take_final strips trailing CR split from LF" {
+    let framer: LineFramer = LineFramer.new()
+    let cr: Vec<u8> = std.bytes.of_str("{\"a\":1}\r")
+    framer.push(cr.view_of())
+    assert framer.pop() is .None
+    match framer.take_final() {
+        .Some(line) => assert line == "{\"a\":1}"
+        .None => assert false
+    }
+    assert framer.take_final() is .None
+
+    let crlf: Vec<u8> = std.bytes.of_str("{\"b\":2}\r\n")
+    let tail: Vec<u8> = std.bytes.of_str("{\"c\":3}\r")
+    framer.push(crlf.view_of())
+    match framer.pop() {
+        .Some(line) => assert line == "{\"b\":2}"
+        .None => assert false
+    }
+    framer.push(tail.view_of())
+    match framer.take_final() {
+        .Some(line) => assert line == "{\"c\":3}"
+        .None => assert false
+    }
+    assert framer.take_final() is .None
+}
+
+test "line framer handles large lines pushed in chunks" {
+    let framer: LineFramer = LineFramer.new()
+    let chunk: Vec<u8> = Vec.filled(4096u64, 97u8)
+    let chunks: u64 = 64u64
+    let i: u64 = 0u64
+    while i < chunks {
+        framer.push(chunk.view_of())
+        assert framer.pop() is .None
+        assert framer.scan == (i + 1u64) * 4096u64
+        i = i + 1u64
+    }
+    let nl: Vec<u8> = std.bytes.of_str("\n")
+    let tail: Vec<u8> = Vec.filled(100u64, 98u8)
+    framer.push(nl.view_of())
+    framer.push(tail.view_of())
+    match framer.pop() {
+        .Some(line) => {
+            assert line.len() == chunks * 4096u64
+            assert line.byte(0u64) == 97u8
+            assert line.byte(line.len() - 1u64) == 97u8
+        }
+        .None => assert false
+    }
+    assert framer.pop() is .None
+    assert framer.pos == 0u64 && framer.buf.len() == 100u64 && framer.scan == 100u64
+    framer.push(nl.view_of())
+    match framer.pop() {
+        .Some(line) => assert line.len() == 100u64 && line.byte(0u64) == 98u8
+        .None => assert false
+    }
+    assert framer.pop() is .None
+}
+
 test "dispatch reset set_input audio_hash audio_samples and fb_hash via fake session" {
     provide { std.sys.MemFs } {
         let session: FakeSession = FakeSession.new()
@@ -631,4 +999,1039 @@ test "real DustSession reset input audio and savestate roundtrip" {
         .Err(_) => { assert false; return }
     }
     assert after_reset.frames == 1u64
+}
+
+fn mcp_content(reply: str) -> std.json.Value {
+    let v: std.json.Value = parse_reply(reply)
+    let result: std.json.Value = field(v, "result")
+    match field(result, "content") {
+        std.json.Value.List { items } => {
+            if items.len() == 0u64 {
+                return std.json.Value.Null
+            }
+            assert field(items[0u64], "type").as_str() == .Some("text")
+            let text: str = field(items[0u64], "text").as_str() ?? ""
+            parse_reply(text)
+        }
+        _ => std.json.Value.Null
+    }
+}
+
+fn mcp_is_error(reply: str) -> bool {
+    let v: std.json.Value = parse_reply(reply)
+    field(field(v, "result"), "isError").as_bool() ?? false
+}
+
+fn find_tool(tools: std.json.Value, name: str) -> std.json.Value {
+    match tools {
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() {
+                let n: str = field(items[i], "name").as_str() ?? ""
+                if n == name {
+                    return items[i].clone()
+                }
+            }
+            std.json.Value.Null
+        }
+        _ => std.json.Value.Null
+    }
+}
+
+fn schema_has_prop(schema: std.json.Value, key: str) -> bool {
+    match json_get(field(schema, "properties"), key) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+fn schema_requires(schema: std.json.Value, key: str) -> bool {
+    match field(schema, "required") {
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() {
+                let s: str = items[i].as_str() ?? ""
+                if s == key {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+test "mcp initialize handshake and ping" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+        let init_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}") ?? ""
+        let v: std.json.Value = parse_reply(init_reply)
+        assert field(v, "jsonrpc").as_str() == .Some("2.0")
+        assert field(v, "id").as_i64() == .Some(1i64)
+        let res: std.json.Value = field(v, "result")
+        assert field(res, "protocolVersion").as_str() == .Some(MCP_PROTOCOL_VERSION)
+        assert field(field(res, "capabilities"), "tools").is_object()
+        let info: std.json.Value = field(res, "serverInfo")
+        assert field(info, "name").as_str() == .Some("dust_desktop_control")
+        assert field(info, "version").as_str() == .Some(PROTOCOL_VERSION)
+
+        let ping_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}") ?? ""
+        let ping: std.json.Value = parse_reply(ping_reply)
+        assert field(ping, "id").as_str() == .Some("p1")
+        assert field(ping, "result").is_object()
+
+        assert handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+    }
+}
+
+test "mcp tools/list exposes schemas for all dust operations" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+        let reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") ?? ""
+        let v: std.json.Value = parse_reply(reply)
+        let tools: std.json.Value = field(field(v, "result"), "tools")
+        match tools {
+            std.json.Value.List { items } => assert items.len() == 17u64
+            _ => assert false
+        }
+        let expected: [str] = [
+            "status", "load_rom", "run_frames", "screenshot", "memory_read", "memory_write",
+            "register_read", "register_write", "cpu_state", "disasm", "reset",
+            "set_input", "save_state", "load_state", "audio_hash", "audio_samples", "fb_hash",
+        ]
+        for i in 0u64..expected.len() {
+            let tool: std.json.Value = find_tool(tools, expected[i])
+            assert tool.is_object()
+            let desc: str = field(tool, "description").as_str() ?? ""
+            assert desc.len() > 0u64
+            let schema: std.json.Value = field(tool, "inputSchema")
+            assert field(schema, "type").as_str() == .Some("object")
+        }
+
+        let load_schema: std.json.Value = field(find_tool(tools, "load_rom"), "inputSchema")
+        assert schema_requires(load_schema, "path")
+        assert schema_has_prop(load_schema, "path")
+        let run_schema: std.json.Value = field(find_tool(tools, "run_frames"), "inputSchema")
+        assert schema_requires(run_schema, "frames")
+        assert field(field(field(run_schema, "properties"), "frames"), "type").as_str() == .Some("integer")
+        let mem_schema: std.json.Value = field(find_tool(tools, "memory_read"), "inputSchema")
+        assert schema_requires(mem_schema, "addr") && schema_requires(mem_schema, "len")
+        let input_schema: std.json.Value = field(find_tool(tools, "set_input"), "inputSchema")
+        assert schema_has_prop(input_schema, "buttons")
+        assert schema_has_prop(input_schema, "lx") && schema_has_prop(input_schema, "touch_down")
+        let save_schema: std.json.Value = field(find_tool(tools, "save_state"), "inputSchema")
+        assert schema_has_prop(save_schema, "path")
+        let load_state_schema: std.json.Value = field(find_tool(tools, "load_state"), "inputSchema")
+        assert schema_has_prop(load_state_schema, "path") && schema_has_prop(load_state_schema, "base64")
+        let shot_schema: std.json.Value = field(find_tool(tools, "screenshot"), "inputSchema")
+        assert schema_has_prop(shot_schema, "path") && schema_has_prop(shot_schema, "format")
+        assert !schema_requires(shot_schema, "path")
+        let fmt_enum = field(field(field(shot_schema, "properties"), "format"), "enum")
+        match fmt_enum {
+            std.json.Value.List { items } => {
+                assert items.len() == 2u64
+                assert items[0u64].as_str() == .Some("ppm")
+                assert items[1u64].as_str() == .Some("png")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "mcp tools/call dispatches status load_rom run_frames memory_read" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/mcp_rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+
+        let st_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"status\"}}") ?? ""
+        assert !mcp_is_error(st_reply)
+        let st: std.json.Value = mcp_content(st_reply)
+        assert field(st, "loaded").as_bool() == .Some(false)
+
+        let load_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"/mcp_rom.nds\"}}}") ?? ""
+        assert !mcp_is_error(load_reply)
+        let loaded: std.json.Value = mcp_content(load_reply)
+        assert field(loaded, "loaded").as_bool() == .Some(true)
+        assert field(loaded, "title").as_str() == .Some("FAKE")
+        assert session.loaded && session.path == "/mcp_rom.nds"
+
+        let run_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"run_frames\",\"arguments\":{\"frames\":3}}}") ?? ""
+        let ran: std.json.Value = mcp_content(run_reply)
+        assert field(ran, "frames").as_u64() == .Some(3u64)
+        assert session.frames == 3u64
+
+        let mem_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_read\",\"arguments\":{\"addr\":1,\"len\":2}}}") ?? ""
+        let mem: std.json.Value = mcp_content(mem_reply)
+        assert field(mem, "addr").as_u64() == .Some(1u64)
+        assert field(mem, "len").as_u64() == .Some(2u64)
+        assert field(mem, "hex").as_str() == .Some("0203")
+    }
+}
+
+test "mcp tools/call set_input save_state and load_state" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/mcp_rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+        let _ = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"/mcp_rom.nds\"}}}")
+
+        let input_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"set_input\",\"arguments\":{\"buttons\":[\"A\",\"START\"],\"lx\":-100,\"ly\":200,\"touch_down\":true,\"touch_x\":10,\"touch_y\":20}}}") ?? ""
+        assert !mcp_is_error(input_reply)
+        let input_res: std.json.Value = mcp_content(input_reply)
+        assert field(input_res, "loaded").as_bool() == .Some(true)
+        assert session.input.buttons == (dust_common.BTN_A | dust_common.BTN_START)
+        assert session.input.lx == -100i16 && session.input.ly == 200i16
+        assert session.input.touch_down == 1u8 && session.input.touch_x == 10u16
+
+        let save_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"save_state\",\"arguments\":{\"path\":\"/mcp_state.bin\"}}}") ?? ""
+        let saved: std.json.Value = mcp_content(save_reply)
+        assert field(saved, "path").as_str() == .Some("/mcp_state.bin")
+        assert field(saved, "bytes").as_u64() == .Some(3u64)
+        let written: Vec<u8> = std.sys.Fs.read("/mcp_state.bin")?
+        assert written.len() == 3u64 && written[0u64] == 7u8 && written[1u64] == 8u8 && written[2u64] == 9u8
+
+        let _ = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"run_frames\",\"arguments\":{\"frames\":2}}}")
+        assert session.frames == 2u64
+        let load_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"load_state\",\"arguments\":{\"path\":\"/mcp_state.bin\"}}}") ?? ""
+        let loaded: std.json.Value = mcp_content(load_reply)
+        assert field(loaded, "frames").as_u64() == .Some(7u64)
+        assert session.frames == 7u64
+
+        let inline_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"save_state\"}}") ?? ""
+        let inline_res: std.json.Value = mcp_content(inline_reply)
+        let expected_b64: str = std.enc.base64_str(session.saved.view_of(), .Standard)
+        assert field(inline_res, "base64").as_str() == .Some(expected_b64)
+
+        let b64_load: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"load_state\",\"arguments\":{\"base64\":\"AQID\"}}}") ?? ""
+        let b64_res: std.json.Value = mcp_content(b64_load)
+        assert field(b64_res, "frames").as_u64() == .Some(1u64)
+        assert session.saved.len() == 3u64 && session.saved[0u64] == 1u8 && session.saved[2u64] == 3u8
+    }
+}
+
+test "mcp tools/call reset screenshot audio and fb hashes" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/mcp_rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+        let _ = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"/mcp_rom.nds\"}}}")
+        let _ = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"run_frames\",\"arguments\":{\"frames\":5}}}")
+
+        let reset_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"reset\"}}") ?? ""
+        let reset_res: std.json.Value = mcp_content(reset_reply)
+        assert field(reset_res, "loaded").as_bool() == .Some(true)
+        assert field(reset_res, "frames").as_u64() == .Some(0u64)
+        assert session.frames == 0u64
+
+        let shot_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"path\":\"/mcp_shot.ppm\"}}}") ?? ""
+        let shot_res: std.json.Value = mcp_content(shot_reply)
+        assert field(shot_res, "format").as_str() == .Some("ppm")
+        assert field(shot_res, "width").as_u64() == .Some(2u64)
+        assert field(shot_res, "height").as_u64() == .Some(1u64)
+        let shot_bytes: Vec<u8> = std.sys.Fs.read("/mcp_shot.ppm")?
+        assert (shot_bytes.to_str() ?? "") == "P6\n2 1\n255\nABCDEF"
+
+        let rgba: Vec<u8> = [65u8, 66u8, 67u8, 255u8, 68u8, 69u8, 70u8, 128u8]
+        let expected_png: Vec<u8> = match desktop_png.encode_rgba(2u32, 1u32, rgba.view_of()) {
+            .Ok(b) => b
+            .Err(_) => { assert false; return }
+        }
+        let png_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"path\":\"/mcp_shot.png\",\"format\":\"png\"}}}") ?? ""
+        assert !mcp_is_error(png_reply)
+        let png_res: std.json.Value = mcp_content(png_reply)
+        assert field(png_res, "format").as_str() == .Some("png")
+        assert field(png_res, "bytes").as_u64() == .Some(expected_png.len())
+        let png_bytes: Vec<u8> = std.sys.Fs.read("/mcp_shot.png")?
+        assert png_bytes.len() == expected_png.len()
+        assert png_bytes[0u64] == 0x89u8 && png_bytes[1u64] == 0x50u8 && png_bytes[2u64] == 0x4Eu8 && png_bytes[3u64] == 0x47u8
+        let png_inline: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"format\":\"png\"}}}") ?? ""
+        assert !mcp_is_error(png_inline)
+        let png_inline_res: std.json.Value = mcp_content(png_inline)
+        assert field(png_inline_res, "format").as_str() == .Some("png")
+        assert field(png_inline_res, "base64").as_str() == .Some(std.enc.base64_str(expected_png.view_of(), .Standard))
+        let bad_format: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"format\":\"gif\"}}}") ?? ""
+        assert error_code(bad_format) == RPC_INVALID_PARAMS
+
+        let audio_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"audio_hash\"}}") ?? ""
+        let audio_res: std.json.Value = mcp_content(audio_reply)
+        assert field(audio_res, "samples").as_u64() == .Some(3u64)
+        assert (field(audio_res, "hash").as_str() ?? "").len() == 16u64
+
+        let samples_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"audio_samples\"}}") ?? ""
+        let samples_res: std.json.Value = mcp_content(samples_reply)
+        assert field(samples_res, "count").as_u64() == .Some(3u64)
+
+        let fb_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"fb_hash\"}}") ?? ""
+        let fb_res: std.json.Value = mcp_content(fb_reply)
+        assert field(fb_res, "hash").as_str() == .Some("0000000000001234")
+        assert field(fb_res, "width").as_u64() == .Some(2u64)
+        assert field(fb_res, "height").as_u64() == .Some(1u64)
+    }
+}
+
+test "mcp errors unknown method tool params and runtime isError" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+
+        let bad_method: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"bogus\"}") ?? ""
+        assert error_code(bad_method) == RPC_METHOD_NOT_FOUND
+
+        let bad_tool: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}") ?? ""
+        assert error_code(bad_tool) == RPC_INVALID_PARAMS
+
+        let missing_name: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"arguments\":{}}}") ?? ""
+        assert error_code(missing_name) == RPC_INVALID_PARAMS
+
+        let array_params: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":[]}") ?? ""
+        assert error_code(array_params) == RPC_INVALID_PARAMS
+
+        let bad_args: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"status\",\"arguments\":5}}") ?? ""
+        assert error_code(bad_args) == RPC_INVALID_PARAMS
+
+        let missing_path: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{}}}") ?? ""
+        assert error_code(missing_path) == RPC_INVALID_PARAMS
+
+        let bad_frames: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_frames\",\"arguments\":{\"frames\":-1}}}") ?? ""
+        assert error_code(bad_frames) == RPC_INVALID_PARAMS
+
+        let no_rom: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"run_frames\",\"arguments\":{\"frames\":1}}}") ?? ""
+        assert mcp_is_error(no_rom)
+        let payload: std.json.Value = mcp_content(no_rom)
+        assert field(field(payload, "error"), "message").as_str() == .Some("no ROM loaded")
+    }
+}
+
+test "mcp malformed JSON and invalid envelopes" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+        let parse_err: str = handle_mcp_line(mut session, "{oops") ?? ""
+        assert error_code(parse_err) == RPC_PARSE_ERROR
+
+        let bad_version: str = handle_mcp_line(mut session, "{\"id\":1,\"method\":\"status\"}") ?? ""
+        assert error_code(bad_version) == RPC_INVALID_REQUEST
+
+        let bad_params: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":true}") ?? ""
+        assert error_code(bad_params) == RPC_INVALID_PARAMS
+    }
+}
+
+test "mcp ignores blank lines and notifications" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+        assert handle_mcp_line(mut session, "   ") is .None
+        assert handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+        assert handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\"}") is .None
+        assert handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"bogus\"}") is .None
+        let reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}") ?? ""
+        assert field(parse_reply(reply), "id").as_i64() == .Some(7i64)
+    }
+}
+
+test "server config parses mcp flags and rejects socket combination" {
+    let no_env: Option<str> = .None
+    let mcp_args: [str] = ["--mcp"]
+    let mcp: ServerConfig = parse_server_args(mcp_args, no_env)
+    assert mcp.use_mcp && !mcp.use_socket && mcp.error.len() == 0u64
+
+    let mcp_stdio_args: [str] = ["--mcp-stdio"]
+    let mcp2: ServerConfig = parse_server_args(mcp_stdio_args, no_env)
+    assert mcp2.use_mcp && !mcp2.use_socket && mcp2.error.len() == 0u64
+
+    let both_args: [str] = ["--mcp", "--socket", "/tmp/a.sock"]
+    assert parse_server_args(both_args, no_env).error.len() > 0u64
+
+    let env_both_args: [str] = ["--mcp"]
+    assert parse_server_args(env_both_args, .Some("/tmp/env.sock")).error.len() > 0u64
+
+    let sock_args: [str] = ["--socket", "/tmp/a.sock"]
+    let sock: ServerConfig = parse_server_args(sock_args, no_env)
+    assert sock.use_socket && !sock.use_mcp && sock.error.len() == 0u64
+}
+
+test "server config parses http flag validates port and rejects conflicts" {
+    let no_env: Option<str> = .None
+    let flag_args: [str] = ["--http", "8080"]
+    let from_flag: ServerConfig = parse_server_args(flag_args, no_env)
+    assert from_flag.error.len() == 0u64 && from_flag.use_http && !from_flag.use_socket
+    assert !from_flag.use_mcp && from_flag.http_port == 8080u32
+
+    let eq_args: [str] = ["--http=65535"]
+    let from_eq: ServerConfig = parse_server_args(eq_args, no_env)
+    assert from_eq.error.len() == 0u64 && from_eq.use_http && from_eq.http_port == 65535u32
+
+    let min_args: [str] = ["--http=1"]
+    let from_min: ServerConfig = parse_server_args(min_args, no_env)
+    assert from_min.error.len() == 0u64 && from_min.http_port == 1u32
+
+    assert parse_http_port("8080") == .Some(8080u32)
+    assert parse_http_port("65535") == .Some(65535u32)
+    assert parse_http_port("0") is .None
+    assert parse_http_port("65536") is .None
+    assert parse_http_port("") is .None
+    assert parse_http_port("abc") is .None
+    assert parse_http_port("-1") is .None
+    assert parse_http_port("80x") is .None
+    assert parse_http_port("999999999999999999999999") is .None
+
+    let missing: [str] = ["--http"]
+    assert parse_server_args(missing, no_env).error.len() > 0u64
+    let zero: [str] = ["--http=0"]
+    assert parse_server_args(zero, no_env).error.len() > 0u64
+    let high: [str] = ["--http=65536"]
+    assert parse_server_args(high, no_env).error.len() > 0u64
+    let empty: [str] = ["--http="]
+    assert parse_server_args(empty, no_env).error.len() > 0u64
+    let bad: [str] = ["--http", "nope"]
+    assert parse_server_args(bad, no_env).error.len() > 0u64
+
+    let both_socket: [str] = ["--http", "8080", "--socket", "/tmp/a.sock"]
+    assert parse_server_args(both_socket, no_env).error.len() > 0u64
+    let socket_first: [str] = ["--socket", "/tmp/a.sock", "--http=8080"]
+    assert parse_server_args(socket_first, no_env).error.len() > 0u64
+    let both_mcp: [str] = ["--http=8080", "--mcp"]
+    assert parse_server_args(both_mcp, no_env).error.len() > 0u64
+    let mcp_first: [str] = ["--mcp", "--http", "8080"]
+    assert parse_server_args(mcp_first, no_env).error.len() > 0u64
+    let env_socket_args: [str] = ["--http=8080"]
+    assert parse_server_args(env_socket_args, .Some("/tmp/env.sock")).error.len() > 0u64
+}
+
+test "http request head parses methods paths headers and content length" {
+    let get_head: str = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let get: HttpRequestHead = parse_http_head(get_head)
+    assert get.error_status == 0u16 && get.method == "GET" && get.path == "/health"
+    assert !get.has_content_length && get.content_length == 0u64
+
+    let post_head: str = "POST /rpc?x=1 HTTP/1.1\r\nContent-Type: application/json\r\ncontent-length: 12\r\n\r\n"
+    let post: HttpRequestHead = parse_http_head(post_head)
+    assert post.error_status == 0u16 && post.method == "POST" && post.path == "/rpc"
+    assert post.has_content_length && post.content_length == 12u64
+
+    let zero_cl: HttpRequestHead = parse_http_head("POST /rpc HTTP/1.0\r\nContent-Length: 0\r\n\r\n")
+    assert zero_cl.error_status == 0u16 && zero_cl.has_content_length && zero_cl.content_length == 0u64
+
+    assert MAX_HTTP_BODY_BYTES == 16777216u64
+    assert MAX_HTTP_DRAIN_BYTES == MAX_HTTP_BODY_BYTES + 1u64
+    assert MAX_HTTP_DRAIN_BYTES == 16777217u64
+    let max_cl: HttpRequestHead = parse_http_head("POST /rpc HTTP/1.1\r\nContent-Length: 16777216\r\n\r\n")
+    assert max_cl.error_status == 0u16 && max_cl.content_length == MAX_HTTP_BODY_BYTES
+
+    let large: HttpRequestHead = parse_http_head("POST /rpc HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n")
+    assert large.error_status == 413u16 && large.error_message == "payload too large"
+    assert large.has_content_length && large.content_length == MAX_HTTP_DRAIN_BYTES
+
+    assert parse_http_head("GET /health\r\n\r\n").error_status == 400u16
+    assert parse_http_head("GET /health FTP/1.1\r\n\r\n").error_status == 400u16
+    assert parse_http_head("GET health HTTP/1.1\r\n\r\n").error_status == 400u16
+    assert parse_http_head("GET /health HTTP/1.1\r\nBroken\r\n\r\n").error_status == 400u16
+    assert parse_http_head("POST /rpc HTTP/1.1\r\nContent-Length: -1\r\n\r\n").error_status == 400u16
+    assert parse_http_head("POST /rpc HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n").error_status == 400u16
+}
+
+test "http response helpers format headers health and SSE payloads" {
+    let ok: str = http_head(200u16, "application/json", 17u64, "")
+    assert ok == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n"
+
+    let sse: str = http_head(200u16, "text/event-stream", 10u64, "Cache-Control: no-cache\r\nAllow: GET\r\n")
+    assert sse == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 10\r\nConnection: close\r\nCache-Control: no-cache\r\nAllow: GET\r\n\r\n"
+
+    let no_content: str = http_head(204u16, "", 0u64, "")
+    assert no_content == "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    assert http_head(400u16, "application/json", 2u64, "").starts_with("HTTP/1.1 400 Bad Request\r\n")
+    assert http_head(404u16, "application/json", 2u64, "").starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert http_head(405u16, "application/json", 2u64, "").starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+    assert http_head(411u16, "application/json", 2u64, "").starts_with("HTTP/1.1 411 Length Required\r\n")
+    assert http_head(413u16, "application/json", 2u64, "").starts_with("HTTP/1.1 413 Payload Too Large\r\n")
+    assert http_head(431u16, "application/json", 2u64, "").starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n")
+
+    let health: std.json.Value = parse_reply(http_health_json())
+    assert field(health, "ok").as_bool() == .Some(true)
+    assert field(health, "version").as_str() == .Some(PROTOCOL_VERSION)
+
+    let st: SessionStatus = SessionStatus {
+        loaded: true
+        running: true
+        title: "TEST"
+        frames: 7u64
+        width: 256u32
+        height: 384u32
+        fb_hash: 0xabu64
+    }
+    assert http_sse_body(st) == "data: ${status_json(st)}\n\n"
+
+    let err_body: std.json.Value = parse_reply(http_error_body("not \"found\""))
+    assert field(err_body, "error").as_str() == .Some("not \"found\"")
+
+    let framed: Vec<u8> = std.bytes.of_str("POST /rpc HTTP/1.1\r\nA: 1\r\n\r\nBODY")
+    match find_header_end(framed.view_of()) {
+        .Some(e) => {
+            let head_len: u64 = e
+            let rest: str = std.bytes.to_str(framed.view_of()[head_len..framed.len()]) ?? ""
+            assert rest == "BODY"
+        }
+        .None => assert false
+    }
+    let partial: Vec<u8> = std.bytes.of_str("GET /health HTTP/1.1\r\n")
+    assert find_header_end(partial.view_of()) is .None
+}
+
+test "http route maps methods paths and 405 allow headers" {
+    let rpc: HttpRoute = route_http("POST", "/rpc")
+    assert rpc.kind == HTTP_ROUTE_RPC && rpc.allow.len() == 0u64
+    let health: HttpRoute = route_http("GET", "/health")
+    assert health.kind == HTTP_ROUTE_HEALTH && health.allow.len() == 0u64
+    let events: HttpRoute = route_http("GET", "/events")
+    assert events.kind == HTTP_ROUTE_EVENTS && events.allow.len() == 0u64
+
+    let bad_rpc: HttpRoute = route_http("GET", "/rpc")
+    assert bad_rpc.kind == HTTP_ROUTE_METHOD_NOT_ALLOWED && bad_rpc.allow == "POST"
+    let bad_health: HttpRoute = route_http("POST", "/health")
+    assert bad_health.kind == HTTP_ROUTE_METHOD_NOT_ALLOWED && bad_health.allow == "GET"
+    let bad_events: HttpRoute = route_http("DELETE", "/events")
+    assert bad_events.kind == HTTP_ROUTE_METHOD_NOT_ALLOWED && bad_events.allow == "GET"
+
+    assert route_http("GET", "/nope").kind == HTTP_ROUTE_NONE
+    assert route_http("DELETE", "/nope").kind == HTTP_ROUTE_NONE
+    assert route_http("POST", "/").kind == HTTP_ROUTE_NONE
+}
+
+test "dispatch memory_write hex and typed values roundtrip via fake session" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}")
+
+        let hex_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"hex\":\"deadbeef\"}}") ?? ""
+        let hex_res = field(parse_reply(hex_reply), "result")
+        assert field(hex_res, "addr").as_u64() == .Some(8u64)
+        assert field(hex_res, "len").as_u64() == .Some(4u64)
+        assert field(hex_res, "hex").as_str() == .Some("deadbeef")
+        let read_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"memory_read\",\"params\":{\"addr\":8,\"len\":4}}") ?? ""
+        assert field(field(parse_reply(read_reply), "result"), "hex").as_str() == .Some("deadbeef")
+
+        let u8_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"memory_write\",\"params\":{\"addr\":12,\"value\":171,\"width\":1}}") ?? ""
+        assert field(field(parse_reply(u8_reply), "result"), "len").as_u64() == .Some(1u64)
+        let u8_read: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"memory_read\",\"params\":{\"addr\":12,\"len\":1}}") ?? ""
+        assert field(field(parse_reply(u8_read), "result"), "hex").as_str() == .Some("ab")
+
+        let u16_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"memory_write\",\"params\":{\"addr\":14,\"value\":48879,\"width\":2}}") ?? ""
+        assert field(field(parse_reply(u16_reply), "result"), "hex").as_str() == .Some("efbe")
+        let u32_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"memory_write\",\"params\":{\"addr\":16,\"value\":305419896,\"width\":4}}") ?? ""
+        assert field(field(parse_reply(u32_reply), "result"), "hex").as_str() == .Some("78563412")
+
+        let read_typed: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"memory_read\",\"params\":{\"addr\":14,\"len\":6}}") ?? ""
+        assert field(field(parse_reply(read_typed), "result"), "hex").as_str() == .Some("efbe78563412")
+        assert session.memory[8u64] == 0xDEu8 && session.memory[11u64] == 0xEFu8
+    }
+}
+
+test "dispatch memory_write rejects malformed params and runtime range errors" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+        let no_rom: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"hex\":\"00\"}}") ?? ""
+        assert error_code(no_rom) == RPC_SERVER_ERROR
+
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}")
+
+        let bad_addr: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"memory_write\",\"params\":{\"addr\":-1,\"hex\":\"00\"}}") ?? ""
+        assert error_code(bad_addr) == RPC_INVALID_PARAMS
+        let over_addr: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"memory_write\",\"params\":{\"addr\":4294967296,\"hex\":\"00\"}}") ?? ""
+        assert error_code(over_addr) == RPC_INVALID_PARAMS
+        let missing_data: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"memory_write\",\"params\":{\"addr\":8}}") ?? ""
+        assert error_code(missing_data) == RPC_INVALID_PARAMS
+        let both_data: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"hex\":\"00\",\"value\":1,\"width\":1}}") ?? ""
+        assert error_code(both_data) == RPC_INVALID_PARAMS
+        let odd_hex: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"hex\":\"abc\"}}") ?? ""
+        assert error_code(odd_hex) == RPC_INVALID_PARAMS
+        let non_hex: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"hex\":\"zz\"}}") ?? ""
+        assert error_code(non_hex) == RPC_INVALID_PARAMS
+        let empty_hex: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"hex\":\"\"}}") ?? ""
+        assert error_code(empty_hex) == RPC_INVALID_PARAMS
+        let bad_width: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"value\":1,\"width\":3}}") ?? ""
+        assert error_code(bad_width) == RPC_INVALID_PARAMS
+        let missing_width: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"value\":1}}") ?? ""
+        assert error_code(missing_width) == RPC_INVALID_PARAMS
+        let u8_overflow: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"value\":256,\"width\":1}}") ?? ""
+        assert error_code(u8_overflow) == RPC_INVALID_PARAMS
+        let u16_overflow: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"value\":65536,\"width\":2}}") ?? ""
+        assert error_code(u16_overflow) == RPC_INVALID_PARAMS
+        let u32_overflow: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"value\":4294967296,\"width\":4}}") ?? ""
+        assert error_code(u32_overflow) == RPC_INVALID_PARAMS
+        let bad_hex_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"hex\":5}}") ?? ""
+        assert error_code(bad_hex_type) == RPC_INVALID_PARAMS
+        let bad_value_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"memory_write\",\"params\":{\"addr\":8,\"value\":\"1\",\"width\":1}}") ?? ""
+        assert error_code(bad_value_type) == RPC_INVALID_PARAMS
+
+        let out_of_range: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"memory_write\",\"params\":{\"addr\":255,\"hex\":\"0102\"}}") ?? ""
+        assert error_code(out_of_range) == RPC_SERVER_ERROR
+        assert error_message(out_of_range) == "out of range"
+        let misalign16: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"memory_write\",\"params\":{\"addr\":9,\"value\":1,\"width\":2}}") ?? ""
+        assert error_code(misalign16) == RPC_SERVER_ERROR
+        let misalign32: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"memory_write\",\"params\":{\"addr\":10,\"value\":1,\"width\":4}}") ?? ""
+        assert error_code(misalign32) == RPC_SERVER_ERROR
+    }
+}
+
+test "real DustSession memory_write roundtrip and rejects read-only unmapped and misaligned writes" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = dust_ds.build_synthetic_nds()
+        std.sys.Fs.write("/synthetic.nds", rom)?
+        let session: DustSession = DustSession.new()
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"load_rom\",\"params\":{\"path\":\"/synthetic.nds\"}}")
+
+        let write_hex: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"memory_write\",\"params\":{\"addr\":33555456,\"hex\":\"11223344\"}}") ?? ""
+        assert field(field(parse_reply(write_hex), "result"), "hex").as_str() == .Some("11223344")
+        let read_hex: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"memory_read\",\"params\":{\"addr\":33555456,\"len\":4}}") ?? ""
+        assert field(field(parse_reply(read_hex), "result"), "hex").as_str() == .Some("11223344")
+
+        let write_u32: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"memory_write\",\"params\":{\"addr\":33555472,\"value\":3405691582,\"width\":4}}") ?? ""
+        assert field(field(parse_reply(write_u32), "result"), "hex").as_str() == .Some("bebafeca")
+        let read_u32: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"memory_read\",\"params\":{\"addr\":33555472,\"len\":4}}") ?? ""
+        assert field(field(parse_reply(read_u32), "result"), "hex").as_str() == .Some("bebafeca")
+        let write_u16: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"memory_write\",\"params\":{\"addr\":33555476,\"value\":48879,\"width\":2}}") ?? ""
+        assert field(field(parse_reply(write_u16), "result"), "hex").as_str() == .Some("efbe")
+        let write_u8: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"memory_write\",\"params\":{\"addr\":33555478,\"value\":170,\"width\":1}}") ?? ""
+        assert field(field(parse_reply(write_u8), "result"), "hex").as_str() == .Some("aa")
+        let read_mixed: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"memory_read\",\"params\":{\"addr\":33555472,\"len\":7}}") ?? ""
+        assert field(field(parse_reply(read_mixed), "result"), "hex").as_str() == .Some("bebafecaefbeaa")
+
+        let rom_write: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"memory_write\",\"params\":{\"addr\":134217728,\"hex\":\"00\"}}") ?? ""
+        assert error_code(rom_write) == RPC_SERVER_ERROR
+        assert error_message(rom_write).contains("read-only ROM")
+        let bios_write: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"memory_write\",\"params\":{\"addr\":0,\"hex\":\"00\"}}") ?? ""
+        assert error_code(bios_write) == RPC_SERVER_ERROR
+        assert error_message(bios_write).contains("read-only BIOS")
+        let unmapped: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"memory_write\",\"params\":{\"addr\":16777216,\"hex\":\"00\"}}") ?? ""
+        assert error_code(unmapped) == RPC_SERVER_ERROR
+        assert error_message(unmapped).contains("unmapped memory")
+        let misaligned: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"memory_write\",\"params\":{\"addr\":33555458,\"value\":1,\"width\":4}}") ?? ""
+        assert error_code(misaligned) == RPC_SERVER_ERROR
+        assert error_message(misaligned).contains("4-byte aligned")
+        let cross: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"memory_write\",\"params\":{\"addr\":37748735,\"hex\":\"0102\"}}") ?? ""
+        assert error_code(cross) == RPC_SERVER_ERROR
+        assert error_message(cross).contains("crosses main RAM region boundary")
+    }
+}
+
+test "dispatch register_read_write and cpu_state via fake session" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+        let pre_read: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"register_read\",\"params\":{\"name\":\"r0\"}}") ?? ""
+        assert error_code(pre_read) == RPC_SERVER_ERROR
+        let pre_write: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"register_write\",\"params\":{\"name\":\"r0\",\"value\":1}}") ?? ""
+        assert error_code(pre_write) == RPC_SERVER_ERROR
+        let pre_state: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"cpu_state\"}") ?? ""
+        assert error_code(pre_state) == RPC_SERVER_ERROR
+
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}")
+
+        let all_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"register_read\"}") ?? ""
+        let all_res = field(parse_reply(all_reply), "result")
+        assert field(all_res, "cpu").as_str() == .Some("arm9")
+        assert field(field(all_res, "registers"), "r0").as_str() == .Some("00000000")
+        assert field(field(all_res, "registers"), "cpsr").as_str() == .Some("0000001f")
+        assert field(all_res, "pc").as_str() == .Some("00000000")
+        assert field(all_res, "thumb").as_bool() == .Some(false)
+        assert field(all_res, "mode").as_u64() == .Some(31u64)
+        assert field(all_res, "cycles").as_u64() == .Some(0u64)
+
+        let set_r5: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"register_write\",\"params\":{\"name\":\"r5\",\"value\":42}}") ?? ""
+        let set_r5_res = field(parse_reply(set_r5), "result")
+        assert field(set_r5_res, "name").as_str() == .Some("r5")
+        assert field(set_r5_res, "index").as_u64() == .Some(5u64)
+        assert field(set_r5_res, "value").as_str() == .Some("0000002a")
+        let read_r5: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"register_read\",\"params\":{\"name\":\"r5\"}}") ?? ""
+        assert field(field(parse_reply(read_r5), "result"), "value").as_str() == .Some("0000002a")
+        let read_idx: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"register_read\",\"params\":{\"index\":5}}") ?? ""
+        assert field(field(parse_reply(read_idx), "result"), "value").as_str() == .Some("0000002a")
+
+        let set_pc: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"register_write\",\"params\":{\"name\":\"pc\",\"hex\":\"0x02000100\"}}") ?? ""
+        let set_pc_res = field(parse_reply(set_pc), "result")
+        assert field(set_pc_res, "name").as_str() == .Some("pc")
+        assert field(set_pc_res, "index").as_u64() == .Some(15u64)
+        assert field(set_pc_res, "value").as_str() == .Some("02000100")
+
+        let set_cpsr: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"register_write\",\"params\":{\"name\":\"cpsr\",\"value\":4294967295}}") ?? ""
+        let set_cpsr_res = field(parse_reply(set_cpsr), "result")
+        assert field(set_cpsr_res, "value").as_str() == .Some("f80000ff")
+        let state_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"cpu_state\"}") ?? ""
+        let state_res = field(parse_reply(state_reply), "result")
+        assert field(state_res, "cpsr").as_str() == .Some("f80000ff")
+        assert field(state_res, "thumb").as_bool() == .Some(true)
+        assert field(state_res, "irq_disabled").as_bool() == .Some(true)
+        assert field(state_res, "pc").as_str() == .Some("02000100")
+
+        let set_arm7: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"register_write\",\"params\":{\"cpu\":\"arm7\",\"name\":\"r0\",\"value\":7}}") ?? ""
+        let set_arm7_res = field(parse_reply(set_arm7), "result")
+        assert field(set_arm7_res, "cpu").as_str() == .Some("arm7")
+        assert field(set_arm7_res, "value").as_str() == .Some("00000007")
+        let read_arm9_r0: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"register_read\",\"params\":{\"cpu\":\"arm9\",\"name\":\"r0\"}}") ?? ""
+        assert field(field(parse_reply(read_arm9_r0), "result"), "value").as_str() == .Some("00000000")
+        let read_arm7_r0: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"register_read\",\"params\":{\"cpu\":\"arm7\",\"name\":\"r0\"}}") ?? ""
+        assert field(field(parse_reply(read_arm7_r0), "result"), "value").as_str() == .Some("00000007")
+
+        let arm7_bad_pc: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"register_write\",\"params\":{\"cpu\":\"arm7\",\"name\":\"pc\",\"value\":33554690}}") ?? ""
+        assert error_code(arm7_bad_pc) == RPC_SERVER_ERROR
+        assert error_message(arm7_bad_pc).contains("word aligned")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"register_write\",\"params\":{\"name\":\"cpsr\",\"value\":31}}")
+        let arm9_bad_pc: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"register_write\",\"params\":{\"name\":\"pc\",\"value\":33554690}}") ?? ""
+        assert error_code(arm9_bad_pc) == RPC_SERVER_ERROR
+        assert error_message(arm9_bad_pc).contains("word aligned")
+        let still_pc: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"register_read\",\"params\":{\"name\":\"pc\"}}") ?? ""
+        assert field(field(parse_reply(still_pc), "result"), "value").as_str() == .Some("02000100")
+    }
+}
+
+test "dispatch register_read_write reject invalid names indices values and cpus" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}")
+
+        let bad_cpu: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"register_read\",\"params\":{\"cpu\":\"arm11\",\"name\":\"r0\"}}") ?? ""
+        assert error_code(bad_cpu) == RPC_INVALID_PARAMS
+        let bad_cpu_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"cpu_state\",\"params\":{\"cpu\":5}}") ?? ""
+        assert error_code(bad_cpu_type) == RPC_INVALID_PARAMS
+        let bad_name: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"register_read\",\"params\":{\"name\":\"bogus\"}}") ?? ""
+        assert error_code(bad_name) == RPC_INVALID_PARAMS
+        let bad_index: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"register_read\",\"params\":{\"index\":17}}") ?? ""
+        assert error_code(bad_index) == RPC_INVALID_PARAMS
+        let both_targets: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"register_read\",\"params\":{\"name\":\"r0\",\"index\":0}}") ?? ""
+        assert error_code(both_targets) == RPC_INVALID_PARAMS
+        let bad_name_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"register_read\",\"params\":{\"name\":5}}") ?? ""
+        assert error_code(bad_name_type) == RPC_INVALID_PARAMS
+        let bad_index_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"register_read\",\"params\":{\"index\":\"0\"}}") ?? ""
+        assert error_code(bad_index_type) == RPC_INVALID_PARAMS
+        let missing_target: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"register_write\",\"params\":{\"value\":1}}") ?? ""
+        assert error_code(missing_target) == RPC_INVALID_PARAMS
+        let missing_value: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"register_write\",\"params\":{\"name\":\"r0\"}}") ?? ""
+        assert error_code(missing_value) == RPC_INVALID_PARAMS
+        let both_values: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"register_write\",\"params\":{\"name\":\"r0\",\"value\":1,\"hex\":\"0x1\"}}") ?? ""
+        assert error_code(both_values) == RPC_INVALID_PARAMS
+        let value_overflow: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"register_write\",\"params\":{\"name\":\"r0\",\"value\":4294967296}}") ?? ""
+        assert error_code(value_overflow) == RPC_INVALID_PARAMS
+        let bad_hex: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"register_write\",\"params\":{\"name\":\"r0\",\"hex\":\"0xZZ\"}}") ?? ""
+        assert error_code(bad_hex) == RPC_INVALID_PARAMS
+        let hex_overflow: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"register_write\",\"params\":{\"name\":\"r0\",\"hex\":\"0x100000000\"}}") ?? ""
+        assert error_code(hex_overflow) == RPC_INVALID_PARAMS
+        let bad_value_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"register_write\",\"params\":{\"name\":\"r0\",\"value\":\"1\"}}") ?? ""
+        assert error_code(bad_value_type) == RPC_INVALID_PARAMS
+        let bad_write_index: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"register_write\",\"params\":{\"index\":17,\"value\":1}}") ?? ""
+        assert error_code(bad_write_index) == RPC_INVALID_PARAMS
+    }
+}
+
+test "real DustSession register writes drive ARM and Thumb execution and report cpu_state" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = dust_ds.build_synthetic_nds()
+        std.sys.Fs.write("/synthetic.nds", rom)?
+        let session: DustSession = DustSession.new()
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"load_rom\",\"params\":{\"path\":\"/synthetic.nds\"}}")
+
+        // add r0, r1, #5; b .  (ARM at 0x02008000)
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"memory_write\",\"params\":{\"addr\":33587200,\"hex\":\"050081e2feffffea\"}}")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"register_write\",\"params\":{\"name\":\"r0\",\"value\":0}}")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"register_write\",\"params\":{\"name\":\"r1\",\"value\":256}}")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"register_write\",\"params\":{\"name\":\"cpsr\",\"value\":31}}")
+        let set_pc: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"register_write\",\"params\":{\"name\":\"pc\",\"hex\":\"0x02008000\"}}") ?? ""
+        assert field(field(parse_reply(set_pc), "result"), "value").as_str() == .Some("02008000")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"run_frames\",\"params\":{\"frames\":1}}")
+        let arm_state_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"cpu_state\"}") ?? ""
+        let arm_state = field(parse_reply(arm_state_reply), "result")
+        assert field(field(arm_state, "registers"), "r0").as_str() == .Some("00000105")
+        assert field(field(arm_state, "registers"), "r1").as_str() == .Some("00000100")
+        assert field(arm_state, "thumb").as_bool() == .Some(false)
+        let arm_cycles: u64 = field(arm_state, "cycles").as_u64() ?? 0u64
+        assert arm_cycles > 0u64
+
+        // add r0, #1; b .  (Thumb at 0x02008010)
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"memory_write\",\"params\":{\"addr\":33587216,\"hex\":\"0130fee7\"}}")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"register_write\",\"params\":{\"name\":\"r0\",\"value\":64}}")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"register_write\",\"params\":{\"name\":\"cpsr\",\"value\":63}}")
+        let thumb_pc: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"register_write\",\"params\":{\"name\":\"pc\",\"value\":33587216}}") ?? ""
+        assert field(field(parse_reply(thumb_pc), "result"), "value").as_str() == .Some("02008010")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"run_frames\",\"params\":{\"frames\":1}}")
+        let thumb_state_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"cpu_state\"}") ?? ""
+        let thumb_state = field(parse_reply(thumb_state_reply), "result")
+        assert field(thumb_state, "thumb").as_bool() == .Some(true)
+        assert field(field(thumb_state, "registers"), "r0").as_str() == .Some("00000041")
+        assert (field(thumb_state, "cycles").as_u64() ?? 0u64) > arm_cycles
+    }
+}
+
+test "dispatch disasm arm thumb and auto mode via fake session" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+        let no_rom: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"disasm\",\"params\":{\"addr\":16}}") ?? ""
+        assert error_code(no_rom) == RPC_SERVER_ERROR
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"memory_write\",\"params\":{\"addr\":16,\"hex\":\"1800a0e31eff2fe1\"}}")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"memory_write\",\"params\":{\"addr\":32,\"hex\":\"1820013000f002f87047\"}}")
+
+        let arm_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"disasm\",\"params\":{\"addr\":16,\"count\":2,\"mode\":\"arm\"}}") ?? ""
+        let arm = field(parse_reply(arm_reply), "result")
+        assert field(arm, "mode").as_str() == .Some("arm")
+        assert field(arm, "count").as_u64() == .Some(2u64)
+        match field(arm, "lines") {
+            std.json.Value.List { items } => {
+                assert items.len() == 2u64
+                assert items[0u64].as_str() == .Some("0x00000010  e3a00018  mov r0, #0x18")
+                assert items[1u64].as_str() == .Some("0x00000014  e12fff1e  bx lr")
+            }
+            _ => assert false
+        }
+        match field(arm, "rows") {
+            std.json.Value.List { items } => {
+                assert items.len() == 2u64
+                assert field(items[0u64], "addr").as_u64() == .Some(16u64)
+                assert field(items[0u64], "word").as_str() == .Some("e3a00018")
+                assert field(items[0u64], "size").as_u64() == .Some(4u64)
+                assert field(items[0u64], "instruction").as_str() == .Some("mov r0, #0x18")
+            }
+            _ => assert false
+        }
+
+        let thumb_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"disasm\",\"params\":{\"addr\":32,\"count\":4,\"mode\":\"thumb\"}}") ?? ""
+        let thumb = field(parse_reply(thumb_reply), "result")
+        assert field(thumb, "mode").as_str() == .Some("thumb")
+        assert field(thumb, "count").as_u64() == .Some(4u64)
+        match field(thumb, "lines") {
+            std.json.Value.List { items } => {
+                assert items.len() == 4u64
+                assert items[0u64].as_str() == .Some("0x00000020  2018  mov r0, #0x18")
+                assert items[1u64].as_str() == .Some("0x00000022  3001  add r0, #0x1")
+                assert items[2u64].as_str() == .Some("0x00000024  f802f000  bl 0x0000002c")
+                assert items[3u64].as_str() == .Some("0x00000028  4770  bx lr")
+            }
+            _ => assert false
+        }
+        match field(thumb, "rows") {
+            std.json.Value.List { items } => {
+                assert field(items[2u64], "word").as_str() == .Some("f802f000")
+                assert field(items[2u64], "size").as_u64() == .Some(4u64)
+                assert field(items[2u64], "instruction").as_str() == .Some("bl 0x0000002c")
+            }
+            _ => assert false
+        }
+
+        let auto_arm: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"disasm\",\"params\":{\"addr\":16,\"count\":1}}") ?? ""
+        let auto_arm_res = field(parse_reply(auto_arm), "result")
+        assert field(auto_arm_res, "mode").as_str() == .Some("arm")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"register_write\",\"params\":{\"name\":\"cpsr\",\"value\":63}}")
+        let auto_thumb: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"disasm\",\"params\":{\"addr\":32,\"count\":1}}") ?? ""
+        let auto_thumb_res = field(parse_reply(auto_thumb), "result")
+        assert field(auto_thumb_res, "mode").as_str() == .Some("thumb")
+        match field(auto_thumb_res, "lines") {
+            std.json.Value.List { items } => assert items[0u64].as_str() == .Some("0x00000020  2018  mov r0, #0x18")
+            _ => assert false
+        }
+    }
+}
+
+test "dispatch disasm rejects invalid address count and mode params" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}")
+
+        let missing_addr: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"disasm\",\"params\":{\"count\":1}}") ?? ""
+        assert error_code(missing_addr) == RPC_INVALID_PARAMS
+        let over_addr: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"disasm\",\"params\":{\"addr\":4294967296}}") ?? ""
+        assert error_code(over_addr) == RPC_INVALID_PARAMS
+        let zero_count: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"disasm\",\"params\":{\"addr\":0,\"count\":0}}") ?? ""
+        assert error_code(zero_count) == RPC_INVALID_PARAMS
+        let big_count: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"disasm\",\"params\":{\"addr\":0,\"count\":257}}") ?? ""
+        assert error_code(big_count) == RPC_INVALID_PARAMS
+        let bad_count_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"disasm\",\"params\":{\"addr\":0,\"count\":\"2\"}}") ?? ""
+        assert error_code(bad_count_type) == RPC_INVALID_PARAMS
+        let neg_count: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"disasm\",\"params\":{\"addr\":0,\"count\":-1}}") ?? ""
+        assert error_code(neg_count) == RPC_INVALID_PARAMS
+        let bad_mode: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"disasm\",\"params\":{\"addr\":0,\"mode\":\"x\"}}") ?? ""
+        assert error_code(bad_mode) == RPC_INVALID_PARAMS
+        let bad_mode_type: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"disasm\",\"params\":{\"addr\":0,\"mode\":5}}") ?? ""
+        assert error_code(bad_mode_type) == RPC_INVALID_PARAMS
+        let bad_cpu: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"disasm\",\"params\":{\"addr\":0,\"cpu\":\"arm11\"}}") ?? ""
+        assert error_code(bad_cpu) == RPC_INVALID_PARAMS
+    }
+}
+
+test "real DustSession disasm arm thumb and auto mode" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = dust_ds.build_synthetic_nds()
+        std.sys.Fs.write("/synthetic.nds", rom)?
+        let session: DustSession = DustSession.new()
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"load_rom\",\"params\":{\"path\":\"/synthetic.nds\"}}")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"memory_write\",\"params\":{\"addr\":33554944,\"hex\":\"1800a0e31eff2fe1\"}}")
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"memory_write\",\"params\":{\"addr\":33554960,\"hex\":\"1820013000f002f87047\"}}")
+
+        let arm_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"disasm\",\"params\":{\"addr\":33554944,\"count\":2,\"mode\":\"arm\"}}") ?? ""
+        let arm = field(parse_reply(arm_reply), "result")
+        assert field(arm, "mode").as_str() == .Some("arm")
+        match field(arm, "lines") {
+            std.json.Value.List { items } => {
+                assert items.len() == 2u64
+                assert items[0u64].as_str() == .Some("0x02000200  e3a00018  mov r0, #0x18")
+                assert items[1u64].as_str() == .Some("0x02000204  e12fff1e  bx lr")
+            }
+            _ => assert false
+        }
+
+        let thumb_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"disasm\",\"params\":{\"addr\":33554960,\"count\":4,\"mode\":\"thumb\"}}") ?? ""
+        let thumb = field(parse_reply(thumb_reply), "result")
+        assert field(thumb, "mode").as_str() == .Some("thumb")
+        match field(thumb, "lines") {
+            std.json.Value.List { items } => {
+                assert items.len() == 4u64
+                assert items[0u64].as_str() == .Some("0x02000210  2018  mov r0, #0x18")
+                assert items[1u64].as_str() == .Some("0x02000212  3001  add r0, #0x1")
+                assert items[2u64].as_str() == .Some("0x02000214  f802f000  bl 0x0200021c")
+                assert items[3u64].as_str() == .Some("0x02000218  4770  bx lr")
+            }
+            _ => assert false
+        }
+
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"register_write\",\"params\":{\"name\":\"cpsr\",\"value\":63}}")
+        let auto_thumb: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"disasm\",\"params\":{\"addr\":33554960,\"count\":1,\"mode\":\"auto\"}}") ?? ""
+        let auto_thumb_res = field(parse_reply(auto_thumb), "result")
+        assert field(auto_thumb_res, "mode").as_str() == .Some("thumb")
+        match field(auto_thumb_res, "lines") {
+            std.json.Value.List { items } => assert items[0u64].as_str() == .Some("0x02000210  2018  mov r0, #0x18")
+            _ => assert false
+        }
+        let _ = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"register_write\",\"params\":{\"name\":\"cpsr\",\"value\":31}}")
+        let auto_arm: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"disasm\",\"params\":{\"addr\":33554944,\"count\":1,\"mode\":\"auto\"}}") ?? ""
+        let auto_arm_res = field(parse_reply(auto_arm), "result")
+        assert field(auto_arm_res, "mode").as_str() == .Some("arm")
+    }
+}
+
+test "mcp tools/list exposes debug editing and disasm schemas" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+        let reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") ?? ""
+        let v: std.json.Value = parse_reply(reply)
+        let tools: std.json.Value = field(field(v, "result"), "tools")
+
+        let mw: std.json.Value = find_tool(tools, "memory_write")
+        assert mw.is_object()
+        let mw_schema: std.json.Value = field(mw, "inputSchema")
+        assert schema_requires(mw_schema, "addr")
+        assert schema_has_prop(mw_schema, "addr") && schema_has_prop(mw_schema, "hex")
+        assert schema_has_prop(mw_schema, "value") && schema_has_prop(mw_schema, "width")
+        match field(field(field(mw_schema, "properties"), "width"), "enum") {
+            std.json.Value.List { items } => {
+                assert items.len() == 3u64
+                assert items[0u64].as_u64() == .Some(1u64)
+                assert items[1u64].as_u64() == .Some(2u64)
+                assert items[2u64].as_u64() == .Some(4u64)
+            }
+            _ => assert false
+        }
+
+        let rr: std.json.Value = field(find_tool(tools, "register_read"), "inputSchema")
+        assert schema_has_prop(rr, "cpu") && schema_has_prop(rr, "name") && schema_has_prop(rr, "index")
+        let rw: std.json.Value = field(find_tool(tools, "register_write"), "inputSchema")
+        assert schema_has_prop(rw, "cpu") && schema_has_prop(rw, "name") && schema_has_prop(rw, "index")
+        assert schema_has_prop(rw, "value") && schema_has_prop(rw, "hex")
+        let cs: std.json.Value = field(find_tool(tools, "cpu_state"), "inputSchema")
+        assert schema_has_prop(cs, "cpu")
+
+        let dis: std.json.Value = field(find_tool(tools, "disasm"), "inputSchema")
+        assert schema_requires(dis, "addr")
+        assert schema_has_prop(dis, "addr") && schema_has_prop(dis, "count")
+        assert schema_has_prop(dis, "mode") && schema_has_prop(dis, "cpu")
+        assert field(field(field(dis, "properties"), "count"), "maximum").as_u64() == .Some(256u64)
+        match field(field(field(dis, "properties"), "mode"), "enum") {
+            std.json.Value.List { items } => {
+                assert items.len() == 3u64
+                assert items[0u64].as_str() == .Some("auto")
+                assert items[1u64].as_str() == .Some("arm")
+                assert items[2u64].as_str() == .Some("thumb")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "mcp tools/call memory_write register and disasm" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/mcp_rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+        let _ = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"/mcp_rom.nds\"}}}")
+
+        let mw_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_write\",\"arguments\":{\"addr\":8,\"hex\":\"deadbeef\"}}}") ?? ""
+        assert !mcp_is_error(mw_reply)
+        let mw: std.json.Value = mcp_content(mw_reply)
+        assert field(mw, "addr").as_u64() == .Some(8u64)
+        assert field(mw, "len").as_u64() == .Some(4u64)
+        assert field(mw, "hex").as_str() == .Some("deadbeef")
+        let mr_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_read\",\"arguments\":{\"addr\":8,\"len\":4}}}") ?? ""
+        let mr: std.json.Value = mcp_content(mr_reply)
+        assert field(mr, "hex").as_str() == .Some("deadbeef")
+
+        let mw_u32: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_write\",\"arguments\":{\"addr\":16,\"value\":305419896,\"width\":4}}}") ?? ""
+        assert field(mcp_content(mw_u32), "hex").as_str() == .Some("78563412")
+        let _ = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_write\",\"arguments\":{\"addr\":32,\"hex\":\"1800a0e31eff2fe1\"}}}")
+
+        let rw_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"register_write\",\"arguments\":{\"name\":\"r5\",\"value\":123}}}") ?? ""
+        assert !mcp_is_error(rw_reply)
+        let rw: std.json.Value = mcp_content(rw_reply)
+        assert field(rw, "name").as_str() == .Some("r5")
+        assert field(rw, "value").as_str() == .Some("0000007b")
+        let rr_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"register_read\",\"arguments\":{\"name\":\"r5\"}}}") ?? ""
+        assert field(mcp_content(rr_reply), "value").as_str() == .Some("0000007b")
+        let cs_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"cpu_state\"}}") ?? ""
+        let cs: std.json.Value = mcp_content(cs_reply)
+        assert field(field(cs, "registers"), "r5").as_str() == .Some("0000007b")
+
+        let dis_reply: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"disasm\",\"arguments\":{\"addr\":32,\"count\":2,\"mode\":\"arm\"}}}") ?? ""
+        assert !mcp_is_error(dis_reply)
+        let dis: std.json.Value = mcp_content(dis_reply)
+        assert field(dis, "count").as_u64() == .Some(2u64)
+        match field(dis, "lines") {
+            std.json.Value.List { items } => {
+                assert items[0u64].as_str() == .Some("0x00000020  e3a00018  mov r0, #0x18")
+                assert items[1u64].as_str() == .Some("0x00000024  e12fff1e  bx lr")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "mcp tools/call debug errors map validation to RPC errors and runtime to isError" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+        let no_rom_mw: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_write\",\"arguments\":{\"addr\":0,\"hex\":\"00\"}}}") ?? ""
+        assert mcp_is_error(no_rom_mw)
+        let no_rom_payload: std.json.Value = mcp_content(no_rom_mw)
+        assert field(field(no_rom_payload, "error"), "message").as_str() == .Some("no ROM loaded")
+        let no_rom_rr: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"register_read\"}}") ?? ""
+        assert mcp_is_error(no_rom_rr)
+        let no_rom_dis: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"disasm\",\"arguments\":{\"addr\":0}}}") ?? ""
+        assert mcp_is_error(no_rom_dis)
+
+        let bad_hex: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_write\",\"arguments\":{\"addr\":8,\"hex\":\"zz\"}}}") ?? ""
+        assert error_code(bad_hex) == RPC_INVALID_PARAMS
+        let bad_reg: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"register_write\",\"arguments\":{\"name\":\"nope\",\"value\":1}}}") ?? ""
+        assert error_code(bad_reg) == RPC_INVALID_PARAMS
+        let bad_dis: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"disasm\",\"arguments\":{\"addr\":0,\"count\":0}}}") ?? ""
+        assert error_code(bad_dis) == RPC_INVALID_PARAMS
+
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/mcp_rom.nds", rom)?
+        let _ = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"load_rom\",\"arguments\":{\"path\":\"/mcp_rom.nds\"}}}")
+        let range_err: str = handle_mcp_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_write\",\"arguments\":{\"addr\":255,\"hex\":\"0102\"}}}") ?? ""
+        assert mcp_is_error(range_err)
+        let range_payload: std.json.Value = mcp_content(range_err)
+        assert field(field(range_payload, "error"), "message").as_str() == .Some("out of range")
+    }
 }

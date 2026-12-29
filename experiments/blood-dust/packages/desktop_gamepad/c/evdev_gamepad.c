@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -462,3 +463,76 @@ int dust_gamepad_poll(DustGamepadState *out) {
     *out = g_dev.state;
     return 0;
 }
+
+#ifdef DUST_GAMEPAD_TEST
+// Test-only seam: exposes pure mapping helpers and synthetic event processing.
+size_t dust_test_state_size(void) {
+    return sizeof(DustGamepadState);
+}
+
+size_t dust_test_state_offset(int field) {
+    switch (field) {
+        case 0: return offsetof(DustGamepadState, buttons);
+        case 1: return offsetof(DustGamepadState, lx);
+        case 2: return offsetof(DustGamepadState, ly);
+        case 3: return offsetof(DustGamepadState, rx);
+        case 4: return offsetof(DustGamepadState, ry);
+        case 5: return offsetof(DustGamepadState, connected);
+        default: return (size_t)-1;
+    }
+}
+
+int dust_test_button_bit_index(uint16_t code) {
+    return button_bit_index(code);
+}
+
+uint32_t dust_test_button_mask(uint16_t code) {
+    return button_mask_from_code(code);
+}
+
+int16_t dust_test_map_axis(int32_t raw, int32_t min, int32_t max, int32_t deadzone) {
+    return map_axis_value(raw, min, max, deadzone);
+}
+
+int dust_test_trigger_pressed(int32_t raw, int32_t min, int32_t max) {
+    return trigger_is_pressed(raw, min, max);
+}
+
+uint32_t dust_test_hat_mask(int32_t hat_x, int32_t hat_y) {
+    return hat_mask(hat_x, hat_y);
+}
+
+void dust_test_reset_device(void) {
+    memset(&g_dev, 0, sizeof(g_dev));
+    g_dev.fd = -1;
+    for (int i = 0; i < ABS_CNT; ++i) {
+        g_dev.info[i].minimum = -32768;
+        g_dev.info[i].maximum = 32767;
+    }
+}
+
+void dust_test_set_abs(int code, int32_t min, int32_t max, int32_t value) {
+    if (code < 0 || code >= ABS_CNT) {
+        return;
+    }
+    g_dev.info[code].minimum = min;
+    g_dev.info[code].maximum = max;
+    g_dev.raw[code] = value;
+    update_axis(&g_dev, (uint16_t)code);
+}
+
+void dust_test_feed_event(uint16_t type, uint16_t code, int32_t value) {
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = type;
+    ev.code = code;
+    ev.value = value;
+    handle_event(&g_dev, &ev);
+}
+
+void dust_test_get_state(DustGamepadState *out) {
+    if (out) {
+        *out = g_dev.state;
+    }
+}
+#endif

@@ -349,9 +349,9 @@ E2E_WASM_BUILD_S="0"
 E2E_WASM_SIZE=0
 E2E_WASM_GZIP_SIZE=0
 if [[ "$SKIP_WASM" -eq 0 ]]; then
-  echo "==> Building Blood WASM smoke (wasm32-unknown-unknown --emit cdylib --opt z)..."
+  echo "==> Building Blood WASM smoke (wasm32-unknown-unknown --emit cdylib --opt 3 --lto full)..."
   t0="$(now_s)"
-  (cd "$ROOT" && blood build dust_wasm_bench --target wasm32-unknown-unknown --emit cdylib --opt z -o "$WASM_PATH")
+  (cd "$ROOT" && blood build dust_wasm_bench --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full -o "$WASM_PATH")
   t1="$(now_s)"
   WASM_BUILD_S="$(elapsed_s "$t0" "$t1")"
   WASM_SIZE="$(wc -c < "$WASM_PATH" | tr -d ' ')"

@@ -1,0 +1,732 @@
+namespace desktop_presence_ipc
+
+priv fn sent_frame(action: Action) -> Vec<u8> {
+    match action {
+        .Send(bytes) => bytes.clone()
+        _ => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn decode_sent(action: Action) -> desktop_presence.Frame {
+    let bytes: Vec<u8> = sent_frame(action)
+    match desktop_presence.decode_frame(bytes.view_of()) {
+        .Ok(frame) => frame
+        .Err(_) => {
+            assert false
+            desktop_presence.Frame { opcode: .Frame, payload: "" }
+        }
+    }
+}
+
+priv fn ready_frame() -> desktop_presence.Frame {
+    desktop_presence.Frame {
+        opcode: .Frame
+        payload: "{\"cmd\":\"DISPATCH\",\"evt\":\"READY\",\"data\":{\"v\":1}}"
+    }
+}
+
+priv fn ready_conn(client_id: str, enabled: bool) -> Connection {
+    let c: Connection = Connection.new(client_id, 4242u32, enabled, 15000u64)
+    assert c.poll(0u64) is .Connect
+    match c.on_connected() {
+        .Ok(action) => {
+            let frame: desktop_presence.Frame = decode_sent(action)
+            assert frame.opcode == .Handshake
+        }
+        .Err(_) => assert false
+    }
+    let action: Action = c.on_frame(ready_frame(), 0u64)
+    assert action is .None
+    assert c.is_ready()
+    c
+}
+
+priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value {
+    json_field(value, key) ?? std.json.Value.Null
+}
+
+test "connection completes handshake and emits initial activity on READY" {
+    let c: Connection = Connection.new("123456789012345678", 4242u32, true, 15000u64)
+    assert c.phase is .Disconnected
+    assert c.poll(0u64) is .Connect
+    assert c.phase is .Connecting
+
+    let handshake: desktop_presence.Frame = match c.on_connected() {
+        .Ok(action) => decode_sent(action)
+        .Err(_) => {
+            assert false
+            desktop_presence.Frame { opcode: .Frame, payload: "" }
+        }
+    }
+    assert handshake.opcode == .Handshake
+    let hs_json: std.json.Value = (try std.json.decode<std.json.Value>(handshake.payload)).ok() ?? std.json.Value.Null
+    assert field(hs_json, "client_id").as_str() == .Some("123456789012345678")
+    assert c.phase is .Handshaking
+
+    let game: desktop_presence.Activity = desktop_presence.build_activity("Test Game", 123u64, false)
+    assert c.set_activity(game, 50u64) is .None
+
+    // Non-READY DISPATCH frames do not complete the handshake.
+    let non_ready: Action = c.on_frame(desktop_presence.Frame {
+        opcode: .Frame
+        payload: "{\"cmd\":\"DISPATCH\",\"evt\":\"SOMETHING\"}"
+    }, 100u64)
+    assert non_ready is .None
+    assert !c.is_ready()
+
+    let action: Action = c.on_frame(ready_frame(), 200u64)
+    let frame: desktop_presence.Frame = decode_sent(action)
+    assert frame.opcode == .Frame
+    let payload: std.json.Value = (try std.json.decode<std.json.Value>(frame.payload)).ok() ?? std.json.Value.Null
+    assert field(payload, "cmd").as_str() == .Some("SET_ACTIVITY")
+    let args: std.json.Value = field(payload, "args")
+    assert field(args, "pid").as_u64() == .Some(4242u64)
+    assert frame.payload.contains("\"details\":\"Playing Test Game\"")
+    assert c.is_ready()
+}
+
+test "activity before READY is sent once ready and throttled after" {
+    let c: Connection = Connection.new("1234", 7u32, true, 15000u64)
+    assert c.poll(0u64) is .Connect
+    match c.on_connected() {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let game_a: desktop_presence.Activity = desktop_presence.build_activity("Game A", 100u64, false)
+    assert c.set_activity(game_a, 50u64) is .None
+
+    let first: Action = c.on_frame(ready_frame(), 100u64)
+    let first_frame: desktop_presence.Frame = decode_sent(first)
+    assert first_frame.payload.contains("\"details\":\"Playing Game A\"")
+
+    let game_a_again: desktop_presence.Activity = desktop_presence.build_activity("Game A", 100u64, false)
+    assert c.set_activity(game_a_again, 100u64) is .None
+
+    let game_b: desktop_presence.Activity = desktop_presence.build_activity("Game B", 200u64, false)
+    assert c.set_activity(game_b, 1000u64) is .None
+    assert c.set_activity(desktop_presence.build_activity("Game B", 200u64, false), 15000u64) is .None
+
+    let due: Action = c.set_activity(desktop_presence.build_activity("Game C", 300u64, true), 15100u64)
+    let due_frame: desktop_presence.Frame = decode_sent(due)
+    assert due_frame.payload.contains("\"details\":\"Playing Game C\"")
+    assert due_frame.payload.contains("\"state\":\"Paused\"")
+}
+
+test "clear activity sends SET_ACTIVITY without activity and dedupes" {
+    let c: Connection = ready_conn("1234", true)
+    assert c.is_ready()
+    // No desired activity was set, so READY emitted nothing.
+    assert c.set_activity(desktop_presence.build_activity("Game", 1u64, false), 100u64) is .Send
+    let cleared: Action = c.clear_activity(16000u64)
+    let frame: desktop_presence.Frame = decode_sent(cleared)
+    assert frame.payload == desktop_presence.clear_activity_payload(4242u32)
+    assert c.clear_activity(32000u64) is .None
+    let reset: Action = c.set_activity(desktop_presence.build_activity("Game", 1u64, false), 32000u64)
+    let reset_frame: desktop_presence.Frame = decode_sent(reset)
+    assert reset_frame.payload.contains("\"activity\"")
+}
+
+test "ping is answered with pong and close requests reconnect after delay" {
+    let c: Connection = ready_conn("1234", true)
+    let pong: Action = c.on_frame(desktop_presence.Frame {
+        opcode: .Ping
+        payload: "{\"nonce\":\"abc\"}"
+    }, 10u64)
+    let pong_frame: desktop_presence.Frame = decode_sent(pong)
+    assert pong_frame.opcode == .Pong
+    assert pong_frame.payload == "{\"nonce\":\"abc\"}"
+
+    let closed: Action = c.on_frame(desktop_presence.Frame {
+        opcode: .Close
+        payload: ""
+    }, 20u64)
+    assert closed is .Close
+    assert c.phase is .Disconnected
+    assert c.reconnect_at_ms == 1020u64
+    assert c.poll(1019u64) is .None
+    assert c.poll(1020u64) is .Connect
+    assert c.phase is .Connecting
+}
+
+test "transport error closes resets throttle and reconnects with handshake" {
+    let c: Connection = ready_conn("1234", true)
+    let _ = c.set_activity(desktop_presence.build_activity("Game", 1u64, false), 100u64)
+
+    let errored: Action = c.on_error(5000u64)
+    assert errored is .Close
+    assert c.phase is .Disconnected
+    assert c.poll(5999u64) is .None
+
+    match c.poll(6000u64) {
+        .Connect => {}
+        _ => assert false
+    }
+    let handshake_action = c.on_connected()
+    assert handshake_action is .Ok
+    let ready_action: Action = c.on_frame(ready_frame(), 6100u64)
+    let frame: desktop_presence.Frame = decode_sent(ready_action)
+    assert frame.payload.contains("\"activity\"")
+}
+
+test "disabled gate sends no activity but READY still completes" {
+    let c: Connection = ready_conn("1234", false)
+    assert c.is_ready()
+    let game: desktop_presence.Activity = desktop_presence.build_activity("Game", 1u64, false)
+    assert c.set_activity(game, 100u64) is .None
+    assert c.clear_activity(200u64) is .None
+}
+
+test "invalid client id stops after connect and shutdown closes active socket" {
+    let bad: Connection = Connection.new("   ", 1u32, true, 15000u64)
+    assert bad.poll(0u64) is .Connect
+    assert bad.on_connected() is .Err
+    assert bad.phase is .Stopped
+    assert bad.poll(100000u64) is .None
+    assert bad.shutdown() is .None
+
+    let c: Connection = ready_conn("1234", true)
+    let stopped: Action = c.shutdown()
+    assert stopped is .Close
+    assert c.phase is .Stopped
+    assert c.poll(100000u64) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Fake transport for service tests: scripted connect outcomes, incoming
+// frames (READY, PING/PONG, DISCONNECT) and recorded outgoing frames.
+
+pub service FakeTransportControl {
+    fn set_connect_failures(count: u32)
+    fn set_send_error(code: i32)
+    fn peer_close()
+    fn push_frame(opcode: desktop_presence.Opcode, payload: str) -> bool
+    fn sent_frames() -> Vec<Vec<u8>>
+    fn connect_attempts() -> u32
+    fn close_count() -> u32
+}
+
+struct FakeState {
+    connect_attempts: u32
+    connect_failures: u32
+    next_handle: i32
+    open: bool
+    peer_closed: bool
+    last_error: i32
+    send_error: i32
+    stream: Vec<u8>
+    offset: u64
+    sent: Vec<Vec<u8>>
+    closes: u32
+}
+
+fn fake_empty() -> FakeState {
+    FakeState {
+        connect_attempts: 0u32
+        connect_failures: 0u32
+        next_handle: 1i32
+        open: false
+        peer_closed: false
+        last_error: 0i32
+        send_error: 0i32
+        stream: Vec.new<u8>()
+        offset: 0u64
+        sent: Vec.new<Vec<u8>>()
+        closes: 0u32
+    }
+}
+
+priv fn clone_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        out.push(data[i])
+    }
+    out
+}
+
+pub layer FakeTransport: PresenceTransport, FakeTransportControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(fake_empty())
+
+    fn connect() -> i32 {
+        std.sync.Shared.with_mutex<FakeState, i32>(state, { mut st: FakeState =>
+            st.connect_attempts = st.connect_attempts + 1u32
+            if st.connect_failures > 0u32 {
+                st.connect_failures = st.connect_failures - 1u32
+                st.last_error = -5i32
+                0i32
+            } else {
+                let handle: i32 = st.next_handle
+                st.next_handle = handle + 1i32
+                st.open = true
+                st.last_error = 0i32
+                handle
+            }
+        })
+    }
+
+    fn send(handle: i32, data: [u8]) -> i64 {
+        let copied: Vec<u8> = clone_bytes(data)
+        std.sync.Shared.with_mutex<FakeState, i64>(state, { mut st: FakeState =>
+            if st.send_error != 0i32 {
+                st.last_error = st.send_error
+                st.send_error.to_i64()
+            } else if !st.open || st.peer_closed || handle <= 0i32 {
+                st.last_error = ERR_CLOSED
+                ERR_CLOSED.to_i64()
+            } else {
+                st.sent.push(copied.clone())
+                st.last_error = 0i32
+                data.len().to_i64()
+            }
+        })
+    }
+
+    fn recv(handle: i32, mut out: [u8], _timeout_ms: u32) -> i64 {
+        let cap: u64 = out.len()
+        let got: (i64, Vec<u8>) = std.sync.Shared.with_mutex<FakeState, (i64, Vec<u8>)>(state, { mut st: FakeState =>
+            if !st.open || handle <= 0i32 || st.peer_closed {
+                st.last_error = ERR_CLOSED
+                (ERR_CLOSED.to_i64(), Vec.new<u8>())
+            } else if st.offset + cap > st.stream.len() {
+                st.last_error = ERR_TIMEOUT
+                (ERR_TIMEOUT.to_i64(), Vec.new<u8>())
+            } else {
+                let chunk: Vec<u8> = Vec.with_capacity(cap)
+                for i in 0u64..cap {
+                    chunk.push(st.stream[st.offset + i])
+                }
+                st.offset = st.offset + cap
+                st.last_error = 0i32
+                (cap.to_i64(), chunk)
+            }
+        })
+        let count: i64 = got.0
+        if count > 0i64 {
+            let chunk: Vec<u8> = got.1
+            for i in 0u64..cap {
+                out[i] = chunk[i]
+            }
+        }
+        count
+    }
+
+    fn close(handle: i32) {
+        if handle > 0i32 {
+            std.sync.Shared.with_mutex<FakeState, ()>(state, { mut st: FakeState =>
+                st.closes = st.closes + 1u32
+                st.open = false
+                ()
+            })
+        }
+    }
+
+    fn last_error() -> i32 {
+        std.sync.Shared.with_mutex<FakeState, i32>(state, { mut st: FakeState => st.last_error })
+    }
+
+    fn set_connect_failures(count: u32) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { mut st: FakeState =>
+            st.connect_failures = count
+            ()
+        })
+    }
+
+    fn set_send_error(code: i32) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { mut st: FakeState =>
+            st.send_error = code
+            ()
+        })
+    }
+
+    fn peer_close() {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { mut st: FakeState =>
+            st.peer_closed = true
+            st.open = false
+            ()
+        })
+    }
+
+    fn push_frame(opcode: desktop_presence.Opcode, payload: str) -> bool {
+        match desktop_presence.encode_frame(opcode, payload) {
+            .Ok(bytes) => {
+                std.sync.Shared.with_mutex<FakeState, ()>(state, { mut st: FakeState =>
+                    for i in 0u64..bytes.len() {
+                        st.stream.push(bytes[i])
+                    }
+                    ()
+                })
+                true
+            }
+            .Err(_) => false
+        }
+    }
+
+    fn sent_frames() -> Vec<Vec<u8>> {
+        std.sync.Shared.with_mutex<FakeState, Vec<Vec<u8>>>(state, { mut st: FakeState => st.sent.clone() })
+    }
+
+    fn connect_attempts() -> u32 {
+        std.sync.Shared.with_mutex<FakeState, u32>(state, { mut st: FakeState => st.connect_attempts })
+    }
+
+    fn close_count() -> u32 {
+        std.sync.Shared.with_mutex<FakeState, u32>(state, { mut st: FakeState => st.closes })
+    }
+}
+
+priv const READY_PAYLOAD: str = "{\"cmd\":\"DISPATCH\",\"evt\":\"READY\",\"data\":{\"v\":1}}"
+
+priv fn sent_last(sent: Vec<Vec<u8>>) -> desktop_presence.Frame {
+    let last: Vec<u8> = sent[sent.len() - 1u64].clone()
+    match desktop_presence.decode_frame(last.view_of()) {
+        .Ok(frame) => frame
+        .Err(_) => {
+            assert false
+            desktop_presence.Frame { opcode: .Frame, payload: "" }
+        }
+    }
+}
+
+priv fn start_ready_service(pid: u32, min_interval_ms: u64, ping_interval_ms: u64) -> PresenceService needs { PresenceTransport, FakeTransportControl } {
+    let cfg: PresenceConfig = PresenceConfig.default(pid)
+    cfg.min_interval_ms = min_interval_ms
+    cfg.ping_interval_ms = ping_interval_ms
+    let svc: PresenceService = PresenceService.new(cfg)
+    assert svc.start("1234", 0u64)
+    assert FakeTransportControl.push_frame(.Frame, READY_PAYLOAD)
+    assert svc.on_tick(10u64)
+    assert svc.is_ready()
+    svc
+}
+
+test "service starts connects handshakes queues activity and sends on READY" {
+    provide { FakeTransport } {
+        let cfg: PresenceConfig = PresenceConfig.default(4242u32)
+        cfg.ping_interval_ms = 0u64
+        let svc: PresenceService = PresenceService.new(cfg)
+        assert svc.start("123456789012345678", 0u64)
+        let st: PresenceStatus = svc.status()
+        assert st.phase is .Handshaking
+        assert st.ready == false
+        assert FakeTransportControl.connect_attempts() == 1u32
+
+        let sent1: Vec<Vec<u8>> = FakeTransportControl.sent_frames()
+        assert sent1.len() == 1u64
+        let hs: desktop_presence.Frame = sent_last(sent1)
+        assert hs.opcode == .Handshake
+        assert hs.payload.contains("\"client_id\":\"123456789012345678\"")
+
+        assert svc.set_game("Test Game", false, 123u64)
+        assert svc.status().has_activity
+        assert FakeTransportControl.sent_frames().len() == 1u64
+
+        assert FakeTransportControl.push_frame(.Frame, READY_PAYLOAD)
+        assert svc.on_tick(10u64)
+        assert svc.is_ready()
+        let sent2: Vec<Vec<u8>> = FakeTransportControl.sent_frames()
+        assert sent2.len() == 2u64
+        let act: desktop_presence.Frame = sent_last(sent2)
+        assert act.opcode == .Frame
+        assert act.payload.contains("\"details\":\"Playing Test Game\"")
+        assert act.payload.contains("\"state\":\"Playing\"")
+    }
+}
+
+test "service throttles changed activity sends diff and pause when due" {
+    provide { FakeTransport } {
+        let svc: PresenceService = start_ready_service(4242u32, 15000u64, 0u64)
+        assert svc.set_game("Game A", false, 100u64)
+        assert FakeTransportControl.sent_frames().len() == 2u64
+        assert svc.set_game("Game A", false, 100u64)
+        assert FakeTransportControl.sent_frames().len() == 2u64
+
+        svc.on_tick(1000u64)
+        assert svc.set_game("Game B", false, 200u64)
+        assert FakeTransportControl.sent_frames().len() == 2u64
+        svc.on_tick(14999u64)
+        assert FakeTransportControl.sent_frames().len() == 2u64
+
+        svc.on_tick(15010u64)
+        let sent_b: Vec<Vec<u8>> = FakeTransportControl.sent_frames()
+        assert sent_b.len() == 3u64
+        let b_frame: desktop_presence.Frame = sent_last(sent_b)
+        assert b_frame.payload.contains("\"details\":\"Playing Game B\"")
+
+        svc.on_tick(30010u64)
+        assert svc.set_game("Game B", true, 200u64)
+        let sent_p: Vec<Vec<u8>> = FakeTransportControl.sent_frames()
+        assert sent_p.len() == 4u64
+        let p_frame: desktop_presence.Frame = sent_last(sent_p)
+        assert p_frame.payload.contains("\"details\":\"Playing Game B\"")
+        assert p_frame.payload.contains("\"state\":\"Paused\"")
+    }
+}
+
+test "service clear activity dedupes and stop closes socket" {
+    provide { FakeTransport } {
+        let svc: PresenceService = start_ready_service(4242u32, 0u64, 0u64)
+        assert svc.set_game("Game", false, 1u64)
+        let before: u64 = FakeTransportControl.sent_frames().len()
+        assert svc.clear_game()
+        assert !svc.status().has_activity
+        let sent: Vec<Vec<u8>> = FakeTransportControl.sent_frames()
+        assert sent.len() == before + 1u64
+        let cleared: desktop_presence.Frame = sent_last(sent)
+        assert cleared.payload == desktop_presence.clear_activity_payload(4242u32)
+        assert svc.clear_game()
+        assert FakeTransportControl.sent_frames().len() == sent.len()
+
+        svc.stop()
+        assert svc.status().phase is .Stopped
+        assert FakeTransportControl.close_count() == 1u32
+        let attempts: u32 = FakeTransportControl.connect_attempts()
+        assert !svc.on_tick(100000u64)
+        assert FakeTransportControl.connect_attempts() == attempts
+        assert !svc.set_game("Game", false, 1u64)
+        assert !svc.clear_game()
+    }
+}
+
+test "service handshake timeout closes backs off and reconnects" {
+    provide { FakeTransport } {
+        let cfg: PresenceConfig = PresenceConfig.default(4242u32)
+        cfg.max_retries = 3u32
+        cfg.retry_base_ms = 100u64
+        cfg.retry_max_ms = 400u64
+        cfg.handshake_timeout_ms = 500u64
+        cfg.ping_interval_ms = 0u64
+        let svc: PresenceService = PresenceService.new(cfg)
+        assert svc.start("1234", 0u64)
+        assert svc.status().phase is .Handshaking
+        assert svc.status().handshake_deadline_ms == 500u64
+
+        assert !svc.on_tick(499u64)
+        assert svc.status().phase is .Handshaking
+        assert !svc.on_tick(500u64)
+        assert svc.status().phase is .Disconnected
+        assert svc.status().retries == 1u32
+        assert svc.status().last_error_code == ERR_TIMEOUT
+        assert svc.status().reconnect_at_ms == 600u64
+        assert FakeTransportControl.close_count() == 1u32
+
+        assert !svc.on_tick(599u64)
+        assert FakeTransportControl.connect_attempts() == 1u32
+        assert !svc.on_tick(600u64)
+        assert FakeTransportControl.connect_attempts() == 2u32
+        assert svc.status().phase is .Handshaking
+        assert FakeTransportControl.push_frame(.Frame, READY_PAYLOAD)
+        assert svc.on_tick(610u64)
+        assert svc.is_ready()
+        assert svc.status().retries == 0u32
+    }
+}
+
+test "service no socket uses bounded backoff retry cap and stops" {
+    provide { FakeTransport } {
+        let cfg: PresenceConfig = PresenceConfig.default(4242u32)
+        cfg.max_retries = 3u32
+        cfg.retry_base_ms = 100u64
+        cfg.retry_max_ms = 250u64
+        cfg.ping_interval_ms = 0u64
+        let svc: PresenceService = PresenceService.new(cfg)
+        FakeTransportControl.set_connect_failures(10u32)
+        assert svc.start("1234", 0u64)
+        assert FakeTransportControl.connect_attempts() == 1u32
+        assert svc.status().phase is .Disconnected
+        assert svc.status().retries == 1u32
+        assert svc.status().reconnect_at_ms == 100u64
+        assert svc.status().last_error_code == -5i32
+
+        svc.on_tick(99u64)
+        assert FakeTransportControl.connect_attempts() == 1u32
+        svc.on_tick(100u64)
+        assert FakeTransportControl.connect_attempts() == 2u32
+        assert svc.status().retries == 2u32
+        assert svc.status().reconnect_at_ms == 300u64
+        svc.on_tick(299u64)
+        assert FakeTransportControl.connect_attempts() == 2u32
+        svc.on_tick(300u64)
+        assert FakeTransportControl.connect_attempts() == 3u32
+        assert svc.status().phase is .Stopped
+        assert svc.status().retries == 3u32
+        svc.on_tick(1000u64)
+        svc.on_tick(100000u64)
+        assert FakeTransportControl.connect_attempts() == 3u32
+
+        // Backoff growth is bounded by retry_max_ms.
+        assert retry_delay_ms(cfg, 0u32) == 0u64
+        assert retry_delay_ms(cfg, 1u32) == 100u64
+        assert retry_delay_ms(cfg, 2u32) == 200u64
+        assert retry_delay_ms(cfg, 3u32) == 250u64
+        assert retry_delay_ms(cfg, 9u32) == 250u64
+    }
+}
+
+test "service transient connect failures recover and reset retry count" {
+    provide { FakeTransport } {
+        let cfg: PresenceConfig = PresenceConfig.default(4242u32)
+        cfg.max_retries = 5u32
+        cfg.retry_base_ms = 100u64
+        cfg.retry_max_ms = 1000u64
+        cfg.ping_interval_ms = 0u64
+        let svc: PresenceService = PresenceService.new(cfg)
+        FakeTransportControl.set_connect_failures(2u32)
+        assert svc.start("1234", 0u64)
+        assert svc.status().reconnect_at_ms == 100u64
+        svc.on_tick(100u64)
+        assert svc.status().reconnect_at_ms == 300u64
+        assert !svc.on_tick(299u64)
+        svc.on_tick(300u64)
+        assert svc.status().phase is .Handshaking
+        assert FakeTransportControl.push_frame(.Frame, READY_PAYLOAD)
+        assert svc.on_tick(310u64)
+        assert svc.is_ready()
+        assert svc.status().retries == 0u32
+        assert svc.status().last_error == ""
+        assert FakeTransportControl.connect_attempts() == 3u32
+    }
+}
+
+test "service answers server ping sends client ping and ignores pong" {
+    provide { FakeTransport } {
+        let svc: PresenceService = start_ready_service(4242u32, 15000u64, 1000u64)
+        assert svc.status().next_ping_at_ms == 1010u64
+        assert FakeTransportControl.sent_frames().len() == 1u64
+
+        assert FakeTransportControl.push_frame(.Ping, "{\"nonce\":\"abc\"}")
+        svc.on_tick(20u64)
+        let sent_pong: Vec<Vec<u8>> = FakeTransportControl.sent_frames()
+        assert sent_pong.len() == 2u64
+        let pong: desktop_presence.Frame = sent_last(sent_pong)
+        assert pong.opcode == .Pong
+        assert pong.payload == "{\"nonce\":\"abc\"}"
+
+        svc.on_tick(1009u64)
+        assert FakeTransportControl.sent_frames().len() == 2u64
+        svc.on_tick(1010u64)
+        let sent_ping: Vec<Vec<u8>> = FakeTransportControl.sent_frames()
+        assert sent_ping.len() == 3u64
+        let ping: desktop_presence.Frame = sent_last(sent_ping)
+        assert ping.opcode == .Ping
+        assert ping.payload == "{}"
+        assert svc.status().next_ping_at_ms == 2010u64
+
+        assert FakeTransportControl.push_frame(.Pong, "{}")
+        svc.on_tick(1020u64)
+        assert FakeTransportControl.sent_frames().len() == 3u64
+    }
+}
+
+test "service disconnect frame reconnects with backoff and resends activity" {
+    provide { FakeTransport } {
+        let cfg: PresenceConfig = PresenceConfig.default(4242u32)
+        cfg.retry_base_ms = 50u64
+        cfg.retry_max_ms = 500u64
+        cfg.ping_interval_ms = 0u64
+        let svc: PresenceService = PresenceService.new(cfg)
+        assert svc.start("1234", 0u64)
+        assert FakeTransportControl.push_frame(.Frame, READY_PAYLOAD)
+        assert svc.on_tick(10u64)
+        assert svc.is_ready()
+        assert svc.set_game("Game", false, 100u64)
+        assert FakeTransportControl.sent_frames().len() == 2u64
+
+        assert FakeTransportControl.push_frame(.Close, "")
+        svc.on_tick(100u64)
+        assert svc.status().phase is .Disconnected
+        assert svc.status().retries == 1u32
+        assert svc.status().reconnect_at_ms == 150u64
+        assert svc.status().last_error_code == ERR_CLOSED
+        assert FakeTransportControl.close_count() == 1u32
+        assert FakeTransportControl.sent_frames().len() == 2u64
+
+        svc.on_tick(149u64)
+        assert FakeTransportControl.connect_attempts() == 1u32
+        svc.on_tick(150u64)
+        assert FakeTransportControl.connect_attempts() == 2u32
+        assert svc.status().phase is .Handshaking
+        assert FakeTransportControl.push_frame(.Frame, READY_PAYLOAD)
+        assert svc.on_tick(160u64)
+        assert svc.is_ready()
+        let sent: Vec<Vec<u8>> = FakeTransportControl.sent_frames()
+        assert sent.len() == 4u64
+        let resent: desktop_presence.Frame = sent_last(sent)
+        assert resent.payload.contains("\"details\":\"Playing Game\"")
+    }
+}
+
+test "service disabled config is a no-op" {
+    provide { FakeTransport } {
+        let cfg: PresenceConfig = PresenceConfig.disabled(4242u32)
+        let svc: PresenceService = PresenceService.new(cfg)
+        assert !svc.start("1234", 0u64)
+        assert !svc.on_tick(10u64)
+        assert !svc.set_game("Game", false, 100u64)
+        assert !svc.clear_game()
+        svc.stop()
+        assert FakeTransportControl.connect_attempts() == 0u32
+        assert FakeTransportControl.sent_frames().len() == 0u64
+        assert FakeTransportControl.close_count() == 0u32
+        let st: PresenceStatus = svc.status()
+        assert st.enabled == false
+        assert st.ready == false
+        assert st.has_activity == false
+    }
+}
+
+test "service invalid client id stops after connect and closes socket" {
+    provide { FakeTransport } {
+        let cfg: PresenceConfig = PresenceConfig.default(4242u32)
+        let svc: PresenceService = PresenceService.new(cfg)
+        assert svc.start("   ", 0u64)
+        assert svc.status().phase is .Stopped
+        assert svc.status().last_error_code == ERR_PROTOCOL
+        assert FakeTransportControl.close_count() == 1u32
+        assert FakeTransportControl.sent_frames().len() == 0u64
+        svc.on_tick(100000u64)
+        assert FakeTransportControl.connect_attempts() == 1u32
+    }
+}
+
+test "service runner delegates and snapshot reports config and status" {
+    provide { FakeTransport } {
+        let cfg: PresenceConfig = PresenceConfig.default(777u32)
+        cfg.min_interval_ms = 500u64
+        cfg.ping_interval_ms = 0u64
+        let runner = PresenceRunner.new(cfg)
+        assert runner.start("1234", 0u64)
+        assert FakeTransportControl.push_frame(.Frame, READY_PAYLOAD)
+        assert runner.on_tick(10u64)
+        assert runner.is_ready()
+        assert runner.set_game("Runner Game", false, 99u64)
+        let snap: PresenceSnapshot = runner.snapshot()
+        assert snap.config.pid == 777u32
+        assert snap.config.min_interval_ms == 500u64
+        assert snap.config.enabled
+        assert snap.status.ready
+        assert snap.status.phase is .Ready
+        assert snap.status.has_activity
+        assert snap.status.retries == 0u32
+        assert runner.config().pid == 777u32
+        assert runner.clear_game()
+        runner.stop()
+        assert runner.status().phase is .Stopped
+        assert !runner.on_tick(1000u64)
+    }
+}

@@ -1,0 +1,211 @@
+namespace desktop_control_client
+
+// Pure HTTP/1.1 transport formatting for desktop_control's loopback server.
+// One request per connection; responses are Content-Length framed.
+
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<HttpHeader>
+    pub body: str
+}
+
+fn find_sub(s: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 || needle.len() > s.len() {
+        return .None
+    }
+    let limit: u64 = s.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched: bool = for j in 0u64..needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn parse_http_u64(raw: str) -> Option<u64> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        if acc > (0xFFFF_FFFF_FFFF_FFFFu64 - (b - 48u8).to_u64()) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+pub fn http_rpc_request(host: str, body: str) -> str {
+    "POST /rpc HTTP/1.1\r\nHost: ${host}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+pub fn http_health_request(host: str) -> str {
+    "GET /health HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n"
+}
+
+pub fn http_events_request(host: str) -> str {
+    "GET /events HTTP/1.1\r\nHost: ${host}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+}
+
+pub fn HttpResponse.header(r: HttpResponse, name: str) -> Option<str> {
+    let want: str = std.text.ascii_lower_str(name)
+    for i in 0u64..r.headers.len() {
+        if std.text.ascii_lower_str(r.headers[i].name) == want {
+            return .Some(r.headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn HttpResponse.is_success(r: HttpResponse) -> bool {
+    r.status >= 200u16 && r.status < 300u16
+}
+
+pub fn parse_http_response(raw: str) -> Result<HttpResponse, str> {
+    let sep: u64 = match find_sub(raw, "\r\n\r\n") {
+        .Some(i) => i
+        .None => return .Err("malformed HTTP response: missing header terminator")
+    }
+    let head: str = raw[0u64..sep].clone()
+    let rest: str = raw[sep + 4u64..raw.len()].clone()
+    let lines: Vec<str> = head.split("\r\n")
+    if lines.len() == 0u64 {
+        return .Err("malformed HTTP response: missing status line")
+    }
+    let status_line: str = lines[0u64].clone()
+    let first_space: u64 = match find_sub(status_line, " ") {
+        .Some(i) => i
+        .None => return .Err("malformed HTTP response: bad status line")
+    }
+    let version: str = status_line[0u64..first_space].clone()
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .Err("malformed HTTP response: unsupported protocol")
+    }
+    let after_version: str = status_line[first_space + 1u64..status_line.len()].clone()
+    let second_space: Option<u64> = find_sub(after_version, " ")
+    let code_text: str = match second_space {
+        .Some(i) => after_version[0u64..i].clone()
+        .None => after_version.clone()
+    }
+    let reason: str = match second_space {
+        .Some(i) => after_version[i + 1u64..after_version.len()].clone()
+        .None => ""
+    }
+    if code_text.len() != 3u64 {
+        return .Err("malformed HTTP response: bad status code")
+    }
+    let status_raw: u64 = match parse_http_u64(code_text) {
+        .Some(n) => n
+        .None => return .Err("malformed HTTP response: bad status code")
+    }
+    if status_raw < 100u64 || status_raw > 599u64 {
+        return .Err("malformed HTTP response: status code out of range")
+    }
+    let status: u16 = status_raw.to_u16()
+
+    let headers: Vec<HttpHeader> = Vec.with_capacity<HttpHeader>(lines.len())
+    let content_length: u64 = 0u64
+    let has_content_length: bool = false
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        i = i + 1u64
+        if line.len() == 0u64 {
+            continue
+        }
+        let colon: u64 = match find_sub(line, ":") {
+            .Some(c) => c
+            .None => return .Err("malformed HTTP response: bad header line")
+        }
+        if colon == 0u64 {
+            return .Err("malformed HTTP response: bad header name")
+        }
+        let name: str = std.text.trim(line[0u64..colon]).clone()
+        let value: str = std.text.trim(line[colon + 1u64..line.len()]).clone()
+        if std.text.ascii_lower_str(name) == "content-length" {
+            let parsed: u64 = match parse_http_u64(value) {
+                .Some(n) => n
+                .None => return .Err("malformed HTTP response: bad Content-Length")
+            }
+            if has_content_length && content_length != parsed {
+                return .Err("malformed HTTP response: conflicting Content-Length")
+            }
+            content_length = parsed
+            has_content_length = true
+        }
+        headers.push(HttpHeader { name: name, value: value })
+    }
+
+    if status == 204u16 {
+        return .Ok(HttpResponse {
+            status: status
+            reason: reason
+            headers: headers
+            body: ""
+        })
+    }
+    if !has_content_length {
+        return .Err("malformed HTTP response: missing Content-Length")
+    }
+    if rest.len() < content_length {
+        return .Err("incomplete HTTP response body")
+    }
+    let body: str = rest[0u64..content_length].clone()
+    .Ok(HttpResponse {
+        status: status
+        reason: reason
+        headers: headers
+        body: body
+    })
+}
+
+pub fn parse_sse_line(line: str) -> Option<str> {
+    let end: u64 = line.len()
+    while end > 0u64 {
+        let b: u8 = line.byte(end - 1u64)
+        if b == 10u8 || b == 13u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    let trimmed: str = line[0u64..end].clone()
+    if !trimmed.starts_with("data:") {
+        return .None
+    }
+    let rest: str = trimmed[5u64..trimmed.len()].clone()
+    if rest.starts_with(" ") {
+        return .Some(rest[1u64..rest.len()].clone())
+    }
+    .Some(rest)
+}
+
+pub fn parse_sse_events(body: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let lines: Vec<str> = body.split("\n")
+    for i in 0u64..lines.len() {
+        match parse_sse_line(lines[i].clone()) {
+            .Some(payload) => out.push(payload)
+            .None => {}
+        }
+    }
+    out
+}

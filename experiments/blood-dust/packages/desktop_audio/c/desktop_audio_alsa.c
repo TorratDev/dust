@@ -17,6 +17,9 @@
 #define DA_MAX_DRIFT_PPM 2000
 #define DA_MAX_CORRECTION_PPM 4000
 #define ONE_FRAME_Q32 (1ULL << 32)
+#define DA_VOLUME_MAX_MILLI 2000
+#define DA_GAIN_Q16_ONE 65536u
+#define DA_GAIN_STEP_Q16 1024u
 
 typedef struct {
     int open;
@@ -35,7 +38,14 @@ typedef struct {
     int32_t drift_ppm;
     int32_t dc_offset;
     int32_t gain_shift;
+    int32_t volume_milli;
+    int32_t muted;
+    uint64_t overflows;
+    uint64_t dropped_frames;
     atomic_bool stop;
+    atomic_bool paused;
+    atomic_bool fast_forward;
+    atomic_bool need_prepare;
     atomic_uint_fast64_t underruns;
     atomic_uint_fast64_t delay_frames;
 } DaState;
@@ -78,6 +88,23 @@ static uint64_t effective_ratio_q32(
     return ratio == 0u ? 1u : ratio;
 }
 
+static int32_t clamp_volume_milli(int32_t volume_milli) {
+    return clamp_i32(volume_milli, 0, DA_VOLUME_MAX_MILLI);
+}
+
+static uint32_t volume_gain_q16(int32_t volume_milli, int32_t muted) {
+    if (muted != 0) return 0u;
+    int32_t v = clamp_volume_milli(volume_milli);
+    return (uint32_t)(((int64_t)v * (int64_t)DA_GAIN_Q16_ONE) / 1000LL);
+}
+
+static int16_t apply_gain_q16(int16_t sample, uint32_t gain_q16) {
+    int64_t v = ((int64_t)sample * (int64_t)gain_q16) / (int64_t)DA_GAIN_Q16_ONE;
+    if (v > 32767LL) v = 32767LL;
+    if (v < -32768LL) v = -32768LL;
+    return (int16_t)v;
+}
+
 static int16_t adjust_sample(int16_t sample, int32_t dc_offset, int32_t gain_shift) {
     int32_t shift = clamp_i32(gain_shift, 0, 8);
     int64_t v = ((int64_t)sample - (int64_t)dc_offset) * ((int64_t)1 << shift);
@@ -109,7 +136,7 @@ static void pop_frame_locked(int16_t out[2]) {
     g.count -= 1u;
 }
 
-static int write_chunk(snd_pcm_t *pcm, const int16_t *samples, size_t frames) {
+static int write_chunk(snd_pcm_t *pcm, const int16_t *samples, size_t frames, int muted) {
     size_t off = 0u;
     while (off < frames && !atomic_load(&g.stop)) {
         const int16_t *ptr = samples + off * g.channels;
@@ -119,7 +146,9 @@ static int write_chunk(snd_pcm_t *pcm, const int16_t *samples, size_t frames) {
                 continue;
             }
             if (n == -EPIPE || n == -ESTRPIPE) {
-                atomic_fetch_add(&g.underruns, 1u);
+                if (!muted && !atomic_load(&g.paused) && !atomic_load(&g.fast_forward)) {
+                    atomic_fetch_add(&g.underruns, 1u);
+                }
             }
             if (snd_pcm_prepare(pcm) < 0) {
                 return -1;
@@ -145,11 +174,52 @@ static void *writer_thread(void *arg) {
     uint64_t phase = 0u;
     size_t channels = g.channels;
     size_t period = g.period_frames;
+    uint32_t gain_q16 = DA_GAIN_Q16_ONE;
+    int prev_paused = 0;
+    int prev_ff = 0;
 
     pthread_mutex_lock(&g_lock);
     while (!atomic_load(&g.stop)) {
+        int paused = atomic_load(&g.paused) ? 1 : 0;
+        int ff = atomic_load(&g.fast_forward) ? 1 : 0;
+
+        if (paused) {
+            phase = 0u;
+            have_cur = 0;
+            prev_ff = ff;
+            if (!prev_paused) {
+                prev_paused = 1;
+                pthread_mutex_unlock(&g_lock);
+                snd_pcm_drop(g.pcm);
+                pthread_mutex_lock(&g_lock);
+            }
+            while (atomic_load(&g.paused) && !atomic_load(&g.stop)) {
+                pthread_cond_wait(&g_cond, &g_lock);
+            }
+            continue;
+        }
+        if (prev_paused) {
+            prev_paused = 0;
+            phase = 0u;
+            have_cur = 0;
+        }
+        if (ff != prev_ff) {
+            if (!ff) {
+                phase = 0u;
+                have_cur = 0;
+            }
+            prev_ff = ff;
+        }
+        if (atomic_exchange(&g.need_prepare, false)) {
+            pthread_mutex_unlock(&g_lock);
+            (void)snd_pcm_prepare(g.pcm);
+            pthread_mutex_lock(&g_lock);
+            continue;
+        }
+
         size_t fill = g.count + (have_cur ? 1u : 0u);
         uint64_t ratio = effective_ratio_q32(g.in_rate, g.out_rate, g.drift_ppm, fill, g.target_frames);
+        uint32_t target_gain = ff ? 0u : volume_gain_q16(g.volume_milli, g.muted);
         size_t out_frames = 0u;
 
         while (out_frames < period) {
@@ -162,6 +232,16 @@ static void *writer_thread(void *arg) {
             if (g.count == 0u) {
                 break;
             }
+            if (gain_q16 < target_gain) {
+                gain_q16 += DA_GAIN_STEP_Q16;
+                if (gain_q16 > target_gain) gain_q16 = target_gain;
+            } else if (gain_q16 > target_gain) {
+                if (gain_q16 > target_gain + DA_GAIN_STEP_Q16) {
+                    gain_q16 -= DA_GAIN_STEP_Q16;
+                } else {
+                    gain_q16 = target_gain;
+                }
+            }
             int16_t next[2] = {0, 0};
             peek_frame_locked(next);
             uint64_t frac = phase >> 16u;
@@ -171,7 +251,7 @@ static void *writer_thread(void *arg) {
                 int64_t val = (int64_t)cur[c] + (diff * (int64_t)frac) / 65536LL;
                 if (val > 32767LL) val = 32767LL;
                 if (val < -32768LL) val = -32768LL;
-                dst[c] = (int16_t)val;
+                dst[c] = ff ? 0 : apply_gain_q16((int16_t)val, gain_q16);
             }
             out_frames += 1u;
             phase += ratio;
@@ -191,7 +271,7 @@ static void *writer_thread(void *arg) {
             continue;
         }
         pthread_mutex_unlock(&g_lock);
-        (void)write_chunk(g.pcm, g.outbuf, out_frames);
+        (void)write_chunk(g.pcm, g.outbuf, out_frames, ff);
         pthread_mutex_lock(&g_lock);
     }
     pthread_mutex_unlock(&g_lock);
@@ -280,7 +360,14 @@ int desktop_audio_open(uint32_t sample_rate, uint32_t channels) {
     g.drift_ppm = 0;
     g.dc_offset = 0;
     g.gain_shift = 0;
+    g.volume_milli = 1000;
+    g.muted = 0;
+    g.overflows = 0u;
+    g.dropped_frames = 0u;
     atomic_init(&g.stop, false);
+    atomic_init(&g.paused, false);
+    atomic_init(&g.fast_forward, false);
+    atomic_init(&g.need_prepare, false);
     atomic_init(&g.underruns, 0u);
     atomic_init(&g.delay_frames, 0u);
     g.open = 1;
@@ -330,6 +417,11 @@ void desktop_audio_close(void) {
     g.channels = 0u;
     g.head = 0u;
     g.count = 0u;
+    g.overflows = 0u;
+    g.dropped_frames = 0u;
+    atomic_store(&g.paused, false);
+    atomic_store(&g.fast_forward, false);
+    atomic_store(&g.need_prepare, false);
     atomic_store(&g.delay_frames, 0u);
     pthread_mutex_unlock(&g_lock);
 }
@@ -352,15 +444,24 @@ int32_t desktop_audio_queue(const int16_t *samples, uint64_t sample_count) {
     size_t cap = g.cap_frames;
     size_t src_frame = 0u;
     size_t frames = (size_t)frames64;
+    uint64_t dropped = 0u;
     if (frames64 > (uint64_t)cap) {
         src_frame = (size_t)(frames64 - (uint64_t)cap);
+        dropped = frames64 - (uint64_t)cap;
         frames = cap;
     }
     if (frames == cap) {
+        dropped += (uint64_t)g.count;
         g.head = 0u;
         g.count = 0u;
     } else if (g.count + frames > cap) {
-        drop_oldest_locked(g.count + frames - cap);
+        size_t drop = g.count + frames - cap;
+        drop_oldest_locked(drop);
+        dropped += (uint64_t)drop;
+    }
+    if (dropped > 0u) {
+        g.overflows += 1u;
+        g.dropped_frames += dropped;
     }
 
     int32_t dc = g.dc_offset;
@@ -406,5 +507,158 @@ void desktop_audio_set_adjust(int32_t dc_offset, int32_t gain_shift) {
     pthread_mutex_lock(&g_lock);
     g.dc_offset = dc_offset;
     g.gain_shift = clamp_i32(gain_shift, 0, 8);
+    pthread_mutex_unlock(&g_lock);
+}
+
+void desktop_audio_set_volume(int32_t volume_milli) {
+    pthread_mutex_lock(&g_lock);
+    g.volume_milli = clamp_volume_milli(volume_milli);
+    pthread_mutex_unlock(&g_lock);
+}
+
+void desktop_audio_set_muted(int32_t muted) {
+    pthread_mutex_lock(&g_lock);
+    g.muted = muted != 0 ? 1 : 0;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void desktop_audio_set_paused(int32_t paused) {
+    bool next = paused != 0;
+    pthread_mutex_lock(&g_lock);
+    bool prev = atomic_load(&g.paused);
+    if (next != prev) {
+        atomic_store(&g.paused, next);
+        atomic_store(&g.delay_frames, 0u);
+        if (!next) {
+            atomic_store(&g.underruns, 0u);
+            atomic_store(&g.need_prepare, true);
+        }
+        pthread_cond_broadcast(&g_cond);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+int32_t desktop_audio_paused(void) {
+    return atomic_load(&g.paused) ? 1 : 0;
+}
+
+void desktop_audio_set_fast_forward(int32_t fast) {
+    bool next = fast != 0;
+    pthread_mutex_lock(&g_lock);
+    bool prev = atomic_load(&g.fast_forward);
+    if (next != prev) {
+        atomic_store(&g.fast_forward, next);
+        atomic_store(&g.delay_frames, 0u);
+        if (!next) {
+            atomic_store(&g.underruns, 0u);
+            atomic_store(&g.need_prepare, true);
+        }
+        pthread_cond_broadcast(&g_cond);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+int32_t desktop_audio_fast_forward(void) {
+    return atomic_load(&g.fast_forward) ? 1 : 0;
+}
+
+int16_t desktop_audio_apply_volume(int16_t sample, int32_t volume_milli, int32_t muted) {
+    return apply_gain_q16(sample, volume_gain_q16(volume_milli, muted));
+}
+
+int32_t desktop_audio_volume_milli(void) {
+    pthread_mutex_lock(&g_lock);
+    int32_t v = g.volume_milli;
+    pthread_mutex_unlock(&g_lock);
+    return v;
+}
+
+int32_t desktop_audio_muted(void) {
+    pthread_mutex_lock(&g_lock);
+    int32_t m = g.muted;
+    pthread_mutex_unlock(&g_lock);
+    return m;
+}
+
+int32_t desktop_audio_drift_ppm(void) {
+    pthread_mutex_lock(&g_lock);
+    int32_t ppm = g.drift_ppm;
+    pthread_mutex_unlock(&g_lock);
+    return ppm;
+}
+
+static uint64_t queued_frames_locked(void) {
+    if (!g.open) return 0u;
+    return (uint64_t)(g.count + (size_t)atomic_load(&g.delay_frames));
+}
+
+static uint32_t latency_ms_locked(uint64_t frames) {
+    if (!g.open || g.out_rate == 0u) return 0u;
+    uint64_t ms = (frames * 1000u) / (uint64_t)g.out_rate;
+    if (ms > (uint64_t)UINT32_MAX) ms = (uint64_t)UINT32_MAX;
+    return (uint32_t)ms;
+}
+
+uint64_t desktop_audio_queued_frames(void) {
+    pthread_mutex_lock(&g_lock);
+    uint64_t frames = queued_frames_locked();
+    pthread_mutex_unlock(&g_lock);
+    return frames;
+}
+
+uint64_t desktop_audio_capacity_frames(void) {
+    pthread_mutex_lock(&g_lock);
+    uint64_t cap = g.open ? (uint64_t)g.cap_frames : 0u;
+    pthread_mutex_unlock(&g_lock);
+    return cap;
+}
+
+uint64_t desktop_audio_overflow_count(void) {
+    pthread_mutex_lock(&g_lock);
+    uint64_t n = g.open ? g.overflows : 0u;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+uint64_t desktop_audio_dropped_frames(void) {
+    pthread_mutex_lock(&g_lock);
+    uint64_t n = g.open ? g.dropped_frames : 0u;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+uint32_t desktop_audio_latency_ms(void) {
+    pthread_mutex_lock(&g_lock);
+    uint32_t ms = latency_ms_locked(queued_frames_locked());
+    pthread_mutex_unlock(&g_lock);
+    return ms;
+}
+
+uint32_t desktop_audio_sample_rate(void) {
+    pthread_mutex_lock(&g_lock);
+    uint32_t rate = g.open ? g.out_rate : 0u;
+    pthread_mutex_unlock(&g_lock);
+    return rate;
+}
+
+void desktop_audio_stats_get(desktop_audio_stats *out) {
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&g_lock);
+    out->underruns = (uint64_t)atomic_load(&g.underruns);
+    out->volume_milli = g.volume_milli;
+    out->muted = g.muted;
+    out->drift_ppm = g.drift_ppm;
+    out->paused = atomic_load(&g.paused) ? 1 : 0;
+    out->fast_forward = atomic_load(&g.fast_forward) ? 1 : 0;
+    if (g.open) {
+        uint64_t frames = queued_frames_locked();
+        out->queued_frames = frames;
+        out->capacity_frames = (uint64_t)g.cap_frames;
+        out->overflows = g.overflows;
+        out->dropped_frames = g.dropped_frames;
+        out->latency_ms = latency_ms_locked(frames);
+        out->sample_rate = g.out_rate;
+    }
     pthread_mutex_unlock(&g_lock);
 }
