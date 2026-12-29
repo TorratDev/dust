@@ -3,7 +3,7 @@ namespace dust_desktop
 extern service SdlHost {
     fn dust_sdl_open(width: i32, height: i32, scale: i32, vsync: i32, audio: i32) -> i32 = "dust_sdl_open"
     fn dust_sdl_close() = "dust_sdl_close"
-    fn dust_sdl_poll_p(@ptr mut out: [i32]) -> i32 = "dust_sdl_poll"
+    fn dust_sdl_poll_p(@ptr mut out: [i32], out_len: i32) -> i32 = "dust_sdl_poll"
     fn dust_sdl_present_p(@ptr pixels: [u32], width: i32, height: i32) = "dust_sdl_present"
     fn dust_sdl_audio_queue_p(@ptr samples: [i16], count: u64) -> i32 = "dust_sdl_audio_queue"
     fn dust_sdl_audio_queued() -> i32 = "dust_sdl_audio_queued"
@@ -38,7 +38,7 @@ pub fn sdl_close() needs { SdlHost } {
 
 pub fn sdl_poll() -> SdlInput needs { SdlHost } {
     let raw: [i32; 10] = [0i32; 10]
-    let _ = SdlHost.dust_sdl_poll_p(mut raw)
+    let _ = SdlHost.dust_sdl_poll_p(mut raw, 10i32)
     SdlInput {
         quit: raw[0] != 0i32,
         buttons: raw[1].to_u32(),
