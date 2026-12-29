@@ -1,0 +1,13 @@
+Package {
+    name: "dust_desktop_gpu"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "dust_gpu_create",
+            "dust_gpu_destroy",
+            "dust_gpu_render_fullscreen_quad",
+            "dust_gpu_last_error"
+        ]
+    }
+}

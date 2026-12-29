@@ -1,0 +1,21 @@
+Package {
+    name: "desktop_audio"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "desktop_audio_open",
+            "desktop_audio_close",
+            "desktop_audio_queue",
+            "desktop_audio_queued_bytes",
+            "desktop_audio_underrun_count",
+            "desktop_audio_set_drift_ppm",
+            "desktop_audio_set_adjust"
+        ]
+        common: Link {
+            c_sources: ["c/desktop_audio_alsa.c"]
+            libs: ["asound", "pthread"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}

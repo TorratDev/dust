@@ -1,0 +1,322 @@
+namespace dust_desktop_control
+
+struct FakeSession {
+    pub loaded: bool
+    pub running: bool
+    pub title: str
+    pub frames: u64
+    pub path: str
+    pub memory: Vec<u8>
+}
+
+fn FakeSession.new() -> FakeSession {
+    FakeSession {
+        loaded: false
+        running: true
+        title: ""
+        frames: 0u64
+        path: ""
+        memory: [1u8, 2u8, 3u8, 4u8]
+    }
+}
+
+fn fake_status(s: FakeSession) -> SessionStatus {
+    SessionStatus {
+        loaded: s.loaded
+        running: s.running
+        title: s.title.clone()
+        frames: s.frames
+        width: 2u32
+        height: 1u32
+        fb_hash: 0x1234u64
+    }
+}
+
+impl Session for FakeSession {
+    fn status(s: FakeSession) -> SessionStatus {
+        fake_status(s)
+    }
+
+    fn load_rom(mut s: FakeSession, path: str, rom: [u8]) -> Result<SessionStatus, str> {
+        if rom.len() < 4u64 {
+            return .Err("bad ROM")
+        }
+        s.loaded = true
+        s.title = "FAKE"
+        s.frames = 0u64
+        s.path = path.clone()
+        .Ok(fake_status(s))
+    }
+
+    fn run_frames(mut s: FakeSession, frames: u64) -> Result<SessionStatus, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        s.frames = s.frames + frames
+        .Ok(fake_status(s))
+    }
+
+    fn screenshot(mut s: FakeSession) -> Result<FrameImage, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let rgba: Vec<u8> = [65u8, 66u8, 67u8, 255u8, 68u8, 69u8, 70u8, 128u8]
+        .Ok(FrameImage { width: 2u32, height: 1u32, rgba: rgba })
+    }
+
+    fn memory_read(mut s: FakeSession, addr: u64, len: u64) -> Result<Vec<u8>, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        if addr + len > s.memory.len() {
+            return .Err("out of range")
+        }
+        let out: Vec<u8> = Vec.with_capacity(len)
+        for i in 0u64..len {
+            out.push(s.memory[addr + i])
+        }
+        .Ok(out)
+    }
+
+    fn quit(mut s: FakeSession) {
+        s.running = false
+    }
+
+    fn is_running(s: FakeSession) -> bool {
+        s.running
+    }
+}
+
+fn parse_reply(s: str) -> std.json.Value {
+    (try std.json.decode<std.json.Value>(s)).ok() ?? std.json.Value.Null
+}
+
+fn field(v: std.json.Value, key: str) -> std.json.Value {
+    json_get(v, key) ?? std.json.Value.Null
+}
+
+fn error_code(reply: str) -> i64 {
+    let v: std.json.Value = parse_reply(reply)
+    field(field(v, "error"), "code").as_i64() ?? 0i64
+}
+
+test "jsonrpc parses requests, notifications, and rejects malformed envelopes" {
+    let req = match parse_request(" {\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"run_frames\",\"params\":{\"frames\":3}} ") {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert req.has_id
+    assert req.id == "42"
+    assert req.method == "run_frames"
+    assert param_u64(req.params, "frames") == .Some(3u64)
+
+    let str_id = match parse_request("{\"jsonrpc\":\"2.0\",\"id\":\"req-7\",\"method\":\"status\"}") {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert str_id.has_id
+    assert str_id.id == "\"req-7\""
+    assert str_id.method == "status"
+
+    let notif = match parse_request("{\"jsonrpc\":\"2.0\",\"method\":\"quit\"}") {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert !notif.has_id
+    assert notif.id == "null"
+
+    let bad = parse_request("{not json")
+    assert bad is .Err
+    match bad {
+        .Err(e) => {
+            assert e.code == RPC_PARSE_ERROR
+            assert e.id == "null"
+        }
+        .Ok(_) => {}
+    }
+
+    let missing_version = parse_request("{\"id\":7,\"method\":\"status\"}")
+    assert missing_version is .Err
+    match missing_version {
+        .Err(e) => {
+            assert e.code == RPC_INVALID_REQUEST
+            assert e.id == "7"
+        }
+        .Ok(_) => {}
+    }
+
+    let bad_method = parse_request("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":5}")
+    assert bad_method is .Err
+    match bad_method {
+        .Err(e) => {
+            assert e.code == RPC_INVALID_REQUEST
+            assert e.id == "8"
+        }
+        .Ok(_) => {}
+    }
+
+    let bad_id = parse_request("{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"status\"}")
+    assert bad_id is .Err
+    match bad_id {
+        .Err(e) => {
+            assert e.code == RPC_INVALID_REQUEST
+            assert e.id == "null"
+        }
+        .Ok(_) => {}
+    }
+
+    let bad_params = parse_request("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"status\",\"params\":true}")
+    assert bad_params is .Err
+    match bad_params {
+        .Err(e) => write_bad_params(e)
+        .Ok(_) => {}
+    }
+}
+
+fn write_bad_params(e: RpcError) {
+    assert e.code == RPC_INVALID_PARAMS
+    assert e.id == "9"
+}
+
+test "jsonrpc result and error envelopes encode escaping and ids" {
+    let ok = result_json("\"req-7\"", "{\"ok\":true}")
+    let parsed = parse_reply(ok)
+    assert field(parsed, "jsonrpc").as_str() == .Some("2.0")
+    assert field(parsed, "id").as_str() == .Some("req-7")
+    assert field(field(parsed, "result"), "ok").as_bool() == .Some(true)
+
+    let err = error_json(rpc_error("42", RPC_METHOD_NOT_FOUND, "bad \"method\"\nline"))
+    let parsed_err = parse_reply(err)
+    assert field(parsed_err, "id").as_i64() == .Some(42i64)
+    assert field(field(parsed_err, "error"), "code").as_i64() == .Some(-32601i64)
+    assert field(field(parsed_err, "error"), "message").as_str() == .Some("bad \"method\"\nline")
+}
+
+test "ppm encoder writes P6 header and strips alpha" {
+    let rgba: Vec<u8> = [65u8, 66u8, 67u8, 255u8, 68u8, 69u8, 70u8, 128u8]
+    let img = FrameImage { width: 2u32, height: 1u32, rgba: rgba }
+    let ppm: Vec<u8> = encode_ppm(img)
+    let text: str = ppm.to_str() ?? ""
+    assert text == "P6\n2 1\n255\nABCDEF"
+}
+
+test "dispatch status load_rom run_frames memory_read screenshot quit via fake session" {
+    provide { std.sys.MemFs } {
+        let rom: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/rom.nds", rom)?
+        let session: FakeSession = FakeSession.new()
+
+        let status_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\"}") ?? ""
+        let status_val = parse_reply(status_reply)
+        assert field(status_val, "id").as_i64() == .Some(1i64)
+        let status_res = field(status_val, "result")
+        assert field(status_res, "loaded").as_bool() == .Some(false)
+        assert field(status_res, "frames").as_u64() == .Some(0u64)
+        assert field(status_res, "width").as_u64() == .Some(2u64)
+
+        let load_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":\"load\",\"method\":\"load_rom\",\"params\":{\"path\":\"/rom.nds\"}}") ?? ""
+        let load_val = parse_reply(load_reply)
+        assert field(load_val, "id").as_str() == .Some("load")
+        let load_res = field(load_val, "result")
+        assert field(load_res, "loaded").as_bool() == .Some(true)
+        assert field(load_res, "title").as_str() == .Some("FAKE")
+        assert session.loaded && session.path == "/rom.nds"
+
+        let run_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"run_frames\",\"params\":{\"frames\":3}}") ?? ""
+        let run_res = field(parse_reply(run_reply), "result")
+        assert field(run_res, "frames").as_u64() == .Some(3u64)
+        assert session.frames == 3u64
+
+        let mem_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"memory_read\",\"params\":{\"addr\":1,\"len\":2}}") ?? ""
+        let mem_res = field(parse_reply(mem_reply), "result")
+        assert field(mem_res, "addr").as_u64() == .Some(1u64)
+        assert field(mem_res, "len").as_u64() == .Some(2u64)
+        assert field(mem_res, "hex").as_str() == .Some("0203")
+
+        let shot_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"screenshot\",\"params\":{\"path\":\"/shot.ppm\"}}") ?? ""
+        let shot_res = field(parse_reply(shot_reply), "result")
+        assert field(shot_res, "format").as_str() == .Some("ppm")
+        assert field(shot_res, "width").as_u64() == .Some(2u64)
+        assert field(shot_res, "height").as_u64() == .Some(1u64)
+        assert field(shot_res, "bytes").as_u64() == .Some(17u64)
+        let shot_bytes: Vec<u8> = std.sys.Fs.read("/shot.ppm")?
+        assert (shot_bytes.to_str() ?? "") == "P6\n2 1\n255\nABCDEF"
+
+        let quit_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"quit\"}") ?? ""
+        let quit_res = field(parse_reply(quit_reply), "result")
+        assert field(quit_res, "ok").as_bool() == .Some(true)
+        assert field(quit_res, "running").as_bool() == .Some(false)
+        assert !session.running
+    }
+}
+
+test "dispatch validates params, unknown methods, session errors, and notifications" {
+    provide { std.sys.MemFs } {
+        let session: FakeSession = FakeSession.new()
+
+        let unknown: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"bogus\"}") ?? ""
+        assert error_code(unknown) == RPC_METHOD_NOT_FOUND
+
+        let missing_path: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"load_rom\",\"params\":{}}") ?? ""
+        assert error_code(missing_path) == RPC_INVALID_PARAMS
+
+        let bad_frames: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"run_frames\",\"params\":{\"frames\":-1}}") ?? ""
+        assert error_code(bad_frames) == RPC_INVALID_PARAMS
+
+        let float_frames: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"run_frames\",\"params\":{\"frames\":1.5}}") ?? ""
+        assert error_code(float_frames) == RPC_INVALID_PARAMS
+
+        let too_much: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"memory_read\",\"params\":{\"addr\":0,\"len\":2000000}}") ?? ""
+        assert error_code(too_much) == RPC_INVALID_PARAMS
+
+        let no_rom_run: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"run_frames\",\"params\":{\"frames\":1}}") ?? ""
+        assert error_code(no_rom_run) == RPC_SERVER_ERROR
+
+        let no_rom_mem: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"memory_read\",\"params\":{\"addr\":0,\"len\":1}}") ?? ""
+        assert error_code(no_rom_mem) == RPC_SERVER_ERROR
+
+        let bad_rom: Vec<u8> = [1u8, 2u8]
+        std.sys.Fs.write("/short.nds", bad_rom)?
+        let bad_rom_reply: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"load_rom\",\"params\":{\"path\":\"/short.nds\"}}") ?? ""
+        assert error_code(bad_rom_reply) == RPC_SERVER_ERROR
+        let bad_rom_val = parse_reply(bad_rom_reply)
+        assert field(field(bad_rom_val, "error"), "message").as_str() == .Some("bad ROM")
+
+        let missing_file: str = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"load_rom\",\"params\":{\"path\":\"/nope.nds\"}}") ?? ""
+        assert error_code(missing_file) == RPC_SERVER_ERROR
+
+        let parse_err: str = handle_line(mut session, "{oops") ?? ""
+        assert error_code(parse_err) == RPC_PARSE_ERROR
+        assert handle_line(mut session, "   ") is .None
+
+        let notif_quit: Option<str> = handle_line(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"quit\"}")
+        assert notif_quit is .None
+        assert !session.running
+    }
+}
+
+test "real DustSession loads runs and reads memory without a GPU" {
+    let rom: Vec<u8> = dust_ds.build_synthetic_nds()
+    let session: DustSession = DustSession.new()
+    let st: SessionStatus = match dust_desktop_control.Session.load_rom(mut session, "synthetic.nds", rom.view_of()) {
+        .Ok(s) => s
+        .Err(msg) => { assert false; return }
+    }
+    assert st.loaded && st.title == "DUSTTEST"
+    let st2: SessionStatus = match dust_desktop_control.Session.run_frames(mut session, 1u64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert st2.frames == 1u64 && st2.width == 256u32 && st2.height == 384u32
+    let mem: Vec<u8> = match dust_desktop_control.Session.memory_read(mut session, 0x0200_0000u64, 4u64) {
+        .Ok(m) => m
+        .Err(_) => { assert false; return }
+    }
+    assert mem.len() == 4u64
+    let img: FrameImage = match dust_desktop_control.Session.screenshot(mut session) {
+        .Ok(i) => i
+        .Err(_) => { assert false; return }
+    }
+    assert img.width == 256u32 && img.height == 384u32
+    assert img.rgba.len() == 256u64 * 384u64 * 4u64
+}

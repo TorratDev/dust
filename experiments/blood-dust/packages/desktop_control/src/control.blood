@@ -1,0 +1,169 @@
+namespace dust_desktop_control
+
+// Stateless JSON-RPC command dispatcher over the Session abstraction.
+// Commands: status, load_rom, run_frames, screenshot, memory_read, quit.
+
+pub const MAX_ROM_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+pub const MAX_MEMORY_READ_BYTES: u64 = 1024u64 * 1024u64
+pub const PROTOCOL_VERSION: str = "0.1.0"
+
+pub fn encode_ppm(img: FrameImage) -> Vec<u8> {
+    let header: str = "P6\n${img.width} ${img.height}\n255\n"
+    let pixels: u64 = img.width.to_u64() * img.height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(header.len() + pixels * 3u64)
+    for i in 0u64..header.len() {
+        out.push(header.byte(i))
+    }
+    for i in 0u64..pixels {
+        let off: u64 = i * 4u64
+        if off + 2u64 < img.rgba.len() {
+            out.push(img.rgba[off])
+            out.push(img.rgba[off + 1u64])
+            out.push(img.rgba[off + 2u64])
+        } else {
+            out.push(0u8)
+            out.push(0u8)
+            out.push(0u8)
+        }
+    }
+    out
+}
+
+pub fn status_json(st: SessionStatus) -> str {
+    "{\"loaded\":${jbool(st.loaded)},\"running\":${jbool(st.running)},\"title\":${jstr(st.title)},\"frames\":${st.frames},\"width\":${st.width},\"height\":${st.height},\"fb_hash\":${jstr(hex_u64(st.fb_hash))}}"
+}
+
+fn hex_u64(v: u64) -> str {
+    std.text.fmt_hex_u64(v, 16u64)
+}
+
+fn check_params(params: std.json.Value, id: str) -> Result<(), RpcError> {
+    if params.is_object() || params.is_null() {
+        return .Ok(())
+    }
+    .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: expected an object"))
+}
+
+fn require_str(params: std.json.Value, key: str, id: str) -> Result<str, RpcError> {
+    let value: str = param_str(params, key) ?? ""
+    if value.len() == 0u64 {
+        return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: missing non-empty string field \"${key}\""))
+    }
+    .Ok(value)
+}
+
+fn require_u64(params: std.json.Value, key: str, id: str) -> Result<u64, RpcError> {
+    match param_u64(params, key) {
+        .Some(v) => .Ok(v)
+        .None => .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: missing non-negative integer field \"${key}\""))
+    }
+}
+
+pub fn dispatch_call<T: Session>(
+    mut session: T,
+    id: str,
+    method: str,
+    params: std.json.Value,
+) -> Result<str, RpcError> needs { std.sys.Fs } {
+    match check_params(params, id) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    if method == "status" {
+        return .Ok(status_json(dust_desktop_control.Session.status(session)))
+    }
+    if method == "load_rom" {
+        let path: str = match require_str(params, "path", id) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let rom: std.bytes.Bytes = try {
+            std.sys.Fs.read_regular_bounded(path, MAX_ROM_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => {
+                return .Err(rpc_error(id, RPC_SERVER_ERROR, "failed to read ROM: ${path}"))
+            }
+        }
+        match dust_desktop_control.Session.load_rom(mut session, path, rom.view_of()) {
+            .Ok(st) => return .Ok(status_json(st))
+            .Err(msg) => return .Err(rpc_error(id, RPC_SERVER_ERROR, msg))
+        }
+    }
+    if method == "run_frames" {
+        let frames: u64 = match require_u64(params, "frames", id) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        match dust_desktop_control.Session.run_frames(mut session, frames) {
+            .Ok(st) => return .Ok(status_json(st))
+            .Err(msg) => return .Err(rpc_error(id, RPC_SERVER_ERROR, msg))
+        }
+    }
+    if method == "screenshot" {
+        let path: str = match require_str(params, "path", id) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let img: FrameImage = match dust_desktop_control.Session.screenshot(mut session) {
+            .Ok(i) => i
+            .Err(msg) => return .Err(rpc_error(id, RPC_SERVER_ERROR, msg))
+        }
+        let ppm: Vec<u8> = encode_ppm(img)
+        try {
+            std.sys.Fs.write_atomic(path, ppm.view_of())?
+        } catch {
+            std.sys.IoError { .. } => {
+                return .Err(rpc_error(id, RPC_SERVER_ERROR, "failed to write screenshot: ${path}"))
+            }
+        }
+        return .Ok("{\"path\":${jstr(path)},\"format\":\"ppm\",\"width\":${img.width},\"height\":${img.height},\"bytes\":${ppm.len()}}")
+    }
+    if method == "memory_read" {
+        let addr: u64 = match require_u64(params, "addr", id) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let len: u64 = match require_u64(params, "len", id) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if len > MAX_MEMORY_READ_BYTES {
+            return .Err(rpc_error(id, RPC_INVALID_PARAMS, "Invalid params: \"len\" exceeds ${MAX_MEMORY_READ_BYTES} bytes"))
+        }
+        match dust_desktop_control.Session.memory_read(mut session, addr, len) {
+            .Ok(data) => {
+                return .Ok("{\"addr\":${addr},\"len\":${data.len()},\"hex\":${jstr(hex_bytes(data.view_of()))}}")
+            }
+            .Err(msg) => return .Err(rpc_error(id, RPC_SERVER_ERROR, msg))
+        }
+    }
+    if method == "quit" {
+        dust_desktop_control.Session.quit(mut session)
+        return .Ok("{\"ok\":true,\"running\":${jbool(dust_desktop_control.Session.is_running(session))}}")
+    }
+    .Err(rpc_error(id, RPC_METHOD_NOT_FOUND, "Method not found: ${method}"))
+}
+
+pub fn handle_line<T: Session>(mut session: T, line: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = std.text.trim(line)
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let req: RpcRequest = match parse_request(trimmed) {
+        .Ok(r) => r
+        .Err(e) => return .Some(error_json(e))
+    }
+    let id: str = req.id.clone()
+    let result: Result<str, RpcError> = dispatch_call(mut session, id.clone(), req.method, req.params)
+    if !req.has_id {
+        return .None
+    }
+    match result {
+        .Ok(body) => .Some(result_json(id, body))
+        .Err(e) => .Some(error_json(e))
+    }
+}
+
+pub fn info_json() -> str {
+    "{\"name\":\"dust_desktop_control\",\"version\":${jstr(PROTOCOL_VERSION)}}"
+}

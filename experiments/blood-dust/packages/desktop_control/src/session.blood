@@ -1,0 +1,166 @@
+namespace dust_desktop_control
+
+// Headless Dust session abstraction. The dispatcher only talks to this trait, so tests can
+// inject a fake session without touching a GPU, files, or a real ROM.
+
+pub struct SessionStatus {
+    pub loaded: bool
+    pub running: bool
+    pub title: str
+    pub frames: u64
+    pub width: u32
+    pub height: u32
+    pub fb_hash: u64
+}
+
+pub struct FrameImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+pub trait Session {
+    fn status(s: Self) -> SessionStatus
+    fn load_rom(mut s: Self, path: str, rom: [u8]) -> Result<SessionStatus, str>
+    fn run_frames(mut s: Self, frames: u64) -> Result<SessionStatus, str>
+    fn screenshot(mut s: Self) -> Result<FrameImage, str>
+    fn memory_read(mut s: Self, addr: u64, len: u64) -> Result<Vec<u8>, str>
+    fn quit(mut s: Self)
+    fn is_running(s: Self) -> bool
+}
+
+// Real session backed by the CPU-only Dust DS core. No window, SDL, audio device, or GPU.
+enum DustCoreSlot {
+    Empty
+    Loaded { core: dust_ds.DsCore }
+}
+
+pub struct DustSession {
+    pub core: DustCoreSlot
+    pub fb: dust_common.FrameBuffer
+    pub loaded: bool
+    pub running: bool
+    pub title: str
+    pub rom_path: str
+    pub frames: u64
+}
+
+pub fn DustSession.new() -> DustSession {
+    DustSession {
+        core: .Empty
+        fb: dust_common.FrameBuffer.for_console(.Ds)
+        loaded: false
+        running: true
+        title: ""
+        rom_path: ""
+        frames: 0u64
+    }
+}
+
+fn dust_status(s: DustSession) -> SessionStatus {
+    let (w, h) = s.fb.layout.canvas_size()
+    let hash: u64 = dust_common.fnv1a_init()
+    for i in 0u64..s.fb.pixels.len() {
+        hash = dust_common.fnv1a_u32(hash, s.fb.pixels[i])
+    }
+    SessionStatus {
+        loaded: s.loaded
+        running: s.running
+        title: s.title.clone()
+        frames: s.frames
+        width: w
+        height: h
+        fb_hash: hash
+    }
+}
+
+impl Session for DustSession {
+    fn status(s: DustSession) -> SessionStatus {
+        dust_status(s)
+    }
+
+    fn load_rom(mut s: DustSession, path: str, rom: [u8]) -> Result<SessionStatus, str> {
+        let core: dust_ds.DsCore = match dust_ds.DsCore.from_bytes(rom) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        s.title = core.metadata.title.clone()
+        s.rom_path = path.clone()
+        s.frames = 0u64
+        s.loaded = true
+        s.fb = dust_common.FrameBuffer.for_console(.Ds)
+        s.core = .Loaded { core: core }
+        .Ok(dust_status(s))
+    }
+
+    fn run_frames(mut s: DustSession, frames: u64) -> Result<SessionStatus, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let slot: DustCoreSlot = move s.core
+        let updated: DustCoreSlot = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                core.set_input(dust_common.InputState.default())
+                let done: u64 = 0u64
+                while done < frames {
+                    let _ = core.run_frame(mut s.fb)
+                    done = done + 1u64
+                }
+                .Loaded { core: core }
+            }
+        }
+        s.core = updated
+        s.frames = s.frames + frames
+        .Ok(dust_status(s))
+    }
+
+    fn screenshot(mut s: DustSession) -> Result<FrameImage, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let rgba: Vec<u8> = Vec.new()
+        let (w, h) = s.fb.write_to_rgba_canvas(mut rgba)
+        .Ok(FrameImage { width: w, height: h, rgba: rgba })
+    }
+
+    fn memory_read(mut s: DustSession, addr: u64, len: u64) -> Result<Vec<u8>, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        if addr > 0xFFFF_FFFFu64 || addr + len > 0x1_0000_0000u64 {
+            return .Err("address range out of bounds")
+        }
+        let slot: DustCoreSlot = move s.core
+        let pair: (DustCoreSlot, Vec<u8>) = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                let out: Vec<u8> = Vec.filled(len, 0u8)
+                {
+                    let dst: [u8] = out.slice_mut(0u64, len)
+                    let _ = core.read_memory(addr, mut dst)
+                }
+                (.Loaded { core: core }, out)
+            }
+        }
+        let (updated, out) = pair
+        s.core = updated
+        .Ok(out)
+    }
+
+    fn quit(mut s: DustSession) {
+        s.running = false
+    }
+
+    fn is_running(s: DustSession) -> bool {
+        s.running
+    }
+}

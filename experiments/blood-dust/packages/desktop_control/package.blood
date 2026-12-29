@@ -1,0 +1,10 @@
+Package {
+    name: "dust_desktop_control"
+    version: "0.1.0"
+    entry: "dust_desktop_control.main"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "dust_common" }
+        Dep { name: "dust_ds" }
+    ]
+}

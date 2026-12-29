@@ -1,0 +1,171 @@
+namespace dust_desktop_web
+
+// Pure host-side contract for the F4 web/Android spike. No FFI, no caps:
+// shell state transitions and a 17-byte little-endian input packet mirroring
+// dust_common.InputState (buttons u32, four i16 axes, touch_down u8, touch_x/y u16).
+
+pub const INPUT_PACKET_LEN: u64 = 17u64
+
+pub enum ShellPhase {
+    Booting
+    Running
+    Paused
+    Failed
+}
+
+pub struct ShellState {
+    pub phase: ShellPhase = .Booting
+    pub console_kind: u32 = 0u32
+    pub frame: u64 = 0u64
+    pub reduced_motion: bool = false
+}
+
+pub enum ShellEvent {
+    Ready
+    Tick
+    TogglePause
+    Reset
+    Fail
+    Shutdown
+}
+
+pub fn ShellState.start(console_kind: u32, reduced_motion: bool) -> ShellState {
+    ShellState {
+        phase: .Booting
+        console_kind: console_kind
+        frame: 0u64
+        reduced_motion: reduced_motion
+    }
+}
+
+pub fn ShellState.apply(mut s: ShellState, event: ShellEvent) -> ShellState {
+    match event {
+        .Ready => {
+            if s.phase is .Booting { s.phase = .Running }
+        }
+        .Tick => {
+            if s.phase is .Running { s.frame = s.frame + 1u64 }
+        }
+        .TogglePause => {
+            if s.phase is .Running {
+                s.phase = .Paused
+            } else if s.phase is .Paused {
+                s.phase = .Running
+            }
+        }
+        .Reset => {
+            s.phase = .Booting
+            s.frame = 0u64
+        }
+        .Fail => {
+            s.phase = .Failed
+        }
+        .Shutdown => {
+            s.phase = .Booting
+            s.frame = 0u64
+        }
+    }
+    s
+}
+
+pub fn encode_input(inp: dust_common.InputState) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(INPUT_PACKET_LEN)
+    out.push_u32_le(inp.buttons)
+    out.push_u16_le(inp.lx.to_u16())
+    out.push_u16_le(inp.ly.to_u16())
+    out.push_u16_le(inp.rx.to_u16())
+    out.push_u16_le(inp.ry.to_u16())
+    out.push_byte(if inp.touch_down != 0u8 { 1u8 } else { 0u8 })
+    out.push_u16_le(inp.touch_x)
+    out.push_u16_le(inp.touch_y)
+    out
+}
+
+pub fn decode_input(src: [u8]) -> Option<dust_common.InputState> {
+    if src.len() != INPUT_PACKET_LEN { return .None }
+    let buttons: u32 = src[0u64].to_u32()
+        | (src[1u64].to_u32() << 8u32)
+        | (src[2u64].to_u32() << 16u32)
+        | (src[3u64].to_u32() << 24u32)
+    let lx: i16 = (src[4u64].to_u16() | (src[5u64].to_u16() << 8u16)).to_i16()
+    let ly: i16 = (src[6u64].to_u16() | (src[7u64].to_u16() << 8u16)).to_i16()
+    let rx: i16 = (src[8u64].to_u16() | (src[9u64].to_u16() << 8u16)).to_i16()
+    let ry: i16 = (src[10u64].to_u16() | (src[11u64].to_u16() << 8u16)).to_i16()
+    let touch_down: u8 = if src[12u64] != 0u8 { 1u8 } else { 0u8 }
+    let touch_x: u16 = src[13u64].to_u16() | (src[14u64].to_u16() << 8u16)
+    let touch_y: u16 = src[15u64].to_u16() | (src[16u64].to_u16() << 8u16)
+    .Some(dust_common.InputState {
+        buttons: buttons
+        lx: lx
+        ly: ly
+        rx: rx
+        ry: ry
+        touch_down: touch_down
+        touch_x: touch_x
+        touch_y: touch_y
+    })
+}
+
+test "shell state survives pause reset and failure" {
+    let s: ShellState = ShellState.start(0u32, false)
+    assert s.phase is .Booting
+    assert !s.reduced_motion
+    s = s.apply(.Ready)
+    assert s.phase is .Running
+    s = s.apply(.Tick)
+    s = s.apply(.Tick)
+    assert s.frame == 2u64
+    s = s.apply(.TogglePause)
+    assert s.phase is .Paused
+    s = s.apply(.Tick)
+    assert s.frame == 2u64
+    s = s.apply(.TogglePause)
+    assert s.phase is .Running
+    s = s.apply(.Tick)
+    assert s.frame == 3u64
+    s = s.apply(.Reset)
+    assert s.phase is .Booting && s.frame == 0u64
+    s = s.apply(.Fail)
+    assert s.phase is .Failed
+    s = s.apply(.Ready)
+    assert s.phase is .Failed
+}
+
+test "input packet layout is fixed little endian and round trips" {
+    let inp: dust_common.InputState = dust_common.InputState {
+        buttons: dust_common.BTN_A | dust_common.BTN_START
+        lx: -1234i16
+        ly: 32767i16
+        rx: -32768i16
+        ry: 0i16
+        touch_down: 1u8
+        touch_x: 0x0FFFu16
+        touch_y: 0x0BFFu16
+    }
+    let p: Vec<u8> = encode_input(inp)
+    assert p.len() == INPUT_PACKET_LEN
+    assert p[0u64] == 0x01u8 && p[1u64] == 0x10u8 && p[2u64] == 0u8 && p[3u64] == 0u8
+    // 0x1001 buttons, -1234 = 0xFB2E, 32767 = 0x7FFF, -32768 = 0x8000
+    assert p[4u64] == 0x2Eu8 && p[5u64] == 0xFBu8
+    assert p[6u64] == 0xFFu8 && p[7u64] == 0x7Fu8
+    assert p[8u64] == 0x00u8 && p[9u64] == 0x80u8
+    assert p[10u64] == 0u8 && p[11u64] == 0u8
+    assert p[12u64] == 1u8
+    assert p[13u64] == 0xFFu8 && p[14u64] == 0x0Fu8
+    assert p[15u64] == 0xFFu8 && p[16u64] == 0x0Bu8
+    let back: Option<dust_common.InputState> = decode_input(p.view_of())
+    let .Some(d) = back else {
+        assert false
+        return ()
+    }
+    assert d.buttons == inp.buttons
+    assert d.lx == inp.lx && d.ly == inp.ly && d.rx == inp.rx && d.ry == inp.ry
+    assert d.touch_down == inp.touch_down
+    assert d.touch_x == inp.touch_x && d.touch_y == inp.touch_y
+}
+
+test "truncated input packet is rejected" {
+    let p: Vec<u8> = encode_input(dust_common.InputState.default())
+    assert p.len() == 17u64
+    assert decode_input(p.view_of()[0u64..16u64]) is .None
+}

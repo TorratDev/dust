@@ -1,0 +1,165 @@
+namespace dust_desktop_ui
+
+// Headless host used by tests and future AppTest-style flows; mirrors the live
+// host counters without touching SDL or the GPU.
+@derive(Copy)
+pub struct FakeHost {
+    pub opened: bool = false
+    pub presented: u64 = 0u64
+    pub closed: bool = false
+}
+
+fn FakeHost.open(mut h: FakeHost) {
+    h.opened = true
+    h.closed = false
+}
+
+fn FakeHost.present(mut h: FakeHost, view: UiView) -> bool {
+    if !h.opened || view.nodes.len() < 2u64 {
+        return false
+    }
+    let r: UiRect = view.nodes[1u64].rect
+    if r.w <= 0.0f32 || r.h <= 0.0f32 {
+        return false
+    }
+    h.presented = h.presented + 1u64
+    true
+}
+
+fn FakeHost.close(mut h: FakeHost) {
+    h.opened = false
+    h.closed = true
+}
+
+test "desktop ui cli parses rom and frame modes" {
+    let ok_args: [str] = ["--rom", "game.nds", "--headless-frames", "30"]
+    let cfg: UiConfig = parse_args(ok_args)
+    assert cfg.error.len() == 0u64
+    assert cfg.has_rom && cfg.rom_path == "game.nds"
+    assert cfg.headless && cfg.headless_frames == 30u64
+
+    let eq_args: [str] = ["--rom=foo.nds", "--bench-frames=12", "--headless"]
+    let cfg2: UiConfig = parse_args(eq_args)
+    assert cfg2.error.len() == 0u64
+    assert cfg2.rom_path == "foo.nds"
+    assert cfg2.bench_frames == 12u64 && cfg2.headless
+
+    let positional: [str] = ["positional.nds", "--bench-frames", "5"]
+    let cfg3: UiConfig = parse_args(positional)
+    assert cfg3.error.len() == 0u64
+    assert cfg3.rom_path == "positional.nds" && cfg3.bench_frames == 5u64
+
+    let help: [str] = ["--help"]
+    let cfg4: UiConfig = parse_args(help)
+    assert cfg4.error.len() == 0u64 && cfg4.help
+}
+
+test "desktop ui cli rejects invalid arguments" {
+    let missing: [str] = ["--rom"]
+    assert parse_args(missing).error.len() > 0u64
+
+    let zero: [str] = ["--rom", "a.nds", "--bench-frames", "0"]
+    assert parse_args(zero).error.len() > 0u64
+
+    let both: [str] = ["--rom", "a.nds", "--headless-frames", "1", "--bench-frames", "1"]
+    assert parse_args(both).error.len() > 0u64
+
+    let bare_headless: [str] = ["--rom", "a.nds", "--headless"]
+    assert parse_args(bare_headless).error.len() > 0u64
+
+    let unknown: [str] = ["--bogus"]
+    assert parse_args(unknown).error.len() > 0u64
+}
+
+test "desktop ui deterministic input mirrors desktop schedule" {
+    let expected: [u32; 8] = [
+        dust_common.BTN_A, dust_common.BTN_B, dust_common.BTN_SELECT, dust_common.BTN_START,
+        dust_common.BTN_RIGHT, dust_common.BTN_LEFT, dust_common.BTN_UP, dust_common.BTN_DOWN,
+    ]
+    for f in 0u64..16u64 {
+        assert deterministic_input(f).buttons == expected[f % 8u64]
+    }
+}
+
+test "desktop ui usage advertises headless and bench flags" {
+    let u: str = usage_text()
+    assert u.contains("--bench-frames")
+    assert u.contains("--headless ")
+    assert u.contains("--headless-frames")
+    assert u.contains("--no-audio")
+    assert u.contains("--no-gamepad")
+}
+
+test "desktop ui cli parses audio and gamepad flags" {
+    let defaults: [str] = ["--rom", "game.nds"]
+    let cfg: UiConfig = parse_args(defaults)
+    assert cfg.error.len() == 0u64
+    assert cfg.audio && cfg.gamepad
+
+    let disabled: [str] = ["--rom", "game.nds", "--no-audio", "--no-gamepad"]
+    let cfg2: UiConfig = parse_args(disabled)
+    assert cfg2.error.len() == 0u64
+    assert !cfg2.audio && !cfg2.gamepad
+
+    let audio_only: [str] = ["--rom", "game.nds", "--no-gamepad"]
+    let cfg3: UiConfig = parse_args(audio_only)
+    assert cfg3.error.len() == 0u64
+    assert cfg3.audio && !cfg3.gamepad
+
+    let gamepad_only: [str] = ["--rom", "game.nds", "--no-audio"]
+    let cfg4: UiConfig = parse_args(gamepad_only)
+    assert cfg4.error.len() == 0u64
+    assert !cfg4.audio && cfg4.gamepad
+}
+
+test "desktop ui merge_input ORs buttons and copies gamepad axes" {
+    let pad: desktop_gamepad.GamepadState = desktop_gamepad.GamepadState {
+        buttons: dust_common.BTN_B | dust_common.BTN_ZR
+        lx: -1234i16
+        ly: 2345i16
+        rx: 32767i16
+        ry: -32768i16
+        connected: 1u32
+    }
+    let inp: dust_common.InputState = merge_input(dust_common.BTN_A | dust_common.BTN_B, pad)
+    assert inp.buttons == (dust_common.BTN_A | dust_common.BTN_B | dust_common.BTN_ZR)
+    assert inp.lx == -1234i16
+    assert inp.ly == 2345i16
+    assert inp.rx == 32767i16
+    assert inp.ry == -32768i16
+    assert inp.touch_down == 0u8
+
+    let none: dust_common.InputState = merge_input(dust_common.BTN_START, desktop_gamepad.GamepadState.default())
+    assert none.buttons == dust_common.BTN_START
+    assert none.lx == 0i16 && none.ly == 0i16 && none.rx == 0i16 && none.ry == 0i16
+    assert none.touch_down == 0u8
+}
+
+test "desktop ui merge_touch sets touch coordinates and clears release" {
+    let base: dust_common.InputState = dust_common.InputState.default()
+    let down: dust_common.InputState = merge_touch(base, true, 120u16, 64u16)
+    assert down.touch_down == 1u8
+    assert down.touch_x == 120u16 && down.touch_y == 64u16
+    let up: dust_common.InputState = merge_touch(down, false, 200u16, 90u16)
+    assert up.touch_down == 0u8
+    assert up.touch_x == 200u16 && up.touch_y == 90u16
+}
+
+test "desktop ui retained view lays out the full-window DS screen" {
+    let view: UiView = build_ds_view(SCREEN_W.to_u32(), SCREEN_H.to_u32(), "Dust DS")
+    assert view.nodes.len() == 2u64
+    assert view.nodes[0u64].kind is UiNodeKind.Root
+    assert view.nodes[1u64].kind is UiNodeKind.Screen
+    let r: UiRect = view.screen_rect()
+    assert r.x == 0.0f32 && r.y == 0.0f32
+    assert r.w == SCREEN_W.to_f32() && r.h == SCREEN_H.to_f32()
+
+    let host: FakeHost = FakeHost {}
+    host.open()
+    assert host.opened && host.presented == 0u64
+    assert host.present(view)
+    assert host.presented == 1u64
+    host.close()
+    assert !host.opened && host.closed
+    assert !host.present(view)
+}

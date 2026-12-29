@@ -1,0 +1,321 @@
+namespace dust_desktop_ui
+
+struct Bench {
+    frames: u64
+    emu_ns: u64
+    present_ns: u64
+    wall_ns: u64
+    emu_p50: u64
+    emu_p99: u64
+    present_p50: u64
+    present_p99: u64
+    fb_hash: u64
+    ram_hash: u64
+    audio_hash: u64
+    audio_samples: u64
+}
+
+fn print_line(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("${s}\n")?
+    } catch {
+        err => std.sys.Stdio.eprintln("write failed: ${err}")
+    }
+}
+
+fn eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${s}")
+}
+
+fn hash_audio(h0: u64, samples: [i16]) -> u64 {
+    let h: u64 = h0
+    for i in 0u64..samples.len() {
+        h = dust_common.fnv1a_u16(h, samples[i].to_u16())
+    }
+    h
+}
+
+fn fb_hash_of(fb: dust_common.FrameBuffer) -> u64 {
+    let h: u64 = dust_common.fnv1a_init()
+    for i in 0u64..fb.pixels.len() {
+        h = dust_common.fnv1a_u32(h, fb.pixels[i])
+    }
+    h
+}
+
+fn ram_hash_of(core: dust_ds.DsCore) -> u64 {
+    dust_common.fnv1a_bytes(dust_common.fnv1a_init(), core.mem.main_ram.view_of())
+}
+
+fn print_bench(backend: str, rom_path: str, b: Bench) needs { std.sys.Stdio } {
+    let n: f64 = b.frames.to_f64()
+    let emu_ms: f64 = if b.frames == 0u64 { 0.0 } else { b.emu_ns.to_f64() / 1_000_000.0 / n }
+    let present_ms: f64 = if b.frames == 0u64 { 0.0 } else { b.present_ns.to_f64() / 1_000_000.0 / n }
+    let wall_ms: f64 = if b.frames == 0u64 { 0.0 } else { b.wall_ns.to_f64() / 1_000_000.0 / n }
+    let emu_fps: f64 = if b.emu_ns == 0u64 { 0.0 } else { n * 1_000_000_000.0 / b.emu_ns.to_f64() }
+    let emu_ms_text: str = std.text.fmt_f64_fixed(emu_ms, 3u64)
+    let present_ms_text: str = std.text.fmt_f64_fixed(present_ms, 3u64)
+    let wall_ms_text: str = std.text.fmt_f64_fixed(wall_ms, 3u64)
+    let fps_text: str = std.text.fmt_f64_fixed(emu_fps, 2u64)
+    let fb_hex: str = std.text.fmt_hex_u64(b.fb_hash, 16u64)
+    let ram_hex: str = std.text.fmt_hex_u64(b.ram_hash, 16u64)
+    let audio_hex: str = std.text.fmt_hex_u64(b.audio_hash, 16u64)
+    print_line("DESKTOP_UI_BENCH backend=${backend} rom=${rom_path} frames=${b.frames} emu_ns=${b.emu_ns} present_ns=${b.present_ns} wall_ns=${b.wall_ns} emu_ms_per_frame=${emu_ms_text} present_ms_per_frame=${present_ms_text} wall_ms_per_frame=${wall_ms_text} emu_fps=${fps_text} emu_p50_ns=${b.emu_p50} emu_p99_ns=${b.emu_p99} present_p50_ns=${b.present_p50} present_p99_ns=${b.present_p99} fb_hash=0x${fb_hex} ram_hash=0x${ram_hex} audio_hash=0x${audio_hex} audio_samples=${b.audio_samples}")
+}
+
+fn run_headless_bench(
+    mut core: dust_ds.DsCore,
+    mut fb: dust_common.FrameBuffer,
+    frames: u64,
+) -> Bench needs { std.sys.Clock } {
+    let emu_samples: Vec<u64> = Vec.with_capacity(frames)
+    let total_emu_ns: u64 = 0u64
+    let audio_hash: u64 = dust_common.fnv1a_init()
+    let audio_count: u64 = 0u64
+    let wall_start: u64 = std.sys.Clock.now()
+    for f in 0u64..frames {
+        core.set_input(deterministic_input(f))
+        let t0: u64 = std.sys.Clock.now()
+        let _ = core.run_frame(mut fb)
+        let dt: u64 = std.sys.Clock.now() - t0
+        total_emu_ns = total_emu_ns + dt
+        emu_samples.push(dt)
+        let a: [i16] = core.audio_samples()
+        audio_count = audio_count + a.len()
+        audio_hash = hash_audio(audio_hash, a)
+    }
+    let wall_ns: u64 = std.sys.Clock.now() - wall_start
+    let (emu_p50, emu_p99) = dust_common.percentiles_ns(mut emu_samples)
+    Bench {
+        frames: frames
+        emu_ns: total_emu_ns
+        present_ns: 0u64
+        wall_ns: wall_ns
+        emu_p50: emu_p50
+        emu_p99: emu_p99
+        present_p50: 0u64
+        present_p99: 0u64
+        fb_hash: fb_hash_of(fb)
+        ram_hash: ram_hash_of(core)
+        audio_hash: audio_hash
+        audio_samples: audio_count
+    }
+}
+
+fn run_window_bench(
+    mut core: dust_ds.DsCore,
+    mut fb: dust_common.FrameBuffer,
+    frames: u64,
+) -> Result<Bench, str> needs { UiHost, std.sys.Clock } {
+    let (cw, ch) = fb.layout.canvas_size()
+    let view: UiView = build_ds_view(cw, ch, "Dust DS")
+    let rc: i32 = host_open(view.width, view.height, SCREEN_SCALE, false)
+    if rc != 0i32 {
+        return .Err("failed to open UI window (code ${rc})")
+    }
+    defer host_close()
+    let emu_samples: Vec<u64> = Vec.with_capacity(frames)
+    let present_samples: Vec<u64> = Vec.with_capacity(frames)
+    let total_emu_ns: u64 = 0u64
+    let total_present_ns: u64 = 0u64
+    let audio_hash: u64 = dust_common.fnv1a_init()
+    let audio_count: u64 = 0u64
+    let wall_start: u64 = std.sys.Clock.now()
+    for f in 0u64..frames {
+        core.set_input(deterministic_input(f))
+        let t0: u64 = std.sys.Clock.now()
+        let _ = core.run_frame(mut fb)
+        let emu_dt: u64 = std.sys.Clock.now() - t0
+        total_emu_ns = total_emu_ns + emu_dt
+        emu_samples.push(emu_dt)
+        let a: [i16] = core.audio_samples()
+        audio_count = audio_count + a.len()
+        audio_hash = hash_audio(audio_hash, a)
+
+        let p0: u64 = std.sys.Clock.now()
+        host_present_view(fb.pixels.view_of(), view)
+        let present_dt: u64 = std.sys.Clock.now() - p0
+        total_present_ns = total_present_ns + present_dt
+        present_samples.push(present_dt)
+    }
+    let wall_ns: u64 = std.sys.Clock.now() - wall_start
+    let (emu_p50, emu_p99) = dust_common.percentiles_ns(mut emu_samples)
+    let (present_p50, present_p99) = dust_common.percentiles_ns(mut present_samples)
+    .Ok(Bench {
+        frames: frames
+        emu_ns: total_emu_ns
+        present_ns: total_present_ns
+        wall_ns: wall_ns
+        emu_p50: emu_p50
+        emu_p99: emu_p99
+        present_p50: present_p50
+        present_p99: present_p99
+        fb_hash: fb_hash_of(fb)
+        ram_hash: ram_hash_of(core)
+        audio_hash: audio_hash
+        audio_samples: audio_count
+    })
+}
+
+fn update_title(title_name: str, fps: f64, ms: f64) needs { UiHost } {
+    let fps_text: str = std.text.fmt_f64_fixed(fps, 2u64)
+    let ms_text: str = std.text.fmt_f64_fixed(ms, 2u64)
+    let title: str = "Dust Blood | ${title_name} | ${fps_text} FPS | ${ms_text} ms/f"
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u64 = if title.len() > 255u64 { 255u64 } else { title.len() }
+    for i in 0u64..n {
+        buf[i] = title.byte(i)
+    }
+    host_set_title(buf, n)
+}
+
+fn run_interactive(
+    mut core: dust_ds.DsCore,
+    mut fb: dust_common.FrameBuffer,
+    config: UiConfig,
+) -> u8 needs { UiHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, std.sys.Clock, std.sys.Stdio } {
+    let (cw, ch) = fb.layout.canvas_size()
+    let view: UiView = build_ds_view(cw, ch, "Dust DS")
+    let rc: i32 = host_open(view.width, view.height, SCREEN_SCALE, false)
+    if rc != 0i32 {
+        eprintln("error: failed to open UI window (code ${rc})")
+        return 1u8
+    }
+    let audio_on: bool = false
+    if config.audio {
+        if desktop_audio.open_default() == 0i32 {
+            desktop_audio.set_ds_adjust()
+            audio_on = true
+        } else {
+            eprintln("desktop_ui: audio device unavailable; continuing muted")
+        }
+    }
+    let pad_on: bool = false
+    if config.gamepad {
+        if desktop_gamepad.open() == 0i32 {
+            pad_on = true
+        } else {
+            eprintln("desktop_ui: gamepad unavailable; continuing without it")
+        }
+    }
+
+    let title_name: str = core.metadata.title.clone()
+    let title_start: u64 = std.sys.Clock.now()
+    let title_frames: u64 = 0u64
+    let open: bool = true
+    while open {
+        let frame_start: u64 = std.sys.Clock.now()
+        let ev: UiEvent = host_poll()
+        if ev.quit {
+            open = false
+            break
+        }
+        let pad: desktop_gamepad.GamepadState = if pad_on {
+            desktop_gamepad.poll()
+        } else {
+            desktop_gamepad.GamepadState.default()
+        }
+        let inp0: dust_common.InputState = merge_input(ev.buttons, pad)
+        let inp: dust_common.InputState = merge_touch(inp0, ev.touch_down, ev.touch_x, ev.touch_y)
+        core.set_input(inp)
+        let _ = core.run_frame(mut fb)
+        if audio_on {
+            let _ = desktop_audio.queue(core.audio_samples())
+        }
+        host_present_view(fb.pixels.view_of(), view)
+
+        title_frames = title_frames + 1u64
+        let now: u64 = std.sys.Clock.now()
+        let title_elapsed: u64 = now - title_start
+        if title_elapsed >= 500_000_000u64 {
+            let fps: f64 = title_frames.to_f64() * 1_000_000_000.0f64 / title_elapsed.to_f64()
+            let ms: f64 = title_elapsed.to_f64() / 1_000_000.0f64 / title_frames.to_f64()
+            update_title(title_name, fps, ms)
+            title_start = now
+            title_frames = 0u64
+        }
+        let elapsed: u64 = now - frame_start
+        if elapsed < FRAME_INTERVAL_NS {
+            std.sys.Clock.sleep(std.time.nanos(FRAME_INTERVAL_NS - elapsed))
+        }
+    }
+    if pad_on {
+        desktop_gamepad.close()
+    }
+    if audio_on {
+        desktop_audio.close()
+    }
+    host_close()
+    0u8
+}
+
+fn run_cli() -> u8 needs { UiHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, std.sys.Host, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let config: UiConfig = parse_args(args.view_of())
+    if config.error.len() > 0u64 {
+        eprintln(config.error)
+        return 1u8
+    }
+    if config.help {
+        print_line(usage_text())
+        return 0u8
+    }
+    if !config.has_rom {
+        eprintln("error: missing ROM path")
+        print_line(usage_text())
+        return 1u8
+    }
+    let rom_bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(config.rom_path, ROM_LIMIT_BYTES)?
+    } catch {
+        err => {
+            eprintln("error: failed to read ROM ${config.rom_path}: ${err}")
+            return 1u8
+        }
+    }
+    let core: dust_ds.DsCore = match dust_ds.DsCore.from_bytes(rom_bytes.view_of()) {
+        .Ok(c) => c
+        .Err(e) => {
+            eprintln("error: ${e}")
+            return 1u8
+        }
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.for_console(.Ds)
+    let headless_frames: u64 = if config.headless_frames > 0u64 {
+        config.headless_frames
+    } else if config.headless {
+        config.bench_frames
+    } else {
+        0u64
+    }
+    if headless_frames > 0u64 {
+        let report: Bench = run_headless_bench(mut core, mut fb, headless_frames)
+        print_bench("blood_ui_headless", config.rom_path, report)
+        return 0u8
+    }
+    if config.bench_frames > 0u64 {
+        match run_window_bench(mut core, mut fb, config.bench_frames) {
+            .Ok(report) => {
+                print_bench("blood_ui", config.rom_path, report)
+                return 0u8
+            }
+            .Err(e) => {
+                eprintln("error: ${e}")
+                return 1u8
+            }
+        }
+    }
+    run_interactive(mut core, mut fb, config)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { UiHost } {
+            provide { desktop_audio.DesktopAudio } {
+                provide { desktop_gamepad.GamepadHost } {
+                    run_cli()
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,96 @@
+namespace desktop_audio
+
+test "pcm ring queue bytes wrap and odd trailing sample" {
+    let ring = PcmRing.new(4u64, 2u64)
+    assert ring.queued_frames() == 0u64
+    assert ring.queued_bytes() == 0u64
+    assert ring.free_frames() == 4u64
+
+    let a: [i16] = [1i16, 2i16, 3i16, 4i16, 5i16]
+    assert ring.push(a, 0i32, 0i32) == 2u64
+    assert ring.queued_frames() == 2u64
+    assert ring.queued_bytes() == 8u64
+
+    let out: [i16; 2] = [0i16; 2]
+    assert ring.pop(mut out) == 1u64
+    assert out[0] == 1i16
+    assert out[1] == 2i16
+    assert ring.queued_frames() == 1u64
+
+    // Wrap: one frame queued, push three more, pop all in order.
+    let b: [i16] = [6i16, 7i16, 8i16, 9i16, 10i16, 11i16]
+    assert ring.push(b, 0i32, 0i32) == 3u64
+    assert ring.queued_frames() == 4u64
+    let all: [i16; 8] = [0i16; 8]
+    assert ring.pop(mut all) == 4u64
+    assert all[0] == 3i16
+    assert all[1] == 4i16
+    assert all[2] == 6i16
+    assert all[3] == 7i16
+    assert all[4] == 8i16
+    assert all[5] == 9i16
+    assert all[6] == 10i16
+    assert all[7] == 11i16
+    assert ring.queued_frames() == 0u64
+}
+
+test "pcm ring overflow drops oldest frames" {
+    let ring = PcmRing.new(3u64, 1u64)
+    let a: [i16] = [10i16, 20i16, 30i16]
+    assert ring.push(a, 0i32, 0i32) == 3u64
+    let b: [i16] = [40i16, 50i16]
+    assert ring.push(b, 0i32, 0i32) == 2u64
+    assert ring.queued_frames() == 3u64
+    let out: [i16; 3] = [0i16; 3]
+    assert ring.pop(mut out) == 3u64
+    assert out[0] == 30i16
+    assert out[1] == 40i16
+    assert out[2] == 50i16
+
+    // A push larger than capacity keeps only the newest capacity frames.
+    let big: [i16] = [1i16, 2i16, 3i16, 4i16, 5i16]
+    assert ring.push(big, 0i32, 0i32) == 3u64
+    let big_out: [i16; 3] = [0i16; 3]
+    assert ring.pop(mut big_out) == 3u64
+    assert big_out[0] == 3i16
+    assert big_out[1] == 4i16
+    assert big_out[2] == 5i16
+}
+
+test "dc and gain adjustment maps ds 10-bit range to centred s16" {
+    assert adjust_sample(512i16, DS_DC_OFFSET, DS_GAIN_SHIFT) == 0i16
+    assert adjust_sample(0i16, DS_DC_OFFSET, DS_GAIN_SHIFT) == -32768i16
+    assert adjust_sample(1023i16, DS_DC_OFFSET, DS_GAIN_SHIFT) == 32704i16
+    assert adjust_sample(256i16, DS_DC_OFFSET, DS_GAIN_SHIFT) == -16384i16
+    assert adjust_sample(-7i16, 0i32, 0i32) == -7i16
+    assert adjust_sample(32767i16, -32768i32, 8i32) == 32767i16
+    assert adjust_sample(-32768i16, 0i32, 8i32) == -32768i16
+}
+
+test "drift controller mixes proportional fill and external ppm" {
+    let ctrl: DriftController = DriftController.new()
+    assert ctrl.correction_ppm(DRIFT_TARGET_FRAMES) == 0i32
+    assert ctrl.correction_ppm(DRIFT_TARGET_FRAMES + 256u64) > 0i32
+    assert ctrl.correction_ppm(DRIFT_TARGET_FRAMES - 256u64) < 0i32
+    assert ctrl.correction_ppm(DRIFT_TARGET_FRAMES + 100000u64) == 4000i32
+    assert ctrl.correction_ppm(0u64) == -4000i32
+
+    let base: u64 = 1u64 << 32u64
+    assert ctrl.ratio_q32(SAMPLE_RATE_DS, SAMPLE_RATE_DS, DRIFT_TARGET_FRAMES) == base
+
+    let fast: DriftController = DriftController.with_drift(DRIFT_TARGET_FRAMES, 1000i32)
+    let fast_ratio: u64 = fast.ratio_q32(SAMPLE_RATE_DS, SAMPLE_RATE_DS, DRIFT_TARGET_FRAMES)
+    assert fast_ratio > base
+    assert fast_ratio < base + (base / 500u64)
+
+    let high_fill: u64 = ctrl.ratio_q32(SAMPLE_RATE_DS, SAMPLE_RATE_DS, DRIFT_TARGET_FRAMES + 64u64)
+    let low_fill: u64 = ctrl.ratio_q32(SAMPLE_RATE_DS, SAMPLE_RATE_DS, DRIFT_TARGET_FRAMES - 64u64)
+    assert high_fill > base
+    assert low_fill < base
+
+    let resampled: u64 = ctrl.ratio_q32(48000u32, 32768u32, DRIFT_TARGET_FRAMES)
+    // 48000 / 32768 = 1.46484375, * 2^32 = 6291456000.
+    assert resampled > 6_280_000_000u64
+    assert resampled < 6_300_000_000u64
+    assert effective_ratio_q32(0u32, 32768u32, 0i32, 0u64, 0u64) == 0u64
+}

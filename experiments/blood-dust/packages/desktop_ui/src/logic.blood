@@ -1,0 +1,181 @@
+namespace dust_desktop_ui
+
+pub const FRAME_INTERVAL_NS: u64 = 16_715_000u64
+pub const ROM_LIMIT_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+pub const SCREEN_W: u64 = 256u64
+pub const SCREEN_H: u64 = 384u64
+pub const SCREEN_SCALE: u32 = 2u32
+
+pub struct UiConfig {
+    pub rom_path: str = ""
+    pub has_rom: bool = false
+    pub headless: bool = false
+    pub headless_frames: u64 = 0u64
+    pub bench_frames: u64 = 0u64
+    pub audio: bool = true
+    pub gamepad: bool = true
+    pub help: bool = false
+    pub error: str = ""
+}
+
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn set_error(mut cfg: UiConfig, msg: str) {
+    if cfg.error.len() == 0u64 {
+        cfg.error = msg.clone()
+    }
+}
+
+priv fn parse_positive(mut cfg: UiConfig, flag: str, value: str) -> Option<u64> {
+    let opt: Option<u64> = parse_u64_strict(value)
+    if opt is .Some(parsed) {
+        if parsed == 0u64 {
+            set_error(mut cfg, "error: ${flag} must be >= 1")
+            return .None
+        }
+        return .Some(parsed)
+    }
+    set_error(mut cfg, "error: invalid ${flag} value: ${value}")
+    .None
+}
+
+pub fn parse_args(args: [str]) -> UiConfig {
+    let cfg: UiConfig = UiConfig {
+        rom_path: ""
+        has_rom: false
+        headless: false
+        headless_frames: 0u64
+        bench_frames: 0u64
+        audio: true
+        gamepad: true
+        help: false
+        error: ""
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--rom" {
+            if i + 1u64 >= args.len() {
+                set_error(mut cfg, "error: missing value after --rom")
+            } else {
+                i = i + 1u64
+                cfg.rom_path = args[i].clone()
+                cfg.has_rom = true
+            }
+        } else if arg.starts_with("--rom=") {
+            cfg.rom_path = arg[6u64..arg.len()].clone()
+            cfg.has_rom = cfg.rom_path.len() > 0u64
+            if !cfg.has_rom {
+                set_error(mut cfg, "error: empty --rom value")
+            }
+        } else if arg == "--headless" {
+            cfg.headless = true
+        } else if arg == "--headless-frames" {
+            if i + 1u64 >= args.len() {
+                set_error(mut cfg, "error: missing value after --headless-frames")
+            } else {
+                i = i + 1u64
+                let opt: Option<u64> = parse_positive(mut cfg, "--headless-frames", args[i].clone())
+                if opt is .Some(parsed) {
+                    cfg.headless_frames = parsed
+                    cfg.headless = true
+                }
+            }
+        } else if arg.starts_with("--headless-frames=") {
+            let value: str = arg[18u64..arg.len()].clone()
+            let opt: Option<u64> = parse_positive(mut cfg, "--headless-frames", value)
+            if opt is .Some(parsed) {
+                cfg.headless_frames = parsed
+                cfg.headless = true
+            }
+        } else if arg == "--bench-frames" {
+            if i + 1u64 >= args.len() {
+                set_error(mut cfg, "error: missing value after --bench-frames")
+            } else {
+                i = i + 1u64
+                let opt: Option<u64> = parse_positive(mut cfg, "--bench-frames", args[i].clone())
+                if opt is .Some(parsed) {
+                    cfg.bench_frames = parsed
+                }
+            }
+        } else if arg.starts_with("--bench-frames=") {
+            let value: str = arg[15u64..arg.len()].clone()
+            let opt: Option<u64> = parse_positive(mut cfg, "--bench-frames", value)
+            if opt is .Some(parsed) {
+                cfg.bench_frames = parsed
+            }
+        } else if arg == "--no-audio" {
+            cfg.audio = false
+        } else if arg == "--no-gamepad" {
+            cfg.gamepad = false
+        } else if arg == "--help" || arg == "-h" {
+            cfg.help = true
+        } else if arg.starts_with("-") {
+            set_error(mut cfg, "error: unknown argument: ${arg}")
+        } else if !cfg.has_rom {
+            cfg.rom_path = arg
+            cfg.has_rom = true
+        } else {
+            set_error(mut cfg, "error: unexpected argument: ${arg}")
+        }
+        i = i + 1u64
+    }
+    if cfg.headless_frames > 0u64 && cfg.bench_frames > 0u64 {
+        set_error(mut cfg, "error: cannot combine --headless-frames and --bench-frames")
+    }
+    if cfg.headless && cfg.headless_frames == 0u64 && cfg.bench_frames == 0u64 {
+        set_error(mut cfg, "error: --headless requires --bench-frames N or --headless-frames N")
+    }
+    cfg
+}
+
+pub fn usage_text() -> str {
+    "usage: dust-desktop-ui --rom <path> [options]\noptions:\n  --rom <path>         Nintendo DS ROM (required)\n  --headless           run without opening a UI window (with --bench-frames)\n  --headless-frames N  run N frames headless and print DESKTOP_UI_BENCH\n  --bench-frames N     run N frames and print DESKTOP_UI_BENCH (windowed unless --headless)\n  --no-audio           disable interactive audio output\n  --no-gamepad         disable interactive gamepad input\n  --help               show this help"
+}
+
+/// Combines keyboard buttons with the polled gamepad state.
+pub fn merge_input(buttons: u32, pad: desktop_gamepad.GamepadState) -> dust_common.InputState {
+    let inp: dust_common.InputState = pad.to_input()
+    inp.buttons = buttons | pad.buttons
+    inp
+}
+
+pub fn deterministic_button(f: u64) -> u32 {
+    match f % 8u64 {
+        0u64 => dust_common.BTN_A
+        1u64 => dust_common.BTN_B
+        2u64 => dust_common.BTN_SELECT
+        3u64 => dust_common.BTN_START
+        4u64 => dust_common.BTN_RIGHT
+        5u64 => dust_common.BTN_LEFT
+        6u64 => dust_common.BTN_UP
+        _ => dust_common.BTN_DOWN
+    }
+}
+
+pub fn deterministic_input(f: u64) -> dust_common.InputState {
+    let inp: dust_common.InputState = dust_common.InputState.default()
+    inp.buttons = deterministic_button(f)
+    inp
+}
+
+pub fn merge_touch(inp: dust_common.InputState, down: bool, x: u16, y: u16) -> dust_common.InputState {
+    let out: dust_common.InputState = inp
+    out.touch_down = if down { 1u8 } else { 0u8 }
+    out.touch_x = x
+    out.touch_y = y
+    out
+}

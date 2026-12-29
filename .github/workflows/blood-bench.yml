@@ -177,6 +177,17 @@ jobs:
             --bench-frames 30 --no-audio --no-vsync | tee /tmp/desktop_bench.txt
           grep -q 'fb_hash=0xbc52c854787b4034' /tmp/desktop_bench.txt
 
+      - name: Build Blood desktop_ui frontend and headless smoke
+        if: steps.blood.outputs.available == 'true'
+        working-directory: experiments/blood-dust
+        run: |
+          mkdir -p target
+          blood build dust_desktop_ui.main --release --opt 3 --lto full \
+            -o target/dust-desktop-ui
+          ./target/dust-desktop-ui --rom target/roms/homebrew_ds_3d.nds \
+            --headless-frames 30 | tee /tmp/desktop_ui_bench.txt
+          grep -q 'fb_hash=0xbc52c854787b4034' /tmp/desktop_ui_bench.txt
+
       - name: Build Blood WASM core (`dust_wasm`)
         if: steps.blood.outputs.available == 'true'
         working-directory: experiments/blood-dust

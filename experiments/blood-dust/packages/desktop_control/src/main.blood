@@ -1,0 +1,78 @@
+namespace dust_desktop_control
+
+// Minimal stdio host: one JSON-RPC 2.0 request per line on stdin, one response per line on stdout.
+
+fn find_newline(data: [u8], from: u64) -> Option<u64> {
+    for i in from..data.len() {
+        if data[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn write_line(s: str) -> bool needs { std.sys.Stdio } {
+    let ok: bool = true
+    try {
+        std.sys.Stdio.write_out("${s}\n")?
+    } catch {
+        std.sys.IoError { .. } => { ok = false }
+    }
+    ok
+}
+
+fn decode_line(raw: [u8]) -> str {
+    try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "{" }
+}
+
+pub fn run_stdio<T: Session>(mut session: T) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let pos: u64 = 0u64
+    while true {
+        if find_newline(buf.view_of(), pos) is .Some(nl) {
+            let end: u64 = if nl > pos && buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+            let line: str = decode_line(buf.view_of()[pos..end])
+            let reply: Option<str> = handle_line(mut session, line)
+            if reply is .Some(out) {
+                let _ = write_line(out)
+            }
+            pos = nl + 1u64
+            if pos >= buf.len() {
+                buf.clear()
+                pos = 0u64
+            } else if pos > 65536u64 {
+                let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(buf.len() - pos)
+                rest.push_bytes(buf.view_of()[pos..buf.len()])
+                buf = rest
+                pos = 0u64
+            }
+            if !dust_desktop_control.Session.is_running(session) {
+                return 0u8
+            }
+        } else {
+            let got: u64 = try {
+                std.sys.Stdio.read_in(mut buf)?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if got == 0u64 {
+                if pos < buf.len() {
+                    let line: str = decode_line(buf.view_of()[pos..buf.len()])
+                    let reply: Option<str> = handle_line(mut session, line)
+                    if reply is .Some(out) {
+                        let _ = write_line(out)
+                    }
+                }
+                return 0u8
+            }
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let session: DustSession = DustSession.new()
+        run_stdio(mut session)
+    }
+}

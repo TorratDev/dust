@@ -40,3 +40,20 @@ workspace fija `0.0.23`).
 - `../bench.sh --rom-homebrew --rom-frames 30 --runs 3`: benchmark intercalado Blood vs Rust de los 5 ROMs DS homebrew con tabla combinada y puerta de paridad.
 - `../bench.sh --rom-only --rom /ruta/rom.nds --rom-frames 30 --runs 3`: benchmark intercalado con verificación de paridad sobre un ROM real (p.ej. `ref660.nds` a 30/120 frames).
 - `../bench_desktop.sh --rom-homebrew --frames 30 --runs 3`: comparativa de frontends desktop (Blood SDL2 vs desktop Rust vs Blood core por C ABI vs headless) con `emu`/`present`/`wall` ms/frame y `fb_hash`; en ROMs cifrados usar `--rom <rom.nds>`.
+
+## `verify_desktop_ui.sh`
+
+Verifica el frontend desktop Blood `packages/desktop_ui` (`dust_desktop_ui.main`,
+binario `target/dust-desktop-ui`) en modo headless. Usa el compilador Blood 0.0.26
+si está en `/tmp/opencode/bloodtc/.toolchain/0.0.26/blood` (o `BLOOD_026_BIN`),
+y si no, `blood` del `PATH`; compila el paquete y ejecuta los 5 ROMs homebrew DS
+comparando `fb_hash` contra los hashes conocidos de 30 frames (o contra
+`target/dust-blood-bench` si se usan otros frames o `--rom`). Imprime `PASS`/`FAIL`
+por ROM y `RESULT: PASS|FAIL`, con exit code 1 si hay discrepancia o falta el binario.
+
+```bash
+tools/verify_desktop_ui.sh                    # 5 ROMs homebrew, 30 frames
+tools/verify_desktop_ui.sh --frames 60        # paridad contra dust-blood-bench
+tools/verify_desktop_ui.sh --rom /ruta/rom.nds --frames 30
+tools/verify_desktop_ui.sh --skip-build       # reutiliza target/dust-desktop-ui
+```

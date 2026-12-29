@@ -1,0 +1,199 @@
+namespace desktop_audio
+
+// Host audio stream constants shared by the Blood model and the C shim.
+pub const SAMPLE_RATE_DS: u32 = 32768u32
+pub const CHANNELS_STEREO: u32 = 2u32
+pub const RING_CAPACITY_FRAMES: u64 = 4096u64
+pub const DRIFT_TARGET_FRAMES: u64 = 256u64
+pub const DRIFT_MAX_DRIFT_PPM: i32 = 2000i32
+pub const DRIFT_MAX_CORRECTION_PPM: i32 = 4000i32
+pub const DS_DC_OFFSET: i32 = 512i32
+pub const DS_GAIN_SHIFT: i32 = 6i32
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// Pure Blood model of the C ring buffer policy: complete interleaved frames,
+// convert DC/gain on enqueue, drop oldest frames on overflow, wrap modulo cap.
+pub struct PcmRing {
+    pub channels: u64
+    pub capacity_frames: u64
+    pub data: Vec<i16>
+    pub head: u64
+    pub count: u64
+}
+
+pub fn PcmRing.new(capacity_frames: u64, channels: u64) -> PcmRing {
+    let cap: u64 = if capacity_frames == 0u64 { 1u64 } else { capacity_frames }
+    let ch: u64 = if channels == 0u64 { 1u64 } else { channels }
+    PcmRing {
+        channels: ch
+        capacity_frames: cap
+        data: Vec.filled<i16>(cap * ch, 0i16)
+        head: 0u64
+        count: 0u64
+    }
+}
+
+pub fn PcmRing.queued_frames(ring: PcmRing) -> u64 {
+    ring.count
+}
+
+pub fn PcmRing.queued_bytes(ring: PcmRing) -> u64 {
+    ring.count * ring.channels * 2u64
+}
+
+pub fn PcmRing.free_frames(ring: PcmRing) -> u64 {
+    ring.capacity_frames - ring.count
+}
+
+pub fn PcmRing.clear(mut ring: PcmRing) {
+    ring.head = 0u64
+    ring.count = 0u64
+}
+
+pub fn adjust_sample(sample: i16, dc_offset: i32, gain_shift: i32) -> i16 {
+    let shift: i32 = clamp_i32(gain_shift, 0i32, 8i32)
+    let scaled: i64 = (sample.to_i64() - dc_offset.to_i64()) * (1i64 << shift.to_i64())
+    clamp_i64(scaled, -32768i64, 32767i64).to_i16()
+}
+
+pub fn PcmRing.push(mut ring: PcmRing, samples: [i16], dc_offset: i32, gain_shift: i32) -> u64 {
+    let ch: u64 = ring.channels
+    if ch == 0u64 {
+        return 0u64
+    }
+    let input_frames: u64 = samples.len() / ch
+    if input_frames == 0u64 {
+        return 0u64
+    }
+    let cap: u64 = ring.capacity_frames
+    let src_frame: u64 = 0u64
+    let n: u64 = input_frames
+    if n > cap {
+        src_frame = n - cap
+        n = cap
+    }
+    if n >= cap {
+        ring.head = 0u64
+        ring.count = 0u64
+    } else if ring.count + n > cap {
+        let drop: u64 = ring.count + n - cap
+        ring.head = (ring.head + drop) % cap
+        ring.count = ring.count - drop
+    }
+    let tail: u64 = (ring.head + ring.count) % cap
+    let f: u64 = 0u64
+    while f < n {
+        let slot: u64 = (tail + f) % cap
+        let c: u64 = 0u64
+        while c < ch {
+            let raw: i16 = samples[(src_frame + f) * ch + c]
+            ring.data[slot * ch + c] = adjust_sample(raw, dc_offset, gain_shift)
+            c = c + 1u64
+        }
+        f = f + 1u64
+    }
+    ring.count = ring.count + n
+    n
+}
+
+pub fn PcmRing.pop(mut ring: PcmRing, mut out: [i16]) -> u64 {
+    let ch: u64 = ring.channels
+    if ch == 0u64 {
+        return 0u64
+    }
+    let want: u64 = out.len() / ch
+    let n: u64 = if want < ring.count { want } else { ring.count }
+    let cap: u64 = ring.capacity_frames
+    let f: u64 = 0u64
+    while f < n {
+        let slot: u64 = (ring.head + f) % cap
+        let c: u64 = 0u64
+        while c < ch {
+            out[f * ch + c] = ring.data[slot * ch + c]
+            c = c + 1u64
+        }
+        f = f + 1u64
+    }
+    ring.head = (ring.head + n) % cap
+    ring.count = ring.count - n
+    n
+}
+
+// Simple proportional fill controller: returns a ppm correction that speeds
+// consumption up when the ring is above target and slows it down below.
+pub fn drift_correction_ppm(fill_frames: u64, target_frames: u64, max_ppm: i32) -> i32 {
+    if target_frames == 0u64 || max_ppm <= 0i32 {
+        return 0i32
+    }
+    let err: i64 = fill_frames.to_i64() - target_frames.to_i64()
+    let target: i64 = target_frames.to_i64()
+    let raw: i64 = (err * 1_000_000i64) / (target * 16i64)
+    let lim: i64 = max_ppm.to_i64()
+    clamp_i64(raw, -lim, lim).to_i32()
+}
+
+// Q32 input-frames-per-output-frame ratio combining base resampling,
+// optional external drift and the ring fill controller.
+pub fn effective_ratio_q32(
+    in_rate: u32,
+    out_rate: u32,
+    drift_ppm: i32,
+    fill_frames: u64,
+    target_frames: u64,
+) -> u64 {
+    if in_rate == 0u32 || out_rate == 0u32 {
+        return 0u64
+    }
+    let in64: u64 = in_rate.to_u64()
+    if in64 > 1_000_000u64 {
+        return 0u64
+    }
+    let out64: u64 = out_rate.to_u64()
+    let base: u64 = (in64 << 32u64) / out64
+    if base == 0u64 {
+        return 1u64
+    }
+    let drift: i32 = clamp_i32(drift_ppm, -DRIFT_MAX_DRIFT_PPM, DRIFT_MAX_DRIFT_PPM)
+    let corr: i32 = drift_correction_ppm(fill_frames, target_frames, DRIFT_MAX_CORRECTION_PPM)
+    let total_ppm: i64 = drift.to_i64() + corr.to_i64()
+    let scale: u64 = (1_000_000i64 + total_ppm).to_u64()
+    let whole: u64 = (base / 1_000_000u64) * scale
+    let frac: u64 = ((base % 1_000_000u64) * scale) / 1_000_000u64
+    let ratio: u64 = whole + frac
+    if ratio == 0u64 { 1u64 } else { ratio }
+}
+
+@derive(Copy)
+pub struct DriftController {
+    pub target_frames: u64
+    pub drift_ppm: i32
+}
+
+pub fn DriftController.new() -> DriftController {
+    DriftController {
+        target_frames: DRIFT_TARGET_FRAMES
+        drift_ppm: 0i32
+    }
+}
+
+pub fn DriftController.with_drift(target_frames: u64, drift_ppm: i32) -> DriftController {
+    DriftController {
+        target_frames: target_frames
+        drift_ppm: clamp_i32(drift_ppm, -DRIFT_MAX_DRIFT_PPM, DRIFT_MAX_DRIFT_PPM)
+    }
+}
+
+pub fn DriftController.correction_ppm(c: DriftController, fill_frames: u64) -> i32 {
+    drift_correction_ppm(fill_frames, c.target_frames, DRIFT_MAX_CORRECTION_PPM)
+}
+
+pub fn DriftController.ratio_q32(c: DriftController, in_rate: u32, out_rate: u32, fill_frames: u64) -> u64 {
+    effective_ratio_q32(in_rate, out_rate, c.drift_ppm, fill_frames, c.target_frames)
+}

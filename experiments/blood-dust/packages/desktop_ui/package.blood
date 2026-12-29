@@ -1,0 +1,25 @@
+Package {
+    name: "dust_desktop_ui"
+    version: "0.1.0"
+    entry: "dust_desktop_ui.main"
+    ffi: Ffi {
+        symbols: [
+            "dust_ui_open",
+            "dust_ui_close",
+            "dust_ui_poll",
+            "dust_ui_present",
+            "dust_ui_set_title",
+        ]
+        common: Link {
+            c_sources: ["c/host_sdl.c"]
+            libs: ["SDL2"]
+            c_flags: ["-O2", "-std=c11"]
+        }
+    }
+    deps: [
+        Dep { name: "dust_common" }
+        Dep { name: "dust_ds" }
+        Dep { name: "desktop_audio", allow_ffi: true }
+        Dep { name: "desktop_gamepad", allow_ffi: true }
+    ]
+}

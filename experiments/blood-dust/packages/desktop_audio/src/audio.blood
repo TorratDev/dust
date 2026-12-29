@@ -1,0 +1,55 @@
+namespace desktop_audio
+
+pub extern service DesktopAudio {
+    fn desktop_audio_open(sample_rate: u32, channels: u32) -> i32 = "desktop_audio_open"
+    fn desktop_audio_close() = "desktop_audio_close"
+    fn desktop_audio_queue_p(@ptr samples: [i16], sample_count: u64) -> i32 = "desktop_audio_queue"
+    fn desktop_audio_queued_bytes() -> u64 = "desktop_audio_queued_bytes"
+    fn desktop_audio_underrun_count() -> u64 = "desktop_audio_underrun_count"
+    fn desktop_audio_set_drift_ppm(ppm: i32) = "desktop_audio_set_drift_ppm"
+    fn desktop_audio_set_adjust(dc_offset: i32, gain_shift: i32) = "desktop_audio_set_adjust"
+}
+
+// Opens the host stream. Returns 0 on success or a negative error code.
+pub fn open(sample_rate: u32, channels: u32) -> i32 needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_open(sample_rate, channels)
+}
+
+pub fn open_default() -> i32 needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_open(SAMPLE_RATE_DS, CHANNELS_STEREO)
+}
+
+pub fn close() needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_close()
+}
+
+// Queues interleaved i16 samples (len is i16 values). Returns frames accepted
+// or a negative error code; an incomplete trailing frame is ignored.
+pub fn queue(samples: [i16]) -> i32 needs { DesktopAudio } {
+    if samples.len() == 0u64 {
+        return 0i32
+    }
+    DesktopAudio.desktop_audio_queue_p(samples, samples.len())
+}
+
+pub fn queued_bytes() -> u64 needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_queued_bytes()
+}
+
+pub fn underrun_count() -> u64 needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_underrun_count()
+}
+
+pub fn set_drift_ppm(ppm: i32) needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_set_drift_ppm(ppm)
+}
+
+pub fn set_adjust(dc_offset: i32, gain_shift: i32) needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_set_adjust(dc_offset, gain_shift)
+}
+
+// Convenience: convert Dust DS biased 10-bit output (0..1023 around 512)
+// into centred S16 by subtracting 512 and shifting left 6.
+pub fn set_ds_adjust() needs { DesktopAudio } {
+    DesktopAudio.desktop_audio_set_adjust(DS_DC_OFFSET, DS_GAIN_SHIFT)
+}

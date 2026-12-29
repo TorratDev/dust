@@ -243,3 +243,51 @@ Entorno: `Linux devbox 6.18.65 x86_64`, `Intel(R) Xeon(R) CPU @ 2.00GHz` (4 vCPU
   ./bench_desktop.sh --rom /ruta/pokemon-heartfelt-gold.nds --frames 120 --runs 1
   ```
 - **Medición (2026-12-28, `--frames 30 --runs 3`, carga de escritorio variable)**: en `homebrew_ds_3d.nds` el desktop Blood hizo **4.125 ms/f** (emu 3.495 + present 0.660, **242 FPS**) vs Rust desktop **5.397 ms/f** (185 FPS) y Blood headless 3.461 ms/f; en 2D `homebrew_ds.nds` Blood desktop **3.784 ms/f** (264 FPS) vs Rust desktop 3.432 ms/f (291 FPS); `rust_desktop_blood` (mismo core Blood por C ABI dentro de winit+wgpu+imgui) 3.7–5.5 ms/f. En HeartGold cifrado (120f): Blood desktop **7.896 ms/f** (126.7 FPS, `fb_hash=0xecde54955e502325`) y Blood headless 7.460 ms/f, frente a `rust_desktop_blood` **13.949 ms/f** (71.7 FPS); el desktop Rust con core Rust falla al cargar el ROM cifrado (requiere BIOS/descifrado, como el oráculo headless).
+
+### Migración desktop Blood-first (referencia arquitectónica: Switchblade; F0.0 completo, F0a en progreso)
+
+Plan completo, matriz de paridad con `frontend/desktop` y riesgos:
+[`docs/blood-desktop-migration.md`](../../docs/blood-desktop-migration.md).
+
+- **Switchblade solo como inspiración:** se usa únicamente como referencia arquitectónica
+  ([`anomalyco/switchblade`](https://github.com/anomalyco/switchblade): app Blood-first, host nativo
+  delgado, servicios componibles/headless, packaging). **No se copia, vendoriza ni enlaza código de
+  Switchblade.** Eliminados `vendor/switchblade/`, `tools/build_switchblade_host.sh` y
+  `tools/check_switchblade_vendor.sh`; `workspace.blood` vuelve a `members: ["packages/*"]` con
+  toolchain `0.0.23` (objetivo verificado `0.0.26`, bump pendiente).
+- **Pila desktop propia (`packages/`):** `desktop_ui` (`dust_desktop_ui`, entry
+  `dust_desktop_ui.main`, binario `target/dust-desktop-ui`): núcleo UI retenido propio en Blood
+  (`src/ui.blood`: `UiView`/`UiNode`/`UiRect`/`build_ds_view`/`screen_rect`/`UiEvent`, `FakeHost`
+  headless, `UiHost` extern service) + host SDL2 C delgado propio (`c/host_sdl.c`: ventana, textura
+  streaming `ABGR8888`, teclado→botones incluidas teclas mantenidas, táctil con ratón en pantalla
+  inferior, present, título). Bucle principal en Blood: CLI (`--rom`, `--headless`,
+  `--headless-frames N`, `--bench-frames N`, `--no-audio`, `--no-gamepad`), `DsCore` en proceso,
+  input determinista para bench, `DESKTOP_UI_BENCH backend=blood_ui|blood_ui_headless`, merge
+  interactivo teclado + gamepad `evdev` + táctil, audio ALSA vía `desktop_audio`, título con FPS y
+  pacing 16.715 ms; 8 tests; bucle aún monohilo (sin hilo de emulación ni triple buffer).
+  `desktop_audio` (ALSA S16 estéreo 32.768 kHz, ring 4096 + DRC + sleep; 4 tests Blood + humo C con
+  PCM nulo OK), `desktop_gamepad` (`evdev`/hotplug, ejes/botones/triggers/hat; 6 tests Blood +
+  self-test C OK; sin gamepad físico probado), `desktop_control` (JSON-RPC 2.0 por stdio,
+  `Session`/`DustSession`: `status`/`load_rom`/`run_frames`/`screenshot` PPM/`memory_read`/`quit`;
+  6 tests; sin UDS aún), `desktop_gpu` (spike F3 C11 + `wgpu-native` v29 headless quad RGBA8/BGRA8 +
+  readback OK; wrappers Blood compilan; no enlazado en `desktop_ui`; sin surface de ventana) y
+  `desktop_web` (estado/input del shell en Blood puro, 3 tests; plan F4 en
+  `docs/blood-desktop-web-android.md`).
+- **Verificado:** Blood **0.0.26** `blood check` OK, `blood test` **237/237 PASS** (210 previos + 27
+  nuevos); `tools/verify_desktop_ui.sh` **PASS 5/5** hashes homebrew; `tools/verify_all.sh --frames
+  30` OK (paridad 5/5 homebrew, WASM E2E, shell E2E). Bench con ventana en `homebrew_ds_3d.nds` 30f:
+  `backend=blood_ui emu_ms_per_frame=3.541 present_ms_per_frame=0.799 wall_ms_per_frame=4.344
+  fb_hash=0xbc52c854787b4034`. `verify_desktop_ui.sh` prefiere Blood 0.0.26 en
+  `/tmp/opencode/bloodtc/...` o `BLOOD_026_BIN`, si no `blood` del `PATH`; sin sysroot, `wgpu-native`
+  ni setup de Switchblade. Audio/gamepad interactivos no probados en hardware real. CI instala
+  `libasound2-dev libsdl2-dev clang lld` y añade el paso condicional `Build Blood desktop_ui frontend
+  and headless smoke` (`dust_desktop_ui.main`, `homebrew_ds_3d.nds --headless-frames 30`, grep
+  `fb_hash=0xbc52c854787b4034`); sin pasos de `wgpu-native`, harfbuzz ni Switchblade.
+- **Pendiente F0a:** hilo de emulación + triple buffer, p99 a 59.8261 Hz, verificación de 0
+  asignaciones/recreaciones por frame, soak de audio <30 ms / 0 underruns 15–30 min, input-to-photon
+  vs SDL2.
+- **Fases/gates:** F0b base producto Linux (Start Hub, config, saves/savestates, debug views); F1
+  paridad DS + hosts macOS/Windows + bring-up 3DS/Switch; F2 control headless (UDS/MCP); F3 GPU
+  `wgpu-native` (pixel-diff DS 2D/3D, SSIM + ≥90% FPS); F4 Android/WASM; F5 retirada de Rust
+  (oráculo congelado en CI). Shim SDL2 (`packages/desktop`) se mantiene como fallback/benchmark
+  hasta F5.

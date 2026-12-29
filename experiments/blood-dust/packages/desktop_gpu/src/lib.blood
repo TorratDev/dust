@@ -1,0 +1,52 @@
+namespace dust_desktop_gpu
+
+pub const PIXEL_RGBA8: i32 = 0i32
+pub const PIXEL_BGRA8: i32 = 1i32
+
+// Thin Blood hand-off to the C wgpu-native spike. The host owns the opaque
+// u64 handle; 0 means context creation failed.
+extern service DustGpu {
+    fn dust_gpu_create() -> u64 = "dust_gpu_create"
+    fn dust_gpu_destroy(gpu: u64) = "dust_gpu_destroy"
+    fn dust_gpu_render_fullscreen_quad(
+        gpu: u64,
+        src_pixels: [u8],
+        src_width: u32,
+        src_height: u32,
+        src_format: i32,
+        mut dst_pixels: [u8],
+        dst_width: u32,
+        dst_height: u32,
+        dst_format: i32,
+    ) -> i32 = "dust_gpu_render_fullscreen_quad"
+    fn dust_gpu_last_error(gpu: u64) -> std.ffi.CStr = "dust_gpu_last_error"
+}
+
+pub fn create() -> u64 needs { DustGpu } {
+    DustGpu.dust_gpu_create()
+}
+
+pub fn destroy(gpu: u64) needs { DustGpu } {
+    DustGpu.dust_gpu_destroy(gpu)
+}
+
+pub fn render_fullscreen_quad(
+    gpu: u64,
+    src: [u8],
+    src_width: u32,
+    src_height: u32,
+    src_format: i32,
+    mut dst: [u8],
+    dst_width: u32,
+    dst_height: u32,
+    dst_format: i32,
+) -> i32 needs { DustGpu } {
+    DustGpu.dust_gpu_render_fullscreen_quad(
+        gpu, src, src_width, src_height, src_format,
+        mut dst, dst_width, dst_height, dst_format,
+    )
+}
+
+pub fn last_error(gpu: u64) -> std.ffi.CStr needs { DustGpu } {
+    DustGpu.dust_gpu_last_error(gpu)
+}
