@@ -30,8 +30,8 @@ Etapas que ejecuta (desde `experiments/blood-dust/`):
    - `node packages/wasm/run_e2e_wasm_rom.mjs target/dust_blood.wasm`
 
 Añade `~/.blood/bin` al `PATH` si `blood` no está disponible y exporta
-`BLOOD_TOOLCHAIN=local` cuando la herramienta instalada no es `0.0.23` (el
-workspace fija `0.0.23`).
+`BLOOD_TOOLCHAIN=local` cuando la herramienta instalada no es `0.0.26` (el
+workspace fija `0.0.26`).
 
 ## Otros scripts y benchmarks
 
@@ -44,12 +44,22 @@ workspace fija `0.0.23`).
 ## `verify_desktop_ui.sh`
 
 Verifica el frontend desktop Blood `packages/desktop_ui` (`dust_desktop_ui.main`,
-binario `target/dust-desktop-ui`) en modo headless. Usa el compilador Blood 0.0.26
-si está en `/tmp/opencode/bloodtc/.toolchain/0.0.26/blood` (o `BLOOD_026_BIN`),
-y si no, `blood` del `PATH`; compila el paquete y ejecuta los 5 ROMs homebrew DS
-comparando `fb_hash` contra los hashes conocidos de 30 frames (o contra
-`target/dust-blood-bench` si se usan otros frames o `--rom`). Imprime `PASS`/`FAIL`
-por ROM y `RESULT: PASS|FAIL`, con exit code 1 si hay discrepancia o falta el binario.
+binario `target/dust-desktop-ui`) en modo headless usando el paquete oficial de
+primera parte Blood `ui`/`ui.tokens` (fijado en `experiments/blood-dust/package.lock`
+a `refs/tags/v0.0.26` commit `5e39bf1d...`; caché `~/.cache/blood/v1/pkgs/...`, sin
+UI vendorizada). Requiere Blood **0.0.26** (workspace fijado), el host Linux oficial
+de `ui` con **Clang 19+** (C23 `#embed` en `pkg/ui/linux/shaders_wgsl.h`; Clang 18
+falla), **wgpu-native v29** y paquetes dev Linux Wayland/XCB/xkbcommon/FreeType/
+HarfBuzz/Fontconfig (y dbus/vulkan). Usa el compilador Blood 0.0.26 si está en
+`/tmp/opencode/bloodtc/.toolchain/0.0.26/blood` (o `BLOOD_026_BIN`), y si no, `blood`
+del `PATH`; si existe el wrapper/sysroot local `/tmp/opencode/llvm/bin/wgpu-clang`
+(Clang 19) y `/tmp/opencode/sysroot/...`, `verify_desktop_ui.sh` y `verify_all.sh`
+lo autodetectan exportando `BLOOD_CC`, `PKG_CONFIG_PATH`, `LIBRARY_PATH` y
+`LD_LIBRARY_PATH` (setup del entorno local, no código del repo). Compila el paquete y
+ejecuta los 5 ROMs homebrew DS comparando `fb_hash` contra los hashes conocidos de
+30 frames (o contra `target/dust-blood-bench` si se usan otros frames o `--rom`).
+Imprime `PASS`/`FAIL` por ROM y `RESULT: PASS|FAIL`, con exit code 1 si hay
+discrepancia o falta el binario.
 
 ```bash
 tools/verify_desktop_ui.sh                    # 5 ROMs homebrew, 30 frames

@@ -179,3 +179,40 @@ pub fn merge_touch(inp: dust_common.InputState, down: bool, x: u16, y: u16) -> d
     out.touch_y = y
     out
 }
+
+/// Maps a decoded UI key to DS buttons matching the SDL2 frontend layout:
+/// X/Z/S/A = A/B/X/Y, Q/W = L/R, arrows = D-pad, Enter = Start, Tab = Select.
+pub fn button_for_key(k: ui.KeyIn) -> u32 {
+    match k {
+        .Char { ch } => {
+            let c: u32 = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+            if c == 120u32 { dust_common.BTN_A }
+            else if c == 122u32 { dust_common.BTN_B }
+            else if c == 115u32 { dust_common.BTN_X }
+            else if c == 97u32 { dust_common.BTN_Y }
+            else if c == 113u32 { dust_common.BTN_L }
+            else if c == 119u32 { dust_common.BTN_R }
+            else { 0u32 }
+        }
+        .Up => dust_common.BTN_UP
+        .Down => dust_common.BTN_DOWN
+        .Left => dust_common.BTN_LEFT
+        .Right => dust_common.BTN_RIGHT
+        .Enter => dust_common.BTN_START
+        .Tab => dust_common.BTN_SELECT
+        _ => 0u32
+    }
+}
+
+/// Resolves a host pointer point (x*16, y*16 logical points) on the lower DS screen.
+pub fn touch_from_point(x_16: i32, y_16: i32) -> Option<(u16, u16)> {
+    if x_16 < 0i32 || y_16 < 0i32 {
+        return .None
+    }
+    let x: i32 = x_16 / 16i32
+    let y: i32 = y_16 / 16i32 - (SCREEN_H.to_i32() / 2i32)
+    if x < 0i32 || x >= SCREEN_W.to_i32() || y < 0i32 || y >= (SCREEN_H.to_i32() / 2i32) {
+        return .None
+    }
+    .Some((x.to_u16(), y.to_u16()))
+}

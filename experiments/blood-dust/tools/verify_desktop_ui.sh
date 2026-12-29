@@ -84,6 +84,30 @@ if [[ -n "${BLOOD_STD_STORE:-}" ]]; then
 fi
 export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-local}"
 
+# Linux UI host toolchain: use the local Clang 19/wgpu-native wrapper when present.
+if [[ -z "${BLOOD_CC:-}" && -x /tmp/opencode/llvm/bin/wgpu-clang ]]; then
+  export BLOOD_CC=/tmp/opencode/llvm/bin/wgpu-clang
+fi
+if [[ -x /tmp/opencode/llvm/bin/wasm-ld ]]; then
+  case ":$PATH:" in
+    *":/tmp/opencode/llvm/bin:"*) ;;
+    *) export PATH="/tmp/opencode/llvm/bin:$PATH" ;;
+  esac
+fi
+for pc in /tmp/opencode/sysroot/usr/lib/x86_64-linux-gnu/pkgconfig /tmp/opencode/sysroot/usr/share/pkgconfig; do
+  if [[ -d "$pc" ]]; then
+    case ":${PKG_CONFIG_PATH:-}:" in
+      *":$pc:"*) ;;
+      *) PKG_CONFIG_PATH="$pc${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" ;;
+    esac
+  fi
+done
+export PKG_CONFIG_PATH
+if [[ -d /tmp/opencode/sysroot/usr/lib/x86_64-linux-gnu ]]; then
+  export LD_LIBRARY_PATH="/tmp/opencode/sysroot/usr/lib/x86_64-linux-gnu:/tmp/opencode/wgpu-native/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export LIBRARY_PATH="/tmp/opencode/sysroot/usr/lib/x86_64-linux-gnu:/tmp/opencode/wgpu-native/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+fi
+
 BIN="${DUST_DESKTOP_UI_BIN:-$ROOT/target/dust-desktop-ui}"
 BENCH_BIN="${DUST_BLOOD_BENCH_BIN:-$ROOT/target/dust-blood-bench}"
 ROMS_DIR="$ROOT/target/roms"

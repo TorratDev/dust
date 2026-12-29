@@ -15,6 +15,20 @@ struct Bench {
     audio_samples: u64
 }
 
+@derive(Copy)
+pub struct DsView {
+    pub image: ui.ImageId
+}
+
+impl ui.App<u32> for DsView {
+    fn draw(s: DsView, mut v: ui.View<u32>) {
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }, |mut v| {
+            v.image("screen", ui.Size { w: SCREEN_W.to_f32(), h: SCREEN_H.to_f32() }, s.image)
+        })
+    }
+    fn on(mut s: DsView, msg: u32, mut cmds: ui.Cmds<u32>) {}
+}
+
 fn print_line(s: str) needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out("${s}\n")?
@@ -106,14 +120,18 @@ fn run_window_bench(
     mut core: dust_ds.DsCore,
     mut fb: dust_common.FrameBuffer,
     frames: u64,
-) -> Result<Bench, str> needs { UiHost, std.sys.Clock } {
-    let (cw, ch) = fb.layout.canvas_size()
-    let view: UiView = build_ds_view(cw, ch, "Dust DS")
-    let rc: i32 = host_open(view.width, view.height, SCREEN_SCALE, false)
-    if rc != 0i32 {
-        return .Err("failed to open UI window (code ${rc})")
+) -> Result<Bench, str> needs { ui.WindowHost, std.sys.Clock } {
+    let sh: ui.Window = ui.Window.open(
+        SCREEN_W.to_f32(), SCREEN_H.to_f32(), "Dust DS",
+        ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {}
+    )
+    if !sh.is_open() {
+        return .Err("failed to open UI window")
     }
-    defer host_close()
+    defer sh.close()
+    let w: ui.Scene<u32> = ui.Scene.open<u32>(64u64, SCREEN_W.to_f32(), SCREEN_H.to_f32())
+    let canvas: Vec<u8> = Vec.with_capacity<u8>(SCREEN_W * SCREEN_H * 4u64)
+    let image: ui.ImageId = ui.ImageId.none()
     let emu_samples: Vec<u64> = Vec.with_capacity(frames)
     let present_samples: Vec<u64> = Vec.with_capacity(frames)
     let total_emu_ns: u64 = 0u64
@@ -133,7 +151,13 @@ fn run_window_bench(
         audio_hash = hash_audio(audio_hash, a)
 
         let p0: u64 = std.sys.Clock.now()
-        host_present_view(fb.pixels.view_of(), view)
+        let (cw, ch) = fb.write_to_rgba_canvas(mut canvas)
+        image = sh.replace_image(image, canvas.view_of(), cw.to_u64(), ch.to_u64())
+        let app: DsView = DsView { image: image }
+        let kind: ui.engine.FrameKind = w.step_host(app, mut sh)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+        }
         let present_dt: u64 = std.sys.Clock.now() - p0
         total_present_ns = total_present_ns + present_dt
         present_samples.push(present_dt)
@@ -157,30 +181,22 @@ fn run_window_bench(
     })
 }
 
-fn update_title(title_name: str, fps: f64, ms: f64) needs { UiHost } {
-    let fps_text: str = std.text.fmt_f64_fixed(fps, 2u64)
-    let ms_text: str = std.text.fmt_f64_fixed(ms, 2u64)
-    let title: str = "Dust Blood | ${title_name} | ${fps_text} FPS | ${ms_text} ms/f"
-    let buf: [u8; 256] = [0u8; 256]
-    let n: u64 = if title.len() > 255u64 { 255u64 } else { title.len() }
-    for i in 0u64..n {
-        buf[i] = title.byte(i)
-    }
-    host_set_title(buf, n)
-}
-
 fn run_interactive(
     mut core: dust_ds.DsCore,
     mut fb: dust_common.FrameBuffer,
     config: UiConfig,
-) -> u8 needs { UiHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, std.sys.Clock, std.sys.Stdio } {
-    let (cw, ch) = fb.layout.canvas_size()
-    let view: UiView = build_ds_view(cw, ch, "Dust DS")
-    let rc: i32 = host_open(view.width, view.height, SCREEN_SCALE, false)
-    if rc != 0i32 {
-        eprintln("error: failed to open UI window (code ${rc})")
+) -> u8 needs { ui.WindowHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, std.sys.Clock, std.sys.Stdio } {
+    let sh: ui.Window = ui.Window.open(
+        SCREEN_W.to_f32(), SCREEN_H.to_f32(), "Dust DS",
+        ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {}
+    )
+    if !sh.is_open() {
+        eprintln("error: failed to open UI window")
         return 1u8
     }
+    let w: ui.Scene<u32> = ui.Scene.open<u32>(64u64, SCREEN_W.to_f32(), SCREEN_H.to_f32())
+    let canvas: Vec<u8> = Vec.with_capacity<u8>(SCREEN_W * SCREEN_H * 4u64)
+    let image: ui.ImageId = ui.ImageId.none()
     let audio_on: bool = false
     if config.audio {
         if desktop_audio.open_default() == 0i32 {
@@ -198,16 +214,51 @@ fn run_interactive(
             eprintln("desktop_ui: gamepad unavailable; continuing without it")
         }
     }
-
-    let title_name: str = core.metadata.title.clone()
-    let title_start: u64 = std.sys.Clock.now()
-    let title_frames: u64 = 0u64
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        16u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    )
+    let held_buttons: u32 = 0u32
+    let touch_down: bool = false
+    let touch_x: u16 = 0u16
+    let touch_y: u16 = 0u16
     let open: bool = true
     while open {
         let frame_start: u64 = std.sys.Clock.now()
-        let ev: UiEvent = host_poll()
-        if ev.quit {
-            open = false
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+        let n: u64 = sh.poll_window(0u64, mut into, mut w, ui.OutlineText {})
+        for i in 0u64..n {
+            let e: ui.engine.HostEvent = into[i]
+            if e.kind == ui.engine.EV_QUIT {
+                open = false
+            } else if e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_KEY_UP {
+                let key: ui.KeyIn = ui.engine.mac_key(e.a)
+                if key is ui.KeyIn.Escape && e.kind == ui.engine.EV_KEY {
+                    open = false
+                }
+                let bit: u32 = button_for_key(key)
+                if bit != 0u32 {
+                    if e.kind == ui.engine.EV_KEY_UP {
+                        held_buttons = held_buttons & ~bit
+                    } else {
+                        held_buttons = held_buttons | bit
+                    }
+                }
+            } else if e.kind == ui.engine.EV_DOWN || e.kind == ui.engine.EV_MOVE {
+                let hit: Option<(u16, u16)> = touch_from_point(e.a, e.b)
+                if hit is .Some(v) {
+                    let (tx, ty): (u16, u16) = v
+                    touch_down = true
+                    touch_x = tx
+                    touch_y = ty
+                } else {
+                    touch_down = false
+                }
+            } else if e.kind == ui.engine.EV_UP {
+                touch_down = false
+            }
+        }
+        if !open {
             break
         }
         let pad: desktop_gamepad.GamepadState = if pad_on {
@@ -215,26 +266,21 @@ fn run_interactive(
         } else {
             desktop_gamepad.GamepadState.default()
         }
-        let inp0: dust_common.InputState = merge_input(ev.buttons, pad)
-        let inp: dust_common.InputState = merge_touch(inp0, ev.touch_down, ev.touch_x, ev.touch_y)
+        let inp0: dust_common.InputState = merge_input(held_buttons, pad)
+        let inp: dust_common.InputState = merge_touch(inp0, touch_down, touch_x, touch_y)
         core.set_input(inp)
         let _ = core.run_frame(mut fb)
         if audio_on {
             let _ = desktop_audio.queue(core.audio_samples())
         }
-        host_present_view(fb.pixels.view_of(), view)
-
-        title_frames = title_frames + 1u64
-        let now: u64 = std.sys.Clock.now()
-        let title_elapsed: u64 = now - title_start
-        if title_elapsed >= 500_000_000u64 {
-            let fps: f64 = title_frames.to_f64() * 1_000_000_000.0f64 / title_elapsed.to_f64()
-            let ms: f64 = title_elapsed.to_f64() / 1_000_000.0f64 / title_frames.to_f64()
-            update_title(title_name, fps, ms)
-            title_start = now
-            title_frames = 0u64
+        let (cw, ch) = fb.write_to_rgba_canvas(mut canvas)
+        image = sh.replace_image(image, canvas.view_of(), cw.to_u64(), ch.to_u64())
+        let app: DsView = DsView { image: image }
+        let kind: ui.engine.FrameKind = w.step_host(app, mut sh)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
         }
-        let elapsed: u64 = now - frame_start
+        let elapsed: u64 = std.sys.Clock.now() - frame_start
         if elapsed < FRAME_INTERVAL_NS {
             std.sys.Clock.sleep(std.time.nanos(FRAME_INTERVAL_NS - elapsed))
         }
@@ -245,11 +291,11 @@ fn run_interactive(
     if audio_on {
         desktop_audio.close()
     }
-    host_close()
+    sh.close()
     0u8
 }
 
-fn run_cli() -> u8 needs { UiHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, std.sys.Host, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+fn run_cli() -> u8 needs { ui.WindowHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, std.sys.Host, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let args: Vec<str> = std.os.args()
     let config: UiConfig = parse_args(args.view_of())
     if config.error.len() > 0u64 {
@@ -310,7 +356,7 @@ fn run_cli() -> u8 needs { UiHost, desktop_audio.DesktopAudio, desktop_gamepad.G
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        provide { UiHost } {
+        provide { ui.WindowHost } {
             provide { desktop_audio.DesktopAudio } {
                 provide { desktop_gamepad.GamepadHost } {
                     run_cli()

@@ -66,12 +66,34 @@ if ! command -v blood >/dev/null 2>&1; then
   exit 1
 fi
 
-# workspace.blood pins 0.0.23; newer toolchains require opting into the local pin.
+# workspace.blood pins 0.0.26; newer toolchains require opting into the local pin.
 if [[ -z "${BLOOD_TOOLCHAIN:-}" ]]; then
   BLOOD_VERSION="$(blood --version 2>&1 | head -n 1)"
-  if [[ "$BLOOD_VERSION" != *"0.0.23"* ]]; then
+  if [[ "$BLOOD_VERSION" != *"0.0.26"* ]]; then
     export BLOOD_TOOLCHAIN=local
   fi
+fi
+if [[ -z "${BLOOD_CC:-}" && -x /tmp/opencode/llvm/bin/wgpu-clang ]]; then
+  export BLOOD_CC=/tmp/opencode/llvm/bin/wgpu-clang
+fi
+if [[ -x /tmp/opencode/llvm/bin/wasm-ld ]]; then
+  case ":$PATH:" in
+    *":/tmp/opencode/llvm/bin:"*) ;;
+    *) export PATH="/tmp/opencode/llvm/bin:$PATH" ;;
+  esac
+fi
+for pc in /tmp/opencode/sysroot/usr/lib/x86_64-linux-gnu/pkgconfig /tmp/opencode/sysroot/usr/share/pkgconfig; do
+  if [[ -d "$pc" ]]; then
+    case ":${PKG_CONFIG_PATH:-}:" in
+      *":$pc:"*) ;;
+      *) PKG_CONFIG_PATH="$pc${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" ;;
+    esac
+  fi
+done
+export PKG_CONFIG_PATH
+if [[ -d /tmp/opencode/sysroot/usr/lib/x86_64-linux-gnu ]]; then
+  export LD_LIBRARY_PATH="/tmp/opencode/sysroot/usr/lib/x86_64-linux-gnu:/tmp/opencode/wgpu-native/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export LIBRARY_PATH="/tmp/opencode/sysroot/usr/lib/x86_64-linux-gnu:/tmp/opencode/wgpu-native/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 fi
 
 BLOOD_BIN="$ROOT/target/dust-blood-bench"

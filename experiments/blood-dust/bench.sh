@@ -7,7 +7,7 @@ if ! command -v blood >/dev/null 2>&1 && [[ -x "$HOME/.blood/bin/blood" ]]; then
 fi
 if command -v blood >/dev/null 2>&1 && [[ -z "${BLOOD_TOOLCHAIN:-}" ]]; then
   BLOOD_VERSION="$(blood --version 2>&1 | head -n 1)"
-  if [[ "$BLOOD_VERSION" != *"0.0.23"* ]]; then
+  if [[ "$BLOOD_VERSION" != *"0.0.26"* ]]; then
     export BLOOD_TOOLCHAIN=local
   fi
 fi

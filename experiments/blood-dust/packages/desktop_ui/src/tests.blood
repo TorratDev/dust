@@ -1,36 +1,5 @@
 namespace dust_desktop_ui
 
-// Headless host used by tests and future AppTest-style flows; mirrors the live
-// host counters without touching SDL or the GPU.
-@derive(Copy)
-pub struct FakeHost {
-    pub opened: bool = false
-    pub presented: u64 = 0u64
-    pub closed: bool = false
-}
-
-fn FakeHost.open(mut h: FakeHost) {
-    h.opened = true
-    h.closed = false
-}
-
-fn FakeHost.present(mut h: FakeHost, view: UiView) -> bool {
-    if !h.opened || view.nodes.len() < 2u64 {
-        return false
-    }
-    let r: UiRect = view.nodes[1u64].rect
-    if r.w <= 0.0f32 || r.h <= 0.0f32 {
-        return false
-    }
-    h.presented = h.presented + 1u64
-    true
-}
-
-fn FakeHost.close(mut h: FakeHost) {
-    h.opened = false
-    h.closed = true
-}
-
 test "desktop ui cli parses rom and frame modes" {
     let ok_args: [str] = ["--rom", "game.nds", "--headless-frames", "30"]
     let cfg: UiConfig = parse_args(ok_args)
@@ -145,21 +114,43 @@ test "desktop ui merge_touch sets touch coordinates and clears release" {
     assert up.touch_x == 200u16 && up.touch_y == 90u16
 }
 
-test "desktop ui retained view lays out the full-window DS screen" {
-    let view: UiView = build_ds_view(SCREEN_W.to_u32(), SCREEN_H.to_u32(), "Dust DS")
-    assert view.nodes.len() == 2u64
-    assert view.nodes[0u64].kind is UiNodeKind.Root
-    assert view.nodes[1u64].kind is UiNodeKind.Screen
-    let r: UiRect = view.screen_rect()
-    assert r.x == 0.0f32 && r.y == 0.0f32
-    assert r.w == SCREEN_W.to_f32() && r.h == SCREEN_H.to_f32()
+test "desktop ui key mapping matches SDL2 layout" {
+    assert button_for_key(ui.KeyIn.Char { ch: 120u32 }) == dust_common.BTN_A
+    assert button_for_key(ui.KeyIn.Char { ch: 88u32 }) == dust_common.BTN_A
+    assert button_for_key(ui.KeyIn.Char { ch: 122u32 }) == dust_common.BTN_B
+    assert button_for_key(ui.KeyIn.Char { ch: 115u32 }) == dust_common.BTN_X
+    assert button_for_key(ui.KeyIn.Char { ch: 97u32 }) == dust_common.BTN_Y
+    assert button_for_key(ui.KeyIn.Char { ch: 113u32 }) == dust_common.BTN_L
+    assert button_for_key(ui.KeyIn.Char { ch: 119u32 }) == dust_common.BTN_R
+    assert button_for_key(ui.KeyIn.Up) == dust_common.BTN_UP
+    assert button_for_key(ui.KeyIn.Down) == dust_common.BTN_DOWN
+    assert button_for_key(ui.KeyIn.Left) == dust_common.BTN_LEFT
+    assert button_for_key(ui.KeyIn.Right) == dust_common.BTN_RIGHT
+    assert button_for_key(ui.KeyIn.Enter) == dust_common.BTN_START
+    assert button_for_key(ui.KeyIn.Tab) == dust_common.BTN_SELECT
+    assert button_for_key(ui.KeyIn.Escape) == 0u32
+    assert button_for_key(ui.KeyIn.Char { ch: 999u32 }) == 0u32
+}
 
-    let host: FakeHost = FakeHost {}
-    host.open()
-    assert host.opened && host.presented == 0u64
-    assert host.present(view)
-    assert host.presented == 1u64
-    host.close()
-    assert !host.opened && host.closed
-    assert !host.present(view)
+test "desktop ui touch maps only the lower DS screen" {
+    let hit: Option<(u16, u16)> = touch_from_point(120i32 * 16i32, (192i32 + 64i32) * 16i32)
+    if hit is .Some(v) {
+        let (tx, ty): (u16, u16) = v
+        assert tx == 120u16 && ty == 64u16
+    } else {
+        assert false
+    }
+    assert touch_from_point(10i32 * 16i32, 10i32 * 16i32) is .None
+    assert touch_from_point(-1i32, 200i32 * 16i32) is .None
+}
+
+test "desktop ui official view encodes the DS screen image headlessly" {
+    provide { ui.WindowHost } {
+        let app: DsView = DsView { image: ui.ImageId { raw: 1u32 } }
+        let w: ui.Scene<u32> = ui.Scene.open<u32>(16u64, SCREEN_W.to_f32(), SCREEN_H.to_f32())
+        let sh: ui.Window = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_host(app, mut sh)
+        assert sh.core.fb.images.len() == 1u64
+        assert sh.core.fb.images[0u64].image == 1u32
+    }
 }

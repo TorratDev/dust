@@ -31,12 +31,14 @@ Reusable architectural patterns (Switchblade is reference/inspiration only; no c
 What does **not** transfer directly:
 
 - Switchblade `site_web` needs the full desktop app packages and uses Blood
-  `0.0.26`; Dust's workspace pins `0.0.23` (local here is `0.0.25`).
+  `0.0.26`; Dust's workspace now pins `0.0.26` too.
 - Switchblade is an external architectural reference only; no Switchblade code
   is vendored or linked in this repo. Its native host links (`mac/*`,
   `gui2/linux`, `win/*`) have no web host or WebGPU renderer Dust can compile to
-  WASM as-is, and Dust's own UI core (`packages/desktop_ui/src/ui.blood`) is
-  native/host-oriented rather than a WASM target yet.
+  WASM as-is, and Dust's `desktop_ui` UI stack uses the official first-party
+  Blood `ui` package (`packages/desktop_ui/src/{logic,main}.blood` plus `ui`),
+  which is native/host-oriented rather than a WASM target yet (the Linux host is
+  the official Blood `ui` Linux host).
 - Switchblade's WebGPU path has no live JS fallback for shapes, and its host
   imports require custom JS glue (`--allow-undefined`), unlike Dust's current
   zero-import WASM that runs from a plain static server.
@@ -74,7 +76,7 @@ What does **not** transfer directly:
   - `frontend/android/rust/build_blood_android.sh` builds `packages/cabi` with
     `--target android-arm64 --emit cdylib` and requires NDK API 28
     (`aarch64-linux-android28-clang`). App defaults are `minSdk = 26` and
-    `abiFilters = arm64-v8a, x86_64`; Blood `0.0.23`/`0.0.25` supports only
+    `abiFilters = arm64-v8a, x86_64`; Blood `0.0.26` supports only
     `android-arm64` cdylib (`x86_64`/`armeabi-v7a` and Android `staticlib` are
     unsupported).
   - `build_blood_android.sh --check` currently reports
@@ -137,7 +139,7 @@ and no bundler.
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
-# workspace pins 0.0.23; with local 0.0.25 compiler:
+# workspace pins 0.0.26:
 BLOOD_TOOLCHAIN=local blood build dust_wasm \
   --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full \
   -o target/dust_blood.wasm
@@ -155,16 +157,18 @@ use `--opt 3 --lto full`; unify this in F4 (use opt 3 + LTO for release shell).
 Trigger: editors/menus must be shared with desktop, or JS shell state/UI code
 duplicates the desktop UI. Then:
 
-- Extend Dust's own `packages/desktop_ui/src/ui.blood` (or extract a Dust-specific
-  pure display-list/state package) that emits quads/strokes/text runs and
-  consumes host events, without native FFI/link dependencies; Switchblade's UI
-  is architectural reference only, not vendored code.
+- Reuse the official first-party Blood `ui` package (already used by
+  `desktop_ui`) or extract a Dust-specific pure display-list/state package that
+  emits quads/strokes/text runs and consumes host events, without native
+  FFI/link dependencies; Switchblade's UI is architectural reference only, not
+  vendored code.
 - Add a web host package analogous to `tools/web` (`main.blood` + package with
   `Ffi` host symbols, `--allow-undefined --export-memory`), staged by a
   workspace copy script like `scripts/web-host.sh`; JS side mirrors
   `session.js`/`paint.js` (WGSL shapes + Canvas2D text/icons + ARIA status).
-- Build/test with pinned Blood `0.0.26` + std-store if using the Blood-side UI
-  package; keep this path separate from the zero-import `dust_wasm` bundle. Gate on: WASM
+- Build/test with pinned Blood `0.0.26` + std-store and the official `ui`
+  package (`package.lock`) if using the Blood-side UI package; keep this path
+  separate from the zero-import `dust_wasm` bundle. Gate on: WASM
   size, WebGPU requirement/fallback, import count, accessibility parity, and
   deterministic Node check.
 
@@ -265,6 +269,8 @@ only by that flavor) that calls the C ABI in `target/dust_core.h`:
   UI 0..255 coordinates) in one shared contract; the pure `dust_desktop_web`
   package is the seed for the input packet/state contract.
 - For web UI shell reuse, Switchblade (reference only, not vendored) has no
-  WASM/web host Dust can link against; a Blood-side display-list layer needs a
-  WebGPU-capable host (`--allow-undefined`), so keep the zero-import minimal JS
-  host as F4's production path.
+  WASM/web host Dust can link against, and the official Blood `ui` package used
+  by `desktop_ui` is currently native/Linux-host-oriented rather than a WASM
+  target; a Blood-side display-list layer needs a WebGPU-capable host
+  (`--allow-undefined`), so keep the zero-import minimal JS host as F4's
+  production path.

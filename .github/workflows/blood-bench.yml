@@ -60,12 +60,31 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libsdl2-dev clang lld
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libsdl2-dev clang clang-19 lld lld-19 \
+            libharfbuzz-dev libfreetype-dev libfontconfig-dev libwayland-dev \
+            libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libdbus-1-dev libvulkan-dev wayland-protocols
+
+      - name: Install wgpu-native v29.0.1.1
+        run: |
+          set -euo pipefail
+          wgpu_dir="$RUNNER_TEMP/wgpu-native"
+          rm -rf "$wgpu_dir"
+          mkdir -p "$wgpu_dir"
+          curl --fail --location --silent --show-error \
+            --output "$RUNNER_TEMP/wgpu-native.zip" \
+            https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          unzip -q "$RUNNER_TEMP/wgpu-native.zip" -d "$wgpu_dir"
+          sudo cp -r "$wgpu_dir/include/." /usr/local/include/
+          sudo cp -r "$wgpu_dir/lib/." /usr/local/lib/
+          sudo ldconfig
 
       - name: Validate benchmark scripts & generate homebrew test ROMs
         run: |
           bash -n experiments/blood-dust/bench.sh
           bash -n experiments/blood-dust/bench_desktop.sh
+          bash -n experiments/blood-dust/tools/verify_desktop_ui.sh
           python3 -m py_compile \
             experiments/blood-dust/tools/gen_homebrew_roms.py \
             experiments/blood-dust/report.py
@@ -148,6 +167,8 @@ jobs:
       - name: Blood typecheck and unit tests
         if: steps.blood.outputs.available == 'true'
         working-directory: experiments/blood-dust
+        env:
+          BLOOD_CC: clang-19
         run: |
           blood check --all-errors
           blood test
@@ -180,6 +201,8 @@ jobs:
       - name: Build Blood desktop_ui frontend and headless smoke
         if: steps.blood.outputs.available == 'true'
         working-directory: experiments/blood-dust
+        env:
+          BLOOD_CC: clang-19
         run: |
           mkdir -p target
           blood build dust_desktop_ui.main --release --opt 3 --lto full \
