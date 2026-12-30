@@ -639,12 +639,15 @@ impl UiState {
                 .as_ref()
                 .and_then(|db| db.lookup(game_code))
                 .map(|entry| {
-                    if entry.rom_size as u64 != rom.len() {
+                    let raw_len = ds_slot_rom_path
+                        .and_then(|path| fs::metadata(path).ok())
+                        .map_or_else(|| rom.len(), |metadata| metadata.len());
+                    if entry.rom_size as u64 != raw_len {
                         warning!(
                             "Unexpected ROM size",
                             "Unexpected ROM size: expected {} B, got {} B",
                             entry.rom_size,
-                            rom.len()
+                            raw_len
                         );
                     }
                     entry.save_type
