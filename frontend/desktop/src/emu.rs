@@ -1,4 +1,4 @@
-pub mod agent_host;
+pub mod host;
 #[cfg(feature = "dldi")]
 mod dldi;
 pub mod ds_slot_rom;
@@ -10,7 +10,7 @@ pub mod soft_renderer_3d;
 #[cfg(feature = "debug-views")]
 use super::debug_views;
 use crate::{audio, config::SysFiles, game_db::SaveType, input, FrameData};
-use agent_host::Host;
+use host::Host;
 use ds_slot_rom::DsSlotRom;
 #[cfg(feature = "xq-audio")]
 use dust_core::audio::{Audio, ChannelInterpMethod as AudioChannelInterpMethod};
@@ -35,7 +35,6 @@ use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::{
     cell::RefCell,
-    collections::VecDeque,
     fs::{self, File},
     hint,
     io::{self, Read},
@@ -51,8 +50,7 @@ use std::{
 const FRAME_BASE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 const FPS_CALC_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Where emulated frames go: the UI's triple buffer, paced to the framerate limit. The emulation
-/// loop and agent steps (which show their frames as they run, see `agent_host`) share it.
+/// Where emulated frames go: the UI's triple buffer, paced to the framerate limit.
 pub struct Output {
     frame_tx: Option<triple_buffer::Sender<FrameData>>,
     pub renderer_2d_is_accel: bool,
@@ -90,16 +88,6 @@ impl Output {
     /// The frame being filled in, to send with [`Output::finish_frame`].
     pub fn frame(&mut self) -> &mut FrameData {
         self.frame_tx.as_mut().unwrap().current()
-    }
-
-    /// Fills in a frame with `framebuffer` (unless the 2D renderer draws to the window itself) and
-    /// sends it.
-    #[cfg(feature = "agent-server")]
-    pub fn present(&mut self, framebuffer: &Framebuffer) {
-        if !self.renderer_2d_is_accel {
-            self.frame().fb.copy_from_slice(framebuffer);
-        }
-        self.finish_frame();
     }
 
     pub fn should_present(&self) -> bool {
@@ -247,15 +235,6 @@ pub enum Message {
 
     #[cfg(feature = "gdb-server")]
     ToggleGdbServer(Option<SocketAddr>),
-
-    #[cfg(feature = "agent-server")]
-    UpdateAgentControl(agent_host::Control),
-    /// Ends the agent's help request, if any.
-    #[cfg(feature = "agent-server")]
-    ReturnControlToAgent,
-    /// The agent server was started (with the link to serve) or stopped while the game runs.
-    #[cfg(feature = "agent-server")]
-    LinkAgent(Option<agent_host::Link>),
 }
 
 pub enum Notification {
@@ -266,22 +245,6 @@ pub enum Notification {
     RtcTimeOffsetSecondsUpdated(i64),
     SavestateCreated(String, Savestate),
     SavestateFailed(String),
-
-    /// The agent asked for help (the reason); the human has control until they hand it back.
-    #[cfg(feature = "agent-server")]
-    AgentHelpRequested(String),
-    /// Control was handed back to the agent.
-    #[cfg(feature = "agent-server")]
-    AgentControlReturned,
-    /// The control mode changed through the agent API or a hand-back.
-    #[cfg(feature = "agent-server")]
-    AgentControlChanged(agent_host::Control),
-    /// An agent reads or changes the settings; the UI handles it and calls the reply.
-    #[cfg(feature = "agent-server")]
-    AgentConfig(agent_host::ConfigRequest, agent_host::ConfigReply),
-    /// The agent saved state files or loaded states (for the savestate editor).
-    #[cfg(feature = "agent-server")]
-    AgentStates(Vec<agent_host::StateEvent>),
 }
 
 #[cfg(feature = "debug-views")]
@@ -533,13 +496,6 @@ pub struct LaunchData {
     pub renderer_2d: Box<dyn engine_2d::Renderer + Send>,
     pub renderer_3d_tx: Box<dyn engine_3d::RendererTx + Send>,
 
-    /// Exposes the emulator to the GUI's agent server, when it's on.
-    #[cfg(feature = "agent-server")]
-    pub agent: Option<agent_host::Link>,
-    /// The game's title (the ROM's file name), for the agent session when the ROM header has none.
-    #[cfg(feature = "agent-server")]
-    pub game_title: String,
-
     #[cfg(feature = "logging")]
     pub logger: slog::Logger,
 }
@@ -583,17 +539,12 @@ pub(super) fn run(
         renderer_2d,
         renderer_3d_tx,
 
-        #[cfg(feature = "agent-server")]
-        agent,
-        #[cfg(feature = "agent-server")]
-        game_title,
-
         #[cfg(feature = "logging")]
         logger,
     }: LaunchData,
 ) -> triple_buffer::Sender<FrameData> {
-    // dust-core can have logging enabled by another crate in the same build (such as dust-agent)
-    // while this one doesn't log; its diagnostics are discarded then.
+    // dust-core can have logging enabled by another crate in the same build while this one doesn't
+    // log; its diagnostics are discarded then.
     #[cfg(all(core_log, not(feature = "logging")))]
     let logger = slog::Logger::root(slog::Discard, slog::o!());
 
@@ -675,29 +626,10 @@ pub(super) fn run(
         renderer_2d_is_accel,
         framerate_ratio_limit.map(|value| FRAME_BASE_INTERVAL.div_f32(value)),
     )));
-    // Messages an agent step took from the channel to look for input and stops; handled first.
-    let deferred_messages = Rc::new(RefCell::new(VecDeque::new()));
     #[cfg(feature = "gdb-server")]
     let gdb_server: Rc<RefCell<Option<gdb_server::GdbServer>>> = Rc::new(RefCell::new(None));
 
-    let mut emu = Host::new(
-        emu,
-        #[cfg(feature = "agent-server")]
-        game_title,
-        #[cfg(feature = "agent-server")]
-        agent,
-        #[cfg(feature = "agent-server")]
-        to_ui.clone(),
-        #[cfg(feature = "agent-server")]
-        agent_host::GuiStepHost {
-            output: Rc::clone(&output),
-            from_ui: from_ui.clone(),
-            deferred_messages: Rc::clone(&deferred_messages),
-            stopping: false,
-            #[cfg(feature = "gdb-server")]
-            gdb_server: Rc::clone(&gdb_server),
-        },
-    );
+    let mut emu = Host::new(emu);
 
     let mut paused_frame_interval = Duration::from_secs(1).div_f32(paused_framerate_limit);
 
@@ -726,8 +658,7 @@ pub(super) fn run(
     'run_loop: loop {
         let mut reset_triggered = false;
 
-        let deferred: Vec<_> = deferred_messages.borrow_mut().drain(..).collect();
-        for message in deferred.into_iter().chain(from_ui.try_iter()) {
+        for message in from_ui.try_iter() {
             match message {
                 Message::UpdateInput(changes) => {
                     emu.update_input(changes);
@@ -911,23 +842,6 @@ pub(super) fn run(
                     // TODO
                 }
 
-                #[cfg(feature = "agent-server")]
-                Message::UpdateAgentControl(control) => {
-                    emu.set_control(control);
-                }
-
-                #[cfg(feature = "agent-server")]
-                Message::ReturnControlToAgent => {
-                    if emu.return_control() {
-                        notif!(Notification::AgentControlReturned);
-                    }
-                }
-
-                #[cfg(feature = "agent-server")]
-                Message::LinkAgent(link) => {
-                    emu.set_link(link);
-                }
-
                 #[cfg(feature = "gdb-server")]
                 Message::ToggleGdbServer(addr) => {
                     let mut gdb_server = gdb_server.borrow_mut();
@@ -952,7 +866,6 @@ pub(super) fn run(
                             }
                         } else {
                             gdb_server.take().unwrap().detach(&mut *emu);
-                            emu.restore_agent_hooks();
                         }
                         shared_state
                             .gdb_server_active
@@ -968,27 +881,6 @@ pub(super) fn run(
         if let Some(gdb_server) = &mut *gdb_server.borrow_mut() {
             reset_triggered |= gdb_server.poll(&mut *emu) == gdb_server::EmuControlFlow::Reset;
             playing &= gdb_server.is_running();
-            if std::mem::take(&mut gdb_server.detached) {
-                emu.restore_agent_hooks();
-            }
-        }
-
-        // Agent calls run here, between frames; one that resets stops the polling until the
-        // emulator is rebuilt below.
-        reset_triggered |= emu.poll_agent();
-        playing &= !emu.agent_paused();
-        #[cfg(feature = "agent-server")]
-        {
-            if let Some(reason) = emu.take_help_request() {
-                notif!(Notification::AgentHelpRequested(reason));
-            }
-            if let Some(control) = emu.take_control_change() {
-                notif!(Notification::AgentControlChanged(control));
-            }
-            let state_events = emu.take_state_events();
-            if !state_events.is_empty() {
-                notif!(Notification::AgentStates(state_events));
-            }
         }
 
         if reset_triggered {
@@ -1050,14 +942,6 @@ pub(super) fn run(
                     &mut run_forever
                 })
             });
-            // Hits at the GDB server's breakpoints and watchpoints, which the agent session's
-            // hooks catch.
-            #[cfg(all(feature = "gdb-server", feature = "agent-server"))]
-            for stop in emu.take_foreign_stops() {
-                if let Some(gdb_server) = &mut *gdb_server.borrow_mut() {
-                    gdb_server.foreign_stop(&mut *emu, stop);
-                }
-            }
             match run_output {
                 RunOutput::FrameFinished => {}
                 RunOutput::Shutdown => {
@@ -1068,8 +952,8 @@ pub(super) fn run(
                         gdb_server.emu_shutdown();
                     }
                 }
-                // Debugger hooks can be on from the GDB server, the agent server or another crate in
-                // the same build (see build.rs); only the GDB server needs to act on them.
+                // Debugger hooks can be on from the GDB server or another crate in the same build
+                // (see build.rs); only the GDB server needs to act on them.
                 #[cfg(core_debugger_hooks)]
                 RunOutput::StoppedByDebugHook => {}
                 #[cfg(core_debugger_hooks)]
@@ -1124,15 +1008,7 @@ pub(super) fn run(
         } else {
             Some(paused_frame_interval)
         };
-        let woke = Output::pace(&output, interval, |wait| {
-            if playing {
-                sleep(wait)
-            } else {
-                // While paused, agent calls are answered as they arrive; after one, the loop runs
-                // again right away to show its effects (and run any reset it asked for).
-                emu.wait_for_agent(wait)
-            }
-        });
+        let woke = Output::pace(&output, interval, sleep);
         if woke {
             continue 'run_loop;
         }

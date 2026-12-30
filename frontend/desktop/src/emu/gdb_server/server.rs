@@ -171,11 +171,6 @@ pub struct Server {
 }
 
 impl Server {
-    #[cfg(all(test, feature = "agent-server"))]
-    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
-        self.listener.local_addr()
-    }
-
     pub fn new(addr: impl ToSocketAddrs) -> Result<Self, gdb_protocol::Error> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;

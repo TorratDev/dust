@@ -228,11 +228,6 @@ pub struct UiState {
 
     #[cfg(feature = "discord-presence")]
     discord_presence: Option<DiscordPresence>,
-
-    #[cfg(feature = "agent-server")]
-    agent: Option<AgentState>,
-    /// Agents take screenshots from the soft 2D renderer's framebuffer.
-    force_soft_renderer: bool,
 }
 
 fn save_global_config(config: &Config) {
@@ -277,161 +272,15 @@ fn effective_speed_settings(
     }
 }
 
-#[cfg(feature = "agent-server")]
-struct AgentState {
-    server: emu::agent_host::Server,
-    control: emu::agent_host::Control,
-    /// The reason of the agent's pending help request, shown until the human hands control back.
-    help_reason: Option<String>,
-}
-
-#[cfg(feature = "agent-server")]
-impl AgentState {
-    /// The settings agents can read, as `GetConfig` returns them.
-    fn config(config: &config::Config) -> emu::agent_host::HostConfig {
-        use crate::config::Setting;
-
-        let (active, value) = config!(config, framerate_ratio_limit);
-        emu::agent_host::HostConfig {
-            framerate_ratio_limit: active.then_some(value as f64),
-            sync_to_audio: config!(config, sync_to_audio),
-            input_map_json: serde_json::to_string(config.input_map.inner().global())
-                .expect("couldn't serialize the input map"),
-        }
-    }
-
-    /// Applies an agent's `SetConfig` like the configuration editor would (only the settings
-    /// given), then saves the configuration files so the changes persist.
-    fn set_config(
-        config: &mut Config,
-        update: emu::agent_host::ConfigUpdate,
-    ) -> Result<emu::agent_host::HostConfig, String> {
-        use crate::config::Setting;
-
-        if let Some(Some(limit)) = update.framerate_ratio_limit {
-            if !(limit.is_finite() && limit > 0.0) {
-                return Err(format!(
-                    "framerate_ratio_limit must be positive, or 0 for no limit (got {limit})"
-                ));
-            }
-        }
-        let input_map = update
-            .input_map_json
-            .map(|json| {
-                serde_json::from_str::<input::Map>(&json)
-                    .map_err(|err| format!("invalid input_map_json: {err}"))
-            })
-            .transpose()?;
-
-        if let Some(limit) = update.framerate_ratio_limit {
-            let (_, value) = config!(config.config, framerate_ratio_limit);
-            set_config!(
-                config.config,
-                framerate_ratio_limit,
-                match limit {
-                    Some(limit) => (true, limit as f32),
-                    None => (false, value),
-                }
-            );
-        }
-        if let Some(sync_to_audio) = update.sync_to_audio {
-            set_config!(config.config, sync_to_audio, sync_to_audio);
-        }
-        if let Some(changes) = input_map {
-            config
-                .config
-                .input_map
-                .inner_mut()
-                .update_global(|map| map.0 = map.0.clone().merge(changes));
-        }
-
-        if let Some(path) = &config.global_path {
-            config::File {
-                contents: config.config.serialize_global(),
-                path: Some(path.clone()),
-            }
-            .write()
-            .map_err(|err| format!("the settings were applied but couldn't be saved: {err}"))?;
-        }
-        // Framerate and audio sync can be overridden per game; keep its file in sync too.
-        if let Some(path) = &config.game_path {
-            config::File {
-                contents: config.config.serialize_game(),
-                path: Some(path.clone()),
-            }
-            .write()
-            .map_err(|err| format!("the settings were applied but couldn't be saved: {err}"))?;
-        }
-        Ok(Self::config(&config.config))
-    }
-}
-
-/// Command-line arguments:
-/// `[--agent-port N] [--agent-host ADDR] [--agent-control agent|human|shared] [ROM]`.
+/// Command-line arguments: `[ROM]`.
 struct Args {
     rom_path: Option<std::ffi::OsString>,
-    /// Starts the agent server at this port (overriding the configured start on launch).
-    #[cfg(feature = "agent-server")]
-    agent_port: Option<u16>,
-    /// The address the agent server binds to, instead of the configured one.
-    #[cfg(feature = "agent-server")]
-    agent_host: Option<std::net::IpAddr>,
-    #[cfg(feature = "agent-server")]
-    agent_control: Option<emu::agent_host::Control>,
 }
 
 impl Args {
-    // With the agent server, option values are taken from `iter` inside the loop.
-    #[cfg_attr(not(feature = "agent-server"), allow(clippy::while_let_on_iterator))]
     fn parse() -> Self {
-        let mut args = Args {
-            rom_path: None,
-            #[cfg(feature = "agent-server")]
-            agent_port: None,
-            #[cfg(feature = "agent-server")]
-            agent_host: None,
-            #[cfg(feature = "agent-server")]
-            agent_control: None,
-        };
-        let mut iter = env::args_os().skip(1);
-        while let Some(arg) = iter.next() {
-            #[cfg(feature = "agent-server")]
-            {
-                let (name, inline_value) = match arg.to_str().and_then(|arg| arg.split_once('=')) {
-                    Some((name, value)) => (name.to_owned(), Some(value.into())),
-                    None => (arg.to_string_lossy().into_owned(), None),
-                };
-                if matches!(
-                    name.as_str(),
-                    "--agent-port" | "--agent-host" | "--agent-control"
-                ) {
-                    let value = inline_value.or_else(|| iter.next()).unwrap_or_default();
-                    let value = value.to_string_lossy();
-                    if name == "--agent-port" {
-                        match value.parse() {
-                            Ok(port) => args.agent_port = Some(port),
-                            Err(_) => eprintln!("Ignoring invalid --agent-port value {value:?}"),
-                        }
-                    } else if name == "--agent-host" {
-                        match value.parse() {
-                            Ok(host) => args.agent_host = Some(host),
-                            Err(_) => eprintln!(
-                                "Ignoring invalid --agent-host value {value:?} (expected an IP \
-                                 address)"
-                            ),
-                        }
-                    } else {
-                        match emu::agent_host::parse_control(&value) {
-                            Some(control) => args.agent_control = Some(control),
-                            None => eprintln!(
-                                "Ignoring invalid --agent-control value {value:?} (expected \
-                                 agent, human or shared)"
-                            ),
-                        }
-                    }
-                    continue;
-                }
-            }
+        let mut args = Args { rom_path: None };
+        for arg in env::args_os().skip(1) {
             if args.rom_path.is_none() {
                 args.rom_path = Some(arg);
             }
@@ -442,112 +291,7 @@ impl Args {
 
 static ALLOWED_ROM_EXTENSIONS: &[&str] = &["nds", "bin"];
 
-#[cfg(feature = "agent-server")]
-fn agent_control_from_config(mode: config::AgentControlMode) -> emu::agent_host::Control {
-    use emu::agent_host::Control;
-    match mode {
-        config::AgentControlMode::Shared => Control::Shared,
-        config::AgentControlMode::Agent => Control::Agent,
-        config::AgentControlMode::Human => Control::Human,
-    }
-}
-
-/// Starts the agent server, reporting failures to the user.
-#[cfg(feature = "agent-server")]
-fn start_agent_server(
-    addr: std::net::SocketAddr,
-    control: emu::agent_host::Control,
-) -> Option<AgentState> {
-    match emu::agent_host::Server::start(addr) {
-        Ok(server) => {
-            // Like dust-headless, so scripts can find the port when it's 0.
-            println!("dust agent server listening on {}", server.addr());
-            Some(AgentState {
-                server,
-                control,
-                help_reason: None,
-            })
-        }
-        Err(err) => {
-            error!(
-                "Agent server not started",
-                "Couldn't start the agent server on {addr}: {err}"
-            );
-            None
-        }
-    }
-}
-
 impl UiState {
-    /// Starts the agent server from the menu; a running game is exposed right away (switching to
-    /// the soft renderers agents take screenshots from).
-    #[cfg(feature = "agent-server")]
-    fn start_agent_server(&mut self, config: &config::Config, window: &window::Window) {
-        if self.agent.is_some() {
-            return;
-        }
-        let control = agent_control_from_config(config!(config, agent_control));
-        let Some(agent) = start_agent_server(config!(config, agent_server_addr), control) else {
-            return;
-        };
-        if let Some(emu) = &self.emu {
-            emu.send_message(emu::Message::LinkAgent(Some(agent.server.link(control))));
-        }
-        self.agent = Some(agent);
-        self.set_force_soft_renderer(true, config, window);
-    }
-
-    /// Stops the agent server; the running game goes back to keyboard-only input.
-    #[cfg(feature = "agent-server")]
-    fn stop_agent_server(&mut self, config: &config::Config, window: &window::Window) {
-        let Some(agent) = self.agent.take() else {
-            return;
-        };
-        // Unlink first: an agent breakpoint stop blocks the emulation thread until the session's
-        // job channel closes.
-        agent.server.unlink();
-        if let Some(emu) = &self.emu {
-            emu.send_message(emu::Message::LinkAgent(None));
-        }
-        agent.server.stop();
-        self.set_force_soft_renderer(false, config, window);
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn set_force_soft_renderer(
-        &mut self,
-        value: bool,
-        config: &config::Config,
-        window: &window::Window,
-    ) {
-        if self.force_soft_renderer != value {
-            self.force_soft_renderer = value;
-            self.update_renderers(config, window);
-        }
-    }
-
-    /// Recreates the running emulator's renderers from the configuration.
-    #[cfg(feature = "agent-server")]
-    fn update_renderers(&mut self, config: &config::Config, window: &window::Window) {
-        let Some(emu) = &mut self.emu else {
-            return;
-        };
-        let (renderer_2d_is_accel, renderer_2d, renderer_3d_tx, renderer_2d_data, renderer_3d_data) =
-            Self::create_renderers(
-                window,
-                config,
-                &mut self.fb_texture,
-                self.force_soft_renderer,
-            );
-        emu.renderer_2d = renderer_2d_data;
-        emu.renderer_3d = renderer_3d_data;
-        emu.send_message(emu::Message::UpdateRenderers {
-            renderer_2d_is_accel,
-            renderer_2d,
-            renderer_3d_tx,
-        });
-    }
-
     fn play_pause(&mut self) {
         if let Some(emu) = &mut self.emu {
             emu.playing = !emu.playing;
@@ -951,7 +695,7 @@ impl UiState {
                 window,
                 &config.config,
                 &mut self.fb_texture,
-                self.force_soft_renderer,
+                false,
             );
 
         let (framerate_ratio_limit, sync_to_audio, audio_muted) =
@@ -999,14 +743,6 @@ impl UiState {
             renderer_2d,
             renderer_3d_tx,
 
-            #[cfg(feature = "agent-server")]
-            agent: self
-                .agent
-                .as_ref()
-                .map(|agent| agent.server.link(agent.control)),
-            #[cfg(feature = "agent-server")]
-            game_title: title.clone(),
-
             #[cfg(feature = "logging")]
             logger,
         };
@@ -1044,13 +780,6 @@ impl UiState {
         if let Some(emu) = self.emu.take() {
             #[cfg(feature = "debug-views")]
             self.debug_views.emu_stopped(_window, &emu.to_emu);
-
-            // Unlink first: an agent breakpoint stop blocks the emulation thread until the
-            // session's job channel closes.
-            #[cfg(feature = "agent-server")]
-            if let Some(agent) = &self.agent {
-                agent.server.unlink();
-            }
 
             emu.send_message(emu::Message::Stop);
             self.frame_tx = Some(emu.thread.join().expect("couldn't join emulation thread"));
@@ -1245,25 +974,6 @@ pub fn main() {
 
     let args = Args::parse();
 
-    // `--agent-port` starts the server whatever the configuration says; the other options
-    // override the configured address and control mode.
-    #[cfg(feature = "agent-server")]
-    let agent = {
-        let mut addr = config!(config.config, agent_server_addr);
-        if let Some(host) = args.agent_host {
-            addr.set_ip(host);
-        }
-        if let Some(port) = args.agent_port {
-            addr.set_port(port);
-        }
-        let control = args
-            .agent_control
-            .unwrap_or_else(|| agent_control_from_config(config!(config.config, agent_control)));
-        (args.agent_port.is_some() || config!(config.config, agent_server_on_launch))
-            .then(|| start_agent_server(addr, control))
-            .flatten()
-    };
-
     #[cfg(feature = "logging")]
     let log = Log::new(&config.config);
 
@@ -1339,13 +1049,6 @@ pub fn main() {
                 } else {
                     None
                 },
-
-                #[cfg(feature = "agent-server")]
-                force_soft_renderer: agent.is_some(),
-                #[cfg(not(feature = "agent-server"))]
-                force_soft_renderer: false,
-                #[cfg(feature = "agent-server")]
-                agent,
             };
 
             #[cfg(feature = "discord-presence")]
@@ -1421,12 +1124,6 @@ pub fn main() {
                     }
                     input::Action::QuickLoad => {
                         state.savestate_editor.quick_load(&state.emu);
-                    }
-                    input::Action::ReturnControlToAgent => {
-                        #[cfg(feature = "agent-server")]
-                        if let Some(emu) = &state.emu {
-                            emu.send_message(emu::Message::ReturnControlToAgent);
-                        }
                     }
                 }
             }
@@ -1585,7 +1282,7 @@ pub fn main() {
                             window,
                             &config.config,
                             &mut state.fb_texture,
-                            state.force_soft_renderer,
+                            false,
                         );
 
                         emu.renderer_2d = renderer_2d_data;
@@ -1683,47 +1380,6 @@ pub fn main() {
                             emu::Notification::SavestateFailed(name) => {
                                 state.savestate_editor.savestate_failed(name);
                             }
-
-                            #[cfg(feature = "agent-server")]
-                            emu::Notification::AgentHelpRequested(reason) => {
-                                // The human resumes when ready.
-                                emu.playing = false;
-                                emu.shared_state.playing.store(false, Ordering::Relaxed);
-                                if let Some(agent) = &mut state.agent {
-                                    agent.help_reason = Some(reason);
-                                }
-                            }
-
-                            #[cfg(feature = "agent-server")]
-                            emu::Notification::AgentControlReturned => {
-                                if let Some(agent) = &mut state.agent {
-                                    agent.help_reason = None;
-                                }
-                            }
-
-                            #[cfg(feature = "agent-server")]
-                            emu::Notification::AgentControlChanged(control) => {
-                                if let Some(agent) = &mut state.agent {
-                                    agent.control = control;
-                                }
-                            }
-
-                            #[cfg(feature = "agent-server")]
-                            emu::Notification::AgentStates(events) => {
-                                state.savestate_editor.agent_state_events(events, window);
-                            }
-
-                            #[cfg(feature = "agent-server")]
-                            emu::Notification::AgentConfig(request, reply) => {
-                                reply(match request {
-                                    emu::agent_host::ConfigRequest::Get => {
-                                        Ok(AgentState::config(&config.config))
-                                    }
-                                    emu::agent_host::ConfigRequest::Set(new) => {
-                                        AgentState::set_config(config, new)
-                                    }
-                                });
-                            }
                         }
                     }
                 }
@@ -1748,8 +1404,6 @@ pub fn main() {
             if ui.is_key_pressed(imgui::Key::Escape) && !ui.is_any_item_focused() {
                 state.title_menu_bar.toggle_menu_bar(&config.config);
             }
-            #[cfg(feature = "agent-server")]
-            let mut toggle_agent_server = false;
             if state.title_menu_bar.menu_bar_is_visible() {
                 window.main_menu_bar(ui, |window| {
                     macro_rules! icon {
@@ -1959,11 +1613,8 @@ pub fn main() {
                     let imgui_log_enabled = state.log.is_imgui();
                     #[cfg(not(feature = "logging"))]
                     let imgui_log_enabled = false;
-                    if cfg!(any(
-                        feature = "debug-views",
-                        feature = "gdb-server",
-                        feature = "agent-server"
-                    )) || imgui_log_enabled
+                    if cfg!(any(feature = "debug-views", feature = "gdb-server"))
+                        || imgui_log_enabled
                     {
                         #[allow(unused_assignments)]
                         ui.menu("Debug", || {
@@ -2017,46 +1668,6 @@ pub fn main() {
                                 }
                             }}
 
-                            #[cfg(feature = "agent-server")]
-                            section! {{
-                                if ui
-                                    .menu_item(if state.agent.is_some() {
-                                        "Stop agent server"
-                                    } else {
-                                        "Start agent server"
-                                    })
-                                {
-                                    toggle_agent_server = true;
-                                }
-                            }}
-
-                            #[cfg(feature = "agent-server")]
-                            if let Some(agent) = &mut state.agent {
-                                section! {{
-                                    use emu::agent_host::Control;
-                                    ui.menu("Agent control", || {
-                                        for (control, label) in [
-                                            (Control::Shared, "Shared (agent and keyboard)"),
-                                            (Control::Agent, "Agent only"),
-                                            (Control::Human, "Keyboard only"),
-                                        ] {
-                                            if ui
-                                                .menu_item_config(label)
-                                                .selected(agent.control == control)
-                                                .build()
-                                            {
-                                                agent.control = control;
-                                                if let Some(emu) = &state.emu {
-                                                    emu.send_message(
-                                                        emu::Message::UpdateAgentControl(control),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    });
-                                }}
-                            }
-
                             #[cfg(feature = "debug-views")]
                             section! {{
                                 state.debug_views.draw_menu(ui, window, state.emu.as_ref().map(|emu| &emu.to_emu));
@@ -2084,18 +1695,6 @@ pub fn main() {
                         }
                     }
 
-                    #[cfg(feature = "agent-server")]
-                    if let Some(agent) = &state.agent {
-                        let orig_cursor_pos = ui.cursor_pos();
-                        let text = format!("Agent: {}", agent.server.addr());
-                        let width = ui.calc_text_size(&text)[0] + style!(ui, item_spacing)[0];
-                        right_title_limit = right_title_limit.min(ui.content_region_max()[0]) - width;
-                        ui.set_cursor_pos([right_title_limit, ui.cursor_pos()[1]]);
-                        ui.separator();
-                        ui.text(&text);
-                        ui.set_cursor_pos(orig_cursor_pos);
-                    }
-
                     state.title_menu_bar.draw_imgui_title(
                         right_title_limit,
                         ui,
@@ -2103,14 +1702,6 @@ pub fn main() {
                         &config.config,
                     );
                 });
-            }
-            #[cfg(feature = "agent-server")]
-            if toggle_agent_server {
-                if state.agent.is_some() {
-                    state.stop_agent_server(&config.config, window);
-                } else {
-                    state.start_agent_server(&config.config, window);
-                }
             }
 
             // Draw log
@@ -2287,44 +1878,6 @@ pub fn main() {
                             state.start_hub.mark_dirty();
                         }
                     }
-                }
-            }
-
-            let window_size = window.inner_size();
-
-            // Draw the agent's help request
-            #[cfg(feature = "agent-server")]
-            if let (Some(agent), Some(emu)) = (&state.agent, &state.emu) {
-                if let Some(reason) = &agent.help_reason {
-                    let hotkey = config!(config.config, &input_map)
-                        .hotkeys
-                        .get(&input::Action::ReturnControlToAgent)
-                        .cloned()
-                        .flatten();
-                    ui.window("Agent needs help")
-                        .position(
-                            [(window_size.width * 0.5) as f32, 40.0],
-                            imgui::Condition::Appearing,
-                        )
-                        .position_pivot([0.5, 0.0])
-                        .always_auto_resize(true)
-                        .collapsible(false)
-                        // Keep keyboard focus on the screen so the human can play right away.
-                        .focus_on_appearing(false)
-                        .build(|| {
-                            ui.text_wrapped(reason);
-                            ui.separator();
-                            ui.text(match &hotkey {
-                                Some(trigger) => format!(
-                                    "You have control. Press {} or click below to hand it back.",
-                                    trigger.label()
-                                ),
-                                None => "You have control. Click below to hand it back.".to_owned(),
-                            });
-                            if ui.button("Return control to agent") {
-                                emu.send_message(emu::Message::ReturnControlToAgent);
-                            }
-                        });
                 }
             }
 

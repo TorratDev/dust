@@ -115,8 +115,6 @@ mod input_map;
 #[allow(dead_code)]
 mod setting;
 
-#[cfg(feature = "agent-server")]
-use crate::config::AgentControlMode;
 #[cfg(feature = "logging")]
 use crate::config::LoggingKind;
 #[cfg(target_os = "macos")]
@@ -822,38 +820,6 @@ impl DebugSettings {
     }
 }
 
-#[cfg(feature = "agent-server")]
-struct AgentSettings {
-    on_launch: setting::NonOverridable<setting::Bool>,
-    addr: setting::NonOverridable<setting::SocketAddr>,
-    control: setting::NonOverridable<setting::Combo<AgentControlMode>>,
-}
-
-#[cfg(feature = "agent-server")]
-impl AgentSettings {
-    fn new() -> Self {
-        AgentSettings {
-            on_launch: nonoverridable!(agent_server_on_launch, bool),
-            addr: nonoverridable!(agent_server_addr, socket_addr),
-            control: nonoverridable!(
-                agent_control,
-                combo,
-                &[
-                    AgentControlMode::Shared,
-                    AgentControlMode::Agent,
-                    AgentControlMode::Human
-                ],
-                |mode| match mode {
-                    AgentControlMode::Shared => "Shared (agent and keyboard)",
-                    AgentControlMode::Agent => "Agent only",
-                    AgentControlMode::Human => "Keyboard only",
-                }
-                .into()
-            ),
-        }
-    }
-}
-
 #[cfg(feature = "discord-presence")]
 struct DiscordPresenceSettings {
     enabled: setting::Overridable<setting::Bool>,
@@ -878,8 +844,6 @@ struct Settings {
     debug: DebugSettings,
     #[cfg(feature = "discord-presence")]
     discord_presence: DiscordPresenceSettings,
-    #[cfg(feature = "agent-server")]
-    agent: AgentSettings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -900,8 +864,6 @@ enum Section {
     Debug,
     #[cfg(feature = "discord-presence")]
     DiscordPresence,
-    #[cfg(feature = "agent-server")]
-    Agent,
 }
 
 struct SettingsData {
@@ -949,8 +911,6 @@ impl Settings {
             debug: DebugSettings::new(),
             #[cfg(feature = "discord-presence")]
             discord_presence: DiscordPresenceSettings::new(),
-            #[cfg(feature = "agent-server")]
-            agent: AgentSettings::new(),
         }
     }
 }
@@ -1311,8 +1271,6 @@ impl Editor {
             ("\u{f7d9} Debug", Section::Debug),
             #[cfg(feature = "discord-presence")]
             ("\u{f392} Discord presence", Section::DiscordPresence),
-            #[cfg(feature = "agent-server")]
-            ("\u{f544} Agent server", Section::Agent),
         ];
 
         ui.child_window("section_list")
@@ -1951,43 +1909,6 @@ The firmware boot sequence will always be skipped if any system files are not pr
                         );
                     }
 
-                    #[cfg(feature = "agent-server")]
-                    Section::Agent => {
-                        // agent_server_on_launch
-                        // agent_server_addr
-                        // agent_control
-
-                        draw!(
-                            "Agent server",
-                            agent,
-                            [(
-                                "General",
-                                [
-                                    (
-                                        on_launch,
-                                        "Start on launch",
-                                        "Whether to start the agent (gRPC) server when dust \
-                                         starts. It can also be started and stopped from the \
-                                         Emulation menu, or on the command line with \
-                                         --agent-port.",
-                                    ),
-                                    (
-                                        addr,
-                                        "Address",
-                                        "The address to serve the agent API at once started \
-                                         (127.0.0.1 only accepts local connections).",
-                                    ),
-                                    (
-                                        control,
-                                        "Initial control",
-                                        "Whose input reaches the emulator when the server \
-                                         starts: the agent's and the keyboard's, only the \
-                                         agent's, or only the keyboard's.",
-                                    )
-                                ]
-                            )]
-                        );
-                    }
                 }
 
                 if self.cur_section != Section::Input {

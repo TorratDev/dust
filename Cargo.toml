@@ -9,12 +9,7 @@ members = [
     "render/wgpu-2d",
     "render/wgpu-3d",
     "frontend/desktop",
-    "frontend/web/crate",
-    "frontend/agent",
-    "frontend/agent-grpc",
-    "frontend/headless",
 ]
-exclude = ["clients/rust", "frontend/android/rust"]
 resolver = "2"
 
 [profile.release]

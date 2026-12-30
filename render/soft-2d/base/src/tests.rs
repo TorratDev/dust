@@ -198,12 +198,14 @@ impl<R: Role, const BG_VRAM_LEN: usize, const OBJ_VRAM_LEN: usize>
 
 fn setup_color_effects_buffers() -> (TestBuffers, TestRenderingData) {
     let buffers = TestBuffers::new();
-    let mut data = TestRenderingData::default();
-    data.color_effects_control = ColorEffectsControl(0)
-        .with_target_1_mask(1 << 0) // BG0
-        .with_target_2_mask(1 << 1); // BG1
-    data.blend_coeffs = (8, 8);
-    data.brightness_coeff = 8;
+    let data = TestRenderingData {
+        color_effects_control: ColorEffectsControl(0)
+            .with_target_1_mask(1 << 0) // BG0
+            .with_target_2_mask(1 << 1), // BG1
+        blend_coeffs: (8, 8),
+        brightness_coeff: 8,
+        ..Default::default()
+    };
 
     let top_rgb = 0x3_F000; // B=63
     let bot_rgb = 0x0_003F; // R=63
@@ -314,11 +316,13 @@ fn color_effects_window_priority_and_avx2_parity() {
 #[test]
 fn objs_ignore_dispcnt_a_tile_base() {
     let buffers = TestBuffers::new();
-    let mut data = TestRenderingData::default();
-    data.control = Control(0)
-        .with_objs_enabled(true)
-        .with_a_tile_base_raw(3) // 0x30000 - BG only, must NOT affect OBJs
-        .with_obj_tile_1d_mapping(true);
+    let data = TestRenderingData {
+        control: Control(0)
+            .with_objs_enabled(true)
+            .with_a_tile_base_raw(3) // 0x30000 - BG only, must NOT affect OBJs
+            .with_obj_tile_1d_mapping(true),
+        ..Default::default()
+    };
 
     let mut vram = TestVram::<EngineA, { EngineA::BG_VRAM_LEN }, { EngineA::OBJ_VRAM_LEN }>::new();
     // Put pixel data at OBJ VRAM offset 0 (tile 0), and different data at 0x30000
@@ -349,10 +353,12 @@ fn objs_ignore_dispcnt_a_tile_base() {
 #[test]
 fn objs_2d_256_color_masks_tile_lsb() {
     let buffers = TestBuffers::new();
-    let mut data = TestRenderingData::default();
-    data.control = Control(0)
-        .with_objs_enabled(true)
-        .with_obj_tile_1d_mapping(false);
+    let data = TestRenderingData {
+        control: Control(0)
+            .with_objs_enabled(true)
+            .with_obj_tile_1d_mapping(false),
+        ..Default::default()
+    };
 
     let mut vram = TestVram::<EngineA, { EngineA::BG_VRAM_LEN }, { EngineA::OBJ_VRAM_LEN }>::new();
     vram.obj.write_le(0, 0x03u8); // tile 0
@@ -374,10 +380,12 @@ fn objs_2d_256_color_masks_tile_lsb() {
 #[test]
 fn direct_color_bitmap_objs_stride_and_x_offset() {
     let buffers = TestBuffers::new();
-    let mut data = TestRenderingData::default();
-    data.control = Control(0)
-        .with_objs_enabled(true)
-        .with_obj_bitmap_1d_mapping(true);
+    let data = TestRenderingData {
+        control: Control(0)
+            .with_objs_enabled(true)
+            .with_obj_bitmap_1d_mapping(true),
+        ..Default::default()
+    };
 
     let mut vram = TestVram::<EngineA, { EngineA::BG_VRAM_LEN }, { EngineA::OBJ_VRAM_LEN }>::new();
     // 16x16 bitmap OBJ (width_shift = 1, stride = 16 pixels = 32 bytes per row)

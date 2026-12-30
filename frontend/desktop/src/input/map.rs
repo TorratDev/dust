@@ -43,7 +43,6 @@ static ACTION_IDENTS: &[(Action, &str)] = &[
     (Action::FastForwardHold, "fast-forward-hold"),
     (Action::QuickSave, "quick-save"),
     (Action::QuickLoad, "quick-load"),
-    (Action::ReturnControlToAgent, "return-control-to-agent"),
 ];
 
 #[derive(Clone)]
@@ -119,10 +118,6 @@ fn default_hotkey_map() -> HashMap<Action, Option<Trigger>> {
         (
             Action::QuickLoad,
             Some(Trigger::KeyCode(KeyCode::F4.into())),
-        ),
-        (
-            Action::ReturnControlToAgent,
-            Some(Trigger::KeyCode(KeyCode::F9.into())),
         ),
     ]
     .into_iter()
