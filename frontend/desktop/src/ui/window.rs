@@ -158,11 +158,27 @@ impl GfxDevice {
 pub struct GfxSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    srgb_mode: SrgbMode,
     format_changed: bool,
     needs_rebuild: bool,
 }
 
 impl GfxSurface {
+    fn preferred_format(
+        capabilities: &wgpu::SurfaceCapabilities,
+        srgb_mode: SrgbMode,
+    ) -> wgpu::TextureFormat {
+        let preferred = *capabilities
+            .formats
+            .first()
+            .expect("couldn't get surface preferred format");
+        if srgb_mode == SrgbMode::Srgb {
+            preferred.add_srgb_suffix()
+        } else {
+            preferred.remove_srgb_suffix()
+        }
+    }
+
     fn new(window: &WinitWindow, gfx: &GfxDevice, srgb_mode: SrgbMode) -> Self {
         let surface = unsafe {
             gfx.instance.create_surface_unsafe(
@@ -176,17 +192,7 @@ impl GfxSurface {
         let capabilities = surface.get_capabilities(&gfx.adapter);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: {
-                let preferred = capabilities
-                    .formats
-                    .first()
-                    .expect("couldn't get surface preferred format");
-                if srgb_mode == SrgbMode::Srgb {
-                    preferred.add_srgb_suffix()
-                } else {
-                    preferred.remove_srgb_suffix()
-                }
-            },
+            format: Self::preferred_format(&capabilities, srgb_mode),
             width: size.width,
             height: size.height,
             present_mode: if capabilities
@@ -206,6 +212,7 @@ impl GfxSurface {
         GfxSurface {
             surface,
             config,
+            srgb_mode,
             format_changed: false,
             needs_rebuild: false,
         }
@@ -237,12 +244,8 @@ impl GfxSurface {
     }
 
     fn update_format_and_rebuild_swapchain(&mut self, gfx: &GfxDevice, size: PhysicalSize<u32>) {
-        let new_format = *self
-            .surface
-            .get_capabilities(&gfx.adapter)
-            .formats
-            .first()
-            .expect("couldn't get surface preferred format");
+        let new_format =
+            Self::preferred_format(&self.surface.get_capabilities(&gfx.adapter), self.srgb_mode);
         if new_format != self.config.format {
             self.config.format = new_format;
             self.format_changed = true;
@@ -798,13 +801,6 @@ impl Builder {
                     let delta_time = now - window.last_frame;
                     window.last_frame = now;
 
-                    if window.gfx_surface.format_changed {
-                        window.imgui_gfx.change_swapchain_format(
-                            &window.gfx_device.device,
-                            window.gfx_surface.config.format,
-                        );
-                    }
-
                     let io = imgui.io_mut();
                     io.update_delta_time(delta_time);
                     window
@@ -820,6 +816,14 @@ impl Builder {
                     let frame = window
                         .gfx_surface
                         .start_frame(&window.gfx_device, window.window.inner_size());
+
+                    if window.gfx_surface.format_changed {
+                        window.imgui_gfx.change_swapchain_format(
+                            &window.gfx_device.device,
+                            window.gfx_surface.config.format,
+                        );
+                    }
+
                     let mut encoder = window
                         .gfx_device
                         .device
