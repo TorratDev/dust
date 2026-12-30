@@ -459,6 +459,19 @@ fn build_emu<E: cpu::Engine>(emu_builder: emu::Builder, engine: E) -> Option<emu
     }
 }
 
+// Keep the channel open until the UI stops the emulator, so cleanup messages don't panic.
+fn notify_stopped_and_wait_for_stop(
+    to_ui: &crossbeam_channel::Sender<Notification>,
+    from_ui: &crossbeam_channel::Receiver<Message>,
+) {
+    let _ = to_ui.send(Notification::Stopped);
+    for message in from_ui {
+        if let Message::Stop = message {
+            break;
+        }
+    }
+}
+
 pub struct LaunchData {
     pub sys_files: SysFiles,
     pub ds_slot: Option<DsSlot>,
@@ -619,6 +632,7 @@ pub(super) fn run(
     }
 
     let Some(emu) = build_emu(emu_builder, Interpreter) else {
+        notify_stopped_and_wait_for_stop(&to_ui, &from_ui);
         return frame_tx;
     };
     let output = Rc::new(RefCell::new(Output::new(
@@ -924,7 +938,9 @@ pub(super) fn run(
             if let Some(rebuilt) = rebuilt {
                 emu = rebuilt;
             } else {
-                return output.borrow_mut().take_frame_tx();
+                let frame_tx = output.borrow_mut().take_frame_tx();
+                notify_stopped_and_wait_for_stop(&to_ui, &from_ui);
+                return frame_tx;
             };
         }
 
@@ -1018,4 +1034,27 @@ pub(super) fn run(
 
     let frame_tx = output.borrow_mut().take_frame_tx();
     frame_tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{notify_stopped_and_wait_for_stop, Message, Notification};
+    use std::time::Duration;
+
+    #[test]
+    fn failed_startup_notifies_ui_and_survives_until_stop() {
+        let (to_ui, from_emu) = crossbeam_channel::unbounded();
+        let (to_emu, from_ui) = crossbeam_channel::unbounded();
+        let thread = std::thread::spawn(move || {
+            notify_stopped_and_wait_for_stop(&to_ui, &from_ui);
+        });
+
+        assert!(matches!(
+            from_emu.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Notification::Stopped
+        ));
+        assert!(to_emu.send(Message::Stop).is_ok());
+        thread.join().unwrap();
+        assert!(to_emu.send(Message::Stop).is_err());
+    }
 }
