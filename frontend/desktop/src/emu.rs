@@ -448,10 +448,10 @@ fn build_emu<E: cpu::Engine>(emu_builder: emu::Builder, engine: E) -> Option<emu
                     unreachable!("Invalid DS slot ROM file size")
                 }
             },
-            emu::BuildError::RomNeedsDecryptionButNoBiosProvided => {
+            emu::BuildError::RomDecryptionFailed => {
                 error!(
                     "Emulator error",
-                    "Couldn't start emulator: ROM needs decryption but no BIOS provided."
+                    "Couldn't start emulator: ROM secure area decryption failed."
                 );
                 None
             }

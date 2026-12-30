@@ -186,7 +186,7 @@ pub enum BuildError {
     MissingRom,
     MissingSysFiles,
     RomCreation(ds_slot::rom::normal::CreationError),
-    RomNeedsDecryptionButNoBiosProvided,
+    RomDecryptionFailed,
 }
 
 impl Builder {
@@ -263,7 +263,7 @@ impl Builder {
 
         ds_rom
             .setup(self.direct_boot)
-            .map_err(|()| BuildError::RomNeedsDecryptionButNoBiosProvided)?;
+            .map_err(|()| BuildError::RomDecryptionFailed)?;
 
         let (global_engine_data, arm7_engine_data, arm9_engine_data) = engine.into_data();
         let mut arm7 = Arm7::new(
