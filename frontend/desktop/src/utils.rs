@@ -5,14 +5,8 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     str,
-    sync::{
-        atomic::AtomicBool,
-        LazyLock,
-    },
+    sync::LazyLock,
 };
-
-/// When set, warning/error dialogs print to stderr instead of blocking on `rfd`.
-pub static BENCH_MODE: AtomicBool = AtomicBool::new(false);
 
 macro_rules! style {
     ($ui: expr, $ident: ident) => {
@@ -32,63 +26,43 @@ macro_rules! format_list {
 }
 
 macro_rules! warning {
-    (yes_no, $title: expr, $($desc: tt)*) => {{
-        if $crate::utils::BENCH_MODE.load(std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("warning: {}: {}", $title, format!($($desc)*));
-            false
-        } else {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Warning)
-                .set_title($title)
-                .set_description(&format!($($desc)*))
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show()
-                == rfd::MessageDialogResult::Yes
-        }
-    }};
-    ($title: expr, $($desc: tt)*) => {{
-        if $crate::utils::BENCH_MODE.load(std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("warning: {}: {}", $title, format!($($desc)*));
-            rfd::MessageDialogResult::Ok
-        } else {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Warning)
-                .set_title($title)
-                .set_description(&format!($($desc)*))
-                .set_buttons(rfd::MessageButtons::Ok)
-                .show()
-        }
-    }};
+    (yes_no, $title: expr, $($desc: tt)*) => {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title($title)
+            .set_description(&format!($($desc)*))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+        == rfd::MessageDialogResult::Yes
+    };
+    ($title: expr, $($desc: tt)*) => {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title($title)
+            .set_description(&format!($($desc)*))
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show()
+    };
 }
 
 macro_rules! error {
-    (yes_no, $title: expr, $($desc: tt)*) => {{
-        if $crate::utils::BENCH_MODE.load(std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("error: {}: {}", $title, format!($($desc)*));
-            false
-        } else {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title($title)
-                .set_description(&format!($($desc)*))
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show()
-                == rfd::MessageDialogResult::Yes
-        }
-    }};
-    ($title: expr, $($desc: tt)*) => {{
-        if $crate::utils::BENCH_MODE.load(std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("error: {}: {}", $title, format!($($desc)*));
-            rfd::MessageDialogResult::Ok
-        } else {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title($title)
-                .set_description(&format!($($desc)*))
-                .set_buttons(rfd::MessageButtons::Ok)
-                .show()
-        }
-    }};
+    (yes_no, $title: expr, $($desc: tt)*) => {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title($title)
+            .set_description(&format!($($desc)*))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+        == rfd::MessageDialogResult::Yes
+    };
+    ($title: expr, $($desc: tt)*) => {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title($title)
+            .set_description(&format!($($desc)*))
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show()
+    };
 }
 
 pub struct BaseDirs {

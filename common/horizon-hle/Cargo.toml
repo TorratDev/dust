@@ -1,9 +1,0 @@
-[package]
-name = "horizon-hle"
-version = "0.0.0"
-edition = "2021"
-publish = false
-
-[dependencies]
-ahash = "0.8"
-bitflags = "2.6"

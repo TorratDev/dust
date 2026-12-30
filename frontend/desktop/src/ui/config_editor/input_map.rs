@@ -98,7 +98,6 @@ static ACTIONS: &[(Action, &str)] = &[
     (Action::ToggleFullWindowScreen, "Toggle full-window screen"),
     (Action::QuickSave, "Quick save"),
     (Action::QuickLoad, "Quick load"),
-    (Action::ReturnControlToAgent, "Return control to agent"),
 ];
 
 type InputMap = config::Overridable<Map, GlobalMap, Map, ()>;

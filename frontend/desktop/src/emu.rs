@@ -1,4 +1,4 @@
-pub mod agent_host;
+pub mod host;
 #[cfg(feature = "dldi")]
 mod dldi;
 pub mod ds_slot_rom;
@@ -10,7 +10,7 @@ pub mod soft_renderer_3d;
 #[cfg(feature = "debug-views")]
 use super::debug_views;
 use crate::{audio, config::SysFiles, game_db::SaveType, input, FrameData};
-use agent_host::Host;
+use host::Host;
 use ds_slot_rom::DsSlotRom;
 #[cfg(feature = "xq-audio")]
 use dust_core::audio::{Audio, ChannelInterpMethod as AudioChannelInterpMethod};
@@ -35,7 +35,6 @@ use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::{
     cell::RefCell,
-    collections::VecDeque,
     fs::{self, File},
     hint,
     io::{self, Read},
@@ -51,8 +50,7 @@ use std::{
 const FRAME_BASE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 const FPS_CALC_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Where emulated frames go: the UI's triple buffer, paced to the framerate limit. The emulation
-/// loop and agent steps (which show their frames as they run, see `agent_host`) share it.
+/// Where emulated frames go: the UI's triple buffer, paced to the framerate limit.
 pub struct Output {
     frame_tx: Option<triple_buffer::Sender<FrameData>>,
     pub renderer_2d_is_accel: bool,
@@ -65,8 +63,6 @@ pub struct Output {
     fps: f32,
     /// Frames sent to the UI so far.
     pub presented: u64,
-    /// Benchmark mode: present every emulated frame regardless of the 60 Hz limiter.
-    pub bench_uncapped: bool,
 }
 
 impl Output {
@@ -74,7 +70,6 @@ impl Output {
         frame_tx: triple_buffer::Sender<FrameData>,
         renderer_2d_is_accel: bool,
         frame_interval: Option<Duration>,
-        bench_uncapped: bool,
     ) -> Self {
         let now = Instant::now();
         Output {
@@ -87,7 +82,6 @@ impl Output {
             last_fps_calc_time: now,
             fps: 0.0,
             presented: 0,
-            bench_uncapped,
         }
     }
 
@@ -96,20 +90,9 @@ impl Output {
         self.frame_tx.as_mut().unwrap().current()
     }
 
-    /// Fills in a frame with `framebuffer` (unless the 2D renderer draws to the window itself) and
-    /// sends it.
-    #[cfg(feature = "agent-server")]
-    pub fn present(&mut self, framebuffer: &Framebuffer) {
-        if !self.renderer_2d_is_accel {
-            self.frame().copy_from_ds_framebuffer(framebuffer);
-        }
-        self.finish_frame();
-    }
-
     pub fn should_present(&self) -> bool {
-        self.bench_uncapped
-            || self.frame_interval
-                .is_some_and(|interval| interval >= FRAME_BASE_INTERVAL)
+        self.frame_interval
+            .is_some_and(|interval| interval >= FRAME_BASE_INTERVAL)
             || self.last_present_time.elapsed() >= FRAME_BASE_INTERVAL
     }
 
@@ -138,7 +121,6 @@ impl Output {
         let fps = self.fps;
         let frame_tx = self.frame_tx.as_mut().unwrap();
         frame_tx.current().fps = fps;
-        frame_tx.current().presented = self.presented;
         frame_tx.finish();
     }
 
@@ -253,15 +235,6 @@ pub enum Message {
 
     #[cfg(feature = "gdb-server")]
     ToggleGdbServer(Option<SocketAddr>),
-
-    #[cfg(feature = "agent-server")]
-    UpdateAgentControl(agent_host::Control),
-    /// Ends the agent's help request, if any.
-    #[cfg(feature = "agent-server")]
-    ReturnControlToAgent,
-    /// The agent server was started (with the link to serve) or stopped while the game runs.
-    #[cfg(feature = "agent-server")]
-    LinkAgent(Option<agent_host::Link>),
 }
 
 pub enum Notification {
@@ -272,22 +245,6 @@ pub enum Notification {
     RtcTimeOffsetSecondsUpdated(i64),
     SavestateCreated(String, Savestate),
     SavestateFailed(String),
-
-    /// The agent asked for help (the reason); the human has control until they hand it back.
-    #[cfg(feature = "agent-server")]
-    AgentHelpRequested(String),
-    /// Control was handed back to the agent.
-    #[cfg(feature = "agent-server")]
-    AgentControlReturned,
-    /// The control mode changed through the agent API or a hand-back.
-    #[cfg(feature = "agent-server")]
-    AgentControlChanged(agent_host::Control),
-    /// An agent reads or changes the settings; the UI handles it and calls the reply.
-    #[cfg(feature = "agent-server")]
-    AgentConfig(agent_host::ConfigRequest, agent_host::ConfigReply),
-    /// The agent saved state files or loaded states (for the savestate editor).
-    #[cfg(feature = "agent-server")]
-    AgentStates(Vec<agent_host::StateEvent>),
 }
 
 #[cfg(feature = "debug-views")]
@@ -502,121 +459,14 @@ fn build_emu<E: cpu::Engine>(emu_builder: emu::Builder, engine: E) -> Option<emu
     }
 }
 
-#[allow(dead_code)]
-pub enum ConsoleBackend {
-    Ds(Host),
-    #[cfg(feature = "3ds")]
-    Ctr(Box<dyn emu_api::ConsoleCore + Send>),
-    #[cfg(feature = "switch")]
-    Nx(Box<dyn emu_api::ConsoleCore + Send>),
-}
-
-#[allow(dead_code)]
-impl ConsoleBackend {
-    pub fn console_kind(&self) -> emu_api::ConsoleKind {
-        match self {
-            ConsoleBackend::Ds(_) => emu_api::ConsoleKind::Ds,
-            #[cfg(feature = "3ds")]
-            ConsoleBackend::Ctr(_) => emu_api::ConsoleKind::Ctr,
-            #[cfg(feature = "switch")]
-            ConsoleBackend::Nx(_) => emu_api::ConsoleKind::Nx,
-        }
-    }
-
-    pub fn as_ds(&self) -> Option<&Host> {
-        match self {
-            ConsoleBackend::Ds(host) => Some(host),
-            #[cfg(any(feature = "3ds", feature = "switch"))]
-            _ => None,
-        }
-    }
-
-    pub fn as_ds_mut(&mut self) -> Option<&mut Host> {
-        match self {
-            ConsoleBackend::Ds(host) => Some(host),
-            #[cfg(any(feature = "3ds", feature = "switch"))]
-            _ => None,
-        }
-    }
-}
-
-#[cfg(any(feature = "3ds", feature = "switch"))]
-pub struct StubConsoleCore {
-    kind: emu_api::ConsoleKind,
-    layout: emu_api::ScreenLayout,
-    metadata: Option<emu_api::RomMetadata>,
-}
-
-#[cfg(any(feature = "3ds", feature = "switch"))]
-impl StubConsoleCore {
-    pub fn new(kind: emu_api::ConsoleKind, metadata: Option<emu_api::RomMetadata>) -> Self {
-        StubConsoleCore {
-            kind,
-            layout: emu_api::ScreenLayout::for_console(kind),
-            metadata,
-        }
-    }
-}
-
-#[cfg(any(feature = "3ds", feature = "switch"))]
-impl emu_api::ConsoleCore for StubConsoleCore {
-    fn console_kind(&self) -> emu_api::ConsoleKind {
-        self.kind
-    }
-
-    fn screen_layout(&self) -> emu_api::ScreenLayout {
-        self.layout
-    }
-
-    fn set_input(&mut self, _input: &emu_api::InputState) {}
-
-    fn run_frame(&mut self, fb: &mut emu_api::FrameBuffer) -> emu_api::CoreResult<emu_api::FrameOutcome> {
-        if fb.layout != self.layout {
-            fb.resize(self.layout);
-        }
-        fb.clear();
-        Ok(emu_api::FrameOutcome::Finished)
-    }
-
-    fn reset(&mut self) -> emu_api::CoreResult<()> {
-        Ok(())
-    }
-
-    fn save_state(&mut self) -> emu_api::CoreResult<Vec<u8>> {
-        Err(emu_api::CoreError::Unsupported(format!(
-            "{} savestates are not implemented yet",
-            self.kind.display_name()
-        )))
-    }
-
-    fn load_state(&mut self, _data: &[u8]) -> emu_api::CoreResult<()> {
-        Err(emu_api::CoreError::Unsupported(format!(
-            "{} savestates are not implemented yet",
-            self.kind.display_name()
-        )))
-    }
-
-    fn rom_metadata(&self) -> Option<&emu_api::RomMetadata> {
-        self.metadata.as_ref()
-    }
-}
-
 pub struct LaunchData {
     pub sys_files: SysFiles,
     pub ds_slot: Option<DsSlot>,
-    #[cfg(any(feature = "3ds", feature = "switch"))]
-    pub non_ds_rom: Option<(emu_api::ConsoleKind, PathBuf)>,
     #[cfg(feature = "dldi")]
     pub dldi: Option<Dldi>,
 
     pub model: Model,
     pub skip_firmware: bool,
-    #[cfg(feature = "jit")]
-    pub use_jit: bool,
-    #[cfg(feature = "blood-core")]
-    pub use_blood_core: bool,
-    #[cfg(feature = "blood-core")]
-    pub ds_slot_rom_path: Option<PathBuf>,
 
     pub save_path: Option<PathBuf>,
     pub save_interval_ms: f32,
@@ -631,7 +481,6 @@ pub struct LaunchData {
 
     pub framerate_ratio_limit: Option<f32>,
     pub paused_framerate_limit: f32,
-    pub bench_uncapped: bool,
 
     pub sync_to_audio: bool,
     pub audio_muted: bool,
@@ -647,320 +496,22 @@ pub struct LaunchData {
     pub renderer_2d: Box<dyn engine_2d::Renderer + Send>,
     pub renderer_3d_tx: Box<dyn engine_3d::RendererTx + Send>,
 
-    /// Exposes the emulator to the GUI's agent server, when it's on.
-    #[cfg(feature = "agent-server")]
-    pub agent: Option<agent_host::Link>,
-    /// The game's title (the ROM's file name), for the agent session when the ROM header has none.
-    #[cfg(feature = "agent-server")]
-    pub game_title: String,
-
     #[cfg(feature = "logging")]
     pub logger: slog::Logger,
-}
-
-fn bench_input_changes(frame: u64) -> input::Changes {
-    use dust_core::emu::input::Keys;
-    let key = |f: u64| match f % 8 {
-        0 => Keys::A,
-        1 => Keys::B,
-        2 => Keys::SELECT,
-        3 => Keys::START,
-        4 => Keys::RIGHT,
-        5 => Keys::LEFT,
-        6 => Keys::UP,
-        _ => Keys::DOWN,
-    };
-    input::Changes {
-        pressed: key(frame),
-        released: if frame == 0 { Keys::empty() } else { key(frame - 1) },
-        touch_pos: None,
-    }
-}
-
-fn make_audio_backend(
-    audio_tx_data: &Option<audio::output::SenderData>,
-    muted: bool,
-    sync: bool,
-) -> Box<dyn dust_core::audio::Backend> {
-    if !muted {
-        if let Some(data) = audio_tx_data {
-            return Box::new(audio::output::Sender::new(data, sync));
-        }
-    }
-    Box::new(DummyAudioBackend)
-}
-
-trait DsHost: std::ops::DerefMut<Target = emu::Emu<Self::Engine>> + Sized {
-    type Engine: cpu::Engine;
-
-    fn new_engine() -> Self::Engine;
-    fn update_input(&mut self, changes: input::Changes);
-    fn poll_agent(&mut self) -> bool;
-    fn wait_for_agent(&mut self, timeout: Duration) -> bool;
-    fn framebuffer(&self) -> &Framebuffer;
-    fn agent_paused(&self) -> bool;
-    #[cfg(feature = "gdb-server")]
-    fn restore_agent_hooks(&mut self);
-    #[cfg(all(feature = "agent-server", feature = "gdb-server"))]
-    fn take_foreign_stops(&mut self) -> Vec<agent_host::ForeignStop>;
-    #[cfg(feature = "agent-server")]
-    fn take_state_events(&mut self) -> Vec<agent_host::StateEvent>;
-    #[cfg(feature = "agent-server")]
-    fn set_control(&mut self, control: agent_host::Control);
-    #[cfg(feature = "agent-server")]
-    fn take_control_change(&mut self) -> Option<agent_host::Control>;
-    #[cfg(feature = "agent-server")]
-    fn take_help_request(&mut self) -> Option<String>;
-    #[cfg(feature = "agent-server")]
-    fn return_control(&mut self) -> bool;
-    #[cfg(feature = "agent-server")]
-    fn set_link(&mut self, link: Option<agent_host::Link>);
-    #[cfg(not(feature = "gdb-server"))]
-    fn run_frame(&mut self) -> RunOutput;
-    #[cfg(feature = "gdb-server")]
-    fn run_frame_with(
-        &mut self,
-        run: impl FnMut(&mut emu::Emu<Self::Engine>) -> RunOutput,
-    ) -> RunOutput;
-    fn rebuild(
-        self,
-        rebuild: impl FnOnce(emu::Emu<Self::Engine>) -> Option<emu::Emu<Self::Engine>>,
-    ) -> Option<Self>;
-}
-
-impl DsHost for Host {
-    type Engine = Interpreter;
-
-    fn new_engine() -> Self::Engine {
-        Interpreter
-    }
-
-    fn update_input(&mut self, changes: input::Changes) {
-        Host::update_input(self, changes);
-    }
-
-    fn poll_agent(&mut self) -> bool {
-        Host::poll_agent(self)
-    }
-
-    fn wait_for_agent(&mut self, timeout: Duration) -> bool {
-        Host::wait_for_agent(self, timeout)
-    }
-
-    fn framebuffer(&self) -> &Framebuffer {
-        Host::framebuffer(self)
-    }
-
-    fn agent_paused(&self) -> bool {
-        Host::agent_paused(self)
-    }
-
-    #[cfg(feature = "gdb-server")]
-    fn restore_agent_hooks(&mut self) {
-        Host::restore_agent_hooks(self);
-    }
-
-    #[cfg(all(feature = "agent-server", feature = "gdb-server"))]
-    fn take_foreign_stops(&mut self) -> Vec<agent_host::ForeignStop> {
-        Host::take_foreign_stops(self)
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn take_state_events(&mut self) -> Vec<agent_host::StateEvent> {
-        Host::take_state_events(self)
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn set_control(&mut self, control: agent_host::Control) {
-        Host::set_control(self, control);
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn take_control_change(&mut self) -> Option<agent_host::Control> {
-        Host::take_control_change(self)
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn take_help_request(&mut self) -> Option<String> {
-        Host::take_help_request(self)
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn return_control(&mut self) -> bool {
-        Host::return_control(self)
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn set_link(&mut self, link: Option<agent_host::Link>) {
-        Host::set_link(self, link);
-    }
-
-    #[cfg(not(feature = "gdb-server"))]
-    fn run_frame(&mut self) -> RunOutput {
-        Host::run_frame(self)
-    }
-
-    #[cfg(feature = "gdb-server")]
-    fn run_frame_with(
-        &mut self,
-        run: impl FnMut(&mut emu::Emu<Self::Engine>) -> RunOutput,
-    ) -> RunOutput {
-        Host::run_frame_with(self, run)
-    }
-
-    fn rebuild(
-        self,
-        rebuild: impl FnOnce(emu::Emu<Self::Engine>) -> Option<emu::Emu<Self::Engine>>,
-    ) -> Option<Self> {
-        Host::rebuild(self, rebuild)
-    }
-}
-
-#[cfg(feature = "jit")]
-struct JitHost(emu::Emu<cpu::jit::Jit>);
-
-#[cfg(feature = "jit")]
-impl std::ops::Deref for JitHost {
-    type Target = emu::Emu<cpu::jit::Jit>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-#[cfg(feature = "jit")]
-impl std::ops::DerefMut for JitHost {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-#[cfg(feature = "jit")]
-impl DsHost for JitHost {
-    type Engine = cpu::jit::Jit;
-
-    fn new_engine() -> Self::Engine {
-        cpu::jit::Jit
-    }
-
-    fn update_input(&mut self, changes: input::Changes) {
-        let lid = input::LID_CLOSED;
-        self.0.press_keys(changes.pressed - lid);
-        self.0.release_keys(changes.released - lid);
-        // The lid's bit is set while it's closed: "releasing" it closes the lid.
-        if changes.pressed.contains(lid) {
-            self.0.release_keys(lid);
-        } else if changes.released.contains(lid) {
-            self.0.press_keys(lid);
-        }
-        if let Some(new_touch_pos) = changes.touch_pos {
-            if let Some(touch_pos) = new_touch_pos {
-                self.0.set_touch_pos(touch_pos);
-            } else {
-                self.0.end_touch();
-            }
-        }
-    }
-
-    fn poll_agent(&mut self) -> bool {
-        false
-    }
-
-    fn wait_for_agent(&mut self, timeout: Duration) -> bool {
-        sleep(timeout)
-    }
-
-    fn framebuffer(&self) -> &Framebuffer {
-        self.0.gpu.renderer_2d().framebuffer()
-    }
-
-    fn agent_paused(&self) -> bool {
-        false
-    }
-
-    #[cfg(feature = "gdb-server")]
-    fn restore_agent_hooks(&mut self) {}
-
-    #[cfg(all(feature = "agent-server", feature = "gdb-server"))]
-    fn take_foreign_stops(&mut self) -> Vec<agent_host::ForeignStop> {
-        Vec::new()
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn take_state_events(&mut self) -> Vec<agent_host::StateEvent> {
-        Vec::new()
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn set_control(&mut self, _control: agent_host::Control) {}
-
-    #[cfg(feature = "agent-server")]
-    fn take_control_change(&mut self) -> Option<agent_host::Control> {
-        None
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn take_help_request(&mut self) -> Option<String> {
-        None
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn return_control(&mut self) -> bool {
-        false
-    }
-
-    #[cfg(feature = "agent-server")]
-    fn set_link(&mut self, link: Option<agent_host::Link>) {
-        if link.is_some() {
-            warning!(
-                "Agent server unavailable",
-                "The agent server requires the interpreter CPU engine; ignoring link request \
-                 while JIT is enabled."
-            );
-        }
-    }
-
-    #[cfg(not(feature = "gdb-server"))]
-    fn run_frame(&mut self) -> RunOutput {
-        self.0.run()
-    }
-
-    #[cfg(feature = "gdb-server")]
-    fn run_frame_with(
-        &mut self,
-        mut run: impl FnMut(&mut emu::Emu<Self::Engine>) -> RunOutput,
-    ) -> RunOutput {
-        run(&mut self.0)
-    }
-
-    fn rebuild(
-        self,
-        rebuild: impl FnOnce(emu::Emu<Self::Engine>) -> Option<emu::Emu<Self::Engine>>,
-    ) -> Option<Self> {
-        rebuild(self.0).map(JitHost)
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     LaunchData {
-        mut sys_files,
+        sys_files,
         ds_slot,
-        #[cfg(any(feature = "3ds", feature = "switch"))]
-        non_ds_rom,
         #[cfg(feature = "dldi")]
         dldi,
 
         model,
         skip_firmware,
-        #[cfg(feature = "jit")]
-        use_jit,
-        #[cfg(feature = "blood-core")]
-        use_blood_core,
-        #[cfg(feature = "blood-core")]
-        ds_slot_rom_path,
 
-        save_path,
+        mut save_path,
         save_interval_ms,
 
         shared_state,
@@ -973,80 +524,42 @@ pub(super) fn run(
 
         framerate_ratio_limit,
         paused_framerate_limit,
-        bench_uncapped,
 
-        sync_to_audio,
-        audio_muted,
+        mut sync_to_audio,
+        mut audio_muted,
         audio_sample_chunk_size,
         #[cfg(feature = "xq-audio")]
         audio_custom_sample_rate,
         #[cfg(feature = "xq-audio")]
         audio_channel_interp_method,
 
-        rtc_time_offset_seconds,
+        mut rtc_time_offset_seconds,
 
         renderer_2d_is_accel,
         renderer_2d,
         renderer_3d_tx,
 
-        #[cfg(feature = "agent-server")]
-        agent,
-        #[cfg(feature = "agent-server")]
-        game_title,
-
         #[cfg(feature = "logging")]
         logger,
     }: LaunchData,
 ) -> triple_buffer::Sender<FrameData> {
-    // dust-core can have logging enabled by another crate in the same build (such as dust-agent)
-    // while this one doesn't log; its diagnostics are discarded then.
+    // dust-core can have logging enabled by another crate in the same build while this one doesn't
+    // log; its diagnostics are discarded then.
     #[cfg(all(core_log, not(feature = "logging")))]
     let logger = slog::Logger::root(slog::Discard, slog::o!());
 
-    #[cfg(any(feature = "3ds", feature = "switch"))]
-    if let Some((kind, rom_path)) = non_ds_rom {
-        return run_non_ds(
-            kind,
-            rom_path,
-            #[cfg(feature = "blood-core")]
-            use_blood_core,
-            shared_state,
-            from_ui,
-            to_ui,
-            frame_tx,
-            framerate_ratio_limit,
-            paused_framerate_limit,
-            bench_uncapped,
-            #[cfg(all(feature = "blood-core", feature = "logging"))]
-            logger,
-        );
-    }
-
-    #[cfg(feature = "blood-core")]
-    if blood_core_requested(use_blood_core) {
-        if let Some(rom_path) = ds_slot_rom_path.as_deref() {
-            if let Some(core) = try_load_blood_core(emu_api::ConsoleKind::Ds, rom_path) {
-                return run_blood_core(
-                    core,
-                    shared_state,
-                    from_ui,
-                    to_ui,
-                    frame_tx,
-                    framerate_ratio_limit,
-                    paused_framerate_limit,
-                    bench_uncapped,
-                    #[cfg(feature = "logging")]
-                    logger,
-                );
-            }
-        }
+    macro_rules! notif {
+        ($value: expr) => {
+            to_ui
+                .send($value)
+                .expect("couldn't send notification to UI thread");
+        };
     }
 
     let firmware_flash = Flash::new(
         SaveContents::Existing(
             sys_files
                 .firmware
-                .take()
                 .unwrap_or_else(|| firmware::default(model)),
         ),
         firmware::id_for_model(model),
@@ -1063,11 +576,20 @@ pub(super) fn run(
         &logger,
     );
 
+    let audio_backend = |muted: bool, sync: bool| -> Box<dyn dust_core::audio::Backend> {
+        if !muted {
+            if let Some(data) = &audio_tx_data {
+                return Box::new(audio::output::Sender::new(data, sync));
+            }
+        }
+        Box::new(DummyAudioBackend)
+    };
+
     let mut emu_builder = emu::Builder::new(
         firmware_flash,
         ds_slot_rom,
         ds_slot_spi,
-        make_audio_backend(&audio_tx_data, audio_muted, sync_to_audio),
+        audio_backend(audio_muted, sync_to_audio),
         mic_rx.map(|mic_rx| Box::new(mic_rx) as Box<dyn spi::tsc::MicBackend>),
         Box::new(rtc::Backend::new(rtc_time_offset_seconds)),
         renderer_2d,
@@ -1096,140 +618,20 @@ pub(super) fn run(
         emu_builder.audio_channel_interp_method = audio_channel_interp_method;
     }
 
+    let Some(emu) = build_emu(emu_builder, Interpreter) else {
+        return frame_tx;
+    };
     let output = Rc::new(RefCell::new(Output::new(
         frame_tx,
         renderer_2d_is_accel,
         framerate_ratio_limit.map(|value| FRAME_BASE_INTERVAL.div_f32(value)),
-        bench_uncapped,
     )));
-    // Messages an agent step took from the channel to look for input and stops; handled first.
-    let deferred_messages = Rc::new(RefCell::new(VecDeque::new()));
     #[cfg(feature = "gdb-server")]
     let gdb_server: Rc<RefCell<Option<gdb_server::GdbServer>>> = Rc::new(RefCell::new(None));
 
-    #[cfg(feature = "jit")]
-    let use_jit = {
-        #[cfg(feature = "agent-server")]
-        if use_jit && agent.is_some() {
-            warning!(
-                "JIT disabled",
-                "The agent server requires the interpreter CPU engine; falling back to the \
-                 interpreter."
-            );
-            false
-        } else {
-            use_jit
-        }
-        #[cfg(not(feature = "agent-server"))]
-        use_jit
-    };
-
-    #[cfg(feature = "jit")]
-    if use_jit {
-        let Some(emu) = build_emu(emu_builder, cpu::jit::Jit) else {
-            return output.borrow_mut().take_frame_tx();
-        };
-        return run_ds_loop(
-            JitHost(emu),
-            sys_files,
-            model,
-            skip_firmware,
-            save_path,
-            save_interval_ms,
-            shared_state,
-            from_ui,
-            to_ui,
-            output,
-            deferred_messages,
-            #[cfg(feature = "gdb-server")]
-            gdb_server,
-            audio_tx_data,
-            paused_framerate_limit,
-            sync_to_audio,
-            audio_muted,
-            rtc_time_offset_seconds,
-            #[cfg(any(feature = "logging", core_log))]
-            logger,
-        );
-    }
-
-    let Some(emu) = build_emu(emu_builder, Interpreter) else {
-        return output.borrow_mut().take_frame_tx();
-    };
-    let emu = Host::new(
-        emu,
-        #[cfg(feature = "agent-server")]
-        game_title,
-        #[cfg(feature = "agent-server")]
-        agent,
-        #[cfg(feature = "agent-server")]
-        to_ui.clone(),
-        #[cfg(feature = "agent-server")]
-        agent_host::GuiStepHost {
-            output: Rc::clone(&output),
-            from_ui: from_ui.clone(),
-            deferred_messages: Rc::clone(&deferred_messages),
-            stopping: false,
-            #[cfg(feature = "gdb-server")]
-            gdb_server: Rc::clone(&gdb_server),
-        },
-    );
-
-    run_ds_loop(
-        emu,
-        sys_files,
-        model,
-        skip_firmware,
-        save_path,
-        save_interval_ms,
-        shared_state,
-        from_ui,
-        to_ui,
-        output,
-        deferred_messages,
-        #[cfg(feature = "gdb-server")]
-        gdb_server,
-        audio_tx_data,
-        paused_framerate_limit,
-        sync_to_audio,
-        audio_muted,
-        rtc_time_offset_seconds,
-        #[cfg(any(feature = "logging", core_log))]
-        logger,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_ds_loop<H: DsHost>(
-    mut emu: H,
-    sys_files: SysFiles,
-    model: Model,
-    skip_firmware: bool,
-    mut save_path: Option<PathBuf>,
-    save_interval_ms: f32,
-    shared_state: Arc<SharedState>,
-    from_ui: crossbeam_channel::Receiver<Message>,
-    to_ui: crossbeam_channel::Sender<Notification>,
-    output: Rc<RefCell<Output>>,
-    deferred_messages: Rc<RefCell<VecDeque<Message>>>,
-    #[cfg(feature = "gdb-server")] gdb_server: Rc<RefCell<Option<gdb_server::GdbServer>>>,
-    audio_tx_data: Option<audio::output::SenderData>,
-    paused_framerate_limit: f32,
-    mut sync_to_audio: bool,
-    mut audio_muted: bool,
-    mut rtc_time_offset_seconds: i64,
-    #[cfg(any(feature = "logging", core_log))] logger: slog::Logger,
-) -> triple_buffer::Sender<FrameData> {
-    macro_rules! notif {
-        ($value: expr) => {
-            to_ui
-                .send($value)
-                .expect("couldn't send notification to UI thread");
-        };
-    }
+    let mut emu = Host::new(emu);
 
     let mut paused_frame_interval = Duration::from_secs(1).div_f32(paused_framerate_limit);
-    let mut bench_frame: u64 = 0u64;
 
     let mut save_interval = Duration::from_secs_f32(save_interval_ms);
     let mut last_save_flush_time = Instant::now();
@@ -1256,8 +658,7 @@ fn run_ds_loop<H: DsHost>(
     'run_loop: loop {
         let mut reset_triggered = false;
 
-        let deferred: Vec<_> = deferred_messages.borrow_mut().drain(..).collect();
-        for message in deferred.into_iter().chain(from_ui.try_iter()) {
+        for message in from_ui.try_iter() {
             match message {
                 Message::UpdateInput(changes) => {
                     emu.update_input(changes);
@@ -1409,14 +810,12 @@ fn run_ds_loop<H: DsHost>(
 
                 Message::UpdateSyncToAudio(value) => {
                     sync_to_audio = value;
-                    emu.audio.backend =
-                        make_audio_backend(&audio_tx_data, audio_muted, sync_to_audio);
+                    emu.audio.backend = audio_backend(audio_muted, sync_to_audio);
                 }
 
                 Message::UpdateAudioMuted(value) => {
                     audio_muted = value;
-                    emu.audio.backend =
-                        make_audio_backend(&audio_tx_data, audio_muted, sync_to_audio);
+                    emu.audio.backend = audio_backend(audio_muted, sync_to_audio);
                 }
 
                 Message::UpdateAudioSampleChunkSize(value) => {
@@ -1443,23 +842,6 @@ fn run_ds_loop<H: DsHost>(
                     // TODO
                 }
 
-                #[cfg(feature = "agent-server")]
-                Message::UpdateAgentControl(control) => {
-                    emu.set_control(control);
-                }
-
-                #[cfg(feature = "agent-server")]
-                Message::ReturnControlToAgent => {
-                    if emu.return_control() {
-                        notif!(Notification::AgentControlReturned);
-                    }
-                }
-
-                #[cfg(feature = "agent-server")]
-                Message::LinkAgent(link) => {
-                    emu.set_link(link);
-                }
-
                 #[cfg(feature = "gdb-server")]
                 Message::ToggleGdbServer(addr) => {
                     let mut gdb_server = gdb_server.borrow_mut();
@@ -1484,7 +866,6 @@ fn run_ds_loop<H: DsHost>(
                             }
                         } else {
                             gdb_server.take().unwrap().detach(&mut *emu);
-                            emu.restore_agent_hooks();
                         }
                         shared_state
                             .gdb_server_active
@@ -1500,27 +881,6 @@ fn run_ds_loop<H: DsHost>(
         if let Some(gdb_server) = &mut *gdb_server.borrow_mut() {
             reset_triggered |= gdb_server.poll(&mut *emu) == gdb_server::EmuControlFlow::Reset;
             playing &= gdb_server.is_running();
-            if std::mem::take(&mut gdb_server.detached) {
-                emu.restore_agent_hooks();
-            }
-        }
-
-        // Agent calls run here, between frames; one that resets stops the polling until the
-        // emulator is rebuilt below.
-        reset_triggered |= emu.poll_agent();
-        playing &= !emu.agent_paused();
-        #[cfg(feature = "agent-server")]
-        {
-            if let Some(reason) = emu.take_help_request() {
-                notif!(Notification::AgentHelpRequested(reason));
-            }
-            if let Some(control) = emu.take_control_change() {
-                notif!(Notification::AgentControlChanged(control));
-            }
-            let state_events = emu.take_state_events();
-            if !state_events.is_empty() {
-                notif!(Notification::AgentStates(state_events));
-            }
         }
 
         if reset_triggered {
@@ -1559,7 +919,7 @@ fn run_ds_loop<H: DsHost>(
                     emu_builder.audio_channel_interp_method = audio_channel_interp_method;
                 }
 
-                build_emu(emu_builder, H::new_engine())
+                build_emu(emu_builder, Interpreter)
             });
             if let Some(rebuilt) = rebuilt {
                 emu = rebuilt;
@@ -1571,10 +931,6 @@ fn run_ds_loop<H: DsHost>(
         playing &= shared_state.playing.load(Ordering::Relaxed);
 
         if playing {
-            if output.borrow().bench_uncapped {
-                emu.update_input(bench_input_changes(bench_frame));
-                bench_frame += 1;
-            }
             #[cfg(not(feature = "gdb-server"))]
             let run_output = emu.run_frame();
             #[cfg(feature = "gdb-server")]
@@ -1586,14 +942,6 @@ fn run_ds_loop<H: DsHost>(
                     &mut run_forever
                 })
             });
-            // Hits at the GDB server's breakpoints and watchpoints, which the agent session's
-            // hooks catch.
-            #[cfg(all(feature = "gdb-server", feature = "agent-server"))]
-            for stop in emu.take_foreign_stops() {
-                if let Some(gdb_server) = &mut *gdb_server.borrow_mut() {
-                    gdb_server.foreign_stop(&mut *emu, stop);
-                }
-            }
             match run_output {
                 RunOutput::FrameFinished => {}
                 RunOutput::Shutdown => {
@@ -1604,8 +952,8 @@ fn run_ds_loop<H: DsHost>(
                         gdb_server.emu_shutdown();
                     }
                 }
-                // Debugger hooks can be on from the GDB server, the agent server or another crate in
-                // the same build (see build.rs); only the GDB server needs to act on them.
+                // Debugger hooks can be on from the GDB server or another crate in the same build
+                // (see build.rs); only the GDB server needs to act on them.
                 #[cfg(core_debugger_hooks)]
                 RunOutput::StoppedByDebugHook => {}
                 #[cfg(core_debugger_hooks)]
@@ -1625,7 +973,7 @@ fn run_ds_loop<H: DsHost>(
                 let renderer_2d_is_accel = output.renderer_2d_is_accel;
                 let frame = output.frame();
                 if !renderer_2d_is_accel {
-                    frame.copy_from_ds_framebuffer(emu.framebuffer());
+                    frame.fb.copy_from_slice(emu.framebuffer());
                 }
                 #[cfg(feature = "debug-views")]
                 debug_views.update(&mut *emu, &mut frame.debug, &to_ui);
@@ -1660,364 +1008,13 @@ fn run_ds_loop<H: DsHost>(
         } else {
             Some(paused_frame_interval)
         };
-        let woke = Output::pace(&output, interval, |wait| {
-            if playing {
-                sleep(wait)
-            } else {
-                // While paused, agent calls are answered as they arrive; after one, the loop runs
-                // again right away to show its effects (and run any reset it asked for).
-                emu.wait_for_agent(wait)
-            }
-        });
+        let woke = Output::pace(&output, interval, sleep);
         if woke {
             continue 'run_loop;
         }
     }
 
     save!();
-
-    let frame_tx = output.borrow_mut().take_frame_tx();
-    frame_tx
-}
-
-#[cfg(any(feature = "3ds", feature = "switch", feature = "blood-core"))]
-fn apply_input_changes(
-    kind: emu_api::ConsoleKind,
-    input_state: &mut emu_api::InputState,
-    changes: input::Changes,
-) {
-    use dust_core::emu::input::Keys;
-    use emu_api::{Buttons, TouchPoint};
-    let map_keys = |k: Keys, buttons: &mut Buttons, set: bool| {
-        let pairs = [
-            (Keys::A, Buttons::A),
-            (Keys::B, Buttons::B),
-            (Keys::X, Buttons::X),
-            (Keys::Y, Buttons::Y),
-            (Keys::L, Buttons::L),
-            (Keys::R, Buttons::R),
-            (Keys::UP, Buttons::UP),
-            (Keys::DOWN, Buttons::DOWN),
-            (Keys::LEFT, Buttons::LEFT),
-            (Keys::RIGHT, Buttons::RIGHT),
-            (Keys::START, Buttons::START),
-            (Keys::SELECT, Buttons::SELECT),
-        ];
-        for (dk, bk) in pairs {
-            if k.contains(dk) {
-                buttons.set(bk, set);
-            }
-        }
-    };
-    map_keys(changes.pressed, &mut input_state.buttons, true);
-    map_keys(changes.released, &mut input_state.buttons, false);
-    if let Some(tp) = changes.touch_pos {
-        let (touch_w, touch_h) = match kind {
-            emu_api::ConsoleKind::Ds => (256u32, 192u32),
-            _ => (320u32, 240u32),
-        };
-        input_state.touch = tp.map(|[x, y]| TouchPoint {
-            x: ((x as u32 * touch_w) / 4096).min(touch_w - 1) as u16,
-            y: ((y as u32 * touch_h) / 3072).min(touch_h - 1) as u16,
-        });
-    }
-}
-
-#[cfg(feature = "blood-core")]
-fn blood_core_requested(use_blood_core: bool) -> bool {
-    use_blood_core || std::env::var("DUST_BACKEND").as_deref() == Ok("blood")
-}
-
-#[cfg(feature = "blood-core")]
-fn try_load_blood_core(
-    kind: emu_api::ConsoleKind,
-    rom_path: &std::path::Path,
-) -> Option<emu_api::BloodConsoleCore> {
-    let rom_bytes = match fs::read(rom_path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            warning!(
-                "Blood core fallback",
-                "Couldn't read {} ROM `{}` for Blood core ({err}); falling back to Rust core.",
-                kind.display_name(),
-                rom_path.display()
-            );
-            return None;
-        }
-    };
-    match emu_api::BloodConsoleCore::from_env(kind, &rom_bytes) {
-        Ok(core) => Some(core),
-        Err(err) => {
-            warning!(
-                "Blood core fallback",
-                "Couldn't load Blood core for {} ({err}); falling back to Rust core.",
-                kind.display_name()
-            );
-            None
-        }
-    }
-}
-
-#[cfg(feature = "blood-core")]
-#[allow(clippy::too_many_arguments)]
-fn run_blood_core(
-    mut core: emu_api::BloodConsoleCore,
-    shared_state: Arc<SharedState>,
-    from_ui: crossbeam_channel::Receiver<Message>,
-    to_ui: crossbeam_channel::Sender<Notification>,
-    frame_tx: triple_buffer::Sender<FrameData>,
-    framerate_ratio_limit: Option<f32>,
-    paused_framerate_limit: f32,
-    bench_uncapped: bool,
-    #[cfg(feature = "logging")] logger: slog::Logger,
-) -> triple_buffer::Sender<FrameData> {
-    use emu_api::ConsoleCore;
-
-    let kind = core.console_kind();
-    let mut input_state = emu_api::InputState::default();
-    let output = Rc::new(RefCell::new(Output::new(
-        frame_tx,
-        false,
-        framerate_ratio_limit.map(|value| FRAME_BASE_INTERVAL.div_f32(value)),
-        bench_uncapped,
-    )));
-    let mut paused_frame_interval = Duration::from_secs(1).div_f32(paused_framerate_limit);
-    let mut bench_frame: u64 = 0u64;
-    let mut last_gpu_replay: Option<crate::blood_gpu::BloodGpuReplayPass> = None;
-
-    'run_loop: loop {
-        for message in from_ui.try_iter() {
-            match message {
-                Message::Stop => break 'run_loop,
-                Message::UpdateInput(changes) => {
-                    apply_input_changes(kind, &mut input_state, changes);
-                    core.set_input(&input_state);
-                }
-                Message::Reset => {
-                    if let Err(err) = core.reset() {
-                        warning!(
-                            "Blood core reset error",
-                            "Failed to reset {} Blood core: {err}",
-                            kind.display_name()
-                        );
-                    }
-                    last_gpu_replay = None;
-                }
-                Message::UpdateFramerateLimit(value) => {
-                    output.borrow_mut().frame_interval =
-                        value.map(|value| FRAME_BASE_INTERVAL.div_f32(value));
-                }
-                Message::UpdatePausedFramerateLimit(value) => {
-                    paused_frame_interval = Duration::from_secs(1).div_f32(value);
-                }
-                _ => {}
-            }
-        }
-
-        let mut playing = shared_state.playing.load(Ordering::Relaxed);
-        let mut output_ref = output.borrow_mut();
-        if playing {
-            if output_ref.bench_uncapped {
-                let changes = bench_input_changes(bench_frame);
-                apply_input_changes(kind, &mut input_state, changes);
-                core.set_input(&input_state);
-                bench_frame += 1;
-            }
-            let layout = core.screen_layout();
-            let frame = output_ref.frame();
-            if frame.fb.layout != layout {
-                frame.fb.resize(layout);
-            }
-            let outcome = core.run_frame(&mut frame.fb);
-            if let Some(gpu_bytes) = core.read_gpu_cmd_frame() {
-                if let Some(summary) = crate::blood_gpu::replay_frame_summary(&gpu_bytes) {
-                    let is_new_interval_frame = summary.frame_index % 60 == 0
-                        && last_gpu_replay
-                            .as_ref()
-                            .map_or(true, |prev| prev.frame_index != summary.frame_index);
-                    if is_new_interval_frame {
-                        #[cfg(feature = "logging")]
-                        slog::debug!(
-                            logger,
-                            "Blood GPU replay frame";
-                            "console" => kind.display_name(),
-                            "frame" => summary.frame_index,
-                            "width" => summary.width,
-                            "height" => summary.height,
-                            "draws" => summary.draw_calls.len(),
-                            "vertices" => summary.total_vertices,
-                            "shader_switches" => summary.shader_switches,
-                            "presents" => summary.present_count,
-                        );
-                    }
-                    last_gpu_replay = Some(summary);
-                }
-            }
-            match outcome {
-                Ok(emu_api::FrameOutcome::Shutdown) => {
-                    let _ = to_ui.send(Notification::Stopped);
-                    playing = false;
-                }
-                Ok(emu_api::FrameOutcome::Finished) => {}
-                Err(err) => {
-                    error!(
-                        "Blood core runtime error",
-                        "{} Blood core failed during run_frame: {err}",
-                        kind.display_name()
-                    );
-                    let _ = to_ui.send(Notification::Stopped);
-                    playing = false;
-                }
-            }
-            output_ref.finish_frame();
-        } else {
-            output_ref.finish_frame();
-        }
-        drop(output_ref);
-
-        let interval = if playing {
-            output.borrow().frame_interval
-        } else {
-            Some(paused_frame_interval)
-        };
-        Output::pace(&output, interval, sleep);
-    }
-
-    let frame_tx = output.borrow_mut().take_frame_tx();
-    frame_tx
-}
-
-#[cfg(any(feature = "3ds", feature = "switch"))]
-#[allow(clippy::too_many_arguments)]
-fn run_non_ds(
-    kind: emu_api::ConsoleKind,
-    rom_path: PathBuf,
-    #[cfg(feature = "blood-core")] use_blood_core: bool,
-    shared_state: Arc<SharedState>,
-    from_ui: crossbeam_channel::Receiver<Message>,
-    to_ui: crossbeam_channel::Sender<Notification>,
-    frame_tx: triple_buffer::Sender<FrameData>,
-    framerate_ratio_limit: Option<f32>,
-    paused_framerate_limit: f32,
-    bench_uncapped: bool,
-    #[cfg(all(feature = "blood-core", feature = "logging"))] logger: slog::Logger,
-) -> triple_buffer::Sender<FrameData> {
-    #[cfg(feature = "blood-core")]
-    if blood_core_requested(use_blood_core) {
-        if let Some(core) = try_load_blood_core(kind, &rom_path) {
-            return run_blood_core(
-                core,
-                shared_state,
-                from_ui,
-                to_ui,
-                frame_tx,
-                framerate_ratio_limit,
-                paused_framerate_limit,
-                #[cfg(feature = "logging")]
-                logger,
-            );
-        }
-    }
-
-    let metadata = emu_api::parse_rom_metadata(&rom_path);
-    let mut backend = match kind {
-        #[cfg(feature = "3ds")]
-        emu_api::ConsoleKind::Ctr => {
-            match dust_3ds::CtrCore::from_path(&rom_path, dust_3ds::CtrConfig::default()) {
-                Ok(core) => ConsoleBackend::Ctr(Box::new(core)),
-                Err(err) => {
-                    error!("3DS ROM load error", "Failed to load 3DS ROM: {err}");
-                    let _ = to_ui.send(Notification::Stopped);
-                    ConsoleBackend::Ctr(Box::new(StubConsoleCore::new(kind, metadata)))
-                }
-            }
-        }
-        #[cfg(feature = "switch")]
-        emu_api::ConsoleKind::Nx => {
-            match dust_switch::NxCore::from_path(&rom_path, dust_switch::NxConfig::default()) {
-                Ok(core) => ConsoleBackend::Nx(Box::new(core)),
-                Err(err) => {
-                    error!("Switch ROM load error", "Failed to load Switch ROM: {err}");
-                    let _ = to_ui.send(Notification::Stopped);
-                    ConsoleBackend::Nx(Box::new(StubConsoleCore::new(kind, metadata)))
-                }
-            }
-        }
-        _ => unreachable!("run_non_ds called for disabled or DS console"),
-    };
-    let mut input_state = emu_api::InputState::default();
-    let output = Rc::new(RefCell::new(Output::new(
-        frame_tx,
-        false,
-        framerate_ratio_limit.map(|value| FRAME_BASE_INTERVAL.div_f32(value)),
-        bench_uncapped,
-    )));
-    let mut paused_frame_interval = Duration::from_secs(1).div_f32(paused_framerate_limit);
-
-    'run_loop: loop {
-        for message in from_ui.try_iter() {
-            match message {
-                Message::Stop => break 'run_loop,
-                Message::UpdateInput(changes) => {
-                    apply_input_changes(kind, &mut input_state, changes);
-                    match &mut backend {
-                        #[cfg(feature = "3ds")]
-                        ConsoleBackend::Ctr(core) => core.set_input(&input_state),
-                        #[cfg(feature = "switch")]
-                        ConsoleBackend::Nx(core) => core.set_input(&input_state),
-                        ConsoleBackend::Ds(_) => {}
-                    }
-                }
-                Message::Reset => match &mut backend {
-                    #[cfg(feature = "3ds")]
-                    ConsoleBackend::Ctr(core) => {
-                        let _ = core.reset();
-                    }
-                    #[cfg(feature = "switch")]
-                    ConsoleBackend::Nx(core) => {
-                        let _ = core.reset();
-                    }
-                    ConsoleBackend::Ds(_) => {}
-                },
-                Message::UpdateFramerateLimit(value) => {
-                    output.borrow_mut().frame_interval =
-                        value.map(|value| FRAME_BASE_INTERVAL.div_f32(value));
-                }
-                Message::UpdatePausedFramerateLimit(value) => {
-                    paused_frame_interval = Duration::from_secs(1).div_f32(value);
-                }
-                _ => {}
-            }
-        }
-
-        let mut playing = shared_state.playing.load(Ordering::Relaxed);
-        let mut output_ref = output.borrow_mut();
-        if playing {
-            let frame = output_ref.frame();
-            let outcome = match &mut backend {
-                #[cfg(feature = "3ds")]
-                ConsoleBackend::Ctr(core) => core.run_frame(&mut frame.fb),
-                #[cfg(feature = "switch")]
-                ConsoleBackend::Nx(core) => core.run_frame(&mut frame.fb),
-                ConsoleBackend::Ds(_) => Ok(emu_api::FrameOutcome::Finished),
-            };
-            if matches!(outcome, Ok(emu_api::FrameOutcome::Shutdown)) {
-                let _ = to_ui.send(Notification::Stopped);
-                playing = false;
-            }
-            output_ref.finish_frame();
-        } else {
-            output_ref.finish_frame();
-        }
-        drop(output_ref);
-
-        let interval = if playing {
-            output.borrow().frame_interval
-        } else {
-            Some(paused_frame_interval)
-        };
-        Output::pace(&output, interval, sleep);
-    }
 
     let frame_tx = output.borrow_mut().take_frame_tx();
     frame_tx

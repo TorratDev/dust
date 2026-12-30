@@ -301,20 +301,15 @@ impl QuickSlot {
 fn entry_display_label(
     name: &str,
     quick_slot_name: &str,
-    last_loaded: &Option<(String, bool)>,
+    last_loaded: &Option<String>,
 ) -> String {
     let is_quick = name == quick_slot_name;
     match last_loaded {
-        Some((loaded_name, by_agent)) if loaded_name == name => {
-            let loaded_label = if *by_agent {
-                "loaded by agent"
-            } else {
-                "loaded"
-            };
+        Some(loaded_name) if loaded_name == name => {
             if is_quick {
-                format!("{name} [quick] ({loaded_label})")
+                format!("{name} [quick] (loaded)")
             } else {
-                format!("{name} ({loaded_label})")
+                format!("{name} (loaded)")
             }
         }
         _ if is_quick => format!("{name} [quick]"),
@@ -326,8 +321,8 @@ pub(super) struct Editor {
     dir_path: Option<PathBuf>,
     entries: Vec<Entry>,
     editing_i: Option<usize>,
-    /// The entry loaded last, and whether an agent loaded it (rather than "Apply").
-    last_loaded: Option<(String, bool)>,
+    /// The entry loaded last.
+    last_loaded: Option<String>,
     quick_slot: QuickSlot,
 }
 
@@ -339,66 +334,6 @@ impl Editor {
             editing_i: None,
             last_loaded: None,
             quick_slot: QuickSlot::Auto,
-        }
-    }
-
-    /// The name of the entry for the state file at `path`, if it's in this game's directory.
-    #[cfg(feature = "agent-server")]
-    fn entry_name(&self, path: &Path) -> Option<String> {
-        let dir_path = fs::canonicalize(self.dir_path.as_ref()?).ok()?;
-        if path.extension() != Some("state".as_ref())
-            || fs::canonicalize(path.parent()?).ok()? != dir_path
-        {
-            return None;
-        }
-        Some(path.file_stem()?.to_str()?.to_owned())
-    }
-
-    /// The agent saved state files or loaded states: files saved in this game's savestate
-    /// directory show up (or are refreshed), and the entry the agent loaded is marked.
-    #[cfg(feature = "agent-server")]
-    pub fn agent_state_events(
-        &mut self,
-        events: Vec<emu::agent_host::StateEvent>,
-        window: &Window,
-    ) {
-        use emu::agent_host::StateEvent;
-        for event in events {
-            match event {
-                StateEvent::Saved(path) => {
-                    let Some(name) = self.entry_name(&path) else {
-                        continue;
-                    };
-                    let savestate = match Savestate::load(&path, window) {
-                        Ok(savestate) => savestate,
-                        Err(err) => {
-                            warning!(
-                                "Missing savestate",
-                                "Couldn't load the agent's savestate at {path:?}: {err}"
-                            );
-                            continue;
-                        }
-                    };
-                    match self.entries.iter_mut().find(|entry| entry.name == name) {
-                        Some(entry) => {
-                            let prev =
-                                mem::replace(&mut entry.kind, EntryKind::Savestate(savestate));
-                            if let EntryKind::Savestate(prev) = prev {
-                                window.imgui_gfx.remove_texture(prev.texture_id);
-                            }
-                        }
-                        None => self.entries.push(Entry {
-                            name,
-                            kind: EntryKind::Savestate(savestate),
-                        }),
-                    }
-                }
-                StateEvent::Loaded(path) => {
-                    self.last_loaded = path
-                        .and_then(|path| self.entry_name(&path))
-                        .map(|name| (name, true));
-                }
-            }
         }
     }
 
@@ -501,7 +436,7 @@ impl Editor {
             return false;
         };
         emu.send_message(emu::Message::ApplySavestate(savestate.emu_savestate()));
-        self.last_loaded = Some((name.to_owned(), false));
+        self.last_loaded = Some(name.to_owned());
         true
     }
 
@@ -961,7 +896,7 @@ impl Editor {
                         }
 
                         if let Some(i) = apply {
-                            self.last_loaded = Some((self.entries[i].name.clone(), false));
+                            self.last_loaded = Some(self.entries[i].name.clone());
                         }
 
                         if let Some(i) = remove {

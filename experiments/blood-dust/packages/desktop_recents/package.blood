@@ -1,9 +1,0 @@
-Package {
-    name: "desktop_recents"
-    version: "0.1.0"
-    caps: [.Fs]
-    deps: [
-        Dep { name: "dust_common" }
-        Dep { name: "dust_ds" }
-    ]
-}

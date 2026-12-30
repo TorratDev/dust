@@ -163,12 +163,7 @@ pub struct GfxSurface {
 }
 
 impl GfxSurface {
-    fn new(
-        window: &WinitWindow,
-        gfx: &GfxDevice,
-        srgb_mode: SrgbMode,
-        present_mode: Option<wgpu::PresentMode>,
-    ) -> Self {
+    fn new(window: &WinitWindow, gfx: &GfxDevice, srgb_mode: SrgbMode) -> Self {
         let surface = unsafe {
             gfx.instance.create_surface_unsafe(
                 wgpu::SurfaceTargetUnsafe::from_window(window)
@@ -194,15 +189,13 @@ impl GfxSurface {
             },
             width: size.width,
             height: size.height,
-            present_mode: match present_mode {
-                Some(mode) if capabilities.present_modes.contains(&mode) => mode,
-                _ if capabilities
-                    .present_modes
-                    .contains(&wgpu::PresentMode::Mailbox) =>
-                {
-                    wgpu::PresentMode::Mailbox
-                }
-                _ => wgpu::PresentMode::AutoVsync,
+            present_mode: if capabilities
+                .present_modes
+                .contains(&wgpu::PresentMode::Mailbox)
+            {
+                wgpu::PresentMode::Mailbox
+            } else {
+                wgpu::PresentMode::AutoVsync
             },
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: Vec::new(),
@@ -454,7 +447,6 @@ struct NewWindow {
     title: String,
     default_logical_size: (u32, u32),
     srgb_mode: SrgbMode,
-    present_mode: Option<wgpu::PresentMode>,
     #[cfg(target_os = "macos")]
     macos_title_bar_is_hidden: bool,
 }
@@ -643,7 +635,6 @@ impl Builder {
         adapter: AdapterSelection,
         default_logical_size: (u32, u32),
         srgb_mode: SrgbMode,
-        present_mode: Option<wgpu::PresentMode>,
         #[cfg(target_os = "macos")] macos_title_bar_is_hidden: bool,
     ) -> Self {
         let event_loop = EventLoop::new().expect("couldn't create event loop");
@@ -658,7 +649,6 @@ impl Builder {
             default_logical_size,
             gfx_device,
             srgb_mode,
-            present_mode,
             #[cfg(target_os = "macos")]
             macos_title_bar_is_hidden,
         };
@@ -756,12 +746,7 @@ impl Builder {
                         );
 
                         let gfx_surface =
-                            GfxSurface::new(
-                                &winit_window,
-                                &window.gfx_device,
-                                window.srgb_mode,
-                                window.present_mode,
-                            );
+                            GfxSurface::new(&winit_window, &window.gfx_device, window.srgb_mode);
                         let imgui_gfx = imgui_wgpu::Renderer::new(
                             &window.gfx_device.device,
                             &window.gfx_device.queue,

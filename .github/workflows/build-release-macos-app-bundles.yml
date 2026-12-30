@@ -3,12 +3,8 @@ name: Build release macOS app bundles
 on:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
+  pull_request:
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,9 +17,7 @@ env:
 jobs:
   build:
     name: Build
-    # Use macos-15-intel to avoid GitHub's macos-latest (arm64) capacity shortages;
-    # this runner cross-compiles both x86_64-apple-darwin and aarch64-apple-darwin and runs lipo.
-    runs-on: macos-15-intel
+    runs-on: macos-latest
 
     steps:
     - uses: actions/checkout@v4

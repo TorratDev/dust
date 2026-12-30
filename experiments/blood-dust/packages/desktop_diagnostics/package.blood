@@ -1,5 +1,0 @@
-Package {
-    name: "desktop_diagnostics"
-    version: "0.1.0"
-    caps: [.Fs]
-}

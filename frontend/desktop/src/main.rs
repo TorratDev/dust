@@ -11,8 +11,6 @@ mod utils;
 mod config;
 
 mod audio;
-#[cfg(feature = "blood-core")]
-mod blood_gpu;
 #[cfg(feature = "debug-views")]
 mod debug_views;
 mod frame_data;

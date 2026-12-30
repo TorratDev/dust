@@ -1,8 +1,5 @@
 [workspace]
 members = [
-    "common/emu-api",
-    "common/horizon-hle",
-    "common/arm-jit",
     "utils/emu-utils",
     "utils/emu-utils/macros",
     "core",
@@ -11,17 +8,8 @@ members = [
     "render/soft-3d",
     "render/wgpu-2d",
     "render/wgpu-3d",
-    "render/pica200-wgpu",
-    "render/maxwell-gpu",
-    "cores/3ds",
-    "cores/switch",
     "frontend/desktop",
-    "frontend/web/crate",
-    "frontend/agent",
-    "frontend/agent-grpc",
-    "frontend/headless",
 ]
-exclude = ["clients/rust", "frontend/android/rust", "experiments/blood-switch/rust-bench", "experiments/blood-dust/rust-bench"]
 resolver = "2"
 
 [profile.release]

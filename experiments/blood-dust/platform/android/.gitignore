@@ -1,9 +1,0 @@
-app/build/
-build/
-.cxx/
-app/src/main/jniLibs/
-.gradle/
-.kotlin/
-local.properties
-*.apk
-*.aab
