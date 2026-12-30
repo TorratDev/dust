@@ -40,7 +40,8 @@ Run from `experiments/blood-dust/`.
   per step only on typecheck/tests, the `desktop_ui` build, and `ci_checks`; it caches
   `~/.blood` with key `blood-toolchain-0.0.26-...` and fails in
   `Verify Blood toolchain version` if `blood --version` is not `0.0.26`. CI installs
-  `xdotool` and runs `smoke_desktop_ui_interactive.sh --skip-build --strict`; WASM builds
+  `xdotool` and runs `smoke_desktop_ui_interactive.sh --skip-build --strict` (DS; 3DS/Switch
+  selectable with `--console`/`SMOKE_DESKTOP_UI_CONSOLE`); WASM builds
   use `--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full`.
 - **Official Blood `ui` / `ui.tokens`** are **not vendored**. `package.lock` pins them
   (and transitive `abi`, `color`, `gpu`, `motion`, `ui.authority`, `ui.doc`,
@@ -146,7 +147,7 @@ tools/audit_rust_migration.sh               # --json, --help
 
 # Bench, interactive smoke, soak, packaging
 tools/bench_desktop_ui.sh --headless --frames 30 --skip-build
-tools/smoke_desktop_ui_interactive.sh --skip-build --strict
+tools/smoke_desktop_ui_interactive.sh --skip-build --strict   # --console ds|3ds|switch or SMOKE_DESKTOP_UI_CONSOLE
 tools/soak_desktop_ui.sh --headless --frames 120 --runs 2 --skip-build
 tools/soak_desktop_ui.sh --soak-seconds 5 --skip-build
 tools/package_desktop_ui.sh --version 0.1.0
@@ -197,7 +198,7 @@ invented here.
 |---|---|---|---|---|---|
 | `desktop_config` | `desktop_config` | Versioned JSON config, sections, overrides/clamping, XDG paths, backup recovery, per-game overrides | `caps: [.Fs]` | `blood test desktop_config`; `src/tests.blood` | Wired in `desktop_ui` for runtime config in DS and console sessions (startup/logging/diagnostics/keyboard bindings); Settings UI/hub works for all consoles and persists config/reopens audio at the console sample rate. Per-game override store/resolve APIs (`GameConfigKey`, `save/load/delete/list_game_overrides`, `resolve_config_for_game`) exist and are tested in `desktop_config`, but `desktop_ui`/`desktop_hub` do not call them and there is no UI wiring yet |
 | `desktop_saves` | `desktop_saves` | Save slots quick/1..9 (`DSLS` v1/v2, DSSV v8), battery sidecar/autosave, compressed PNG previews v2; generic slots for DS/3DS/Switch via `desktop_ui` `CoreSession` | deps `dust_common`/`dust_ds`/`desktop_png`; `caps: [.Fs, .Env]` | `blood test desktop_saves`; `src/tests.blood` | Wired in `desktop_ui`: DS managed slots plus generic quick save/load F5/F9 and Hub managed slots via `CoreSession` for DS/3DS/Switch (with `rom_hash` guard) |
-| `desktop_hub` | `desktop_hub` | Start Hub/Settings/Saves/Debug/Firmware/Log overlay UI (`HubApp`, reducer, a11y/snapshots), per-console recent metadata/digest/launch console, save-slot console resolution and preview labels, `save_generic_slot_with_preview`, `debug_supported`/`launch_supported` flags | deps `dust_common`/`desktop_debug`/`desktop_config`/`desktop_saves`/`desktop_recents`/`desktop_firmware`/`desktop_log`, official `ui`/`ui.tokens` | `blood test desktop_hub`; `src/tests.blood` (102 tests) | Wired for DS and 3DS/Switch (Debug hidden/ignored and Launch actions gated/disabled in console sessions via `debug_supported`/`launch_supported`: Launch button disabled, `Activate`/`LaunchRom` ignored; slots infer console from seeded recents); Log overlay synced to app `LogBuffer` via `sync_hub_log` |
+| `desktop_hub` | `desktop_hub` | Start Hub/Settings/Saves/Debug/Firmware/Log overlay UI (`HubApp`, reducer, a11y/snapshots), per-console recent metadata/digest/launch console, save-slot console resolution and preview labels, `save_generic_slot_with_preview`, `debug_supported`/`launch_supported` flags | deps `dust_common`/`desktop_debug`/`desktop_config`/`desktop_saves`/`desktop_recents`/`desktop_firmware`/`desktop_log`, official `ui`/`ui.tokens` | `blood test desktop_hub`; `src/tests.blood` (105 tests) | Wired for DS and 3DS/Switch (Debug hidden/ignored and Launch actions gated/disabled in console sessions via `debug_supported`/`launch_supported`: Launch button disabled, `Activate`/`LaunchRom` ignored; slots infer console from seeded recents); Log overlay synced to app `LogBuffer` via `sync_hub_log`; actions use a 2/3-column grid at 256x384/400x480 and a row at 1280x720 |
 | `desktop_recents` | `desktop_recents` | ROM metadata parse, XDG recents persistence, directory scan/merge | deps `dust_common`/`dust_ds`; `caps: [.Fs]` | `blood test desktop_recents`; `src/tests.blood` | Wired |
 | `desktop_firmware` | `desktop_firmware` | BIOS7/BIOS9/firmware discovery, validation, resolution and bounded loading | deps `dust_common`; `caps: [.Fs]` | `blood test desktop_firmware`; `src/tests.blood` | Wired discovery; core loader pending |
 | `desktop_log` | `desktop_log` | Bounded log buffer, filters, rotating file sink, `LogViewer` model | `caps: [.Fs]` | `blood test desktop_log`; `src/tests.blood` | Wired in `desktop_ui` |
@@ -242,12 +243,12 @@ platform and remain under their own licenses, with per-platform notes under
 ## Known inconsistencies / notes
 
 - Source `test` block counts verified at this update: `ds` **176**, `desktop_ui` **123**,
-  `desktop_hub` **102**, `desktop_core` **11**, `desktop_config` **32**, `desktop_cli` **37**,
+  `desktop_hub` **105**, `desktop_core` **11**, `desktop_config` **32**, `desktop_cli` **37**,
   `desktop_saves` **37**, `desktop_console` **13**, `desktop_log` **23**, `desktop_gpu` **1**,
   `desktop_debug` **36**, `desktop_presence` **15**, `desktop_presence_ipc` **18**,
   `desktop_dialogs` **24**, `desktop_control` **51**, `desktop_control_client_ipc` **11**.
-  Workspace sources contain **935** `test` blocks, and the complete verified `blood test` run
-  passed **935/935 tests** (listed/picked=935, executed=607, cached=328, `failed=0`, `skipped=0`,
+  Workspace sources contain **938** `test` blocks, and the complete verified `blood test` run
+  passed **938/938 tests** (listed/picked=938, executed=610, cached=328, `failed=0`, `skipped=0`,
   `refused=0`);
   `blood check --all-errors` OK, `blood lint` 0 findings in touched/new migration packages
   (`desktop_*`, `wasm`, `android`/`platform`); full workspace has 232 pre-existing findings in
@@ -292,10 +293,12 @@ platform and remain under their own licenses, with per-platform notes under
   standalone/not wired into the app; `desktop_hub`'s Log overlay is synced to the app
   `LogBuffer`, and incomplete app hotkeys remain a known gap.
 - `tools/smoke_desktop_ui_interactive.sh` passed locally with the current release binary and
-  Xvfb+xdotool (window mapped, F5, F9, F12 PNG 256x384 393698 bytes, F2 hub open/close, Escape,
-  clean exit, log, diagnostics JSON); with presence disabled, `strace` showed no Discord
+  Xvfb+xdotool for DS/3DS/Switch (`--console ds|3ds|switch` or `SMOKE_DESKTOP_UI_CONSOLE`, default
+  `ds`; per-console window title/ROM/diagnostics, non-DS log assertions limited to common events;
+  window mapped, F5, F9, F12 PNG 256x384 393698 bytes on DS, F2 hub open/close, Escape, clean
+  exit, log, diagnostics JSON); with presence disabled, `strace` showed no Discord
   `socket`/`connect` calls. CI installs `xdotool` and runs it in strict mode with
-  `--skip-build --strict` after the headless smoke. `tools/verify_desktop_ui.sh` passes 7/7 by
+  `--skip-build --strict` after the headless smoke (DS default). `tools/verify_desktop_ui.sh` passes 7/7 by
   default (5 DS 30f + 3DS/Switch 5f headless; 3D `fb_hash=0xbc52c854787b4034`) and 5/5 with
   `--skip-consoles`.
 - Interactive soak `--soak-seconds` (positive integer <=86400) is implemented in `desktop_ui` and

@@ -3124,3 +3124,65 @@ test "hub debug_supported false ignores OpenDebug and hides debug button" {
         _ => assert false
     }
 }
+
+
+priv fn expect_hub_action_rect(w: ui.Scene<Msg>, key: str, width: f32, height: f32) {
+    let id = ui.key("root").child("actions").child(key)
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    assert r.w >= 40.0 && r.h >= 24.0
+    assert r.x >= 0.0 && r.y >= 0.0
+    assert r.x + r.w <= width && r.y + r.h <= height
+}
+
+priv fn assert_hub_console_layout(
+    width: f32,
+    height: f32,
+    debug_supported: bool,
+    launch_supported: bool,
+) {
+    let s = HubState {
+        recents: sample_recents()
+        debug_supported: debug_supported
+        launch_supported: launch_supported
+    }
+    let w = ui.Scene.open<Msg>(256u64, width, height)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Dust")
+    assert frame_has(w, sh, "Start Hub")
+    assert frame_has(w, sh, "Recent ROMs")
+    assert frame_has(w, sh, "Chrono Trigger.nds")
+    assert frame_has(w, sh, "Launch")
+    assert frame_has(w, sh, "Scan Library")
+    assert frame_has(w, sh, "Saves")
+    assert frame_has(w, sh, "Settings")
+    assert frame_has(w, sh, "Firmware")
+    assert frame_has(w, sh, "Log")
+    assert frame_has(w, sh, "Quit")
+    if debug_supported {
+        assert frame_has(w, sh, "Debug")
+        expect_hub_action_rect(w, "debug", width, height)
+    } else {
+        assert !frame_has(w, sh, "Debug")
+        assert w.rect_of(ui.key("root").child("actions").child("debug")) is .None
+    }
+    expect_hub_action_rect(w, "launch", width, height)
+    expect_hub_action_rect(w, "saves", width, height)
+    expect_hub_action_rect(w, "settings", width, height)
+    expect_hub_action_rect(w, "firmware", width, height)
+    expect_hub_action_rect(w, "log", width, height)
+    expect_hub_action_rect(w, "quit", width, height)
+    assert sh.core.fb.quads.len() > 0u64
+}
+
+test "hub renders at DS 256x384 with debug and actions reachable" {
+    assert_hub_console_layout(256.0, 384.0, true, true)
+}
+
+test "hub renders at 3DS 400x480 with debug hidden and actions reachable" {
+    assert_hub_console_layout(400.0, 480.0, false, false)
+}
+
+test "hub renders at Switch 1280x720 with debug hidden and actions reachable" {
+    assert_hub_console_layout(1280.0, 720.0, false, false)
+}

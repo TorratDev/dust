@@ -191,10 +191,13 @@ tools/verify_desktop_ui.sh --skip-consoles
 
 # Interactive smoke under Xvfb with xdotool and python3: window mapping,
 # F5/F9 quick save/load, F12 PNG screenshot, F2 Hub, Escape quit, log and
-# diagnostics JSON. Missing prerequisites print SKIP and exit 0; --strict
-# exits 2 instead. This script never builds; --skip-build is accepted for
-# parity with the other tools.
+# diagnostics JSON (--console ds|3ds|switch or SMOKE_DESKTOP_UI_CONSOLE,
+# default ds; DS/3DS/Switch verified). Missing prerequisites print SKIP and
+# exit 0; --strict exits 2 instead. This script never builds; --skip-build is
+# accepted for parity with the other tools.
 tools/smoke_desktop_ui_interactive.sh --skip-build
+tools/smoke_desktop_ui_interactive.sh --console 3ds --skip-build
+tools/smoke_desktop_ui_interactive.sh --console switch --skip-build
 ```
 
 `verify_packaging_repro.sh` reuses `target/dust-desktop-ui` (it passes

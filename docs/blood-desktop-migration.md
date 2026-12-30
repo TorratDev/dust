@@ -142,7 +142,8 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
     Debug (CPU/memoria/ROM/VRAM/audio/disasm), Firmware (refresh/rescan desde disco) y overlay Log
     sobre `LogViewer`, con `ui` oficial, `HubApp: ui.App<Msg>`, reducer puro, **accesibilidad**
     (labels/valores/selección/headings/switches/live regions/click labels) y snapshots
-    deterministas; 102 tests headless. Incluye metadata/digest/consola de recents por consola,
+    deterministas; 105 tests headless (incluidos layouts de acciones con grid de 2/3 columnas a
+    256x384/400x480 y fila a 1280x720). Incluye metadata/digest/consola de recents por consola,
     resolución de consola de slots desde recents/digest y labels de preview,
     `save_generic_slot_with_preview` para slots de cualquier consola y flags
     `debug_supported`/`launch_supported` para sesiones de consola (Debug oculto/ignorado y Launch
@@ -342,9 +343,9 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
   **0 hallazgos** en los paquetes tocados/nuevos de la migración (`desktop_*`, `wasm`,
   `android`/`platform`) y **232 preexistentes** en el resto del workspace (`ds` 162, `ctr` 28,
   `nx` 26, `desktop` legacy 13, `bench-cli` 1, `common` 1, `nx_jit` 1); `blood test` completo
-  verificado: **935/935 passed** (listed/picked=935, executed=607, cached=328, failed=0,
-  skipped=0, refused=0). Las fuentes contienen **935 bloques `test`** (`ds` 176, `desktop_ui` 123,
-  `desktop_hub` 102, `desktop_saves` 37, `desktop_console` 13, `desktop_gpu` 1,
+  verificado: **938/938 passed** (listed/picked=938, executed=610, cached=328, failed=0,
+  skipped=0, refused=0). Las fuentes contienen **938 bloques `test`** (`ds` 176, `desktop_ui` 123,
+  `desktop_hub` 105, `desktop_saves` 37, `desktop_console` 13, `desktop_gpu` 1,
   `desktop_control` 51, `desktop_dialogs` 24).
   `tools/verify_desktop_ui.sh`
   **PASS 7/7** por defecto (5 ROMs homebrew DS 30f + 3DS/Switch 5f con
@@ -395,9 +396,12 @@ es el del paquete oficial Blood `ui` y los servicios desktop propios viven bajo
   `bc52c854...`), pero sin ejecución sostenida 15–30 min/hardware (`DESKTOP_UI_SOAK` no es aún el
   gate p99 sostenido a 59.8261 Hz; no hay resultado long-run);
   `tools/smoke_desktop_ui_interactive.sh` **PASS** con el binario release actual en local con
-  Xvfb+xdotool (ventana mapeada, F5 quicksave, F9 quickload, F12 screenshot PNG 256x384 393698
-  bytes, F2 hub abrir/cerrar, salida limpia, log y diagnostics JSON); con presencia desactivada
-  `strace` confirma que no hay llamadas `socket`/`connect` a Discord;
+  Xvfb+xdotool para DS/3DS/Switch (selector `--console ds|3ds|switch` o
+  `SMOKE_DESKTOP_UI_CONSOLE`, por defecto `ds`; título/ROM/diagnostics por consola; en no-DS las
+  aserciones de log se limitan a eventos comunes; ventana mapeada, F5 quicksave, F9 quickload,
+  F12 screenshot PNG 256x384 393698 bytes en DS, F2 hub abrir/cerrar, salida limpia, log y
+  diagnostics JSON); con presencia desactivada `strace` confirma que no hay llamadas
+  `socket`/`connect` a Discord;
   `packages/desktop_audio/build.sh`, `packages/desktop_gamepad/build.sh`, `packages/desktop_gpu/build.sh`,
   `packages/desktop_gpu_integration/build.sh` (5/5 ROMs, 160 casos, 5 hashes 1x, 49 checks host shim: 30 positivos + 19 rechazos),
   `packages/desktop_presence_ipc/build.sh`, `packages/desktop_control_client_ipc/build.sh`, `test_cabi`,
@@ -542,7 +546,7 @@ del frontend usa además el paquete oficial Blood `ui`:
 | `desktop_core` | Worker de emulación + triple buffer en Blood, input compartido y upload raw `blood_ui_image`; 11 tests (estrés/concurrencia con hilo real; flake resuelto: timing del test 1.5 s→guard 10 s, sin carrera; 20 iteraciones limpias) |
 | `desktop_config` | Config global/por juego, overrides, clamping, remap, JSON versionado, rutas XDG, recuperación con backup y store de overrides por juego (claves, save/load/delete/list, precedencia); 32 tests |
 | `desktop_saves` | Slots quick/1..9, envelope `DSLS` v1/v2, DSSV v8, batería y previews PNG v2 comprimidas; 37 tests |
-| `desktop_hub` | Start Hub (recents+búsqueda+scan + metadata/digest/consola por consola), Settings, Saves (metadata/previews, resolución de consola de slots y labels de preview), Debug, Firmware (disco), overlay Log con `ui` oficial, a11y y snapshots; `save_generic_slot_with_preview`; 102 tests headless; wiring DS y 3DS/Switch (Debug oculto/ignorado y Launch deshabilitado/gateado: botón deshabilitado, `Activate`/`LaunchRom` ignorados en consolas vía `debug_supported`/`launch_supported`; slots infieren consola desde recents sembrados) |
+| `desktop_hub` | Start Hub (recents+búsqueda+scan + metadata/digest/consola por consola), Settings, Saves (metadata/previews, resolución de consola de slots y labels de preview), Debug, Firmware (disco), overlay Log con `ui` oficial, a11y y snapshots; `save_generic_slot_with_preview`; 105 tests headless (layout de acciones en grid 2/3 columnas a 256x384/400x480 y fila a 1280x720); wiring DS y 3DS/Switch (Debug oculto/ignorado y Launch deshabilitado/gateado: botón deshabilitado, `Activate`/`LaunchRom` ignorados en consolas vía `debug_supported`/`launch_supported`; slots infieren consola desde recents sembrados) |
 | `desktop_debug` | Hexdump, snapshots CPU/ROM/VRAM/audio, disasm ARM+Thumb, view models y APIs de edición de memoria/registros; 36 tests |
 | `desktop_gdb` | Servidor GDB RSP TCP/stdio, target.xml/vCont/no-ack, handshake GDB 15; 24 tests + smoke |
 | `desktop_control` / `desktop_control_client` / `desktop_control_client_ipc` / `desktop_control_cli` | Daemon JSON-RPC 2.0 por stdio/UDS/MCP/HTTP/SSE con screenshot PPM/PNG y edición/debug (`memory_write`, registros, `cpu_state`, `disasm`); 51 tests + smoke real (431 a cabecera >64 KiB, 413 de body completo 16 MiB+1 con daemon sano; `LineFramer` 16 MiB con parse `-32700` y cierre limpio de stdio/UDS en exceso, daemon UDS sigue sirviendo; UDS tras `-32700` con `dust_uds_finish` (`shutdown(SHUT_WR)` + drenado acotado newline/EOF/16 MiB/250 ms monotónica antes de `uds_close`), smoke 20 overflow + estancada con timeout, 10/10 sin resets; shortcut: escribir más allá del tope/timeout puede resetear); cliente puro JSON-RPC/MCP/HTTP/SSE con 22 tests; transporte C11 UDS/TCP + adaptadores con 11 tests + smoke C; CLI one-shot socket/HTTP con 9 tests y E2E real UDS/HTTP contra el daemon vía `tests/smoke.py` en `ci_checks.sh` |
@@ -577,7 +581,7 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
 | Vistas debug | Feature `debug-views`: ARM7/9 estado/memoria/disasm, paletas, BG maps, canales audio, DS ROM info, FS (11 vistas); `debug_views/` | `desktop_debug` (36 tests: ARM+Thumb disasm, CPU/ROM/VRAM/audio, hexdump virtual, APIs de edición memoria/registros) + `desktop_hub`/`desktop_ui` headless y panel Log en hub cableado al buffer; faltan paletas/BG maps/FS | F1 |
 | GDB | Feature `gdb-server`: protocolo remoto, break/watchpoints, step (`emu/gdb_server.rs`) | `desktop_gdb` (RSP TCP/stdio, GDB 15 handshake, target.xml, `vCont`, step, breakpoints software; 24 tests + smoke); faltan watchpoints, ARM7 y modo Thumb de control | F1/F2 |
 | Agent | Feature `agent-server`: gRPC tonic, `gui`, control shared/agent/human, help dialog, screenshots, Get/SetConfig (`emu/agent_host.rs`) | `desktop_control` (JSON-RPC stdio/UDS/MCP/HTTP/SSE, screenshot PPM/PNG, edición memoria/registros/cpu_state/disasm; 51 tests + smoke real) + `desktop_control_client` (22 tests) + `desktop_control_client_ipc` (UDS/TCP, 11 tests + C smoke) + `desktop_control_cli` (9 tests, E2E real UDS/HTTP vía `tests/smoke.py` en `ci_checks.sh`); falta adaptador gRPC/help UI y cableado en app | F2 |
-| Logging | Feature `logging`: slog term/imgui, consola buffer (`ui/log.rs`) | `desktop_log` (ring/filtros/sink rotado + modelo `LogViewer`; 23 tests) cableado en `desktop_ui`: overlay Log de `desktop_hub` (102 tests) sincronizado al `LogBuffer` (`sync_hub_log`) en DS y en sesiones 3DS/Switch (que también usan `LogBuffer` de consola interactiva con líneas config/rom/window/`ui: exit` y flush a `--log`); `desktop_diagnostics` (20 tests) + `desktop_ui --diagnostics` generan informe redactado compartiendo el buffer | F1 |
+| Logging | Feature `logging`: slog term/imgui, consola buffer (`ui/log.rs`) | `desktop_log` (ring/filtros/sink rotado + modelo `LogViewer`; 23 tests) cableado en `desktop_ui`: overlay Log de `desktop_hub` (105 tests) sincronizado al `LogBuffer` (`sync_hub_log`) en DS y en sesiones 3DS/Switch (que también usan `LogBuffer` de consola interactiva con líneas config/rom/window/`ui: exit` y flush a `--log`); `desktop_diagnostics` (20 tests) + `desktop_ui --diagnostics` generan informe redactado compartiendo el buffer | F1 |
 | Discord | Feature `discord-presence`: “Playing title”, timestamps, toggle (`ui.rs`) | `desktop_presence` (15 tests) + `desktop_presence_ipc` (shim UDS/Connection/PresenceService/PresenceRunner con retry/backoff/ping; 18 tests + smoke C; UDS Linux/macOS, null shim Windows); cableado opcional en `desktop_ui` (`--discord-client-id`/`DUST_DISCORD_CLIENT_ID`/`--no-presence`, tests con transporte falso); sin probar con Discord real | F1/F2 |
 | Updater | **No existe** en Rust desktop; Switchblade sí tiene updater (referencia, no se copia) | No reutilizar; servicio Blood separado solo si producto lo pide | fuera F0–F1 |
 | Empaquetado | `platform/{linux,darwin,windows}` (`dust.desktop`, iconos, plist, iss) | `platform/linux` + `tools/package_desktop_ui.sh` (tarball ~1.6 MB: build completo validado con contenido, smokes extraídos 7/7 DS/3DS/Switch, `--diagnostics`, `desktop-file-validate`, `install.sh --destdir`, `ldd` limpio; `tools/verify_packaging_repro.sh` PASS local con umask 002/022, dos builds con SHA-256 y bytes idénticos (el hash varía con el binario/epoch, instantánea de validación, no contrato fijo) y permisos normalizados; `libwgpu_native.so` externo no bundleado y riesgo `RUNPATH` documentado; smoke de tarball+binario en `ci_checks.sh`); `platform/macos/package.sh` + `Info.plist`/`PACKAGE-README.md`/`THIRD-PARTY-NOTICES.md` y `platform/windows/package.ps1` + `installer.nsi`/`PACKAGE-README.md`/`THIRD-PARTY-NOTICES.md` como scripts/templates no ejecutados fuera de Linux (hosts Metal/D3D12 sin wgpu-native; stubs null portables de audio/gamepad/presence permiten compilar/chequear, pero no hay sonido/gamepad hasta backends nativos); `platform/android` skeleton (12 grupos estáticos) | F1/F4 |
@@ -625,9 +629,11 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
   --max-audio-latency-ms 50` (`frames=0/4096` en DS/32768 Hz, `0/4091` en 3DS/32728 Hz,
   `0/6000` en Switch/48000 Hz; 0 underruns, latencia <=50 ms) y
   `tools/smoke_desktop_ui_interactive.sh` **PASS** con
-  el binario release actual en local con Xvfb+xdotool (ventana, F5/F9/F12/F2/Esc, PNG 256x384
-  393698 bytes, salida limpia, log y diagnostics JSON; con presencia desactivada `strace` sin
-  llamadas `socket`/`connect` a Discord), ejecutado también en CI con `--skip-build --strict`. **Gates pendientes:**
+  el binario release actual en local con Xvfb+xdotool para DS/3DS/Switch (`--console
+  ds|3ds|switch`/`SMOKE_DESKTOP_UI_CONSOLE`, por defecto `ds`; ventana, F5/F9/F12/F2/Esc, PNG
+  256x384 393698 bytes en DS, salida limpia, log y diagnostics JSON; en no-DS aserciones de log
+  limitadas a eventos comunes; con presencia desactivada `strace` sin llamadas `socket`/`connect`
+  a Discord), ejecutado también en CI con `--skip-build --strict` (DS por defecto). **Gates pendientes:**
   p99 sostenido a **59.8261 Hz** (el soak interactivo ya existe, con verificación corta de 5 s en
   Xvfb; siguen pendientes la ejecución sostenida 15–30 min y la medida p99 en hardware real; no hay
   resultado long-run aún y no se declara pasado el gate de 59.8261 Hz);
@@ -646,10 +652,11 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
   fotodiodo de hardware.
 - **F0b — Base de producto Linux (ampliamente completa).** Paquetes cableados y testeados:
   `desktop_config` (32 tests: store de overrides por juego incluido), `desktop_saves` (37 tests:
-  slots 1..9, DSSV v8, batería, previews v2 PNG comprimidas), `desktop_hub` (102 tests: Start
+  slots 1..9, DSSV v8, batería, previews v2 PNG comprimidas), `desktop_hub` (105 tests: Start
   Hub/Settings/Saves/Debug/Firmware/Log + a11y/previews, metadata/digest/consola de recents,
   resolución de consola de slots y labels de preview, `save_generic_slot_with_preview`,
-  `debug_supported`/`launch_supported` para consolas),
+  `debug_supported`/`launch_supported` para consolas, layout de acciones en grid 2/3 columnas a
+  256x384/400x480 y fila a 1280x720),
   `desktop_debug` (36 tests: edición
   memoria/registros + Thumb), `desktop_recents` (31), `desktop_firmware` (10), `desktop_log` (23:
   buffer/sink/LogViewer), `desktop_diagnostics` (20: informe redactado), `desktop_input` (14); app
@@ -780,10 +787,10 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
   `dust-rust-migration-audit` y sube `target/rust-migration-audit.json` como artefacto (falla si la salida es inválida);
   el workflow es Blood-only por defecto y solo `workflow_dispatch` con `rust_parity=true` ejecuta
   toolchain/cache/build Rust y la comparación legacy; mantener SDL2 (`packages/desktop`) como
-  fallback hasta superar cada gate. **Auditoría F5:** 146 referencias Rust/oráculo en 10 ficheros
+  fallback hasta superar cada gate. **Auditoría F5:** 144 referencias Rust/oráculo en 8 ficheros
   = 119 paridad legacy opt-in (tras `--rust-parity`/`--with-rust`/`BENCH_WITH_RUST`), 21 oráculo
-  golden congelado, 3 guards de migración/test, 1 aviso CI opcional y 2 comentarios doc-only (estos
-  se reescriben para dejar ~144 refs en 8 ficheros, sin cambio de comportamiento). El warning del
+  golden congelado, 3 guards de migración/test y 1 aviso CI opcional (los 2 comentarios doc-only
+  ya fueron reescritos, 146→144 refs/10→8 ficheros, sin cambio de comportamiento). El warning del
   audit es esperado mientras queden paridad Rust opt-in y oráculo congelado, por decisión; no
   implica retirada total de Rust.
 
@@ -901,7 +908,7 @@ automatización headless; F3 GPU acelerada; F4 Android/WASM; F5 retirada Rust.
 cd experiments/blood-dust
 blood check --all-errors
 blood lint                         # 0 hallazgos en paquetes de la migración; workspace completo: 232 preexistentes (legacy/sin tocar)
-blood test                         # Blood 0.0.26: verificación completa 935/935 passed (listed/picked=935, executed=607, cached=328, failed=0, skipped=0, refused=0); fuentes 935 bloques test (ds 176, desktop_ui 123, desktop_hub 102, desktop_saves 37, desktop_console 13, desktop_gpu 1, desktop_control 51, desktop_dialogs 24)
+blood test                         # Blood 0.0.26: verificación completa 938/938 passed (listed/picked=938, executed=610, cached=328, failed=0, skipped=0, refused=0); fuentes 938 bloques test (ds 176, desktop_ui 123, desktop_hub 105, desktop_saves 37, desktop_console 13, desktop_gpu 1, desktop_control 51, desktop_dialogs 24)
 tools/verify_desktop_ui.sh --frames 30   # 7/7: 5 ROMs DS 30f + 3DS/Switch 5f (blood_ui_headless; 3D hash 0xbc52c854787b4034)
 tools/verify_desktop_ui.sh --frames 30 --skip-consoles  # 5/5 solo ROMs homebrew DS
 tools/verify_all.sh --frames 30    # Blood-only: oráculo congelado + GPU C + WASM E2E + shell E2E
@@ -917,6 +924,8 @@ tools/bench_desktop_ui.sh --frames 30 --runs 3 --skip-build    # con ventana (o 
 tools/soak_desktop_ui.sh --headless --frames 120 --runs 2 --skip-build  # RSS/p50/p99 (sin pacing real)
 tools/soak_desktop_ui.sh --soak-seconds 5 --skip-build  # soak interactivo corto (Xvfb PASS ~5001 ms, cadencia ~86 % en Xvfb); sostenido 15–30 min/hardware pendiente
 tools/smoke_desktop_ui_interactive.sh --skip-build --strict  # Xvfb+xdotool: F5/F9/F12/F2/Esc, PNG 256x384 393698 B, log, diagnostics JSON; PASS local (presencia off, strace sin socket/connect Discord) y strict en CI
+tools/smoke_desktop_ui_interactive.sh --console 3ds --skip-build --strict       # variante 3DS (título/ROM/diagnostics 3DS, log común)
+tools/smoke_desktop_ui_interactive.sh --console switch --skip-build --strict    # variante Switch; DS/3DS/Switch verificados (env SMOKE_DESKTOP_UI_CONSOLE)
 tools/package_desktop_ui.sh --version 0.1.0 --out-dir target/dist  # build completo validado: tarball ~1.6 MB, contenido, smokes extraídos 7/7, diagnostics, desktop-file-validate, install.sh --destdir, ldd limpio; CI smoke en ci_checks.sh
 tools/verify_packaging_repro.sh    # PASS local: dos builds con umask 002/022 y SOURCE_DATE_EPOCH fijo, SHA-256 y bytes idénticos (el hash varía con binario/epoch: instantánea de validación, no contrato fijo), permisos normalizados (dirs/bin/install 755, docs/desktop/SVG 644)
 packages/desktop_audio/build.sh             # C smoke ALSA/PCM null (Linux) + test_desktop_audio_null (build/ ignorado por .gitignore)

@@ -1823,6 +1823,31 @@ priv fn on_off(value: bool) -> str {
     if value { "On" } else { "Off" }
 }
 
+priv fn draw_hub_action_buttons(
+    mut v: ui.View<Msg>,
+    debug_supported: bool,
+    has_real: bool,
+    launch_btn: ui.kit.ButtonStyle,
+    remove_btn: ui.kit.ButtonStyle,
+    secondary: ui.kit.ButtonStyle,
+    ghost: ui.kit.ButtonStyle,
+    theme: ui.tokens.Theme,
+) {
+    labeled_button(mut v, "launch", "Launch", "Launch selected ROM", launch_btn, theme, .Activate)
+    if has_real {
+        labeled_button(mut v, "remove", "Remove", "Remove selected recent ROM", remove_btn, theme, .Recents(.RemoveSelected))
+    }
+    labeled_button(mut v, "scan", "Scan Library", "Scan ROM library", secondary, theme, .Hub(.ScanLibrary))
+    labeled_button(mut v, "saves", "Saves", "Open save slots", secondary, theme, .Hub(.OpenSaves))
+    labeled_button(mut v, "settings", "Settings", "Open settings", secondary, theme, .Hub(.OpenSettings))
+    labeled_button(mut v, "firmware", "Firmware", "Inspect firmware files", secondary, theme, .Hub(.OpenFirmware))
+    if debug_supported {
+        labeled_button(mut v, "debug", "Debug", "Open debug views", secondary, theme, .Hub(.OpenDebug))
+    }
+    labeled_button(mut v, "log", "Log", "Open log viewer", secondary, theme, .Hub(.OpenLog))
+    labeled_button(mut v, "quit", "Quit", "Quit Dust", ghost, theme, .Hub(.Quit))
+}
+
 pub fn draw(s: HubState, mut v: ui.View<Msg>) {
     if s.log_open {
         draw_log(s, mut v)
@@ -1938,20 +1963,19 @@ pub fn draw_hub(s: HubState, mut v: ui.View<Msg>) {
                 }
             }
         }
-        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            labeled_button(mut v, "launch", "Launch", "Launch selected ROM", launch_btn, theme, .Activate)
-            if has_real {
-                labeled_button(mut v, "remove", "Remove", "Remove selected recent ROM", remove_btn, theme, .Recents(.RemoveSelected))
+        let view_w: f32 = v.width()
+        if view_w < 340.0 {
+            v.grid("actions", ui.Box { gap: 8.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]) { mut v =>
+                draw_hub_action_buttons(mut v, s.debug_supported, has_real, launch_btn, remove_btn, secondary, ghost, theme)
             }
-            labeled_button(mut v, "scan", "Scan Library", "Scan ROM library", secondary, theme, .Hub(.ScanLibrary))
-            labeled_button(mut v, "saves", "Saves", "Open save slots", secondary, theme, .Hub(.OpenSaves))
-            labeled_button(mut v, "settings", "Settings", "Open settings", secondary, theme, .Hub(.OpenSettings))
-            labeled_button(mut v, "firmware", "Firmware", "Inspect firmware files", secondary, theme, .Hub(.OpenFirmware))
-            if s.debug_supported {
-                labeled_button(mut v, "debug", "Debug", "Open debug views", secondary, theme, .Hub(.OpenDebug))
+        } else if view_w < 520.0 {
+            v.grid("actions", ui.Box { gap: 8.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]) { mut v =>
+                draw_hub_action_buttons(mut v, s.debug_supported, has_real, launch_btn, remove_btn, secondary, ghost, theme)
             }
-            labeled_button(mut v, "log", "Log", "Open log viewer", secondary, theme, .Hub(.OpenLog))
-            labeled_button(mut v, "quit", "Quit", "Quit Dust", ghost, theme, .Hub(.Quit))
+        } else {
+            v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                draw_hub_action_buttons(mut v, s.debug_supported, has_real, launch_btn, remove_btn, secondary, ghost, theme)
+            }
         }
     }
 }

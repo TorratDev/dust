@@ -14,7 +14,7 @@ El núcleo DS de Blood (`packages/ds`) implementa un emulador headless con parid
 - **BIOS HLE**: SWIs de ARM7/ARM9 (Div/Sqrt, CpuSet/FastSet, CRC16, IntrWait/VBlankIntrWait/Halt, tablas de sonido, LZ77, RL, Huffman, BitUnpack, diff-unfilter), retorno HLE de IRQ y vectores undefined (`bios_hle.blood`), con fast paths en los SWIs calientes.
 - **Cartucho y periféricos**: Slot-1/ROMCTRL/AUXSPI, protocolo raw/KEY1/KEY2 con tabla KEY1 estándar integrada, descifrado/validación del secure area, padding lógico a potencia de 2, DMA DsSlot, backups EEPROM4K/FRAM/FLASH y timing (`cartridge.blood`); SPI, firmware flash, PMIC, TSC/touch, RTC bit-bang y AUDIO_WIFI_POWER (`spi_firmware.blood`), IPC ARM7/ARM9 y temporizadores/IRQ en `memory.blood`.
 - **Savestates**: formato versionado (`DSSV` v8, añade `div_due`/`sqrt_due` para los deadlines de DIV/SQRT busy; v7 deja de cargar) para todos los subsistemas (`savestate.blood`); expuesto en C-ABI (`dust_core_save_state`/`dust_core_load_state`), en WASM (`dust_wasm_save_state`/`dust_wasm_load_state` two-phase más `dust_wasm_set_backup`/`backup_kind`/`battery_size`/`battery_read`/`battery_write` para batería DS) y por la shell web (`Export/Import State`, `Import/Download/Clear Battery` y drag-drop `.dstate`/`.sav`).
-- **Tests**: **935 bloques `test`** en fuentes actuales del workspace (`ds` 176, `desktop_ui` 123, `desktop_hub` 102, `desktop_saves` 37, `desktop_console` 13, `desktop_gpu` 1, `desktop_control` 51, `desktop_dialogs` 24); `blood test` completo verificado: **935/935 passed** (listed/picked=935, executed=607, cached=328, failed=0, skipped=0, refused=0). Ver la sección de migración; `packages/ds`: CPU/MPU/TCM, VRAM/WRAM, GPU2D, GPU3D, audio/SPU, BIOS HLE, cartucho, SPI/firmware, savestates, timings y core; `packages/desktop`: CLI y schedule de input determinista; más los tests de boundary de audio, readback/escritura 16-bit de DMA, audio restart transitorio, DMA temporizado, DIV/SQRT busy/deadlines y GX FIFO IRQ/SWAP_BUFFERS; el resto de paquetes desktop se detalla en la sección de migración); `blood check --all-errors` OK, `blood lint` con 0 hallazgos en paquetes tocados/nuevos de la migración (`desktop_*`, `wasm`, `android`/`platform`) y 232 preexistentes en el resto del workspace (`ds` 162, `ctr` 28, `nx` 26, `desktop` legacy 13, `bench-cli` 1, `common` 1, `nx_jit` 1) y `tools/verify_all.sh --frames 30` **RESULT OK** (por defecto Blood-only: 11 filas, oráculo congelado + `desktop_gpu C test` + `desktop_gpu_integration C ABI + host shim` + E2E WASM/shell; la paridad legacy 5/5 ROMs homebrew vs Rust solo se añade con `--rust-parity`/`DUST_VERIFY_RUST=1`).
+- **Tests**: **938 bloques `test`** en fuentes actuales del workspace (`ds` 176, `desktop_ui` 123, `desktop_hub` 105, `desktop_saves` 37, `desktop_console` 13, `desktop_gpu` 1, `desktop_control` 51, `desktop_dialogs` 24); `blood test` completo verificado: **938/938 passed** (listed/picked=938, executed=610, cached=328, failed=0, skipped=0, refused=0). Ver la sección de migración; `packages/ds`: CPU/MPU/TCM, VRAM/WRAM, GPU2D, GPU3D, audio/SPU, BIOS HLE, cartucho, SPI/firmware, savestates, timings y core; `packages/desktop`: CLI y schedule de input determinista; más los tests de boundary de audio, readback/escritura 16-bit de DMA, audio restart transitorio, DMA temporizado, DIV/SQRT busy/deadlines y GX FIFO IRQ/SWAP_BUFFERS; el resto de paquetes desktop se detalla en la sección de migración); `blood check --all-errors` OK, `blood lint` con 0 hallazgos en paquetes tocados/nuevos de la migración (`desktop_*`, `wasm`, `android`/`platform`) y 232 preexistentes en el resto del workspace (`ds` 162, `ctr` 28, `nx` 26, `desktop` legacy 13, `bench-cli` 1, `common` 1, `nx_jit` 1) y `tools/verify_all.sh --frames 30` **RESULT OK** (por defecto Blood-only: 11 filas, oráculo congelado + `desktop_gpu C test` + `desktop_gpu_integration C ABI + host shim` + E2E WASM/shell; la paridad legacy 5/5 ROMs homebrew vs Rust solo se añade con `--rust-parity`/`DUST_VERIFY_RUST=1`).
 
 ### Limitaciones actuales del núcleo DS
 
@@ -328,7 +328,8 @@ paquete: [`packages/README.md`](packages/README.md).
     consola de slots y labels de preview, Debug, Firmware, overlay Log, a11y/snapshots,
     `save_generic_slot_with_preview`, `debug_supported`/`launch_supported` para consolas (Debug
     oculto/ignorado y Launch deshabilitado/gateado con botón deshabilitado/`Activate`/`LaunchRom`
-    ignorados; slots infieren consola desde recents sembrados); 102 tests headless),
+    ignorados; slots infieren consola desde recents sembrados); 105 tests headless; layout de
+    acciones en grid de 2/3 columnas a 256x384/400x480 y fila a 1280x720),
     `desktop_debug` (ARM+Thumb disasm, snapshots CPU/ROM/VRAM/audio, hexdump virtual,
     edición memoria/registros; 36 tests), `desktop_log` (buffer/sink + `LogViewer`; 23 tests),
     `desktop_diagnostics` (informe puro con redacción/JSON atómico; 20 tests; usado por
@@ -418,10 +419,10 @@ paquete: [`packages/README.md`](packages/README.md).
     no hay sonido/gamepad (ni presencia Discord en Windows) hasta backends nativos; compilación y
     runtime reales en macOS/Windows sin verificar.
   - C ABI: batería DS y helpers de audio por core (`test_cabi` DS/3DS/Switch OK).
-- **Verificación:** con Blood **0.0.26**, `blood test` completo verificado: **935/935 passed**
-  (listed/picked=935, executed=607, cached=328, failed=0, skipped=0, refused=0). Las fuentes
-  contienen **935 bloques `test`** (conteos por paquete salen de `src/*.blood`, incluidos `ds` 176,
-  `desktop_ui` 123, `desktop_hub` 102, `desktop_saves` 37, `desktop_console` 13, `desktop_gpu` 1,
+- **Verificación:** con Blood **0.0.26**, `blood test` completo verificado: **938/938 passed**
+  (listed/picked=938, executed=610, cached=328, failed=0, skipped=0, refused=0). Las fuentes
+  contienen **938 bloques `test`** (conteos por paquete salen de `src/*.blood`, incluidos `ds` 176,
+  `desktop_ui` 123, `desktop_hub` 105, `desktop_saves` 37, `desktop_console` 13, `desktop_gpu` 1,
   `desktop_control` 51 y `desktop_dialogs` 24). `blood check --all-errors` OK y `blood lint` con 0
   hallazgos en paquetes tocados/nuevos de la migración y 232 preexistentes en el resto del
   workspace. `tools/verify_desktop_ui.sh`
@@ -462,10 +463,12 @@ paquete: [`packages/README.md`](packages/README.md).
   `libwgpu_native.so` externo no bundleado y riesgo de `RUNPATH` documentado en
   `platform/linux/README.md`.
   `tools/smoke_desktop_ui_interactive.sh` **PASS** con el binario release actual en local con
-  Xvfb+xdotool (ventana mapeada, F5 quicksave, F9 quickload, F12 PNG 256x384 393698 bytes, F2 hub
-  abrir/cerrar, Escape, salida limpia, log y diagnostics JSON); con presencia desactivada `strace`
-  confirma que no hay llamadas `socket`/`connect` a Discord; CI lo ejecuta con
-  `--skip-build --strict`.
+  Xvfb+xdotool para DS/3DS/Switch (selector `--console ds|3ds|switch` o
+  `SMOKE_DESKTOP_UI_CONSOLE`, por defecto `ds`; título/ROM/diagnostics por consola; en no-DS las
+  aserciones de log se limitan a eventos comunes; ventana mapeada, F5 quicksave, F9 quickload,
+  F12 PNG 256x384 393698 bytes en DS, F2 hub abrir/cerrar, Escape, salida limpia, log y
+  diagnostics JSON); con presencia desactivada `strace` confirma que no hay llamadas
+  `socket`/`connect` a Discord; CI lo ejecuta con `--skip-build --strict` (DS por defecto).
   `tools/bench_desktop_ui.sh --headless` valida hashes; `tools/soak_desktop_ui.sh` reporta RSS/p50/p99
   en modo bench sin pacing, y `--soak-seconds S` (entero positivo <=86400; rechaza >máx y combinación
   con `--headless`/`--headless-frames`/`--bench-frames`) ejecuta el soak interactivo real con auto-exit,
@@ -511,7 +514,8 @@ paquete: [`packages/README.md`](packages/README.md).
   (incluido `xdotool`) y `wgpu-native` v29.0.1.1, compila `dust_desktop_ui.main`, corre smokes
   headless DS (`fb_hash` `0xbc52c854787b4034`), 3DS (`0x119d609d8730178c`) y Switch
   (`0x52bda05e66a4a325`), ejecuta `timeout 120 bash
-  tools/smoke_desktop_ui_interactive.sh --skip-build --strict` bajo Xvfb tras el smoke headless,
+  tools/smoke_desktop_ui_interactive.sh --skip-build --strict` bajo Xvfb tras el smoke headless (DS
+  por defecto; DS/3DS/Switch verificados con `--console`/`SMOKE_DESKTOP_UI_CONSOLE`),
   `tools/ci_checks.sh` (incluye `check_static` Android 12 grupos, web 11 grupos, test runtime del
   servidor web, validación estática de empaquetado 9 grupos y smoke de empaquetado Linux), luego el
   paso `Audit Rust migration (F5 burn-down)` se ejecuta siempre (no depende de Blood) y falla si
@@ -559,9 +563,9 @@ paquete: [`packages/README.md`](packages/README.md).
   no sustituye un build Android real;
   F5 retirada de Rust en progreso: default Blood-only + Rust opt-in (oráculo congelado en
   `tools/golden_oracle.json` + `verify_oracle.sh`; SDL2 `packages/desktop` fallback hasta F5).
-  Auditoría F5: 146 referencias Rust/oráculo en 10 ficheros = 119 paridad legacy opt-in (tras
+  Auditoría F5: 144 referencias Rust/oráculo en 8 ficheros = 119 paridad legacy opt-in (tras
   `--rust-parity`/`--with-rust`/`BENCH_WITH_RUST`), 21 oráculo golden congelado, 3 guards de
-  migración/test, 1 aviso CI opcional y 2 comentarios doc-only (estos se reescriben para dejar
-  ~144 refs en 8 ficheros, sin cambio de comportamiento). El warning del audit es esperado
+  migración/test y 1 aviso CI opcional (los 2 comentarios doc-only ya fueron reescritos,
+  146→144 refs/10→8 ficheros, sin cambio de comportamiento). El warning del audit es esperado
   mientras queden paridad Rust opt-in y oráculo congelado, por decisión; no implica retirada
   total de Rust.

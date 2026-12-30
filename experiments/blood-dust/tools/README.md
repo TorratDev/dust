@@ -262,7 +262,8 @@ target/roms/homebrew_nx.nro --headless-frames 5`
 `xvfb-run -a` envuelto en `timeout 60` (5 frames, `mesa-vulkan-drivers`/lavapipe) es informativo
 (`continue-on-error`). Además, tras el smoke headless, CI ejecuta
 `timeout 120 bash tools/smoke_desktop_ui_interactive.sh --skip-build --strict`
-(`xdotool` instalado en dependencias). El paso temprano de validación comprueba en fail-fast con
+(`xdotool` instalado en dependencias; DS por defecto; 3DS/Switch se seleccionan con
+`--console`/`SMOKE_DESKTOP_UI_CONSOLE` y están verificados en local). El paso temprano de validación comprueba en fail-fast con
 `bash -n` los 24 scripts shell del experimento (incluidos 7 build scripts de paquetes y `platform/android/build_apk.sh`) y con
 `ast.parse` los 11 ficheros Python listados, fallando si falta o es inválido alguno. El build WASM de CI usa `--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full`. Tras los E2E Node WASM, y condicional a Blood disponible, CI instala Chrome con `browser-actions/setup-chrome@v1` (`install-dependencies: true`) y ejecuta `DUST_REQUIRE_BROWSER=1 node packages/wasm/web/tests/test_browser.mjs target/dust_blood.wasm target/roms/homebrew_ds.nds` en `experiments/blood-dust` con `DUST_BROWSER_BIN` del output `chrome-path`; YAML/run blocks validados localmente, Actions no ejecutadas localmente.
 
@@ -647,24 +648,31 @@ diagnostics, screenshots, saves y stdout/stderr, y lanza el binario con
 `DESKTOP_AUDIO_PCM=null --no-audio --no-gamepad`. Ejercita F5 (quicksave),
 F9 (quickload), F12 (screenshot), F2 (abrir/cerrar hub) y Escape (salida), y
 comprueba `saves/quicksave.slot`, los eventos esperados del log (config, quick
-save/load, screenshot, menú, exit), el JSON de diagnostics (`schema`
-`dust.diagnostics.report`, backend `blood_ui`, console `DS`, `frame_pacing`), que
-el PNG sea válido (firma, CRC, IHDR/IDAT/IEND, zlib; 256x384) y la salida `rc=0`.
-Opciones: `--strict`, `--skip-build` (aceptada por paridad; el script nunca
-compila), `--rom <path>`/`--rom=<path>` (por defecto
-`target/roms/homebrew_ds.nds`) y `-h`/`--help` (además usa
+save/load, screenshot, menú, exit; en no-DS las aserciones de log se limitan a
+los eventos comunes), el JSON de diagnostics (`schema`
+`dust.diagnostics.report`, backend `blood_ui`, console esperada según
+`--console`, `frame_pacing`), que el PNG sea válido (firma, CRC, IHDR/IDAT/IEND,
+zlib; 256x384 en DS) y la salida `rc=0`. Opciones: `--strict`, `--skip-build`
+(aceptada por paridad; el script nunca compila), `--rom <path>`/`--rom=<path>`
+(por defecto según consola: `homebrew_ds.nds`, `homebrew_3ds.3dsx` o
+`homebrew_nx.nro`), `--console ds|3ds|switch`/`--console=<name>` (por defecto
+`ds`, o `SMOKE_DESKTOP_UI_CONSOLE`) y `-h`/`--help` (además usa
 `DUST_DESKTOP_UI_BIN` si se define y exige el binario ejecutable).
-**Verificado PASS en local** con el binario release actual y Xvfb+xdotool
-(ventana mapeada, F5 quicksave, F9 quickload, F12 screenshot PNG 256x384 393698
-bytes, F2 hub abrir/cerrar, salida limpia, log y diagnostics JSON); con
-presencia desactivada `strace` confirma que no hay llamadas `socket`/`connect` a
-Discord. CI instala `xdotool` y ejecuta en modo strict
+**Verificado PASS en local para DS/3DS/Switch** con el binario release actual y
+Xvfb+xdotool (título/ROM/diagnostics por consola; ventana mapeada, F5 quicksave,
+F9 quickload, F12 screenshot PNG 256x384 393698 bytes en DS, F2 hub
+abrir/cerrar, salida limpia, log y diagnostics JSON); con presencia desactivada
+`strace` confirma que no hay llamadas `socket`/`connect` a Discord. CI instala
+`xdotool` y ejecuta en modo strict
 `timeout 120 bash tools/smoke_desktop_ui_interactive.sh --skip-build --strict`
-después del smoke headless de `desktop_ui`.
+(DS por defecto) después del smoke headless de `desktop_ui`.
 
 ```bash
 tools/smoke_desktop_ui_interactive.sh --skip-build
 tools/smoke_desktop_ui_interactive.sh --strict --rom target/roms/homebrew_ds.nds
+tools/smoke_desktop_ui_interactive.sh --console 3ds --strict
+tools/smoke_desktop_ui_interactive.sh --console switch --strict
+SMOKE_DESKTOP_UI_CONSOLE=3ds tools/smoke_desktop_ui_interactive.sh --strict
 ```
 
 ## `verify_packaging_repro.sh`

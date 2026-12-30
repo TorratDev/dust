@@ -8,6 +8,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 STRICT=0
+CONSOLE="${SMOKE_DESKTOP_UI_CONSOLE:-ds}"
 ROM_PATH=""
 STARTUP_TIMEOUT="${SMOKE_DESKTOP_UI_STARTUP_TIMEOUT:-60}"
 EXIT_TIMEOUT="${SMOKE_DESKTOP_UI_EXIT_TIMEOUT:-15}"
@@ -23,7 +24,8 @@ Runs dust_desktop_ui interactively under Xvfb and exercises:
 
   --strict       Fail (exit 2) instead of skipping when prerequisites are missing.
   --skip-build   Use the existing binary (this script never builds).
-  --rom <path>   ROM to launch (default: target/roms/homebrew_ds.nds).
+  --rom <path>   ROM to launch (default: target/roms/homebrew_<console>).
+  --console <name> ds|3ds|switch (default: ds; env SMOKE_DESKTOP_UI_CONSOLE).
   -h, --help     Show this help.
 
 Prerequisites: xdotool, Xvfb (or xvfb-run), python3. Missing prerequisites
@@ -48,6 +50,15 @@ while [[ $# -gt 0 ]]; do
       ;;
     --rom=*)
       ROM_PATH="${1#--rom=}"
+      shift
+      ;;
+    --console)
+      [[ $# -ge 2 ]] || { echo "error: missing value for --console" >&2; exit 1; }
+      CONSOLE="$2"
+      shift 2
+      ;;
+    --console=*)
+      CONSOLE="${1#--console=}"
       shift
       ;;
     -h|--help)
@@ -79,8 +90,30 @@ if [[ ${#missing[@]} -gt 0 ]]; then
   exit 0
 fi
 
+case "$CONSOLE" in
+  ds)
+    WINDOW_TITLE="Dust DS"
+    DEFAULT_ROM="target/roms/homebrew_ds.nds"
+    EXPECTED_CONSOLE="DS"
+    ;;
+  3ds)
+    WINDOW_TITLE="Dust 3DS"
+    DEFAULT_ROM="target/roms/homebrew_3ds.3dsx"
+    EXPECTED_CONSOLE="3DS"
+    ;;
+  switch)
+    WINDOW_TITLE="Dust Switch"
+    DEFAULT_ROM="target/roms/homebrew_nx.nro"
+    EXPECTED_CONSOLE="Switch"
+    ;;
+  *)
+    echo "error: invalid --console value: $CONSOLE (expected ds|3ds|switch)" >&2
+    exit 1
+    ;;
+esac
+
 if [[ -z "$ROM_PATH" ]]; then
-  ROM_PATH="target/roms/homebrew_ds.nds"
+  ROM_PATH="$DEFAULT_ROM"
 fi
 if [[ "$ROM_PATH" != /* ]]; then
   if [[ -f "$CALLER_PWD/$ROM_PATH" ]]; then
@@ -207,6 +240,7 @@ printf '{"paths":{"saves_dir":"%s"},"audio":{"enabled":false}}\n' "$SAVES_DIR" >
 (
   cd "$TMP"
   exec "$BIN" \
+    --console "$CONSOLE" \
     --rom "$ROM_PATH" \
     --no-audio \
     --no-gamepad \
@@ -225,11 +259,11 @@ while (( SECONDS < deadline )); do
     APP_PID=""
     fail "application exited before creating a window (rc=$rc)"
   fi
-  WINDOW="$(xdotool search --onlyvisible --name 'Dust DS' 2>/dev/null | head -n 1 || true)"
+  WINDOW="$(xdotool search --onlyvisible --name "$WINDOW_TITLE" 2>/dev/null | head -n 1 || true)"
   [[ -n "$WINDOW" ]] && break
   sleep 0.1
 done
-[[ -n "$WINDOW" ]] || fail "timed out waiting for 'Dust DS' window (${STARTUP_TIMEOUT}s)"
+[[ -n "$WINDOW" ]] || fail "timed out waiting for '$WINDOW_TITLE' window (${STARTUP_TIMEOUT}s)"
 echo "PASS  window mapped (id=$WINDOW)"
 
 xdotool windowraise "$WINDOW" >/dev/null 2>&1 || true
@@ -297,7 +331,7 @@ if pid_alive "$APP_PID"; then
   sleep 1
 fi
 if pid_alive "$APP_PID" && command -v wmctrl >/dev/null 2>&1; then
-  wmctrl -c "Dust DS" >/dev/null 2>&1 || true
+  wmctrl -c "$WINDOW_TITLE" >/dev/null 2>&1 || true
   sleep 1
 fi
 if pid_alive "$APP_PID"; then
@@ -313,23 +347,28 @@ echo "PASS  application exited cleanly (rc=0)"
 
 [[ -s "$SAVES_DIR/quicksave.slot" ]] || fail "quicksave.slot missing or empty after exit"
 [[ -s "$LOG" ]] || fail "log file missing or empty: $LOG"
-for needle in \
-  "config: loaded $CONFIG" \
-  "saves: quick save requested" \
-  "saves: saved quicksave" \
-  "saves: quick load requested" \
-  "saves: loaded quicksave" \
-  "screenshot: saved" \
-  "menu: opened" \
-  "menu: closed" \
+expected_events=(
+  "config: loaded $CONFIG"
+  "saves: saved quicksave"
+  "saves: loaded quicksave"
+  "menu: opened"
+  "menu: closed"
   "ui: exit"
-do
+)
+if [[ "$CONSOLE" == "ds" ]]; then
+  expected_events+=(
+    "saves: quick save requested"
+    "saves: quick load requested"
+    "screenshot: saved"
+  )
+fi
+for needle in "${expected_events[@]}"; do
   grep -Fq "$needle" "$LOG" || fail "log missing expected event: $needle"
 done
-echo "PASS  log events present (quick save/load, screenshot, hub open/close, exit)"
+echo "PASS  log events present (quick save/load, hub open/close, exit)"
 
 [[ -s "$DIAG" ]] || fail "diagnostics JSON missing or empty: $DIAG"
-diag_info="$(python3 - "$DIAG" <<'PY'
+diag_info="$(python3 - "$DIAG" "$EXPECTED_CONSOLE" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
     report = json.load(f)
@@ -338,7 +377,7 @@ assert report.get("schema") == "dust.diagnostics.report", f"bad schema: {report.
 assert isinstance(report.get("fields"), list) and report["fields"], "missing fields"
 fields = {f["key"]: f["value"] for f in report["fields"] if isinstance(f, dict) and "key" in f}
 assert fields.get("backend") == "blood_ui", f"bad backend: {fields.get('backend')!r}"
-assert fields.get("console") == "DS", f"bad console: {fields.get('console')!r}"
+assert fields.get("console") == sys.argv[2], f"bad console: {fields.get('console')!r}"
 assert "frame_pacing" in fields, "missing frame_pacing"
 print(f"schema={report['schema']} fields={len(report['fields'])}")
 PY
