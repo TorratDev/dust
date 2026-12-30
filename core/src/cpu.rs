@@ -14,6 +14,7 @@ pub mod disasm;
 pub mod dma;
 mod engines_common;
 mod hle_bios;
+pub(crate) mod idle_loop;
 pub mod interpreter;
 #[cfg(feature = "jit")]
 pub mod jit;
@@ -61,6 +62,9 @@ pub trait CoreData {
 
     fn invalidate_word(&mut self, addr: u32);
     fn invalidate_word_range(&mut self, bounds: (u32, u32));
+    /// Invalidates any cached instruction fetch covering `addr` after a write.
+    #[inline]
+    fn invalidate_code_cache(&mut self, _addr: u32) {}
 
     fn jump(emu: &mut Emu<Self::Engine>, addr: u32);
     fn r15(&self) -> u32;

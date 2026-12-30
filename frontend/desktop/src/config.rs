@@ -461,6 +461,7 @@ def_config! {
                 HomePathBuf(base_dirs().config.join("imgui.ini"))
             ),
             screen_integer_scale: bool = false,
+            use_jit: bool = false,
             reset_on_save_slot_switch: bool = true,
             gdb_server_addr: SocketAddr = ([127_u8, 0, 0, 1], 12345_u16).into(),
         }

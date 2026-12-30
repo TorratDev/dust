@@ -106,7 +106,16 @@ macro_rules! def_ptr_getters {
     };
 }
 
+pub(crate) const ATTR_R_DATA: u8 = mask::R_DATA;
+pub(crate) const ATTR_W_8: u8 = mask::W_8;
+pub(crate) const ATTR_W_16_32: u8 = mask::W_16_32;
+
 impl Ptrs {
+    pub(crate) const R_DATA_PTRS_OFFSET: i32 =
+        core::mem::offset_of!(Ptrs, r_data_ptrs) as i32;
+    pub(crate) const W_PTRS_OFFSET: i32 = core::mem::offset_of!(Ptrs, w_ptrs) as i32;
+    pub(crate) const ATTRS_OFFSET: i32 = core::mem::offset_of!(Ptrs, attrs) as i32;
+
     // Min. shift: 12 (the smallest possible TCM size is 4 KiB)
     // A value of 14 specifies a minimum size of 16 KiB, the size of DTCM, so it shouldn't need
     // to be lowered unless programs only partially map it.

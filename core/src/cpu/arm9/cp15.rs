@@ -1,7 +1,7 @@
 #[cfg(feature = "pu-checks")]
 pub(in super::super) mod perms;
-pub(super) mod ptrs;
-pub(super) mod timings;
+pub(crate) mod ptrs;
+pub(crate) mod timings;
 #[cfg(feature = "pu-checks")]
 use perms::PermMap;
 

@@ -143,6 +143,8 @@ pub fn mcr(emu: &mut Emu<Interpreter>, instr: u32) {
             (instr >> 5 & 7) as u8,
             reg!(emu.arm9, src_reg),
         );
+        #[cfg(not(feature = "interp-pipeline"))]
+        emu.arm9.engine_data.clear_fetch_cache();
     } else {
         handle_undefined::<false>(emu, instr);
     }

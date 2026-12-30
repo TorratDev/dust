@@ -9,6 +9,10 @@ use crate::cpu::debug;
 #[cfg(feature = "interp-arm9-interlocks")]
 use crate::utils::schedule::SignedTimestamp;
 use crate::utils::unlikely;
+#[cfg(not(feature = "interp-pipeline"))]
+use crate::cpu::arm9::cp15::ptrs::Ptrs;
+#[cfg(not(feature = "interp-pipeline"))]
+use crate::utils::mem_prelude::*;
 use crate::{
     cpu::{
         arm9::{bus, Arm9, Event, Timestamp},
@@ -45,6 +49,27 @@ pub struct EngineData {
     #[cfg(feature = "interp-arm9-interlocks")]
     interlocks: [Interlock; 16],
     data_cycles: u8,
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    fetch_page: u32,
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    fetch_ptr: usize,
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    fetch_code_cycles: u8,
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    idle_epoch: u32,
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    idle_tags: [u32; 16],
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    idle_epochs: [u32; 16],
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    idle_verdicts: [u8; 16],
     #[cfg(feature = "debugger-hooks")]
     #[savestate(skip)]
     next_breakpoint_addr: u32,
@@ -69,9 +94,62 @@ impl EngineData {
                 port_c: 0,
             }; 16],
             data_cycles: 0,
+            #[cfg(not(feature = "interp-pipeline"))]
+            fetch_page: u32::MAX,
+            #[cfg(not(feature = "interp-pipeline"))]
+            fetch_ptr: 0,
+            #[cfg(not(feature = "interp-pipeline"))]
+            fetch_code_cycles: 0,
+            #[cfg(not(feature = "interp-pipeline"))]
+            idle_epoch: 1,
+            #[cfg(not(feature = "interp-pipeline"))]
+            idle_tags: [u32::MAX; 16],
+            #[cfg(not(feature = "interp-pipeline"))]
+            idle_epochs: [0; 16],
+            #[cfg(not(feature = "interp-pipeline"))]
+            idle_verdicts: [0; 16],
             #[cfg(feature = "debugger-hooks")]
             next_breakpoint_addr: 0xFFFF_FFFF,
             exc_vectors_start: 0xFFFF_0000,
+        }
+    }
+
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[inline]
+    fn clear_fetch_cache(&mut self) {
+        self.fetch_page = u32::MAX;
+        self.fetch_ptr = 0;
+        self.fetch_code_cycles = 0;
+        self.idle_epoch = self.idle_epoch.wrapping_add(1).max(1);
+    }
+
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[inline]
+    fn invalidate_fetch_cache(&mut self, addr: u32) {
+        self.idle_epoch = self.idle_epoch.wrapping_add(1).max(1);
+        let tag = self.fetch_page;
+        if tag == u32::MAX {
+            return;
+        }
+        let page_mask = !Ptrs::PAGE_MASK;
+        let matches = if (addr ^ tag) & page_mask == 0 {
+            true
+        } else {
+            match (addr >> 24, tag >> 24) {
+                // ITCM is mirrored every 32 KiB across the first 32 MiB.
+                (0x00..=0x01, 0x00..=0x01) => (addr ^ tag) & 0x7FFF & page_mask == 0,
+                // Main RAM mirrors share their low 22 bits.
+                (0x02, 0x02) => (addr ^ tag) & 0x003F_FFFF & page_mask == 0,
+                // SWRAM mirrors share their low 14 bits.
+                (0x03, 0x03) => (addr ^ tag) & 0x3FFF & page_mask == 0,
+                // VRAM mapping aliases are conservatively treated as overlapping.
+                (0x06, 0x06) => true,
+                _ => false,
+            }
+        };
+        if matches {
+            self.fetch_page = u32::MAX;
+            self.fetch_ptr = 0;
         }
     }
 }
@@ -81,6 +159,132 @@ fn add_cycles(emu: &mut Emu<Interpreter>, cycles: RawTimestamp) {
     emu.arm9
         .schedule
         .set_cur_time(emu.arm9.schedule.cur_time() + Timestamp(cycles));
+}
+
+#[cfg(not(feature = "interp-pipeline"))]
+#[inline]
+fn fetch_word(emu: &mut Emu<Interpreter>, addr: u32) -> (u32, u8) {
+    let page = addr & !Ptrs::PAGE_MASK;
+    if emu.arm9.engine_data.fetch_page == page {
+        let ptr = emu.arm9.engine_data.fetch_ptr;
+        if ptr != 0 {
+            let cycles = emu.arm9.engine_data.fetch_code_cycles;
+            let instr = unsafe {
+                u32::read_le_aligned(
+                    (ptr as *const u8)
+                        .add((addr & (Ptrs::PAGE_MASK & !3)) as usize)
+                        .cast(),
+                )
+            };
+            (instr, cycles)
+        } else {
+            let instr = bus::read_32::<CpuAccess, _, true>(emu, addr);
+            let cycles = emu.arm9.cp15.timings.get(addr).code;
+            emu.arm9.engine_data.fetch_code_cycles = cycles;
+            (instr, cycles)
+        }
+    } else {
+        let ptr = emu.arm9.cp15.ptrs.read_code(addr);
+        let instr = if let Some(ptr) = ptr {
+            unsafe {
+                u32::read_le_aligned(
+                    ptr.add((addr & (Ptrs::PAGE_MASK & !3)) as usize)
+                        .cast(),
+                )
+            }
+        } else {
+            bus::read_32::<CpuAccess, _, true>(emu, addr)
+        };
+        let cycles = emu.arm9.cp15.timings.get(addr).code;
+        let cache = &mut emu.arm9.engine_data;
+        cache.fetch_page = page;
+        cache.fetch_ptr = ptr.map_or(0, |ptr| ptr as usize);
+        cache.fetch_code_cycles = cycles;
+        (instr, cycles)
+    }
+}
+
+#[cfg(not(feature = "interp-pipeline"))]
+#[inline]
+fn fetch_code_cycles(emu: &mut Emu<Interpreter>, addr: u32) -> u8 {
+    let page = addr & !Ptrs::PAGE_MASK;
+    if emu.arm9.engine_data.fetch_page == page {
+        emu.arm9.engine_data.fetch_code_cycles
+    } else {
+        let ptr = emu.arm9.cp15.ptrs.read_code(addr);
+        let cycles = emu.arm9.cp15.timings.get(addr).code;
+        let cache = &mut emu.arm9.engine_data;
+        cache.fetch_page = page;
+        cache.fetch_ptr = ptr.map_or(0, |ptr| ptr as usize);
+        cache.fetch_code_cycles = cycles;
+        cycles
+    }
+}
+
+#[cfg(not(feature = "interp-pipeline"))]
+#[inline]
+pub(super) fn maybe_skip_idle_loop(emu: &mut Emu<Interpreter>, instr: u32) -> bool {
+    use crate::cpu::idle_loop;
+    let cond = (instr >> 28) as u8;
+    if cond == 0xE || cond == 0xF {
+        return false;
+    }
+    if instr & 0x0E00_0000 != 0x0A00_0000 || instr & 0x0100_0000 != 0 {
+        return false;
+    }
+    let pc = reg!(emu.arm9, 15).wrapping_sub(8);
+    let target = pc
+        .wrapping_add(8)
+        .wrapping_add(((instr as i32) << 8 >> 6) as u32);
+    if target >= pc {
+        return false;
+    }
+    let len = (((pc - target) >> 2) + 1) as usize;
+    if len < 2 || len > idle_loop::MAX_IDLE_LOOP_INSNS {
+        return false;
+    }
+    let idx = ((pc >> 2) as usize) & 15;
+    let epoch = emu.arm9.engine_data.idle_epoch;
+    let mut verdict = if emu.arm9.engine_data.idle_tags[idx] == pc
+        && emu.arm9.engine_data.idle_epochs[idx] == epoch
+    {
+        emu.arm9.engine_data.idle_verdicts[idx]
+    } else {
+        0
+    };
+    let mut instrs = [0u32; idle_loop::MAX_IDLE_LOOP_INSNS];
+    for (i, slot) in instrs.iter_mut().enumerate().take(len) {
+        *slot = bus::read_32::<CpuAccess, _, true>(emu, target.wrapping_add((i as u32) * 4));
+    }
+    if verdict == 0 {
+        verdict = match idle_loop::analyze_arm_loop(target, &instrs[..len]) {
+            idle_loop::IdleLoopAnalysis::Skippable(_) => 1,
+            idle_loop::IdleLoopAnalysis::Rejected(_) => 2,
+        };
+        emu.arm9.engine_data.idle_tags[idx] = pc;
+        emu.arm9.engine_data.idle_epochs[idx] = epoch;
+        emu.arm9.engine_data.idle_verdicts[idx] = verdict;
+    }
+    if verdict != 1 {
+        return false;
+    }
+    let regs = emu.arm9.engine_data.regs.cur;
+    let cpsr = emu.arm9.engine_data.regs.cpsr.raw();
+    let proof = idle_loop::prove_arm_idle_loop(
+        target,
+        &instrs[..len],
+        &regs,
+        cpsr,
+        |addr| matches!(addr >> 24, 0x02 | 0x03) || idle_loop::is_allowlisted_poll_mmio(addr),
+        |addr, size| {
+            Some(match size {
+                1 => bus::read_8::<CpuAccess, _>(emu, addr) as u32,
+                2 => bus::read_16::<CpuAccess, _>(emu, addr) as u32,
+                _ => bus::read_32::<CpuAccess, _, false>(emu, addr),
+            })
+        },
+    );
+    proof.is_ok()
 }
 
 const ARM_BKPT: u32 = 0xE120_0070;
@@ -355,6 +559,34 @@ macro_rules! get_next_breakpoint {
     };
 }
 
+#[cfg(feature = "debugger-hooks")]
+#[inline]
+fn check_breakpoint(emu: &mut Emu<Interpreter>) -> bool {
+    let r15 = reg!(emu.arm9, 15)
+        .wrapping_sub(8 >> emu.arm9.engine_data.regs.cpsr.thumb_state() as u8);
+    let skip = core::mem::take(&mut emu.arm9.skip_next_breakpoint);
+    if emu.arm9.engine_data.next_breakpoint_addr == r15 {
+        if skip != Some(r15) {
+            if let Some(breakpoint_hook) = emu.arm9.breakpoint_hook().as_ref() {
+                if unsafe { breakpoint_hook.get()(emu, r15) } {
+                    emu.arm9
+                        .schedule
+                        .set_target_time(emu.arm9.schedule.cur_time());
+                    emu.arm9.was_stopped_by_debug_hook = true;
+                    emu.arm9.is_stopped = true;
+                    return true;
+                }
+            }
+        }
+        get_next_breakpoint!(
+            emu,
+            r15.wrapping_add(1),
+            1 | (!emu.arm9.engine_data.regs.cpsr.thumb_state() as u32) << 1
+        );
+    }
+    false
+}
+
 fn reload_pipeline<const STATE_SOURCE: u8>(emu: &mut Emu<Interpreter>) {
     let mut addr = reg!(emu.arm9, 15);
 
@@ -444,7 +676,7 @@ fn reload_pipeline<const STATE_SOURCE: u8>(emu: &mut Emu<Interpreter>) {
                 )) {
                     add_cycles(emu, 2);
                 } else {
-                    let cycles = emu.arm9.cp15.timings.get(addr).code;
+                    let cycles = fetch_code_cycles(emu, addr);
                     add_cycles(emu, cycles as RawTimestamp + 1);
                 }
             } else if unlikely(!can_execute(
@@ -457,7 +689,7 @@ fn reload_pipeline<const STATE_SOURCE: u8>(emu: &mut Emu<Interpreter>) {
             } else {
                 let instrs = bus::read_32::<CpuAccess, _, true>(emu, addr);
                 emu.arm9.engine_data.thumb_next_instr = (instrs >> 16) as u16;
-                let cycles = emu.arm9.cp15.timings.get(addr).code;
+                let cycles = fetch_code_cycles(emu, addr);
                 add_cycles(emu, (cycles as RawTimestamp) << 1);
             }
             reg!(emu.arm9, 15) = addr.wrapping_add(4);
@@ -505,7 +737,7 @@ fn reload_pipeline<const STATE_SOURCE: u8>(emu: &mut Emu<Interpreter>) {
             )) {
                 add_cycles(emu, 2);
             } else {
-                let cycles = emu.arm9.cp15.timings.get(addr).code;
+                let cycles = fetch_code_cycles(emu, addr);
                 add_cycles(emu, (cycles as RawTimestamp) << 1);
             }
             reg!(emu.arm9, 15) = addr.wrapping_add(8);
@@ -738,6 +970,8 @@ fn enter_hle_swi<const FROM_USER_CODE: bool>(
     number: u8,
     return_addr: u32,
 ) {
+    #[cfg(not(feature = "interp-pipeline"))]
+    emu.arm9.engine_data.clear_fetch_cache();
     let spsr = if FROM_USER_CODE {
         emu.arm9.engine_data.regs.cpsr
     } else {
@@ -787,6 +1021,8 @@ fn enter_hle_swi<const FROM_USER_CODE: bool>(
 }
 
 fn return_from_hle_swi(emu: &mut Emu<Interpreter>) {
+    #[cfg(not(feature = "interp-pipeline"))]
+    emu.arm9.engine_data.clear_fetch_cache();
     let base_addr = reg!(emu.arm9, 13);
     reg!(emu.arm9, 13) = base_addr.wrapping_add(8);
     for (i, reg) in [2_u8, 14].into_iter().enumerate() {
@@ -891,12 +1127,16 @@ impl CoreData for EngineData {
 
     #[inline]
     fn setup(emu: &mut Emu<Interpreter>) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        emu.arm9.engine_data.clear_fetch_cache();
         add_bus_cycles(emu, 2);
         reg!(emu.arm9, 15) = 0xFFFF_0000;
         reload_pipeline::<{ StateSource::Arm as u8 }>(emu);
     }
 
     fn setup_direct_boot(emu: &mut Emu<Interpreter>, entry_addr: u32) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        emu.arm9.engine_data.clear_fetch_cache();
         let prev_mode = emu.arm9.engine_data.regs.cpsr.mode();
         emu.arm9.engine_data.regs.cpsr.set_mode(Mode::SYSTEM);
         emu.arm9
@@ -926,6 +1166,8 @@ impl CoreData for EngineData {
 
     #[inline]
     fn post_load(_emu: &mut Emu<Interpreter>) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        _emu.arm9.engine_data.clear_fetch_cache();
         // From the instruction that runs next (r15 reads 2 instructions ahead), so breakpoints at
         // it and the one after it fire without waiting for a jump.
         #[cfg(feature = "debugger-hooks")]
@@ -937,10 +1179,25 @@ impl CoreData for EngineData {
     }
 
     #[inline]
-    fn invalidate_word(&mut self, _addr: u32) {}
+    fn invalidate_word(&mut self, addr: u32) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        self.invalidate_fetch_cache(addr);
+        let _ = addr;
+    }
 
     #[inline]
-    fn invalidate_word_range(&mut self, _bounds: (u32, u32)) {}
+    fn invalidate_word_range(&mut self, bounds: (u32, u32)) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        self.clear_fetch_cache();
+        let _ = bounds;
+    }
+
+    #[inline]
+    fn invalidate_code_cache(&mut self, addr: u32) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        self.invalidate_fetch_cache(addr);
+        let _ = addr;
+    }
 
     #[inline]
     fn jump(emu: &mut Emu<Interpreter>, addr: u32) {
@@ -975,6 +1232,8 @@ impl CoreData for EngineData {
 
     #[inline]
     fn set_regs(emu: &mut Emu<Interpreter>, regs: &EngineRegs) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        emu.arm9.engine_data.clear_fetch_cache();
         emu.arm9.engine_data.regs.set_from_engine_regs(regs);
         reg!(emu.arm9, 15) = reg!(emu.arm9, 15)
             .wrapping_sub(8 >> emu.arm9.engine_data.regs.cpsr.thumb_state() as u8);
@@ -1054,7 +1313,10 @@ impl CoreData for EngineData {
                 _addr: u32,
                 _size: u8,
                 _rw: debug::MemWatchpointRwMask,
-            ) {}
+            ) {
+                #[cfg(not(feature = "interp-pipeline"))]
+                self.clear_fetch_cache();
+            }
 
             #[inline]
             fn remove_mem_watchpoint(
@@ -1065,7 +1327,10 @@ impl CoreData for EngineData {
             ) {}
 
             #[inline]
-            fn clear_mem_watchpoints(&mut self) {}
+            fn clear_mem_watchpoints(&mut self) {
+                #[cfg(not(feature = "interp-pipeline"))]
+                self.clear_fetch_cache();
+            }
         }
     }
 }
@@ -1191,6 +1456,7 @@ impl Arm9Data for EngineData {
                         .set_cur_time(emu.arm9.schedule.target_time());
                     continue;
                 }
+                #[cfg(feature = "interp-pipeline")]
                 while emu.arm9.schedule.cur_time() < emu.arm9.schedule.target_time() {
                     #[cfg(feature = "debugger-hooks")]
                     {
@@ -1299,9 +1565,15 @@ impl Arm9Data for EngineData {
                             }
                         }
                     }
-                    #[cfg(not(feature = "interp-pipeline"))]
-                    {
-                        if emu.arm9.engine_data.regs.cpsr.thumb_state() {
+                }
+                #[cfg(not(feature = "interp-pipeline"))]
+                while emu.arm9.schedule.cur_time() < emu.arm9.schedule.target_time() {
+                    if emu.arm9.engine_data.regs.cpsr.thumb_state() {
+                        while emu.arm9.schedule.cur_time() < emu.arm9.schedule.target_time() {
+                            #[cfg(feature = "debugger-hooks")]
+                            if check_breakpoint(emu) {
+                                return;
+                            }
                             let addr = reg!(emu.arm9, 15).wrapping_sub(4);
                             let instr = if addr & 2 == 0 {
                                 if unlikely(!can_execute(
@@ -1315,15 +1587,10 @@ impl Arm9Data for EngineData {
                                     );
                                     THUMB_BKPT
                                 } else {
-                                    let instrs = bus::read_32::<CpuAccess, _, true>(emu, addr);
+                                    let (instrs, cycles) = fetch_word(emu, addr);
                                     add_cycles(
                                         emu,
-                                        emu.arm9
-                                            .cp15
-                                            .timings
-                                            .get(addr)
-                                            .code
-                                            .max(emu.arm9.engine_data.data_cycles)
+                                        cycles.max(emu.arm9.engine_data.data_cycles)
                                             as RawTimestamp,
                                     );
                                     emu.arm9.engine_data.thumb_next_instr = (instrs >> 16) as u16;
@@ -1335,7 +1602,16 @@ impl Arm9Data for EngineData {
                             };
                             emu.arm9.engine_data.data_cycles = 1;
                             thumb::handle_instr(emu, instr);
-                        } else {
+                            if !emu.arm9.engine_data.regs.cpsr.thumb_state() {
+                                break;
+                            }
+                        }
+                    } else {
+                        while emu.arm9.schedule.cur_time() < emu.arm9.schedule.target_time() {
+                            #[cfg(feature = "debugger-hooks")]
+                            if check_breakpoint(emu) {
+                                return;
+                            }
                             let addr = reg!(emu.arm9, 15).wrapping_sub(8);
                             let instr = if unlikely(!can_execute(
                                 emu,
@@ -1345,21 +1621,19 @@ impl Arm9Data for EngineData {
                                 add_cycles(emu, emu.arm9.engine_data.data_cycles as RawTimestamp);
                                 ARM_BKPT
                             } else {
-                                let instr = bus::read_32::<CpuAccess, _, true>(emu, addr);
+                                let (instr, cycles) = fetch_word(emu, addr);
                                 add_cycles(
                                     emu,
-                                    emu.arm9
-                                        .cp15
-                                        .timings
-                                        .get(addr)
-                                        .code
-                                        .max(emu.arm9.engine_data.data_cycles)
+                                    cycles.max(emu.arm9.engine_data.data_cycles)
                                         as RawTimestamp,
                                 );
                                 instr
                             };
                             emu.arm9.engine_data.data_cycles = 1;
                             arm::handle_instr(emu, instr);
+                            if emu.arm9.engine_data.regs.cpsr.thumb_state() {
+                                break;
+                            }
                         }
                     }
                 }

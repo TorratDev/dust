@@ -631,6 +631,21 @@ impl Channel {
     }
 
     #[cfg(feature = "xq-audio")]
+    #[inline]
+    pub(super) fn xq_needs_update(&self, interp_method: ChannelInterpMethod) -> bool {
+        if self.control.running() {
+            return true;
+        }
+        if interp_method == ChannelInterpMethod::Nearest {
+            return false;
+        }
+        // A stopped channel only pushes zeros into hist/last_sample and advances dead timers;
+        // skip it once history is silent. Starting a channel resets the timers and history, and
+        // last_sample is checked separately because a mixer restart resets hist but keeps it.
+        self.last_sample != 0 || self.hist.iter().any(|&sample| sample != 0.0)
+    }
+
+    #[cfg(feature = "xq-audio")]
     pub(super) fn interp_output(
         &self,
         time: arm7::Timestamp,
@@ -736,5 +751,53 @@ impl Channel {
         }
         let channel = &mut emu.audio.channels[i.get() as usize];
         channel.timer_counter = timer_counter as u16;
+    }
+}
+
+#[cfg(all(test, feature = "xq-audio"))]
+mod tests {
+    use super::*;
+
+    fn channel(index: u8) -> Channel {
+        Channel::new(
+            Index::new(index),
+            #[cfg(feature = "log")]
+            slog::Logger::root(slog::Discard, slog::o!()),
+        )
+    }
+
+    #[test]
+    fn xq_skips_stopped_silent_channel_in_cubic() {
+        let mut channel = channel(0);
+        assert!(!channel.xq_needs_update(ChannelInterpMethod::Nearest));
+        assert!(!channel.xq_needs_update(ChannelInterpMethod::Cubic));
+
+        channel.push_sample(0x1234);
+        assert!(channel.xq_needs_update(ChannelInterpMethod::Cubic));
+        assert!(!channel.xq_needs_update(ChannelInterpMethod::Nearest));
+
+        for _ in 0..4 {
+            channel.push_sample(0);
+        }
+        assert_eq!(channel.hist, [0.0; 4]);
+        assert_eq!(channel.last_sample, 0);
+        assert!(!channel.xq_needs_update(ChannelInterpMethod::Cubic));
+    }
+
+    #[test]
+    fn xq_keeps_stopped_channel_while_last_sample_is_nonzero() {
+        let mut channel = channel(0);
+        channel.last_sample = 0x1234;
+        assert!(channel.xq_needs_update(ChannelInterpMethod::Cubic));
+        channel.push_sample(0);
+        assert!(!channel.xq_needs_update(ChannelInterpMethod::Cubic));
+    }
+
+    #[test]
+    fn xq_always_updates_running_channel() {
+        let mut channel = channel(0);
+        channel.write_control(Control(1u32 << 31));
+        assert!(channel.xq_needs_update(ChannelInterpMethod::Nearest));
+        assert!(channel.xq_needs_update(ChannelInterpMethod::Cubic));
     }
 }

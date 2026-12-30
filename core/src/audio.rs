@@ -443,16 +443,13 @@ impl Audio {
     #[cfg(feature = "xq-audio")]
     pub(crate) fn handle_xq_sample_ready<E: cpu::Engine>(emu: &mut Emu<E>, time: arm7::Timestamp) {
         let output = if emu.audio.control.master_enable() {
+            let channel_interp_method = emu.audio.channel_interp_method;
             macro_rules! channel_output {
                 ($i: expr$(, |$ident: ident| $code: expr)?) => {
-                    if emu.audio.channels[$i].control().running()
-                        || emu.audio.channel_interp_method != ChannelInterpMethod::Nearest
-                    {
+                    if emu.audio.channels[$i].xq_needs_update(channel_interp_method) {
                         Channel::run::<_, false>(emu, channel::Index::new($i as u8), time);
-                        let sample = emu.audio.channels[$i].interp_output(
-                            time,
-                            emu.audio.channel_interp_method,
-                        );
+                        let sample = emu.audio.channels[$i]
+                            .interp_output(time, channel_interp_method);
                         #[allow(path_statements)]
                         {
                             sample
