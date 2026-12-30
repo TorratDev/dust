@@ -6,6 +6,7 @@ publish = false
 
 [features]
 threaded = ["crossbeam-channel"]
+jit = ["dust-core/jit"]
 
 [dependencies]
 dust-core = { path = "../../core" }

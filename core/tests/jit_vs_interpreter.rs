@@ -331,6 +331,145 @@ fn arm9_self_modifying_code() {
 }
 
 #[test]
+fn arm9_smc_in_second_4k_subpage() {
+    // The SMC target at 0x0200_1020 is compiled and executed once before being overwritten.
+    // It sits in the second 4 KiB subpage of the 16 KiB page containing the entry trampoline,
+    // so disabling only the 16 KiB page base's 4 KiB subpage leaves a stale cached block.
+    let mut code = vec![0u32; 0x1030 / 4];
+    code[0] = 0xEA00_03FE; // b 0x0200_1000
+    let subpage = [
+        0xE3A0_0000, // 0x1000: mov r0, #0
+        0xEB00_0005, // 0x1004: bl 0x1020
+        0xE59F_1018, // 0x1008: ldr r1, [pc, #24] -> [0x1028]
+        0xE59F_2018, // 0x100C: ldr r2, [pc, #24] -> [0x102C]
+        0xE582_1000, // 0x1010: str r1, [r2]
+        0xEB00_0001, // 0x1014: bl 0x1020
+        0xEAFF_FFFE, // 0x1018: b .
+        0xE1A0_0000, // 0x101C: nop
+        0xE280_0001, // 0x1020: add r0, r0, #1 (first call: r0 = 1)
+        0xE12F_FF1E, // 0x1024: bx lr
+        0xE3A0_002A, // 0x1028: mov r0, #42 (replacement instruction)
+        0x0200_1020, // 0x102C: target address
+    ];
+    code[0x1000 / 4..0x1000 / 4 + subpage.len()].copy_from_slice(&subpage);
+
+    let (interp, jit) = run_both(&code, &[], 500, 500);
+    assert_arm9_regs_eq(&interp, &jit, &[0, 1, 2]);
+    assert_eq!(interp.arm9.regs().gprs[0], 42);
+    assert_eq!(jit.arm9.regs().gprs[0], 42);
+}
+
+fn run_mirror_smc(mirror_base: u32) {
+    let code = [
+        0xE3A0_0000,          // 0x00: mov r0, #0
+        0xEB00_0005,          // 0x04: bl 0x20
+        0xE59F_1018,          // 0x08: ldr r1, [pc, #24] -> [0x28]
+        0xE59F_2018,          // 0x0C: ldr r2, [pc, #24] -> [0x2C]
+        0xE582_1000,          // 0x10: str r1, [r2] (through mirror)
+        0xEB00_0001,          // 0x14: bl 0x20
+        0xEAFF_FFFE,          // 0x18: b .
+        0xE1A0_0000,          // 0x1C: nop
+        0xE280_0001,          // 0x20: add r0, r0, #1 (first call: r0 = 1)
+        0xE12F_FF1E,          // 0x24: bx lr
+        0xE3A0_002A,          // 0x28: mov r0, #42 (replacement instruction)
+        mirror_base + 0x20,   // 0x2C: mirrored target address
+    ];
+    let (interp, jit) = run_both(&code, &[], 500, 500);
+    assert_arm9_regs_eq(&interp, &jit, &[0, 1, 2]);
+    assert_eq!(interp.arm9.regs().gprs[0], 42);
+    assert_eq!(
+        jit.arm9.regs().gprs[0],
+        42,
+        "mirror {mirror_base:#010X} did not invalidate the compiled block"
+    );
+}
+
+#[test]
+fn arm9_mirror_smc_0240_0000() {
+    run_mirror_smc(0x0240_0000);
+}
+
+#[test]
+fn arm9_mirror_smc_0280_0000() {
+    run_mirror_smc(0x0280_0000);
+}
+
+#[test]
+fn arm9_fetch_across_4k_page_boundary() {
+    let mut code = vec![0u32; 0x1008 / 4];
+    code[0] = 0xEA00_03FC; // b 0x0200_0FF8
+    let boundary = [
+        0xE3A0_0010, // 0x0FF8: mov r0, #0x10
+        0xE280_0020, // 0x0FFC: add r0, r0, #0x20
+        0xE280_0003, // 0x1000: add r0, r0, #3
+        0xEAFF_FFFE, // 0x1004: b .
+    ];
+    code[0x0FF8 / 4..].copy_from_slice(&boundary);
+
+    let (interp, jit) = run_both(&code, &[], 500, 500);
+    assert_arm9_regs_eq(&interp, &jit, &[0]);
+    assert_eq!(interp.arm9.regs().gprs[0], 0x33);
+    assert_eq!(jit.arm9.regs().gprs[0], 0x33);
+}
+
+#[test]
+fn arm9_and_arm7_loops_with_idle_b_loop_parity() {
+    let arm9_code = [
+        0xE3A0_0010, // mov r0, #16
+        0xE3A0_1000, // mov r1, #0
+        0xE081_1000, // add r1, r1, r0
+        0xE250_0001, // subs r0, r0, #1
+        0x1AFF_FFFC, // bne 0x08
+        0xEAFF_FFFE, // b .
+    ];
+    let arm7_code = [
+        0xE3A0_0C01, // mov r0, #0x100
+        0xE3A0_1000, // mov r1, #0
+        0xE3A0_2000, // mov r2, #0
+        0xE081_1000, // add r1, r1, r0
+        0xE282_2001, // add r2, r2, #1
+        0xE250_0001, // subs r0, r0, #1
+        0x1AFF_FFFB, // bne 0x0C
+        0xEAFF_FFFE, // b .
+    ];
+
+    let mut interp = build_emu(Interpreter, &arm9_code, &arm7_code);
+    let mut jit = build_emu(Jit, &arm9_code, &arm7_code);
+
+    let mut prev_arm9: Option<[u32; 16]> = None;
+    let mut prev_arm7: Option<[u32; 16]> = None;
+    for frame in 0..2 {
+        interp.run();
+        jit.run();
+        assert_arm9_regs_eq(&interp, &jit, &(0..=14).collect::<Vec<_>>());
+        assert_arm7_regs_eq(&interp, &jit, &(0..=14).collect::<Vec<_>>());
+
+        let arm9_regs = jit.arm9.regs().gprs;
+        let arm7_regs = jit.arm7.regs().gprs;
+        if let (Some(prev9), Some(prev7)) = (prev_arm9, prev_arm7) {
+            assert_eq!(
+                &arm9_regs[..=14],
+                &prev9[..=14],
+                "ARM9 idle loop changed state after frame {frame}"
+            );
+            assert_eq!(
+                &arm7_regs[..=14],
+                &prev7[..=14],
+                "ARM7 idle loop changed state after frame {frame}"
+            );
+        }
+        prev_arm9 = Some(arm9_regs);
+        prev_arm7 = Some(arm7_regs);
+    }
+
+    assert_eq!(jit.arm9.regs().gprs[0], 0);
+    assert_eq!(jit.arm9.regs().gprs[1], 136);
+    assert_eq!(jit.arm7.regs().gprs[0], 0);
+    assert_eq!(jit.arm7.regs().gprs[1], 32896);
+    assert_eq!(jit.arm7.regs().gprs[2], 256);
+}
+
+#[test]
 fn arm7_basic_alu_and_mem() {
     let code = [
         0xE3A0_0015, // mov r0, #0x15
@@ -345,6 +484,29 @@ fn arm7_basic_alu_and_mem() {
     ];
     let (interp, jit) = run_both(&[], &code, 500, 500);
     assert_arm7_regs_eq(&interp, &jit, &(0..=5).collect::<Vec<_>>());
+}
+
+#[test]
+fn arm9_and_arm7_poll_idle_loop_parity() {
+    // ARM9 spins polling a zero RAM word until an event/slice boundary; ARM7 spins in `b .`.
+    let code = [
+        0xE3A0_1402, // mov r1, #0x0200_0000
+        0xE281_1B0E, // add r1, r1, #0x3800
+        0xE3A0_2000, // mov r2, #0
+        0xE581_2000, // str r2, [r1]
+        0xE591_0000, // loop: ldr r0, [r1]
+        0xE350_0001, // cmp r0, #1
+        0x1AFF_FFFC, // bne loop (0x10)
+        0xEAFF_FFFE, // b .
+    ];
+    let mut interp = build_emu(Interpreter, &code, &[]);
+    let mut jit = build_emu(Jit, &code, &[]);
+    for _ in 0..2 {
+        interp.run();
+        jit.run();
+        assert_arm9_regs_eq(&interp, &jit, &[0, 1, 2]);
+        assert_eq!(jit.arm9.regs().gprs[0], 0);
+    }
 }
 
 #[test]

@@ -2,19 +2,19 @@
 
 use crate::input;
 use dust_core::{
-    cpu::interpreter::Interpreter,
+    cpu::Engine,
     emu::{Emu, RunOutput},
     gpu::Framebuffer,
 };
 use std::ops::{Deref, DerefMut};
 
 /// The emulator, dereferencing to [`Emu`].
-pub struct Host {
-    emu: Emu<Interpreter>,
+pub struct Host<E: Engine> {
+    emu: Emu<E>,
 }
 
-impl Host {
-    pub fn new(emu: Emu<Interpreter>) -> Self {
+impl<E: Engine> Host<E> {
+    pub fn new(emu: Emu<E>) -> Self {
         Host { emu }
     }
 
@@ -52,30 +52,27 @@ impl Host {
     #[cfg(feature = "gdb-server")]
     pub fn run_frame_with(
         &mut self,
-        run: impl FnMut(&mut Emu<Interpreter>) -> RunOutput,
+        run: impl FnMut(&mut Emu<E>) -> RunOutput,
     ) -> RunOutput {
         let mut run = run;
         run(&mut self.emu)
     }
 
     /// Replaces the emulator with the one `rebuild` makes from it (a reset).
-    pub fn rebuild(
-        self,
-        rebuild: impl FnOnce(Emu<Interpreter>) -> Option<Emu<Interpreter>>,
-    ) -> Option<Self> {
+    pub fn rebuild(self, rebuild: impl FnOnce(Emu<E>) -> Option<Emu<E>>) -> Option<Self> {
         rebuild(self.emu).map(|emu| Host { emu })
     }
 }
 
-impl Deref for Host {
-    type Target = Emu<Interpreter>;
+impl<E: Engine> Deref for Host<E> {
+    type Target = Emu<E>;
 
     fn deref(&self) -> &Self::Target {
         &self.emu
     }
 }
 
-impl DerefMut for Host {
+impl<E: Engine> DerefMut for Host<E> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.emu
     }

@@ -1,6 +1,6 @@
 use super::{fallback, ptrs::Ptrs};
 use crate::{
-    cpu::{bus::AccessType, Engine},
+    cpu::{bus::AccessType, CoreData, Engine},
     emu::Emu,
     utils::mem_prelude::*,
 };
@@ -36,7 +36,11 @@ pub fn read_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32) -> u32 {
 pub fn write_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u8) {
     if let Some(ptr) = emu.arm7.bus_ptrs.write(addr) {
         unsafe { ptr.add((addr & Ptrs::PAGE_MASK) as usize).write(value) };
+        emu.arm7.engine_data.invalidate_code_cache(addr);
+        emu.arm9.engine_data.invalidate_code_cache(addr);
     } else {
+        emu.arm7.engine_data.invalidate_code_cache(addr);
+        emu.arm9.engine_data.invalidate_code_cache(addr);
         fallback::write_8::<A, _>(emu, addr, value);
     }
 }
@@ -47,7 +51,11 @@ pub fn write_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u1
         unsafe {
             value.write_le_aligned(ptr.add((addr & (Ptrs::PAGE_MASK & !1)) as usize).cast());
         };
+        emu.arm7.engine_data.invalidate_code_cache(addr);
+        emu.arm9.engine_data.invalidate_code_cache(addr);
     } else {
+        emu.arm7.engine_data.invalidate_code_cache(addr);
+        emu.arm9.engine_data.invalidate_code_cache(addr);
         fallback::write_16::<A, _>(emu, addr, value);
     }
 }
@@ -58,7 +66,11 @@ pub fn write_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u3
         unsafe {
             value.write_le_aligned(ptr.add((addr & (Ptrs::PAGE_MASK & !3)) as usize).cast());
         };
+        emu.arm7.engine_data.invalidate_code_cache(addr);
+        emu.arm9.engine_data.invalidate_code_cache(addr);
     } else {
+        emu.arm7.engine_data.invalidate_code_cache(addr);
+        emu.arm9.engine_data.invalidate_code_cache(addr);
         fallback::write_32::<A, _>(emu, addr, value);
     }
 }

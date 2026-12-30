@@ -717,6 +717,7 @@ impl UiState {
 
             model: launch_config.model,
             skip_firmware: launch_config.skip_firmware,
+            use_jit: config!(config.config, use_jit),
 
             save_path,
             save_interval_ms: config!(config.config, save_interval_ms),
@@ -1581,6 +1582,9 @@ pub fn main() {
                         }
 
                         draw_config_toggle!(full_window_screen, "\u{f31e} Full-window screen");
+
+                        #[cfg(feature = "jit")]
+                        draw_config_toggle!(use_jit, "\u{f1c0} Cranelift JIT (applies on next launch)");
 
                         ui.separator();
 

@@ -197,7 +197,7 @@ proc_bitfield::bitfield! {
     }
 }
 
-#[derive(Clone, Debug, Savestate)]
+#[derive(Clone, Debug, PartialEq, Savestate)]
 pub struct RenderingState {
     pub control: RenderingControl,
     pub w_buffering: bool,
@@ -235,7 +235,7 @@ pub struct RamOverflow {
 }
 
 #[derive(Savestate)]
-#[load(in_place_only)]
+#[load(in_place_only, post = "self.invalidate_identical_frame_cache()")]
 pub struct Engine3d {
     #[cfg(feature = "log")]
     #[savestate(skip)]
@@ -326,6 +326,26 @@ pub struct Engine3d {
     swapped_frame_overflow: RamOverflow,
 
     rendering_state: RenderingState,
+
+    // Renderer-visible inputs from the last frame actually submitted to the renderer, used to
+    // skip re-rendering frames whose output is guaranteed identical.
+    #[savestate(skip)]
+    last_rendered_state: Option<RenderingState>,
+    #[savestate(skip)]
+    last_rendered_geometry_generation: Option<u64>,
+    #[savestate(skip)]
+    pending_render_state: Option<RenderingState>,
+    #[savestate(skip)]
+    geometry_generation: u64,
+}
+
+#[inline]
+fn snapshot_rendering_state(state: &RenderingState) -> RenderingState {
+    // Dirty masks only describe pending VRAM copies and are checked separately.
+    let mut snapshot = state.clone();
+    snapshot.texture_dirty = 0;
+    snapshot.tex_pal_dirty = 0;
+    snapshot
 }
 
 fn decode_rgb5(value: u16, alpha: u8) -> Color {
@@ -541,12 +561,25 @@ impl Engine3d {
                 texture_dirty: 0xF,
                 tex_pal_dirty: 0x3F,
             },
+
+            last_rendered_state: None,
+            last_rendered_geometry_generation: None,
+            pending_render_state: None,
+            geometry_generation: 0,
         }
+    }
+
+    fn invalidate_identical_frame_cache(&mut self) {
+        self.last_rendered_state = None;
+        self.last_rendered_geometry_generation = None;
+        self.pending_render_state = None;
+        self.geometry_generation = 0;
     }
 
     #[inline]
     pub fn set_renderer_tx(&mut self, renderer_tx: Box<dyn RendererTx>) {
         self.renderer_tx = renderer_tx;
+        self.invalidate_identical_frame_cache();
         self.rendering_state.texture_dirty = 0xF;
         self.rendering_state.tex_pal_dirty = 0x3F;
     }
@@ -1380,6 +1413,8 @@ impl Engine3d {
     pub(super) fn swap_buffers_missed(&mut self) {
         if self.gx_enabled && self.rendering_enabled {
             self.renderer_tx.repeat_last_frame(&self.rendering_state);
+            let snapshot = snapshot_rendering_state(&self.rendering_state);
+            self.pending_render_state = Some(snapshot);
         }
     }
 
@@ -1418,6 +1453,10 @@ impl Engine3d {
                 &emu.gpu.engine_3d.poly_ram[..emu.gpu.engine_3d.poly_ram_level as usize],
                 &emu.gpu.engine_3d.rendering_state,
             );
+            emu.gpu.engine_3d.geometry_generation =
+                emu.gpu.engine_3d.geometry_generation.wrapping_add(1);
+            let snapshot = snapshot_rendering_state(&emu.gpu.engine_3d.rendering_state);
+            emu.gpu.engine_3d.pending_render_state = Some(snapshot);
         }
         emu.gpu.engine_3d.rendering_state.w_buffering =
             emu.gpu.engine_3d.swap_buffers_attrs.w_buffering();
@@ -1429,6 +1468,20 @@ impl Engine3d {
 
     pub(super) fn start_rendering(&mut self, vram: &Vram) {
         if self.rendering_enabled {
+            let identical_frame = self.rendering_state.texture_dirty == 0
+                && self.rendering_state.tex_pal_dirty == 0
+                && self.last_rendered_geometry_generation == Some(self.geometry_generation)
+                && match (&self.last_rendered_state, &self.pending_render_state) {
+                    (Some(rendered), Some(pending)) => rendered == pending,
+                    _ => false,
+                };
+            if identical_frame {
+                // Safe: no geometry, rendering state or VRAM/texture input has changed since the
+                // last frame the renderer actually rasterized, so its retained output (including
+                // previous scanlines in the render threads) is identical.
+                return;
+            }
+
             unsafe {
                 self.renderer_tx.start_rendering(
                     vram.texture.as_bytes(),
@@ -1438,8 +1491,13 @@ impl Engine3d {
             }
             self.rendering_state.texture_dirty = 0;
             self.rendering_state.tex_pal_dirty = 0;
+            let snapshot = self.pending_render_state.clone();
+            self.last_rendered_state = snapshot;
+            self.last_rendered_geometry_generation = Some(self.geometry_generation);
         } else {
             self.renderer_tx.skip_rendering();
+            self.last_rendered_state = None;
+            self.last_rendered_geometry_generation = None;
         }
     }
 

@@ -68,6 +68,8 @@ pub fn undefined<const MAYBE_HLE_BIOS_CALL: bool, const MAYBE_DLDI_CALL: bool>(
         && instr & hle_bios::arm7::BIOS_CALL_INSTR_MASK == hle_bios::arm7::BIOS_CALL_INSTR
         && emu.arm7.hle_bios_enabled()
     {
+        #[cfg(not(feature = "interp-pipeline"))]
+        emu.arm7.engine_data.clear_fetch_cache();
         let function = instr as u8 & 0xF;
         match function {
             0 => {

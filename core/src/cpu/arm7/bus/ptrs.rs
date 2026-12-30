@@ -62,7 +62,17 @@ macro_rules! def_ptr_getters {
     };
 }
 
+#[cfg(feature = "jit")]
+pub(crate) const ATTR_R: u8 = mask::R;
+#[cfg(feature = "jit")]
+pub(crate) const ATTR_W: u8 = mask::W;
+
 impl Ptrs {
+    #[cfg(feature = "jit")]
+    pub(crate) const PTRS_OFFSET: i32 = core::mem::offset_of!(Ptrs, ptrs) as i32;
+    #[cfg(feature = "jit")]
+    pub(crate) const ATTRS_OFFSET: i32 = core::mem::offset_of!(Ptrs, attrs) as i32;
+
     // The smallest possible block size is 16 KiB (used by SWRAM)
     pub const PAGE_SHIFT: usize = 14;
     pub const PAGE_SIZE: usize = 1 << Self::PAGE_SHIFT;

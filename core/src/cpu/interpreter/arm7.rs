@@ -17,6 +17,8 @@ use crate::{
     emu::Emu,
     utils::{schedule::RawTimestamp, Savestate},
 };
+#[cfg(not(feature = "interp-pipeline"))]
+use crate::utils::mem_prelude::*;
 
 #[derive(Savestate)]
 #[load(in_place_only)]
@@ -27,6 +29,24 @@ pub struct EngineData {
     #[cfg(feature = "interp-pipeline")]
     pipeline: [PipelineEntry; 2],
     prefetch_nseq: bool,
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    fetch_page: u32,
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    fetch_ptr: usize,
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    fetch_n32: u8,
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    fetch_s32: u8,
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    fetch_n16: u8,
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[savestate(skip)]
+    fetch_s16: u8,
     #[cfg(feature = "debugger-hooks")]
     #[savestate(skip)]
     next_breakpoint_addr: u32,
@@ -41,8 +61,67 @@ impl EngineData {
             #[cfg(feature = "interp-pipeline")]
             pipeline: [0; 2],
             prefetch_nseq: false,
+            #[cfg(not(feature = "interp-pipeline"))]
+            fetch_page: u32::MAX,
+            #[cfg(not(feature = "interp-pipeline"))]
+            fetch_ptr: 0,
+            #[cfg(not(feature = "interp-pipeline"))]
+            fetch_n32: 0,
+            #[cfg(not(feature = "interp-pipeline"))]
+            fetch_s32: 0,
+            #[cfg(not(feature = "interp-pipeline"))]
+            fetch_n16: 0,
+            #[cfg(not(feature = "interp-pipeline"))]
+            fetch_s16: 0,
             #[cfg(feature = "debugger-hooks")]
             next_breakpoint_addr: u32::MAX,
+        }
+    }
+
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[inline]
+    fn clear_fetch_cache(&mut self) {
+        self.fetch_page = u32::MAX;
+        self.fetch_ptr = 0;
+        self.fetch_n32 = 0;
+        self.fetch_s32 = 0;
+        self.fetch_n16 = 0;
+        self.fetch_s16 = 0;
+    }
+
+    #[cfg(not(feature = "interp-pipeline"))]
+    #[inline]
+    fn invalidate_fetch_cache(&mut self, addr: u32) {
+        let tag = self.fetch_page;
+        if tag == u32::MAX {
+            return;
+        }
+        let page_mask = !0x3FFF_u32;
+        let matches = if (addr ^ tag) & page_mask == 0 {
+            true
+        } else {
+            match (addr >> 24, tag >> 24) {
+                // Main RAM mirrors share their low 22 bits.
+                (0x02, 0x02) => (addr ^ tag) & 0x003F_FFFF & page_mask == 0,
+                (0x03, 0x03) => {
+                    if (addr ^ tag) & 0x0080_0000 != 0 {
+                        false
+                    } else if addr & 0x0080_0000 == 0 {
+                        // SWRAM mirrors repeat every 16 KiB or 32 KiB.
+                        (addr ^ tag) & 0x3FFF == 0
+                    } else {
+                        // ARM7 WRAM is 64 KiB, mirrored across 8 MiB.
+                        (addr ^ tag) & 0xFFFF & page_mask == 0
+                    }
+                }
+                // VRAM mapping aliases are conservatively treated as overlapping.
+                (0x06, 0x06) => true,
+                _ => false,
+            }
+        };
+        if matches {
+            self.fetch_page = u32::MAX;
+            self.fetch_ptr = 0;
         }
     }
 }
@@ -64,6 +143,34 @@ macro_rules! get_next_breakpoint {
     };
 }
 
+#[cfg(feature = "debugger-hooks")]
+#[inline]
+fn check_breakpoint(emu: &mut Emu<Interpreter>) -> bool {
+    let r15 = reg!(emu.arm7, 15)
+        .wrapping_sub(8 >> emu.arm7.engine_data.regs.cpsr.thumb_state() as u8);
+    let skip = core::mem::take(&mut emu.arm7.skip_next_breakpoint);
+    if emu.arm7.engine_data.next_breakpoint_addr == r15 {
+        if skip != Some(r15) {
+            if let Some(breakpoint_hook) = emu.arm7.breakpoint_hook().as_ref() {
+                if unsafe { breakpoint_hook.get()(emu, r15) } {
+                    emu.arm7
+                        .schedule
+                        .set_target_time(emu.arm7.schedule.cur_time());
+                    emu.arm7.was_stopped_by_debug_hook = true;
+                    emu.arm7.is_stopped = true;
+                    return true;
+                }
+            }
+        }
+        get_next_breakpoint!(
+            emu,
+            r15.wrapping_add(1),
+            1 | (!emu.arm7.engine_data.regs.cpsr.thumb_state() as u32) << 1
+        );
+    }
+    false
+}
+
 fn multiply_cycles(mut op: u32) -> RawTimestamp {
     op ^= ((op as i32) >> 31) as u32;
     4 - ((op | 1).leading_zeros() >> 3) as RawTimestamp
@@ -74,6 +181,73 @@ fn add_cycles(emu: &mut Emu<Interpreter>, cycles: RawTimestamp) {
     emu.arm7
         .schedule
         .set_cur_time(emu.arm7.schedule.cur_time() + Timestamp(cycles));
+}
+
+#[cfg(not(feature = "interp-pipeline"))]
+#[inline]
+fn fill_fetch_cache(emu: &mut Emu<Interpreter>, addr: u32) {
+    let page = addr & !0x3FFF;
+    let ptr = emu.arm7.bus_ptrs.read(addr);
+    let timings = emu.arm7.bus_timings.get(addr);
+    let cache = &mut emu.arm7.engine_data;
+    cache.fetch_page = page;
+    cache.fetch_ptr = ptr.map_or(0, |ptr| ptr as usize);
+    cache.fetch_n32 = timings.n32;
+    cache.fetch_s32 = timings.s32;
+    cache.fetch_n16 = timings.n16;
+    cache.fetch_s16 = timings.s16;
+}
+
+#[cfg(not(feature = "interp-pipeline"))]
+#[inline]
+fn fetch_thumb_cache(emu: &mut Emu<Interpreter>, addr: u32) -> (usize, u8, u8) {
+    if emu.arm7.engine_data.fetch_page != addr & !0x3FFF {
+        fill_fetch_cache(emu, addr);
+    }
+    let cache = &emu.arm7.engine_data;
+    (cache.fetch_ptr, cache.fetch_s16, cache.fetch_n16)
+}
+
+#[cfg(not(feature = "interp-pipeline"))]
+#[inline]
+fn fetch_arm_cache(emu: &mut Emu<Interpreter>, addr: u32) -> (usize, u8, u8) {
+    if emu.arm7.engine_data.fetch_page != addr & !0x3FFF {
+        fill_fetch_cache(emu, addr);
+    }
+    let cache = &emu.arm7.engine_data;
+    (cache.fetch_ptr, cache.fetch_s32, cache.fetch_n32)
+}
+
+#[cfg(not(feature = "interp-pipeline"))]
+#[inline]
+fn read_fetch_thumb(emu: &mut Emu<Interpreter>, addr: u32, ptr: usize) -> u16 {
+    if ptr != 0 {
+        unsafe {
+            u16::read_le_aligned(
+                (ptr as *const u8)
+                    .add((addr & 0x3FFE) as usize)
+                    .cast(),
+            )
+        }
+    } else {
+        bus::read_16::<CpuAccess, _>(emu, addr)
+    }
+}
+
+#[cfg(not(feature = "interp-pipeline"))]
+#[inline]
+fn read_fetch_arm(emu: &mut Emu<Interpreter>, addr: u32, ptr: usize) -> u32 {
+    if ptr != 0 {
+        unsafe {
+            u32::read_le_aligned(
+                (ptr as *const u8)
+                    .add((addr & 0x3FFC) as usize)
+                    .cast(),
+            )
+        }
+    } else {
+        bus::read_32::<CpuAccess, _>(emu, addr)
+    }
 }
 
 fn reload_pipeline<const STATE_SOURCE: u8>(emu: &mut Emu<Interpreter>) {
@@ -116,11 +290,8 @@ fn reload_pipeline<const STATE_SOURCE: u8>(emu: &mut Emu<Interpreter>) {
         }
         #[cfg(not(feature = "interp-pipeline"))]
         {
-            let code_timings = emu.arm7.bus_timings.get(addr);
-            add_cycles(
-                emu,
-                code_timings.n16 as RawTimestamp + code_timings.s16 as RawTimestamp,
-            );
+            let (_, s16, n16) = fetch_thumb_cache(emu, addr);
+            add_cycles(emu, n16 as RawTimestamp + s16 as RawTimestamp);
             reg!(emu.arm7, 15) = addr.wrapping_add(4);
         }
     } else {
@@ -147,11 +318,8 @@ fn reload_pipeline<const STATE_SOURCE: u8>(emu: &mut Emu<Interpreter>) {
         }
         #[cfg(not(feature = "interp-pipeline"))]
         {
-            let code_timings = emu.arm7.bus_timings.get(addr);
-            add_cycles(
-                emu,
-                code_timings.n32 as RawTimestamp + code_timings.s32 as RawTimestamp,
-            );
+            let (_, s32, n32) = fetch_arm_cache(emu, addr);
+            add_cycles(emu, n32 as RawTimestamp + s32 as RawTimestamp);
             reg!(emu.arm7, 15) = addr.wrapping_add(8);
         }
     }
@@ -269,6 +437,8 @@ fn enter_hle_swi<const FROM_USER_CODE: bool>(
     number: u8,
     return_addr: u32,
 ) {
+    #[cfg(not(feature = "interp-pipeline"))]
+    emu.arm7.engine_data.clear_fetch_cache();
     let spsr = if FROM_USER_CODE {
         emu.arm7.engine_data.regs.cpsr
     } else {
@@ -318,6 +488,8 @@ fn enter_hle_swi<const FROM_USER_CODE: bool>(
 }
 
 fn return_from_hle_swi(emu: &mut Emu<Interpreter>) {
+    #[cfg(not(feature = "interp-pipeline"))]
+    emu.arm7.engine_data.clear_fetch_cache();
     let base_addr = reg!(emu.arm7, 13);
     reg!(emu.arm7, 13) = base_addr.wrapping_add(8);
     for (i, reg) in [2_u8, 14].into_iter().enumerate() {
@@ -388,11 +560,15 @@ impl CoreData for EngineData {
     type Engine = Interpreter;
 
     fn setup(emu: &mut Emu<Interpreter>) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        emu.arm7.engine_data.clear_fetch_cache();
         reg!(emu.arm7, 15) = 0;
         reload_pipeline::<{ StateSource::Arm as u8 }>(emu);
     }
 
     fn setup_direct_boot(emu: &mut Emu<Interpreter>, entry_addr: u32) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        emu.arm7.engine_data.clear_fetch_cache();
         let prev_mode = emu.arm7.engine_data.regs.cpsr.mode();
         emu.arm7.engine_data.regs.cpsr.set_mode(Mode::SYSTEM);
         emu.arm7
@@ -414,6 +590,8 @@ impl CoreData for EngineData {
 
     #[inline]
     fn post_load(_emu: &mut Emu<Interpreter>) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        _emu.arm7.engine_data.clear_fetch_cache();
         // From the instruction that runs next (r15 reads 2 instructions ahead), so breakpoints at
         // it and the one after it fire without waiting for a jump.
         #[cfg(feature = "debugger-hooks")]
@@ -425,10 +603,25 @@ impl CoreData for EngineData {
     }
 
     #[inline]
-    fn invalidate_word(&mut self, _addr: u32) {}
+    fn invalidate_word(&mut self, addr: u32) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        self.invalidate_fetch_cache(addr);
+        let _ = addr;
+    }
 
     #[inline]
-    fn invalidate_word_range(&mut self, _bounds: (u32, u32)) {}
+    fn invalidate_word_range(&mut self, bounds: (u32, u32)) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        self.clear_fetch_cache();
+        let _ = bounds;
+    }
+
+    #[inline]
+    fn invalidate_code_cache(&mut self, addr: u32) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        self.invalidate_fetch_cache(addr);
+        let _ = addr;
+    }
 
     #[inline]
     fn jump(emu: &mut Emu<Interpreter>, addr: u32) {
@@ -463,6 +656,8 @@ impl CoreData for EngineData {
 
     #[inline]
     fn set_regs(emu: &mut Emu<Interpreter>, regs: &EngineRegs) {
+        #[cfg(not(feature = "interp-pipeline"))]
+        emu.arm7.engine_data.clear_fetch_cache();
         emu.arm7.engine_data.regs.set_from_engine_regs(regs);
         reg!(emu.arm7, 15) = reg!(emu.arm7, 15)
             .wrapping_sub(8 >> emu.arm7.engine_data.regs.cpsr.thumb_state() as u8);
@@ -542,7 +737,10 @@ impl CoreData for EngineData {
                 _addr: u32,
                 _size: u8,
                 _rw: debug::MemWatchpointRwMask,
-            ) {}
+            ) {
+                #[cfg(not(feature = "interp-pipeline"))]
+                self.clear_fetch_cache();
+            }
 
             #[inline]
             fn remove_mem_watchpoint(
@@ -553,7 +751,10 @@ impl CoreData for EngineData {
             ) {}
 
             #[inline]
-            fn clear_mem_watchpoints(&mut self) {}
+            fn clear_mem_watchpoints(&mut self) {
+                #[cfg(not(feature = "interp-pipeline"))]
+                self.clear_fetch_cache();
+            }
         }
     }
 }
@@ -635,6 +836,7 @@ impl Arm7Data for EngineData {
                     .set_cur_time(emu.arm7.schedule.target_time());
                 continue;
             }
+            #[cfg(feature = "interp-pipeline")]
             while emu.arm7.schedule.cur_time() < emu.arm7.schedule.target_time() {
                 #[cfg(feature = "debugger-hooks")]
                 {
@@ -715,37 +917,57 @@ impl Arm7Data for EngineData {
                         }
                     }
                 }
-                #[cfg(not(feature = "interp-pipeline"))]
+            }
+            #[cfg(not(feature = "interp-pipeline"))]
+            while emu.arm7.schedule.cur_time() < emu.arm7.schedule.target_time() {
                 if emu.arm7.engine_data.regs.cpsr.thumb_state() {
-                    let addr = reg!(emu.arm7, 15).wrapping_sub(4);
-                    let timings = emu.arm7.bus_timings.get(addr);
-                    add_cycles(
-                        emu,
-                        timings.s16 as RawTimestamp
-                            + if emu.arm7.engine_data.prefetch_nseq {
-                                timings.n16
-                            } else {
-                                timings.s16
-                            } as RawTimestamp,
-                    );
-                    let instr = bus::read_16::<CpuAccess, _>(emu, addr);
-                    emu.arm7.engine_data.prefetch_nseq = false;
-                    thumb::handle_instr(emu, instr);
+                    while emu.arm7.schedule.cur_time() < emu.arm7.schedule.target_time() {
+                        #[cfg(feature = "debugger-hooks")]
+                        if check_breakpoint(emu) {
+                            return;
+                        }
+                        let addr = reg!(emu.arm7, 15).wrapping_sub(4);
+                        let (ptr, s16, n16) = fetch_thumb_cache(emu, addr);
+                        add_cycles(
+                            emu,
+                            s16 as RawTimestamp
+                                + if emu.arm7.engine_data.prefetch_nseq {
+                                    n16
+                                } else {
+                                    s16
+                                } as RawTimestamp,
+                        );
+                        let instr = read_fetch_thumb(emu, addr, ptr);
+                        emu.arm7.engine_data.prefetch_nseq = false;
+                        thumb::handle_instr(emu, instr);
+                        if !emu.arm7.engine_data.regs.cpsr.thumb_state() {
+                            break;
+                        }
+                    }
                 } else {
-                    let addr = reg!(emu.arm7, 15).wrapping_sub(8);
-                    let timings = emu.arm7.bus_timings.get(addr);
-                    add_cycles(
-                        emu,
-                        timings.s32 as RawTimestamp
-                            + if emu.arm7.engine_data.prefetch_nseq {
-                                timings.n32
-                            } else {
-                                timings.s32
-                            } as RawTimestamp,
-                    );
-                    let instr = bus::read_32::<CpuAccess, _>(emu, addr);
-                    emu.arm7.engine_data.prefetch_nseq = false;
-                    arm::handle_instr(emu, instr);
+                    while emu.arm7.schedule.cur_time() < emu.arm7.schedule.target_time() {
+                        #[cfg(feature = "debugger-hooks")]
+                        if check_breakpoint(emu) {
+                            return;
+                        }
+                        let addr = reg!(emu.arm7, 15).wrapping_sub(8);
+                        let (ptr, s32, n32) = fetch_arm_cache(emu, addr);
+                        add_cycles(
+                            emu,
+                            s32 as RawTimestamp
+                                + if emu.arm7.engine_data.prefetch_nseq {
+                                    n32
+                                } else {
+                                    s32
+                                } as RawTimestamp,
+                        );
+                        let instr = read_fetch_arm(emu, addr, ptr);
+                        emu.arm7.engine_data.prefetch_nseq = false;
+                        arm::handle_instr(emu, instr);
+                        if emu.arm7.engine_data.regs.cpsr.thumb_state() {
+                            break;
+                        }
+                    }
                 }
             }
         }

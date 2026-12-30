@@ -47,7 +47,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FRAME_BASE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+// DS refresh rate is ~59.8261 Hz (16_715_111 ns per frame).
+const FRAME_BASE_INTERVAL: Duration = Duration::from_nanos(16_715_111);
 const FPS_CALC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Where emulated frames go: the UI's triple buffer, paced to the framerate limit.
@@ -480,6 +481,8 @@ pub struct LaunchData {
 
     pub model: Model,
     pub skip_firmware: bool,
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub use_jit: bool,
 
     pub save_path: Option<PathBuf>,
     pub save_interval_ms: f32,
@@ -513,8 +516,16 @@ pub struct LaunchData {
     pub logger: slog::Logger,
 }
 
+pub(super) fn run(launch_data: LaunchData) -> triple_buffer::Sender<FrameData> {
+    #[cfg(feature = "jit")]
+    if launch_data.use_jit {
+        return run_with_engine(launch_data, || cpu::jit::Jit);
+    }
+    run_with_engine(launch_data, || Interpreter)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run(
+fn run_with_engine<E: cpu::Engine>(
     LaunchData {
         sys_files,
         ds_slot,
@@ -523,6 +534,7 @@ pub(super) fn run(
 
         model,
         skip_firmware,
+        use_jit: _,
 
         mut save_path,
         save_interval_ms,
@@ -555,6 +567,7 @@ pub(super) fn run(
         #[cfg(feature = "logging")]
         logger,
     }: LaunchData,
+    make_engine: impl Fn() -> E,
 ) -> triple_buffer::Sender<FrameData> {
     // dust-core can have logging enabled by another crate in the same build while this one doesn't
     // log; its diagnostics are discarded then.
@@ -631,7 +644,7 @@ pub(super) fn run(
         emu_builder.audio_channel_interp_method = audio_channel_interp_method;
     }
 
-    let Some(emu) = build_emu(emu_builder, Interpreter) else {
+    let Some(emu) = build_emu(emu_builder, make_engine()) else {
         notify_stopped_and_wait_for_stop(&to_ui, &from_ui);
         return frame_tx;
     };
@@ -933,7 +946,7 @@ pub(super) fn run(
                     emu_builder.audio_channel_interp_method = audio_channel_interp_method;
                 }
 
-                build_emu(emu_builder, Interpreter)
+                build_emu(emu_builder, make_engine())
             });
             if let Some(rebuilt) = rebuilt {
                 emu = rebuilt;

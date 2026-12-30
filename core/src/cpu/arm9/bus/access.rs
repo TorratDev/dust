@@ -169,8 +169,11 @@ pub fn write_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u8)
             )
             .write(value);
         }
+        emu.arm9.engine_data.invalidate_code_cache(addr);
+        emu.arm7.engine_data.invalidate_code_cache(addr);
     } else {
         emu.arm9.engine_data.invalidate_word(addr);
+        emu.arm7.engine_data.invalidate_code_cache(addr);
         #[cfg(feature = "bft-w")]
         if matches!(addr >> 24, 0x02 | 0x03) {
             emu.arm7.engine_data.invalidate_word(addr);
@@ -204,8 +207,11 @@ pub fn write_16<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u1
                 .cast(),
             );
         }
+        emu.arm9.engine_data.invalidate_code_cache(addr);
+        emu.arm7.engine_data.invalidate_code_cache(addr);
     } else {
         emu.arm9.engine_data.invalidate_word(addr);
+        emu.arm7.engine_data.invalidate_code_cache(addr);
         #[cfg(feature = "bft-w")]
         if matches!(addr >> 24, 0x02 | 0x03) {
             emu.arm7.engine_data.invalidate_word(addr);
@@ -239,8 +245,11 @@ pub fn write_32<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u3
                 .cast(),
             );
         }
+        emu.arm9.engine_data.invalidate_code_cache(addr);
+        emu.arm7.engine_data.invalidate_code_cache(addr);
     } else {
         emu.arm9.engine_data.invalidate_word(addr);
+        emu.arm7.engine_data.invalidate_code_cache(addr);
         #[cfg(feature = "bft-w")]
         if matches!(addr >> 24, 0x02 | 0x03) {
             emu.arm7.engine_data.invalidate_word(addr);

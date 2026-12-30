@@ -5,9 +5,9 @@ use super::{
 };
 use crate::{
     cpu::{
-        arm7::bus as arm7_bus,
-        arm9::bus as arm9_bus,
-        bus::{w_disable_flags, CpuAccess},
+        arm7::bus::{self as arm7_bus, ptrs as arm7_ptrs},
+        arm9::{bus as arm9_bus, cp15::ptrs as arm9_ptrs},
+        bus::CpuAccess,
         interpreter::Regs,
     },
     emu::Emu,
@@ -26,11 +26,23 @@ use arm_decoder::{
 use cranelift_codegen::ir::{
     condcodes::IntCC, types, AbiParam, Block, InstBuilder, MemFlags, Signature, Value,
 };
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 use std::{mem::offset_of, sync::OnceLock};
 
 const MAX_BLOCK_INSTRS: usize = 64;
+
+pub(crate) const IDLE_SPIN_SENTINEL: u32 = u32::MAX;
+
+pub(crate) extern "C" fn idle_spin_block(
+    _emu: *mut Emu<Jit>,
+    _state: *mut CpuState,
+    _ptrs: *const u8,
+    _timings: *const u8,
+    _max_cycles: u32,
+) -> u32 {
+    IDLE_SPIN_SENTINEL
+}
 
 fn arm9_cond_table() -> &'static [ArmInstr] {
     static TABLE: OnceLock<Box<[ArmInstr]>> = OnceLock::new();
@@ -57,9 +69,31 @@ fn arm7_thumb_table() -> &'static [ThumbInstr] {
     TABLE.get_or_init(|| Box::new(thumb::thumb(Processor::Arm7Tdmi)))
 }
 
+fn code_fetch_cycles(emu: &Emu<Jit>, is_arm9: bool, pc: u32, thumb: bool) -> u32 {
+    if is_arm9 {
+        u32::from(emu.arm9.cp15.timings.get(pc).code)
+    } else {
+        let t = emu.arm7.bus_timings.get(pc);
+        u32::from(if thumb { t.n16 } else { t.n32 })
+    }
+}
+
 const REG_CUR_OFFSET: i32 = (offset_of!(CpuState, regs) + offset_of!(Regs, cur)) as i32;
 const CPSR_OFFSET: i32 = (offset_of!(CpuState, regs) + offset_of!(Regs, cpsr)) as i32;
 const T_BIT_DISABLED_OFFSET: i32 = offset_of!(CpuState, t_bit_load_disabled) as i32;
+
+type Arm9TimingCycles = crate::cpu::arm9::cp15::timings::Cycles;
+type Arm7TimingCycles = crate::cpu::arm7::bus::timings::Cycles;
+const ARM9_TIMINGS_SHIFT: i64 = 12;
+const ARM7_TIMINGS_SHIFT: i64 = 15;
+const ARM9_TIMINGS_STRIDE: i64 = std::mem::size_of::<Arm9TimingCycles>() as i64;
+const ARM7_TIMINGS_STRIDE: i64 = std::mem::size_of::<Arm7TimingCycles>() as i64;
+const ARM9_TIMING_R32: i32 = offset_of!(Arm9TimingCycles, r_n32_data) as i32;
+const ARM9_TIMING_R16: i32 = offset_of!(Arm9TimingCycles, r_n16_data) as i32;
+const ARM9_TIMING_W32: i32 = offset_of!(Arm9TimingCycles, w_n32_data) as i32;
+const ARM9_TIMING_W16: i32 = offset_of!(Arm9TimingCycles, w_n16_data) as i32;
+const ARM7_TIMING_R32: i32 = offset_of!(Arm7TimingCycles, n32) as i32;
+const ARM7_TIMING_R16: i32 = offset_of!(Arm7TimingCycles, n16) as i32;
 
 struct HelperIds {
     read_8: FuncId,
@@ -184,7 +218,7 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
                 arm7_thumb_table()[(raw >> 6) as usize]
             };
             let ends_block = thumb_ends_block(&decoded);
-            thumb_instrs.push((cur_pc, raw, decoded));
+            thumb_instrs.push((cur_pc, raw, decoded, code_fetch_cycles(emu, is_arm9, cur_pc, true)));
             cur_pc = cur_pc.wrapping_add(2);
             if ends_block {
                 break;
@@ -214,7 +248,7 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
                 };
                 arm_cond_ends_block(&d, raw)
             };
-            arm_instrs.push((cur_pc, raw));
+            arm_instrs.push((cur_pc, raw, code_fetch_cycles(emu, is_arm9, cur_pc, false)));
             cur_pc = cur_pc.wrapping_add(4);
             if ends_block {
                 break;
@@ -228,35 +262,9 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
         start_pc.wrapping_add((arm_instrs.len() as u32) * 4)
     };
 
-    // Disable fast writes on the page containing this block so self-modifying code invalidates it.
-    let page_addr = start_page << PAGE_SHIFT;
-    if is_arm9 {
-        emu.arm9
-            .cp15
-            .ptrs
-            .disable_write(page_addr, w_disable_flags::JIT);
-        emu.arm9
-            .bus_ptrs
-            .disable_write(page_addr, w_disable_flags::JIT);
-        if matches!(page_addr >> 24, 0x02 | 0x03) {
-            emu.arm7
-                .bus_ptrs
-                .disable_write(page_addr, w_disable_flags::JIT);
-        }
-    } else {
-        emu.arm7
-            .bus_ptrs
-            .disable_write(page_addr, w_disable_flags::JIT);
-        if matches!(page_addr >> 24, 0x02 | 0x03) {
-            emu.arm9
-                .cp15
-                .ptrs
-                .disable_write(page_addr, w_disable_flags::JIT);
-            emu.arm9
-                .bus_ptrs
-                .disable_write(page_addr, w_disable_flags::JIT);
-        }
-    }
+    // Disable fast writes on every mirror of the pages containing this block so self-modifying
+    // code through any alias invalidates it.
+    super::disable_code_pages(emu, is_arm9, start_pc & !1, end_addr);
 
     let cache = if is_arm9 {
         &mut emu.arm9.engine_data.cache
@@ -267,6 +275,92 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
         cache.flush_all();
     }
 
+    let idle_spin = if thumb {
+        thumb_instrs.len() == 1 && thumb_instrs[0].1 == 0xE7FE
+    } else {
+        arm_instrs.len() == 1 && arm_instrs[0].1 == 0xEAFF_FFFE
+    };
+    if idle_spin {
+        let key = BlockCache::pack_key(start_pc, thumb);
+        cache.insert(
+            key,
+            CompiledBlock {
+                fn_ptr: idle_spin_block,
+                start_addr: start_pc & !(if thumb { 1 } else { 3 }),
+                end_addr,
+            },
+        );
+        return idle_spin_block;
+    }
+
+    // Detect a tight loop whose backward branch returns to the block's first instruction.
+    let loop_target_pc = if thumb {
+        if thumb_instrs.len() > 1 {
+            if let Some(&(cur_pc, raw, decoded, _)) = thumb_instrs.last() {
+                match decoded {
+                    ThumbInstr::Branch => {
+                        let target = cur_pc
+                            .wrapping_add(4)
+                            .wrapping_add(((raw as i32) << 21 >> 20) as u32)
+                            & !1;
+                        (target == (start_pc & !1)).then_some(target)
+                    }
+                    ThumbInstr::CondBranch { .. } => {
+                        let target = cur_pc
+                            .wrapping_add(4)
+                            .wrapping_add(((raw as i8 as i32) << 1) as u32)
+                            & !1;
+                        (target == (start_pc & !1)).then_some(target)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if arm_instrs.len() > 1 {
+        if let Some(&(cur_pc, raw, _)) = arm_instrs.last() {
+            let cond = raw >> 28;
+            let key = ((raw >> 16 & 0xFF0) | (raw >> 4 & 0xF)) as usize;
+            let decoded = if cond == 0xF && is_arm9 {
+                None
+            } else if is_arm9 {
+                Some(arm9_cond_table()[key])
+            } else {
+                Some(arm7_cond_table()[key])
+            };
+            if let Some(ArmInstr::Branch { link: false }) = decoded {
+                let target = cur_pc
+                    .wrapping_add(8)
+                    .wrapping_add(((raw as i32) << 8 >> 6) as u32)
+                    & !3;
+                (target == (start_pc & !3)).then_some(target)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let idle_poll_loop = if !thumb {
+        if loop_target_pc.is_some() {
+            let raws: Vec<u32> = arm_instrs.iter().map(|entry| entry.1).collect();
+            matches!(
+                crate::cpu::idle_loop::analyze_arm_loop(start_pc & !3, &raws),
+                crate::cpu::idle_loop::IdleLoopAnalysis::Skippable(_)
+            )
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
     let module = cache.ensure_module();
     let ptr_ty = module.target_config().pointer_type();
     let cc = module.target_config().default_call_conv;
@@ -276,6 +370,9 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
     let mut sig = Signature::new(cc);
     sig.params.push(AbiParam::new(ptr_ty)); // emu: *mut Emu<Jit>
     sig.params.push(AbiParam::new(ptr_ty)); // state: *mut CpuState
+    sig.params.push(AbiParam::new(ptr_ty)); // ptrs: *const u8 (cp15 or bus page table)
+    sig.params.push(AbiParam::new(ptr_ty)); // timings: *const u8
+    sig.params.push(AbiParam::new(types::I32)); // max_cycles
     sig.returns.push(AbiParam::new(types::I32)); // cycles
 
     let mut ctx = module.make_context();
@@ -291,6 +388,23 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
 
         let emu_ptr = builder.block_params(entry)[0];
         let state_ptr = builder.block_params(entry)[1];
+        let ptrs_ptr = builder.block_params(entry)[2];
+        let timings_ptr = builder.block_params(entry)[3];
+        let max_cycles = builder.block_params(entry)[4];
+
+        let reg_vars: Vec<Variable> = (0..15)
+            .map(|i| {
+                let var = Variable::from_u32(i as u32);
+                builder.declare_var(var, types::I32);
+                var
+            })
+            .collect();
+        let cpsr_var = Variable::from_u32(15);
+        builder.declare_var(cpsr_var, types::I32);
+        let cycles_var = Variable::from_u32(16);
+        builder.declare_var(cycles_var, types::I32);
+        let zero = builder.ins().iconst(types::I32, 0);
+        builder.def_var(cycles_var, zero);
 
         let mut cg = Codegen {
             builder,
@@ -298,17 +412,39 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
             helpers: &helpers,
             emu_ptr,
             state_ptr,
+            ptrs_ptr,
+            timings_ptr,
+            ptr_ty,
             is_arm9,
-            cycles: 0,
             terminated: false,
+            reg_vars,
+            cpsr_var,
+            regs_loaded: 0,
+            regs_dirty: 0,
+            cpsr_loaded: false,
+            cpsr_dirty: false,
+            cycles_var,
+            max_cycles,
+            loop_header: None,
+            loop_target_pc: 0,
+            idle_poll_loop,
+            current_code_cycles: 0,
         };
+        cg.init_cache();
+        if let Some(target) = loop_target_pc {
+            let header = cg.builder.create_block();
+            cg.builder.ins().jump(header, &[]);
+            cg.builder.switch_to_block(header);
+            cg.loop_header = Some(header);
+            cg.loop_target_pc = target;
+        }
 
         if thumb {
-            for &(cur_pc, raw, decoded) in &thumb_instrs {
+            for &(cur_pc, raw, decoded, code_cycles) in &thumb_instrs {
                 if cg.terminated {
                     break;
                 }
-                cg.compile_thumb_instr(cur_pc, raw, decoded);
+                cg.compile_thumb_instr(cur_pc, raw, decoded, code_cycles);
             }
             if !cg.terminated {
                 let next_pc = cg
@@ -316,15 +452,14 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
                     .ins()
                     .iconst(types::I32, end_addr as i64);
                 cg.store_reg(15, next_pc);
-                let cyc = cg.builder.ins().iconst(types::I32, cg.cycles.max(1) as i64);
-                cg.builder.ins().return_(&[cyc]);
+                cg.emit_return_cycles();
             }
         } else {
-            for &(cur_pc, raw) in &arm_instrs {
+            for &(cur_pc, raw, code_cycles) in &arm_instrs {
                 if cg.terminated {
                     break;
                 }
-                cg.compile_arm_instr(cur_pc, raw);
+                cg.compile_arm_instr(cur_pc, raw, code_cycles);
             }
             if !cg.terminated {
                 let next_pc = cg
@@ -332,11 +467,13 @@ pub fn compile_block(emu: &mut Emu<Jit>, is_arm9: bool, start_pc: u32, thumb: bo
                     .ins()
                     .iconst(types::I32, end_addr as i64);
                 cg.store_reg(15, next_pc);
-                let cyc = cg.builder.ins().iconst(types::I32, cg.cycles.max(1) as i64);
-                cg.builder.ins().return_(&[cyc]);
+                cg.emit_return_cycles();
             }
         }
 
+        if let Some(header) = cg.loop_header {
+            cg.builder.seal_block(header);
+        }
         cg.builder.finalize();
     }
 
@@ -424,40 +561,189 @@ struct Codegen<'a> {
     helpers: &'a HelperIds,
     emu_ptr: Value,
     state_ptr: Value,
+    ptrs_ptr: Value,
+    timings_ptr: Value,
+    ptr_ty: types::Type,
     is_arm9: bool,
-    cycles: u32,
     terminated: bool,
+    reg_vars: Vec<Variable>,
+    cpsr_var: Variable,
+    regs_loaded: u16,
+    regs_dirty: u16,
+    cpsr_loaded: bool,
+    cpsr_dirty: bool,
+    cycles_var: Variable,
+    max_cycles: Value,
+    loop_header: Option<Block>,
+    loop_target_pc: u32,
+    idle_poll_loop: bool,
+    current_code_cycles: u32,
 }
 
 impl<'a> Codegen<'a> {
+    fn init_cache(&mut self) {
+        for reg in 0..15 {
+            let off = REG_CUR_OFFSET + (reg as i32) * 4;
+            let val = self
+                .builder
+                .ins()
+                .load(types::I32, MemFlags::trusted(), self.state_ptr, off);
+            self.builder.def_var(self.reg_vars[reg], val);
+        }
+        let cpsr = self
+            .builder
+            .ins()
+            .load(types::I32, MemFlags::trusted(), self.state_ptr, CPSR_OFFSET);
+        self.builder.def_var(self.cpsr_var, cpsr);
+        self.regs_loaded = 0x7FFF;
+        self.cpsr_loaded = true;
+    }
+
     fn load_reg(&mut self, reg: u8, pc_val: u32) -> Value {
         if reg == 15 {
             self.builder.ins().iconst(types::I32, pc_val as i64)
         } else {
-            let off = REG_CUR_OFFSET + (reg as i32) * 4;
-            self.builder
-                .ins()
-                .load(types::I32, MemFlags::trusted(), self.state_ptr, off)
+            let idx = reg as usize;
+            let bit = 1u16 << idx;
+            if self.regs_loaded & bit == 0 {
+                let off = REG_CUR_OFFSET + (idx as i32) * 4;
+                let val = self
+                    .builder
+                    .ins()
+                    .load(types::I32, MemFlags::trusted(), self.state_ptr, off);
+                self.builder.def_var(self.reg_vars[idx], val);
+                self.regs_loaded |= bit;
+            }
+            self.builder.use_var(self.reg_vars[idx])
         }
     }
 
     fn store_reg(&mut self, reg: u8, val: Value) {
-        let off = REG_CUR_OFFSET + (reg as i32) * 4;
-        self.builder
-            .ins()
-            .store(MemFlags::trusted(), val, self.state_ptr, off);
+        if reg == 15 {
+            let off = REG_CUR_OFFSET + 15 * 4;
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), val, self.state_ptr, off);
+        } else {
+            let idx = reg as usize;
+            let bit = 1u16 << idx;
+            self.builder.def_var(self.reg_vars[idx], val);
+            self.regs_loaded |= bit;
+            self.regs_dirty |= bit;
+        }
     }
 
     fn load_cpsr(&mut self) -> Value {
-        self.builder
-            .ins()
-            .load(types::I32, MemFlags::trusted(), self.state_ptr, CPSR_OFFSET)
+        if !self.cpsr_loaded {
+            let val = self
+                .builder
+                .ins()
+                .load(types::I32, MemFlags::trusted(), self.state_ptr, CPSR_OFFSET);
+            self.builder.def_var(self.cpsr_var, val);
+            self.cpsr_loaded = true;
+        }
+        self.builder.use_var(self.cpsr_var)
     }
 
     fn store_cpsr(&mut self, val: Value) {
-        self.builder
+        self.builder.def_var(self.cpsr_var, val);
+        self.cpsr_loaded = true;
+        self.cpsr_dirty = true;
+    }
+
+    fn flush_dirty(&mut self) {
+        let mut mask = self.regs_dirty;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let val = self.builder.use_var(self.reg_vars[idx]);
+            let off = REG_CUR_OFFSET + (idx as i32) * 4;
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), val, self.state_ptr, off);
+        }
+        self.regs_dirty = 0;
+        if self.cpsr_dirty {
+            let val = self.builder.use_var(self.cpsr_var);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), val, self.state_ptr, CPSR_OFFSET);
+            self.cpsr_dirty = false;
+        }
+    }
+
+    fn current_cycles(&mut self) -> Value {
+        self.builder.use_var(self.cycles_var)
+    }
+
+    fn add_data_timing(&mut self, addr: Value, is_write: bool, size: u8) {
+        let (shift, stride_shift, field_off) = if self.is_arm9 {
+            let off = match (is_write, size == 4) {
+                (false, true) => ARM9_TIMING_R32,
+                (false, false) => ARM9_TIMING_R16,
+                (true, true) => ARM9_TIMING_W32,
+                (true, false) => ARM9_TIMING_W16,
+            };
+            (ARM9_TIMINGS_SHIFT, if ARM9_TIMINGS_STRIDE == 8 { 3 } else { 2 }, off)
+        } else {
+            let off = if size == 4 {
+                ARM7_TIMING_R32
+            } else {
+                ARM7_TIMING_R16
+            };
+            (ARM7_TIMINGS_SHIFT, if ARM7_TIMINGS_STRIDE == 4 { 2 } else { 1 }, off)
+        };
+        let idx = self.builder.ins().ushr_imm(addr, shift);
+        let idx_ptr = self.extend_to_ptr(idx);
+        let scaled = self.builder.ins().ishl_imm(idx_ptr, stride_shift);
+        let slot = self.builder.ins().iadd(self.timings_ptr, scaled);
+        let timing = self
+            .builder
             .ins()
-            .store(MemFlags::trusted(), val, self.state_ptr, CPSR_OFFSET);
+            .load(types::I8, MemFlags::trusted(), slot, field_off);
+        let timing = self.builder.ins().uextend(types::I32, timing);
+        let code = self
+            .builder
+            .ins()
+            .iconst(types::I32, i64::from(self.current_code_cycles));
+        let diff = self.builder.ins().isub(timing, code);
+        let zero = self.builder.ins().iconst(types::I32, 0);
+        let pos = self
+            .builder
+            .ins()
+            .icmp(IntCC::SignedGreaterThan, diff, zero);
+        let extra = self.builder.ins().select(pos, diff, zero);
+        let prev = self.current_cycles();
+        let next = self.builder.ins().iadd(prev, extra);
+        self.builder.def_var(self.cycles_var, next);
+    }
+
+    fn add_cycles(&mut self, n: u32) {
+        if n != 0 {
+            let prev = self.current_cycles();
+            let next = self.builder.ins().iadd_imm(prev, i64::from(n));
+            self.builder.def_var(self.cycles_var, next);
+        }
+    }
+
+    fn emit_return_cycles(&mut self) {
+        self.flush_dirty();
+        let cyc = self.current_cycles();
+        self.builder.ins().return_(&[cyc]);
+    }
+
+    fn emit_loop_backedge(&mut self, header: Block) {
+        let total = self.current_cycles();
+        let keep = self
+            .builder
+            .ins()
+            .icmp(IntCC::SignedLessThan, total, self.max_cycles);
+        let exit = self.builder.create_block();
+        self.builder.ins().brif(keep, header, &[], exit, &[]);
+        self.builder.seal_block(exit);
+        self.builder.switch_to_block(exit);
+        self.flush_dirty();
+        self.builder.ins().return_(&[total]);
     }
 
     fn call_helper(&mut self, id: FuncId, args: &[Value]) -> Option<Value> {
@@ -466,45 +752,277 @@ impl<'a> Codegen<'a> {
         self.builder.inst_results(call).first().copied()
     }
 
+    fn call_helper_sync(&mut self, id: FuncId, args: &[Value]) -> Option<Value> {
+        self.flush_dirty();
+        let result = self.call_helper(id, args);
+        self.regs_loaded = 0;
+        self.regs_dirty = 0;
+        self.cpsr_loaded = false;
+        self.cpsr_dirty = false;
+        result
+    }
+
+    fn extend_to_ptr(&mut self, value: Value) -> Value {
+        if self.ptr_ty == types::I32 {
+            value
+        } else {
+            self.builder.ins().uextend(self.ptr_ty, value)
+        }
+    }
+
+    /// Emits an inline fast path through the CPU page tables, falling back to `helper` on
+    /// MMIO/unmapped/TCM-special/disabled pages. Mirrors `bus::read_*` for the fast case.
+    fn emit_mem_read(&mut self, addr: Value, size: u8, rotate: bool, helper: FuncId) -> Value {
+        let (page_shift, page_mask, attrs_offset, ptrs_offset, attr_mask) = if self.is_arm9 {
+            (
+                12i64,
+                0xFFFu32,
+                arm9_ptrs::Ptrs::ATTRS_OFFSET,
+                arm9_ptrs::Ptrs::R_DATA_PTRS_OFFSET,
+                arm9_ptrs::ATTR_R_DATA,
+            )
+        } else {
+            (
+                14i64,
+                0x3FFFu32,
+                arm7_ptrs::Ptrs::ATTRS_OFFSET,
+                arm7_ptrs::Ptrs::PTRS_OFFSET,
+                arm7_ptrs::ATTR_R,
+            )
+        };
+        let offset_mask = match size {
+            1 => page_mask,
+            2 => page_mask & !1,
+            _ => page_mask & !3,
+        };
+        let load_ty = match size {
+            1 => types::I8,
+            2 => types::I16,
+            _ => types::I32,
+        };
+
+        let ptrs_box = self.ptrs_ptr;
+        let idx = self.builder.ins().ushr_imm(addr, page_shift);
+        let idx_ptr = self.extend_to_ptr(idx);
+        let attrs_base = self
+            .builder
+            .ins()
+            .iadd_imm(ptrs_box, i64::from(attrs_offset));
+        let attrs_addr = self.builder.ins().iadd(attrs_base, idx_ptr);
+        let attrs = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::trusted(), attrs_addr, 0);
+        let masked = self.builder.ins().band_imm(attrs, i64::from(attr_mask));
+        let ok = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, masked, 0);
+
+        let fast = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let merge = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        self.builder.append_block_param(merge, types::I32);
+        self.builder.ins().brif(ok, fast, &[], slow, &[]);
+        self.builder.seal_block(fast);
+        self.builder.seal_block(slow);
+
+        self.builder.switch_to_block(fast);
+        let ptrs_base = self
+            .builder
+            .ins()
+            .iadd_imm(ptrs_box, i64::from(ptrs_offset));
+        let scaled = self.builder.ins().ishl_imm(idx_ptr, 3);
+        let slot = self.builder.ins().iadd(ptrs_base, scaled);
+        let page_ptr = self
+            .builder
+            .ins()
+            .load(self.ptr_ty, MemFlags::trusted(), slot, 0);
+        let page_off = self.builder.ins().band_imm(addr, i64::from(offset_mask));
+        let page_off_ptr = self.extend_to_ptr(page_off);
+        let elem_addr = self.builder.ins().iadd(page_ptr, page_off_ptr);
+        let raw = self
+            .builder
+            .ins()
+            .load(load_ty, MemFlags::trusted(), elem_addr, 0);
+        let mut val = if size == 4 {
+            raw
+        } else {
+            self.builder.ins().uextend(types::I32, raw)
+        };
+        if rotate {
+            let rot = self.builder.ins().band_imm(addr, 3);
+            let rot_bits = self.builder.ins().ishl_imm(rot, 3);
+            val = self.builder.ins().rotr(val, rot_bits);
+        }
+        self.builder.ins().jump(merge, &[val]);
+
+        self.builder.switch_to_block(slow);
+        let slow_val = self.call_helper(helper, &[self.emu_ptr, addr]).unwrap();
+        self.builder.ins().jump(merge, &[slow_val]);
+
+        self.builder.seal_block(merge);
+        self.builder.switch_to_block(merge);
+        let result = self.builder.block_params(merge)[0];
+        self.add_data_timing(addr, false, size);
+        result
+    }
+
+    /// Inline fast write path mirroring `emit_mem_read`.
+    fn emit_mem_write(&mut self, addr: Value, value: Value, size: u8, helper: FuncId) {
+        let (page_shift, page_mask, attrs_offset, ptrs_offset, attr_mask) = if self.is_arm9 {
+            (
+                12i64,
+                0xFFFu32,
+                arm9_ptrs::Ptrs::ATTRS_OFFSET,
+                arm9_ptrs::Ptrs::W_PTRS_OFFSET,
+                match size {
+                    1 => arm9_ptrs::ATTR_W_8,
+                    _ => arm9_ptrs::ATTR_W_16_32,
+                },
+            )
+        } else {
+            (
+                14i64,
+                0x3FFFu32,
+                arm7_ptrs::Ptrs::ATTRS_OFFSET,
+                arm7_ptrs::Ptrs::PTRS_OFFSET,
+                arm7_ptrs::ATTR_W,
+            )
+        };
+        let offset_mask = match size {
+            1 => page_mask,
+            2 => page_mask & !1,
+            _ => page_mask & !3,
+        };
+
+        let ptrs_box = self.ptrs_ptr;
+        let idx = self.builder.ins().ushr_imm(addr, page_shift);
+        let idx_ptr = self.extend_to_ptr(idx);
+        let attrs_base = self
+            .builder
+            .ins()
+            .iadd_imm(ptrs_box, i64::from(attrs_offset));
+        let attrs_addr = self.builder.ins().iadd(attrs_base, idx_ptr);
+        let attrs = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::trusted(), attrs_addr, 0);
+        let masked = self.builder.ins().band_imm(attrs, i64::from(attr_mask));
+        let ok = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, masked, 0);
+
+        let fast = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let merge = self.builder.create_block();
+        self.builder.set_cold_block(slow);
+        self.builder.ins().brif(ok, fast, &[], slow, &[]);
+        self.builder.seal_block(fast);
+        self.builder.seal_block(slow);
+
+        self.builder.switch_to_block(fast);
+        let ptrs_base = self
+            .builder
+            .ins()
+            .iadd_imm(ptrs_box, i64::from(ptrs_offset));
+        let scaled = self.builder.ins().ishl_imm(idx_ptr, 3);
+        let slot = self.builder.ins().iadd(ptrs_base, scaled);
+        let page_ptr = self
+            .builder
+            .ins()
+            .load(self.ptr_ty, MemFlags::trusted(), slot, 0);
+        let page_off = self.builder.ins().band_imm(addr, i64::from(offset_mask));
+        let page_off_ptr = self.extend_to_ptr(page_off);
+        let elem_addr = self.builder.ins().iadd(page_ptr, page_off_ptr);
+        match size {
+            1 => {
+                let v = self.builder.ins().ireduce(types::I8, value);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), v, elem_addr, 0);
+            }
+            2 => {
+                let v = self.builder.ins().ireduce(types::I16, value);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), v, elem_addr, 0);
+            }
+            _ => {
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), value, elem_addr, 0);
+            }
+        }
+        self.builder.ins().jump(merge, &[]);
+
+        self.builder.switch_to_block(slow);
+        self.call_helper(helper, &[self.emu_ptr, addr, value]);
+        self.builder.ins().jump(merge, &[]);
+
+        self.builder.seal_block(merge);
+        self.builder.switch_to_block(merge);
+        self.add_data_timing(addr, true, size);
+    }
+
     fn emit_cond_check(&mut self, cond: u32) -> Option<Value> {
         if cond >= 0xE {
             return None;
         }
         let cpsr = self.load_cpsr();
-        let one = self.builder.ins().iconst(types::I32, 1);
-        let bit = |b: u32, bldr: &mut FunctionBuilder| -> Value {
-            let s = bldr.ins().ushr_imm(cpsr, b as i64);
-            bldr.ins().band(s, one)
-        };
-        let n = bit(31, &mut self.builder);
-        let z = bit(30, &mut self.builder);
-        let c = bit(29, &mut self.builder);
-        let v = bit(28, &mut self.builder);
-
+        // Test only the flag bit(s) the condition actually reads instead of materialising all four.
+        let bits = self.builder.ins().ushr_imm(cpsr, 28);
         let flag = match cond >> 1 {
-            0 => z,                                            // EQ / NE
-            1 => c,                                            // CS / CC
-            2 => n,                                            // MI / PL
-            3 => v,                                            // VS / VC
-            4 => {                                             // HI (C && !Z) / LS
-                let not_z = self.builder.ins().bxor(z, one);
-                self.builder.ins().band(c, not_z)
+            0 => {
+                let masked = self.builder.ins().band_imm(bits, 4);
+                let b = self.builder.ins().icmp_imm(IntCC::NotEqual, masked, 0);
+                self.builder.ins().uextend(types::I32, b)
             }
-            5 => {                                             // GE (N == V) / LT
-                let diff = self.builder.ins().bxor(n, v);
-                self.builder.ins().bxor(diff, one)
+            1 => {
+                let masked = self.builder.ins().band_imm(bits, 2);
+                let b = self.builder.ins().icmp_imm(IntCC::NotEqual, masked, 0);
+                self.builder.ins().uextend(types::I32, b)
             }
-            6 => {                                             // GT (!Z && N == V) / LE
-                let not_z = self.builder.ins().bxor(z, one);
-                let eq_nv = {
-                    let diff = self.builder.ins().bxor(n, v);
-                    self.builder.ins().bxor(diff, one)
-                };
-                self.builder.ins().band(not_z, eq_nv)
+            2 => {
+                let masked = self.builder.ins().band_imm(bits, 8);
+                let b = self.builder.ins().icmp_imm(IntCC::NotEqual, masked, 0);
+                self.builder.ins().uextend(types::I32, b)
             }
-            _ => one,
+            3 => {
+                let masked = self.builder.ins().band_imm(bits, 1);
+                let b = self.builder.ins().icmp_imm(IntCC::NotEqual, masked, 0);
+                self.builder.ins().uextend(types::I32, b)
+            }
+            4 => {
+                // C && !Z
+                let masked = self.builder.ins().band_imm(bits, 6);
+                let b = self.builder.ins().icmp_imm(IntCC::Equal, masked, 2);
+                self.builder.ins().uextend(types::I32, b)
+            }
+            5 => {
+                // N == V
+                let n = self.builder.ins().ushr_imm(bits, 3);
+                let diff = self.builder.ins().bxor(bits, n);
+                let masked = self.builder.ins().band_imm(diff, 1);
+                let b = self.builder.ins().icmp_imm(IntCC::Equal, masked, 0);
+                self.builder.ins().uextend(types::I32, b)
+            }
+            6 => {
+                // !Z && N == V
+                let z = self.builder.ins().band_imm(bits, 4);
+                let n = self.builder.ins().ushr_imm(bits, 3);
+                let diff = self.builder.ins().bxor(bits, n);
+                let nv = self.builder.ins().band_imm(diff, 1);
+                let bad = self.builder.ins().bor(z, nv);
+                let b = self.builder.ins().icmp_imm(IntCC::Equal, bad, 0);
+                self.builder.ins().uextend(types::I32, b)
+            }
+            _ => self.builder.ins().iconst(types::I32, 1),
         };
         let res = if cond & 1 != 0 {
+            let one = self.builder.ins().iconst(types::I32, 1);
             self.builder.ins().bxor(flag, one)
         } else {
             flag
@@ -564,10 +1082,10 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_shift_imm(&mut self, val: Value, ty: ShiftTy, shift: u8) -> (Value, Value) {
-        let old_c = self.get_cpsr_c();
         match ty {
             ShiftTy::Lsl => {
                 if shift == 0 {
+                    let old_c = self.get_cpsr_c();
                     (val, old_c)
                 } else {
                     let res = self.builder.ins().ishl_imm(val, shift as i64);
@@ -603,6 +1121,7 @@ impl<'a> Codegen<'a> {
             ShiftTy::Ror => {
                 if shift == 0 {
                     // RRX
+                    let old_c = self.get_cpsr_c();
                     let shr1 = self.builder.ins().ushr_imm(val, 1);
                     let c_in = self.builder.ins().ishl_imm(old_c, 31);
                     let res = self.builder.ins().bor(shr1, c_in);
@@ -696,7 +1215,6 @@ impl<'a> Codegen<'a> {
         next_pc: u32,
         is_arm: bool,
     ) {
-        let old_c = self.get_cpsr_c();
         let one = self.builder.ins().iconst(types::I32, 1);
 
         let (res, write_rd) = match ty {
@@ -757,6 +1275,7 @@ impl<'a> Codegen<'a> {
                 (r, matches!(ty, DpOpTy::Add))
             }
             DpOpTy::Adc => {
+                let old_c = self.get_cpsr_c();
                 let lhs64 = self.builder.ins().uextend(types::I64, lhs);
                 let rhs64 = self.builder.ins().uextend(types::I64, rhs);
                 let c64 = self.builder.ins().uextend(types::I64, old_c);
@@ -799,6 +1318,7 @@ impl<'a> Codegen<'a> {
                 (r, true)
             }
             DpOpTy::Sbc | DpOpTy::Rsc => {
+                let old_c = self.get_cpsr_c();
                 let (a, b) = if matches!(ty, DpOpTy::Sbc) {
                     (lhs, rhs)
                 } else {
@@ -828,7 +1348,7 @@ impl<'a> Codegen<'a> {
         if write_rd {
             if rd == 15 {
                 if set_flags && is_arm {
-                    self.call_helper(self.helpers.spsr_to_cpsr, &[self.emu_ptr]);
+                    self.call_helper_sync(self.helpers.spsr_to_cpsr, &[self.emu_ptr]);
                     let cpsr = self.load_cpsr();
                     let t_bit = self.builder.ins().ushr_imm(cpsr, 5);
                     let t_bit = self.builder.ins().band(t_bit, one);
@@ -844,8 +1364,7 @@ impl<'a> Codegen<'a> {
                     let aligned = self.builder.ins().band_imm(res, align);
                     self.store_reg(15, aligned);
                 }
-                let cyc = self.builder.ins().iconst(types::I32, self.cycles.max(1) as i64);
-                self.builder.ins().return_(&[cyc]);
+                self.emit_return_cycles();
                 self.terminated = true;
             } else {
                 self.store_reg(rd, res);
@@ -854,13 +1373,15 @@ impl<'a> Codegen<'a> {
         let _ = next_pc;
     }
 
-    fn compile_arm_instr(&mut self, cur_pc: u32, raw: u32) {
+    fn compile_arm_instr(&mut self, cur_pc: u32, raw: u32, code_cycles: u32) {
+        self.current_code_cycles = code_cycles;
+        self.add_cycles(code_cycles);
         let cond = raw >> 28;
         let key = ((raw >> 16 & 0xFF0) | (raw >> 4 & 0xF)) as usize;
 
         if cond == 0xF && self.is_arm9 {
             let decoded = arm9_uncond_table()[key];
-            self.cycles += 2;
+            self.add_cycles(2);
             match decoded {
                 UncondInstr::Pld => {}
                 UncondInstr::BlxImm => {
@@ -874,31 +1395,28 @@ impl<'a> Codegen<'a> {
                     self.store_cpsr(new_cpsr);
                     let t_val = self.builder.ins().iconst(types::I32, (target & !1) as i64);
                     self.store_reg(15, t_val);
-                    let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                    self.builder.ins().return_(&[cyc]);
+                    self.emit_return_cycles();
                     self.terminated = true;
                 }
                 UncondInstr::Mcr => {
                     let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
-                    self.call_helper(self.helpers.mcr, &[self.emu_ptr, raw_v]);
+                    self.call_helper_sync(self.helpers.mcr, &[self.emu_ptr, raw_v]);
                     let next_pc = self.builder.ins().iconst(types::I32, cur_pc.wrapping_add(4) as i64);
                     self.store_reg(15, next_pc);
-                    let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                    self.builder.ins().return_(&[cyc]);
+                    self.emit_return_cycles();
                     self.terminated = true;
                 }
                 UncondInstr::Mrc => {
                     let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
-                    self.call_helper(self.helpers.mrc, &[self.emu_ptr, raw_v]);
+                    self.call_helper_sync(self.helpers.mrc, &[self.emu_ptr, raw_v]);
                 }
                 UncondInstr::Undefined | UncondInstr::Cdp | UncondInstr::Ldc | UncondInstr::Stc
                 | UncondInstr::Mcrr | UncondInstr::Mrrc | _ => {
                     let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
                     let pc_v = self.builder.ins().iconst(types::I32, cur_pc as i64);
                     let zero = self.builder.ins().iconst(types::I32, 0);
-                    self.call_helper(self.helpers.undef, &[self.emu_ptr, raw_v, pc_v, zero]);
-                    let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                    self.builder.ins().return_(&[cyc]);
+                    self.call_helper_sync(self.helpers.undef, &[self.emu_ptr, raw_v, pc_v, zero]);
+                    self.emit_return_cycles();
                     self.terminated = true;
                 }
             }
@@ -912,6 +1430,9 @@ impl<'a> Codegen<'a> {
         };
 
         let cond_val = self.emit_cond_check(cond);
+        if cond_val.is_some() {
+            self.flush_dirty();
+        }
         let mut skip_block: Option<Block> = None;
         if let Some(cv) = cond_val {
             let exec_block = self.builder.create_block();
@@ -922,13 +1443,12 @@ impl<'a> Codegen<'a> {
             skip_block = Some(cont_block);
         }
 
-        self.cycles += 1;
         let pc_p8 = cur_pc.wrapping_add(8);
         let next_pc = cur_pc.wrapping_add(4);
 
         match decoded {
             ArmInstr::Branch { link } => {
-                self.cycles += 2;
+                self.add_cycles(code_cycles.saturating_mul(2));
                 if link {
                     let lr = self.builder.ins().iconst(types::I32, next_pc as i64);
                     self.store_reg(14, lr);
@@ -937,12 +1457,22 @@ impl<'a> Codegen<'a> {
                 let target = pc_p8.wrapping_add(off) & !3;
                 let t_val = self.builder.ins().iconst(types::I32, target as i64);
                 self.store_reg(15, t_val);
-                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                self.builder.ins().return_(&[cyc]);
+                if !link && target == self.loop_target_pc {
+                    if self.idle_poll_loop {
+                        self.builder.def_var(self.cycles_var, self.max_cycles);
+                        self.emit_return_cycles();
+                    } else if let Some(header) = self.loop_header {
+                        self.emit_loop_backedge(header);
+                    } else {
+                        self.emit_return_cycles();
+                    }
+                } else {
+                    self.emit_return_cycles();
+                }
                 self.terminated = true;
             }
             ArmInstr::Bx { link } => {
-                self.cycles += 2;
+                self.add_cycles(code_cycles.saturating_mul(2));
                 let rm = (raw & 0xF) as u8;
                 let target = self.load_reg(rm, pc_p8);
                 if link && self.is_arm9 {
@@ -961,8 +1491,7 @@ impl<'a> Codegen<'a> {
                 let mask = self.builder.ins().bnot(mask_amt);
                 let aligned = self.builder.ins().band(target, mask);
                 self.store_reg(15, aligned);
-                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                self.builder.ins().return_(&[cyc]);
+                self.emit_return_cycles();
                 self.terminated = true;
             }
             ArmInstr::DpOp { ty, set_flags, op } => {
@@ -1003,7 +1532,7 @@ impl<'a> Codegen<'a> {
                 self.emit_dp_op(ty, set_flags, lhs, rhs, shifter_carry, rd, next_pc, true);
             }
             ArmInstr::Mul { acc, set_flags } => {
-                self.cycles += 1;
+                self.add_cycles(1);
                 let rd = (raw >> 16 & 0xF) as u8;
                 let rn = (raw >> 12 & 0xF) as u8;
                 let rs = (raw >> 8 & 0xF) as u8;
@@ -1023,7 +1552,7 @@ impl<'a> Codegen<'a> {
                 }
             }
             ArmInstr::MulLong { signed, acc, set_flags } => {
-                self.cycles += 2;
+                self.add_cycles(2);
                 let rd_hi = (raw >> 16 & 0xF) as u8;
                 let rd_lo = (raw >> 12 & 0xF) as u8;
                 let rs = (raw >> 8 & 0xF) as u8;
@@ -1090,7 +1619,7 @@ impl<'a> Codegen<'a> {
                 addressing,
                 offset,
             } => {
-                self.cycles += 1;
+                self.add_cycles(1);
                 let rn = (raw >> 16 & 0xF) as u8;
                 let rd = (raw >> 12 & 0xF) as u8;
                 let base = self.load_reg(rn, pc_p8);
@@ -1116,12 +1645,11 @@ impl<'a> Codegen<'a> {
                 let addr = if pre { wb_addr } else { base };
 
                 if load {
-                    let helper = if byte {
-                        self.helpers.read_8
+                    let val = if byte {
+                        self.emit_mem_read(addr, 1, false, self.helpers.read_8)
                     } else {
-                        self.helpers.read_32_rot
+                        self.emit_mem_read(addr, 4, true, self.helpers.read_32_rot)
                     };
-                    let val = self.call_helper(helper, &[self.emu_ptr, addr]).unwrap();
                     if writeback && rn != 15 && (self.is_arm9 || rn != rd) {
                         self.store_reg(rn, wb_addr);
                     }
@@ -1153,20 +1681,18 @@ impl<'a> Codegen<'a> {
                             let aligned = self.builder.ins().band_imm(val, !3i64);
                             self.store_reg(15, aligned);
                         }
-                        let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                        self.builder.ins().return_(&[cyc]);
+                        self.emit_return_cycles();
                         self.terminated = true;
                     } else {
                         self.store_reg(rd, val);
                     }
                 } else {
                     let src = self.load_reg(rd, cur_pc.wrapping_add(12));
-                    let helper = if byte {
-                        self.helpers.write_8
+                    if byte {
+                        self.emit_mem_write(addr, src, 1, self.helpers.write_8);
                     } else {
-                        self.helpers.write_32
-                    };
-                    self.call_helper(helper, &[self.emu_ptr, addr, src]);
+                        self.emit_mem_write(addr, src, 4, self.helpers.write_32);
+                    }
                     if writeback && rn != 15 {
                         self.store_reg(rn, wb_addr);
                     }
@@ -1178,12 +1704,12 @@ impl<'a> Codegen<'a> {
                 addressing,
                 offset_imm,
             } => {
-                self.cycles += 1;
+                self.add_cycles(1);
                 if matches!(ty, MiscTransferTy::Ldrd | MiscTransferTy::Strd) {
                     if let Some(h) = self.helpers.ldrd_strd {
                         let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
                         let pc_v = self.builder.ins().iconst(types::I32, cur_pc as i64);
-                        self.call_helper(h, &[self.emu_ptr, raw_v, pc_v]);
+                        self.call_helper_sync(h, &[self.emu_ptr, raw_v, pc_v]);
                     }
                 } else {
                     let rn = (raw >> 16 & 0xF) as u8;
@@ -1209,15 +1735,13 @@ impl<'a> Codegen<'a> {
                     match ty {
                         MiscTransferTy::Strh => {
                             let src = self.load_reg(rd, cur_pc.wrapping_add(12));
-                            self.call_helper(self.helpers.write_16, &[self.emu_ptr, addr, src]);
+                            self.emit_mem_write(addr, src, 2, self.helpers.write_16);
                             if writeback && rn != 15 {
                                 self.store_reg(rn, wb_addr);
                             }
                         }
                         MiscTransferTy::Ldrh => {
-                            let mut val = self
-                                .call_helper(self.helpers.read_16, &[self.emu_ptr, addr])
-                                .unwrap();
+                            let mut val = self.emit_mem_read(addr, 2, false, self.helpers.read_16);
                             if !self.is_arm9 {
                                 let rot = self.builder.ins().band_imm(addr, 1);
                                 let rot_bits = self.builder.ins().ishl_imm(rot, 3);
@@ -1229,17 +1753,14 @@ impl<'a> Codegen<'a> {
                             if rd == 15 {
                                 let aligned = self.builder.ins().band_imm(val, !3i64);
                                 self.store_reg(15, aligned);
-                                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                                self.builder.ins().return_(&[cyc]);
+                                self.emit_return_cycles();
                                 self.terminated = true;
                             } else {
                                 self.store_reg(rd, val);
                             }
                         }
                         MiscTransferTy::Ldrsb => {
-                            let val = self
-                                .call_helper(self.helpers.read_8, &[self.emu_ptr, addr])
-                                .unwrap();
+                            let val = self.emit_mem_read(addr, 1, false, self.helpers.read_8);
                             let val8 = self.builder.ins().ireduce(types::I8, val);
                             let sval = self.builder.ins().sextend(types::I32, val8);
                             if writeback && rn != 15 && (self.is_arm9 || rn != rd) {
@@ -1248,8 +1769,7 @@ impl<'a> Codegen<'a> {
                             if rd == 15 {
                                 let aligned = self.builder.ins().band_imm(sval, !3i64);
                                 self.store_reg(15, aligned);
-                                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                                self.builder.ins().return_(&[cyc]);
+                                self.emit_return_cycles();
                                 self.terminated = true;
                             } else {
                                 self.store_reg(rd, sval);
@@ -1257,19 +1777,13 @@ impl<'a> Codegen<'a> {
                         }
                         MiscTransferTy::Ldrsh => {
                             let sval = if self.is_arm9 {
-                                let val = self
-                                    .call_helper(self.helpers.read_16, &[self.emu_ptr, addr])
-                                    .unwrap();
+                                let val = self.emit_mem_read(addr, 2, false, self.helpers.read_16);
                                 let val16 = self.builder.ins().ireduce(types::I16, val);
                                 self.builder.ins().sextend(types::I32, val16)
                             } else {
                                 // ARM7 unaligned LDRSH falls back to sign-extended byte
-                                let v16 = self
-                                    .call_helper(self.helpers.read_16, &[self.emu_ptr, addr])
-                                    .unwrap();
-                                let v8 = self
-                                    .call_helper(self.helpers.read_8, &[self.emu_ptr, addr])
-                                    .unwrap();
+                                let v16 = self.emit_mem_read(addr, 2, false, self.helpers.read_16);
+                                let v8 = self.emit_mem_read(addr, 1, false, self.helpers.read_8);
                                 let s16 = {
                                     let r = self.builder.ins().ireduce(types::I16, v16);
                                     self.builder.ins().sextend(types::I32, r)
@@ -1288,8 +1802,7 @@ impl<'a> Codegen<'a> {
                             if rd == 15 {
                                 let aligned = self.builder.ins().band_imm(sval, !3i64);
                                 self.store_reg(15, aligned);
-                                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                                self.builder.ins().return_(&[cyc]);
+                                self.emit_return_cycles();
                                 self.terminated = true;
                             } else {
                                 self.store_reg(rd, sval);
@@ -1300,71 +1813,67 @@ impl<'a> Codegen<'a> {
                 }
             }
             ArmInstr::TransferMultiple { .. } => {
-                self.cycles += 3;
+                self.add_cycles(3);
                 let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
                 let pc_v = self.builder.ins().iconst(types::I32, cur_pc as i64);
-                self.call_helper(self.helpers.ldm_stm, &[self.emu_ptr, raw_v, pc_v]);
+                self.call_helper_sync(self.helpers.ldm_stm, &[self.emu_ptr, raw_v, pc_v]);
                 if raw & (1 << 20) != 0 && raw & (1 << 15) != 0 {
-                    let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                    self.builder.ins().return_(&[cyc]);
+                    self.emit_return_cycles();
                     self.terminated = true;
                 }
             }
             ArmInstr::Swp { .. } => {
-                self.cycles += 2;
+                self.add_cycles(2);
                 let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
-                self.call_helper(self.helpers.swp, &[self.emu_ptr, raw_v]);
+                self.call_helper_sync(self.helpers.swp, &[self.emu_ptr, raw_v]);
             }
             ArmInstr::Mrs { .. } => {
                 let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
-                self.call_helper(self.helpers.mrs, &[self.emu_ptr, raw_v]);
+                self.call_helper_sync(self.helpers.mrs, &[self.emu_ptr, raw_v]);
             }
             ArmInstr::Msr { spsr, .. } => {
                 let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
-                self.call_helper(self.helpers.msr, &[self.emu_ptr, raw_v]);
+                self.call_helper_sync(self.helpers.msr, &[self.emu_ptr, raw_v]);
                 if !spsr {
                     let npc = self.builder.ins().iconst(types::I32, next_pc as i64);
                     self.store_reg(15, npc);
-                    let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                    self.builder.ins().return_(&[cyc]);
+                    self.emit_return_cycles();
                     self.terminated = true;
                 }
             }
             ArmInstr::Swi => {
-                self.cycles += 2;
+                self.add_cycles(2);
                 let num = self.builder.ins().iconst(types::I32, ((raw >> 16) & 0xFF) as i64);
                 let pc_v = self.builder.ins().iconst(types::I32, cur_pc as i64);
                 let zero = self.builder.ins().iconst(types::I32, 0);
-                self.call_helper(self.helpers.swi, &[self.emu_ptr, num, pc_v, zero]);
-                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                self.builder.ins().return_(&[cyc]);
+                self.call_helper_sync(self.helpers.swi, &[self.emu_ptr, num, pc_v, zero]);
+                self.emit_return_cycles();
                 self.terminated = true;
             }
             ArmInstr::Mrc => {
-                self.cycles += 1;
+                self.add_cycles(1);
                 let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
-                self.call_helper(self.helpers.mrc, &[self.emu_ptr, raw_v]);
+                self.call_helper_sync(self.helpers.mrc, &[self.emu_ptr, raw_v]);
             }
             ArmInstr::Mcr => {
-                self.cycles += 1;
+                self.add_cycles(1);
                 let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
-                self.call_helper(self.helpers.mcr, &[self.emu_ptr, raw_v]);
+                self.call_helper_sync(self.helpers.mcr, &[self.emu_ptr, raw_v]);
                 let npc = self.builder.ins().iconst(types::I32, next_pc as i64);
                 self.store_reg(15, npc);
-                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                self.builder.ins().return_(&[cyc]);
+                self.emit_return_cycles();
                 self.terminated = true;
             }
             ArmInstr::DspMul(_) => {
                 if let Some(h) = self.helpers.dsp_mul {
                     let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
-                    self.call_helper(h, &[self.emu_ptr, raw_v]);
+                    self.call_helper_sync(h, &[self.emu_ptr, raw_v]);
                 }
             }
             ArmInstr::SatAddSub { .. } => {
                 if let Some(h) = self.helpers.qaddsub {
                     let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
-                    self.call_helper(h, &[self.emu_ptr, raw_v]);
+                    self.call_helper_sync(h, &[self.emu_ptr, raw_v]);
                 }
             }
             ArmInstr::Bkpt | ArmInstr::Undefined { .. } | ArmInstr::Cdp | ArmInstr::Ldc
@@ -1372,9 +1881,8 @@ impl<'a> Codegen<'a> {
                 let raw_v = self.builder.ins().iconst(types::I32, raw as i64);
                 let pc_v = self.builder.ins().iconst(types::I32, cur_pc as i64);
                 let zero = self.builder.ins().iconst(types::I32, 0);
-                self.call_helper(self.helpers.undef, &[self.emu_ptr, raw_v, pc_v, zero]);
-                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                self.builder.ins().return_(&[cyc]);
+                self.call_helper_sync(self.helpers.undef, &[self.emu_ptr, raw_v, pc_v, zero]);
+                self.emit_return_cycles();
                 self.terminated = true;
             }
         }
@@ -1391,8 +1899,9 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn compile_thumb_instr(&mut self, cur_pc: u32, raw: u16, decoded: ThumbInstr) {
-        self.cycles += 1;
+    fn compile_thumb_instr(&mut self, cur_pc: u32, raw: u16, decoded: ThumbInstr, code_cycles: u32) {
+        self.current_code_cycles = code_cycles;
+        self.add_cycles(if cur_pc & 2 == 0 { code_cycles } else { 1 });
         let pc_p4 = cur_pc.wrapping_add(4);
         let next_pc = cur_pc.wrapping_add(2);
         let raw32 = raw as u32;
@@ -1476,7 +1985,7 @@ impl<'a> Codegen<'a> {
                     DpOpRegType::Cmn => self.emit_dp_op(DpOpTy::Cmn, true, lhs, rhs, old_c, rd, next_pc, false),
                     DpOpRegType::Orr => self.emit_dp_op(DpOpTy::Orr, true, lhs, rhs, old_c, rd, next_pc, false),
                     DpOpRegType::Mul => {
-                        self.cycles += 1;
+                        self.add_cycles(1);
                         let res = self.builder.ins().imul(lhs, rhs);
                         self.store_reg(rd, res);
                         self.update_nz(res);
@@ -1498,7 +2007,7 @@ impl<'a> Codegen<'a> {
                 }
             }
             ThumbInstr::Bx { link, addr_high_reg } => {
-                self.cycles += 2;
+                self.add_cycles(code_cycles);
                 let rm = (raw32 >> 3 & 7) as u8 | ((addr_high_reg as u8) << 3);
                 let target = self.load_reg(rm, pc_p4);
                 if link && self.is_arm9 {
@@ -1517,19 +2026,18 @@ impl<'a> Codegen<'a> {
                 let mask = self.builder.ins().bnot(mask_amt);
                 let aligned = self.builder.ins().band(target, mask);
                 self.store_reg(15, aligned);
-                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                self.builder.ins().return_(&[cyc]);
+                self.emit_return_cycles();
                 self.terminated = true;
             }
             ThumbInstr::LoadPcRel { reg } => {
-                self.cycles += 1;
+                self.add_cycles(1);
                 let addr = (pc_p4 & !3).wrapping_add((raw32 & 0xFF) << 2);
                 let addr_v = self.builder.ins().iconst(types::I32, addr as i64);
-                let val = self.call_helper(self.helpers.read_32, &[self.emu_ptr, addr_v]).unwrap();
+                let val = self.emit_mem_read(addr_v, 4, false, self.helpers.read_32);
                 self.store_reg(reg, val);
             }
             ThumbInstr::LoadStoreReg { ty, offset_reg } => {
-                self.cycles += 1;
+                self.add_cycles(1);
                 let rn = (raw32 >> 3 & 7) as u8;
                 let rd = (raw32 & 7) as u8;
                 let base = self.load_reg(rn, pc_p4);
@@ -1538,28 +2046,28 @@ impl<'a> Codegen<'a> {
                 match ty {
                     LoadStoreRegTy::Str => {
                         let v = self.load_reg(rd, pc_p4);
-                        self.call_helper(self.helpers.write_32, &[self.emu_ptr, addr, v]);
+                        self.emit_mem_write(addr, v, 4, self.helpers.write_32);
                     }
                     LoadStoreRegTy::Strh => {
                         let v = self.load_reg(rd, pc_p4);
-                        self.call_helper(self.helpers.write_16, &[self.emu_ptr, addr, v]);
+                        self.emit_mem_write(addr, v, 2, self.helpers.write_16);
                     }
                     LoadStoreRegTy::Strb => {
                         let v = self.load_reg(rd, pc_p4);
-                        self.call_helper(self.helpers.write_8, &[self.emu_ptr, addr, v]);
+                        self.emit_mem_write(addr, v, 1, self.helpers.write_8);
                     }
                     LoadStoreRegTy::Ldrsb => {
-                        let v = self.call_helper(self.helpers.read_8, &[self.emu_ptr, addr]).unwrap();
+                        let v = self.emit_mem_read(addr, 1, false, self.helpers.read_8);
                         let v8 = self.builder.ins().ireduce(types::I8, v);
                         let sv = self.builder.ins().sextend(types::I32, v8);
                         self.store_reg(rd, sv);
                     }
                     LoadStoreRegTy::Ldr => {
-                        let v = self.call_helper(self.helpers.read_32_rot, &[self.emu_ptr, addr]).unwrap();
+                        let v = self.emit_mem_read(addr, 4, true, self.helpers.read_32_rot);
                         self.store_reg(rd, v);
                     }
                     LoadStoreRegTy::Ldrh => {
-                        let mut v = self.call_helper(self.helpers.read_16, &[self.emu_ptr, addr]).unwrap();
+                        let mut v = self.emit_mem_read(addr, 2, false, self.helpers.read_16);
                         if !self.is_arm9 {
                             let rot = self.builder.ins().band_imm(addr, 1);
                             let rot_bits = self.builder.ins().ishl_imm(rot, 3);
@@ -1568,17 +2076,17 @@ impl<'a> Codegen<'a> {
                         self.store_reg(rd, v);
                     }
                     LoadStoreRegTy::Ldrb => {
-                        let v = self.call_helper(self.helpers.read_8, &[self.emu_ptr, addr]).unwrap();
+                        let v = self.emit_mem_read(addr, 1, false, self.helpers.read_8);
                         self.store_reg(rd, v);
                     }
                     LoadStoreRegTy::Ldrsh => {
                         let sv = if self.is_arm9 {
-                            let v = self.call_helper(self.helpers.read_16, &[self.emu_ptr, addr]).unwrap();
+                            let v = self.emit_mem_read(addr, 2, false, self.helpers.read_16);
                             let v16 = self.builder.ins().ireduce(types::I16, v);
                             self.builder.ins().sextend(types::I32, v16)
                         } else {
-                            let v16 = self.call_helper(self.helpers.read_16, &[self.emu_ptr, addr]).unwrap();
-                            let v8 = self.call_helper(self.helpers.read_8, &[self.emu_ptr, addr]).unwrap();
+                            let v16 = self.emit_mem_read(addr, 2, false, self.helpers.read_16);
+                            let v8 = self.emit_mem_read(addr, 1, false, self.helpers.read_8);
                             let s16 = {
                                 let r = self.builder.ins().ireduce(types::I16, v16);
                                 self.builder.ins().sextend(types::I32, r)
@@ -1596,30 +2104,36 @@ impl<'a> Codegen<'a> {
                 }
             }
             ThumbInstr::LoadStoreWbImm { byte, load, offset } => {
-                self.cycles += 1;
+                self.add_cycles(1);
                 let rn = (raw32 >> 3 & 7) as u8;
                 let rd = (raw32 & 7) as u8;
                 let base = self.load_reg(rn, pc_p4);
                 let imm = if byte { offset as i64 } else { (offset as i64) << 2 };
                 let addr = self.builder.ins().iadd_imm(base, imm);
                 if load {
-                    let h = if byte { self.helpers.read_8 } else { self.helpers.read_32_rot };
-                    let v = self.call_helper(h, &[self.emu_ptr, addr]).unwrap();
+                    let v = if byte {
+                        self.emit_mem_read(addr, 1, false, self.helpers.read_8)
+                    } else {
+                        self.emit_mem_read(addr, 4, true, self.helpers.read_32_rot)
+                    };
                     self.store_reg(rd, v);
                 } else {
                     let v = self.load_reg(rd, pc_p4);
-                    let h = if byte { self.helpers.write_8 } else { self.helpers.write_32 };
-                    self.call_helper(h, &[self.emu_ptr, addr, v]);
+                    if byte {
+                        self.emit_mem_write(addr, v, 1, self.helpers.write_8);
+                    } else {
+                        self.emit_mem_write(addr, v, 4, self.helpers.write_32);
+                    }
                 }
             }
             ThumbInstr::LoadStoreHalfImm { load, offset } => {
-                self.cycles += 1;
+                self.add_cycles(1);
                 let rn = (raw32 >> 3 & 7) as u8;
                 let rd = (raw32 & 7) as u8;
                 let base = self.load_reg(rn, pc_p4);
                 let addr = self.builder.ins().iadd_imm(base, (offset as i64) << 1);
                 if load {
-                    let mut v = self.call_helper(self.helpers.read_16, &[self.emu_ptr, addr]).unwrap();
+                    let mut v = self.emit_mem_read(addr, 2, false, self.helpers.read_16);
                     if !self.is_arm9 {
                         let rot = self.builder.ins().band_imm(addr, 1);
                         let rot_bits = self.builder.ins().ishl_imm(rot, 3);
@@ -1628,19 +2142,19 @@ impl<'a> Codegen<'a> {
                     self.store_reg(rd, v);
                 } else {
                     let v = self.load_reg(rd, pc_p4);
-                    self.call_helper(self.helpers.write_16, &[self.emu_ptr, addr, v]);
+                    self.emit_mem_write(addr, v, 2, self.helpers.write_16);
                 }
             }
             ThumbInstr::LoadStoreStack { load, reg } => {
-                self.cycles += 1;
+                self.add_cycles(1);
                 let sp = self.load_reg(13, pc_p4);
                 let addr = self.builder.ins().iadd_imm(sp, ((raw32 & 0xFF) << 2) as i64);
                 if load {
-                    let v = self.call_helper(self.helpers.read_32_rot, &[self.emu_ptr, addr]).unwrap();
+                    let v = self.emit_mem_read(addr, 4, true, self.helpers.read_32_rot);
                     self.store_reg(reg, v);
                 } else {
                     let v = self.load_reg(reg, pc_p4);
-                    self.call_helper(self.helpers.write_32, &[self.emu_ptr, addr, v]);
+                    self.emit_mem_write(addr, v, 4, self.helpers.write_32);
                 }
             }
             ThumbInstr::AddSpPcImm { sp, dst_reg } => {
@@ -1660,24 +2174,22 @@ impl<'a> Codegen<'a> {
                 self.store_reg(13, res);
             }
             ThumbInstr::PushPop { pop, push_r14_pop_r15 } => {
-                self.cycles += 2;
+                self.add_cycles(2);
                 let raw_v = self.builder.ins().iconst(types::I32, raw32 as i64);
                 let pc_v = self.builder.ins().iconst(types::I32, cur_pc as i64);
-                self.call_helper(self.helpers.thumb_push_pop, &[self.emu_ptr, raw_v, pc_v]);
+                self.call_helper_sync(self.helpers.thumb_push_pop, &[self.emu_ptr, raw_v, pc_v]);
                 if pop && push_r14_pop_r15 {
-                    let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                    self.builder.ins().return_(&[cyc]);
+                    self.emit_return_cycles();
                     self.terminated = true;
                 }
             }
             ThumbInstr::LoadStoreMultiple { .. } => {
-                self.cycles += 2;
+                self.add_cycles(2);
                 let raw_v = self.builder.ins().iconst(types::I32, raw32 as i64);
                 let pc_v = self.builder.ins().iconst(types::I32, cur_pc as i64);
-                self.call_helper(self.helpers.thumb_ldmia_stmia, &[self.emu_ptr, raw_v, pc_v]);
+                self.call_helper_sync(self.helpers.thumb_ldmia_stmia, &[self.emu_ptr, raw_v, pc_v]);
             }
             ThumbInstr::CondBranch { cond } => {
-                self.cycles += 1;
                 let off = (((raw as i8) as i32) << 1) as u32;
                 let target = pc_p4.wrapping_add(off) & !1;
                 let cond_val = self.emit_cond_check(cond as u32).unwrap();
@@ -1690,24 +2202,40 @@ impl<'a> Codegen<'a> {
                 self.builder.switch_to_block(taken_blk);
                 let t_val = self.builder.ins().iconst(types::I32, target as i64);
                 self.store_reg(15, t_val);
-                let cyc_taken = self.builder.ins().iconst(types::I32, (self.cycles + 2) as i64);
-                self.builder.ins().return_(&[cyc_taken]);
+                if target == self.loop_target_pc {
+                    if let Some(header) = self.loop_header {
+                        self.add_cycles(code_cycles);
+                        self.emit_loop_backedge(header);
+                    } else {
+                        self.add_cycles(code_cycles);
+                        self.emit_return_cycles();
+                    }
+                } else {
+                    self.add_cycles(code_cycles);
+                    self.emit_return_cycles();
+                }
 
                 self.builder.switch_to_block(fall_blk);
                 let f_val = self.builder.ins().iconst(types::I32, next_pc as i64);
                 self.store_reg(15, f_val);
-                let cyc_fall = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                self.builder.ins().return_(&[cyc_fall]);
+                self.emit_return_cycles();
                 self.terminated = true;
             }
             ThumbInstr::Branch => {
-                self.cycles += 2;
+                self.add_cycles(code_cycles);
                 let off = (((raw as i32) << 21) >> 20) as u32;
                 let target = pc_p4.wrapping_add(off) & !1;
                 let t_val = self.builder.ins().iconst(types::I32, target as i64);
                 self.store_reg(15, t_val);
-                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                self.builder.ins().return_(&[cyc]);
+                if target == self.loop_target_pc {
+                    if let Some(header) = self.loop_header {
+                        self.emit_loop_backedge(header);
+                    } else {
+                        self.emit_return_cycles();
+                    }
+                } else {
+                    self.emit_return_cycles();
+                }
                 self.terminated = true;
             }
             ThumbInstr::BlPrefix => {
@@ -1716,7 +2244,7 @@ impl<'a> Codegen<'a> {
                 self.store_reg(14, res);
             }
             ThumbInstr::BlSuffix { exchange } => {
-                self.cycles += 2;
+                self.add_cycles(code_cycles);
                 let lr = self.load_reg(14, pc_p4);
                 let off = (raw32 & 0x7FF) << 1;
                 let target = self.builder.ins().iadd_imm(lr, off as i64);
@@ -1733,27 +2261,24 @@ impl<'a> Codegen<'a> {
                     let aligned = self.builder.ins().band_imm(target, !1i64);
                     self.store_reg(15, aligned);
                 }
-                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                self.builder.ins().return_(&[cyc]);
+                self.emit_return_cycles();
                 self.terminated = true;
             }
             ThumbInstr::Swi => {
-                self.cycles += 2;
+                self.add_cycles(2);
                 let num = self.builder.ins().iconst(types::I32, (raw32 & 0xFF) as i64);
                 let pc_v = self.builder.ins().iconst(types::I32, cur_pc as i64);
                 let one = self.builder.ins().iconst(types::I32, 1);
-                self.call_helper(self.helpers.swi, &[self.emu_ptr, num, pc_v, one]);
-                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                self.builder.ins().return_(&[cyc]);
+                self.call_helper_sync(self.helpers.swi, &[self.emu_ptr, num, pc_v, one]);
+                self.emit_return_cycles();
                 self.terminated = true;
             }
             ThumbInstr::Bkpt | ThumbInstr::Undefined { .. } | _ => {
                 let raw_v = self.builder.ins().iconst(types::I32, raw32 as i64);
                 let pc_v = self.builder.ins().iconst(types::I32, cur_pc as i64);
                 let one = self.builder.ins().iconst(types::I32, 1);
-                self.call_helper(self.helpers.undef, &[self.emu_ptr, raw_v, pc_v, one]);
-                let cyc = self.builder.ins().iconst(types::I32, self.cycles as i64);
-                self.builder.ins().return_(&[cyc]);
+                self.call_helper_sync(self.helpers.undef, &[self.emu_ptr, raw_v, pc_v, one]);
+                self.emit_return_cycles();
                 self.terminated = true;
             }
         }
