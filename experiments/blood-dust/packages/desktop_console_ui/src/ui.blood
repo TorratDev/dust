@@ -1,0 +1,127 @@
+namespace desktop_console_ui
+
+// Multi-console UI adapter over desktop_console.CoreSession for DS, 3DS, and Switch.
+
+pub fn view_title(kind: desktop_console.ConsoleKind) -> str {
+    match kind {
+        .Ds => "Dust DS"
+        .Ctr => "Dust 3DS"
+        .Nx => "Dust Switch"
+    }
+}
+
+/// Logical window/canvas size in pixels for a console.
+pub fn render_size(kind: desktop_console.ConsoleKind) -> (u32, u32) {
+    desktop_console.screen_layout(kind).canvas_size()
+}
+
+pub struct ConsoleFrame {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+pub fn ConsoleFrame.is_empty(f: ConsoleFrame) -> bool {
+    f.width == 0u32 || f.height == 0u32 || f.rgba.len() == 0u64
+}
+
+/// Converts a packed console framebuffer into an RGBA8 canvas.
+pub fn prepare_frame(fb: dust_common.FrameBuffer) -> ConsoleFrame {
+    let rgba: Vec<u8> = Vec.new()
+    let (w, h) = fb.write_to_rgba_canvas(mut rgba)
+    ConsoleFrame { width: w, height: h, rgba: rgba }
+}
+
+pub fn frame_to_image(fb: dust_common.FrameBuffer) -> ConsoleFrame {
+    prepare_frame(fb)
+}
+
+@derive(Copy)
+pub struct ConsoleView {
+    pub image: ui.ImageId
+    pub width: u32
+    pub height: u32
+}
+
+pub fn ConsoleView.new(image: ui.ImageId, width: u32, height: u32) -> ConsoleView {
+    ConsoleView { image: image, width: width, height: height }
+}
+
+pub fn draw_console_view(s: ConsoleView, mut v: ui.View<u32>) {
+    v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }, |mut v| {
+        v.image("screen", ui.Size { w: s.width.to_f32(), h: s.height.to_f32() }, s.image)
+    })
+}
+
+impl ui.App<u32> for ConsoleView {
+    fn draw(s: ConsoleView, mut v: ui.View<u32>) {
+        draw_console_view(s, mut v)
+    }
+    fn on(mut s: ConsoleView, msg: u32, mut cmds: ui.Cmds<u32>) {}
+}
+
+pub struct ConsoleUiState {
+    pub session: desktop_console.CoreSession
+    pub kind: desktop_console.ConsoleKind
+    pub framebuffer: dust_common.FrameBuffer
+    pub layout: dust_common.ScreenLayout
+    pub width: u32
+    pub height: u32
+    pub view_title: str
+    pub frames: u64
+    pub input: dust_common.InputState
+}
+
+pub fn ConsoleUiState.new(move session: desktop_console.CoreSession) -> ConsoleUiState {
+    let kind: desktop_console.ConsoleKind = session.console_kind()
+    let fb: dust_common.FrameBuffer = session.framebuffer_for()
+    let layout: dust_common.ScreenLayout = fb.layout
+    let (w, h) = layout.canvas_size()
+    ConsoleUiState {
+        session: session
+        kind: kind
+        framebuffer: fb
+        layout: layout
+        width: w
+        height: h
+        view_title: view_title(kind)
+        frames: 0u64
+        input: dust_common.InputState.default()
+    }
+}
+
+pub fn ConsoleUiState.framebuffer_size(s: ConsoleUiState) -> (u32, u32) {
+    (s.width, s.height)
+}
+
+pub fn ConsoleUiState.view(s: ConsoleUiState, image: ui.ImageId) -> ConsoleView {
+    ConsoleView.new(image, s.width, s.height)
+}
+
+pub fn ConsoleUiState.set_input(mut s: ConsoleUiState, input: dust_common.InputState) {
+    s.input = input
+    s.session.set_input(input)
+}
+
+pub fn ConsoleUiState.step(mut s: ConsoleUiState) -> ConsoleFrame {
+    let _ = s.session.run_frame(mut s.framebuffer)
+    s.frames = s.frames + 1u64
+    prepare_frame(s.framebuffer)
+}
+
+pub fn run_console_frame(
+    mut state: ConsoleUiState,
+    input: dust_common.InputState,
+) -> ConsoleFrame {
+    state.set_input(input)
+    state.step()
+}
+
+/// Uploads/replaces the console canvas on a UI window.
+pub fn upload_frame(
+    mut sh: ui.Window,
+    image: ui.ImageId,
+    frame: ConsoleFrame,
+) -> ui.ImageId needs { ui.WindowHost } {
+    sh.replace_image(image, frame.rgba.view_of(), frame.width.to_u64(), frame.height.to_u64())
+}

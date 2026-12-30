@@ -1,0 +1,488 @@
+namespace desktop_diagnostics
+
+priv fn sample_system() -> SystemInfo {
+    SystemInfo {
+        os: "linux"
+        arch: "x86_64"
+        version: "0.1.0"
+        cpu: .Some("test-cpu")
+        memory_total_bytes: .Some(8192u64)
+    }
+}
+
+priv fn sample_runtime() -> RuntimeInfo {
+    RuntimeInfo {
+        backend: "sdl"
+        console: "ds"
+        ui_scale: 2u8
+        config_path: "/home/alice/.config/dust/blood_desktop.json"
+        log_path: "/home/alice/.cache/dust/ui.log"
+        screenshot_dir: "/home/alice/Pictures/dust"
+        audio_enabled: true
+        gamepad_connected: false
+        frame_pacing: .Some(FramePacing {
+            samples: 120u64
+            avg_fps: 60u64
+            p99_frame_ms: 17u64
+            dropped_frames: 1u64
+        })
+    }
+}
+
+priv fn env(pairs: [str]) -> std.Map<str, str> {
+    let m: std.Map<str, str> = std.Map.new()
+    let i: u64 = 0u64
+    while i + 1u64 < pairs.len() {
+        m.insert(pairs[i].clone(), pairs[i + 1u64].clone())
+        i = i + 2u64
+    }
+    m
+}
+
+priv fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    match json_get(v, key) {
+        .Some(found) => found.as_str() ?? "",
+        .None => ""
+    }
+}
+
+priv fn json_u64(v: std.json.Value, key: str) -> u64 {
+    match json_get(v, key) {
+        .Some(found) => found.as_u64() ?? 0u64,
+        .None => 0u64
+    }
+}
+
+test "new report exposes ordered standard fields and optional entries" {
+    let report: DiagnosticReport = DiagnosticReport.new(sample_system(), sample_runtime())
+    let fields: Vec<ReportField> = report.all_fields()
+    assert fields.len() == 14u64
+    assert fields[0u64].key == "os"
+    assert fields[0u64].value == "linux"
+    assert fields[1u64].key == "arch"
+    assert fields[2u64].key == "version"
+    assert fields[3u64].key == "cpu"
+    assert fields[4u64].key == "memory_total_bytes"
+    assert fields[4u64].value == "8192"
+    assert fields[5u64].key == "backend"
+    assert fields[6u64].key == "console"
+    assert fields[7u64].key == "ui_scale"
+    assert fields[7u64].value == "2"
+    assert fields[8u64].key == "config_path"
+    assert fields[9u64].key == "log_path"
+    assert fields[10u64].key == "screenshot_dir"
+    assert fields[11u64].key == "audio_enabled"
+    assert fields[11u64].value == "true"
+    assert fields[12u64].key == "gamepad_connected"
+    assert fields[12u64].value == "false"
+    assert fields[13u64].key == "frame_pacing"
+    assert fields[13u64].value == "frames=120 avg_fps=60 p99_frame_ms=17 dropped_frames=1"
+    assert report.field_value("os") is .Some("linux")
+    assert report.field_value("missing") is .None
+
+    let minimal: DiagnosticReport = DiagnosticReport.empty()
+    let base: Vec<ReportField> = minimal.all_fields()
+    assert base.len() == 11u64
+    assert base[3u64].key == "backend"
+    assert report.field_value("frame_pacing").is_some()
+    assert minimal.field_value("frame_pacing").is_none()
+}
+
+test "set and add field override existing key in place and append new keys" {
+    let report: DiagnosticReport = DiagnosticReport.new(sample_system(), sample_runtime())
+    report.add_field("custom", "one")
+    report.add_field("os", "custom-os")
+    report.set_field("custom", "two")
+    let fields: Vec<ReportField> = report.all_fields()
+    assert fields[0u64].key == "os"
+    assert fields[0u64].value == "custom-os"
+    assert fields[fields.len() - 1u64].key == "custom"
+    assert fields[fields.len() - 1u64].value == "two"
+    assert report.fields.len() == 2u64
+    assert report.field_value("os") is .Some("custom-os")
+    assert report.field_value("custom") is .Some("two")
+}
+
+test "sections preserve insertion order titles and lines" {
+    let report: DiagnosticReport = DiagnosticReport.empty()
+    report.add_section("First", ["a", "b"])
+    report.add_section("Second", ["c"])
+    assert report.sections.len() == 2u64
+    assert report.sections[0u64].title == "First"
+    assert report.sections[0u64].lines.len() == 2u64
+    assert report.sections[0u64].lines[1u64] == "b"
+    assert report.sections[1u64].title == "Second"
+    assert report.sections[1u64].lines[0u64] == "c"
+}
+
+test "text renderer is deterministic and renders header fields and sections" {
+    let report: DiagnosticReport = DiagnosticReport.new(sample_system(), sample_runtime())
+    report.add_field("extra", "value")
+    report.add_section("Notes", ["line1", "line2"])
+    let text: str = render_text(report)
+    let again: str = render_text(report)
+    assert text == again
+    assert text.starts_with("Dust Diagnostic Report\nschema: dust.diagnostics.report\nversion: 1\n")
+    assert text.contains("\n[fields]\nos: linux\n")
+    assert text.contains("extra: value\n")
+    assert text.contains("\n[Notes]\n  line1\n  line2\n")
+    assert text.ends_with("  line2\n")
+    assert text.contains("\n[fields]\n")
+}
+
+test "text renderer escapes newlines and tabs in values and preserves unicode" {
+    let report: DiagnosticReport = DiagnosticReport.empty()
+    report.add_field("multi\nkey", "line1\nline2\ttab\rret ✓")
+    report.add_section("T\nitle", ["a\nb\tc ✓"])
+    let text: str = render_text(report)
+    assert text.contains("multi\\nkey: line1\\nline2\\ttab\\rret ✓")
+    assert text.contains("[T\\nitle]\n")
+    assert text.contains("  a\\nb\\tc ✓\n")
+    assert !text.contains("line1\nline2")
+}
+
+test "empty report renders valid text and JSON with empty sections" {
+    let report: DiagnosticReport = DiagnosticReport.empty()
+    let text: str = render_text(report)
+    assert text.contains("Dust Diagnostic Report\n")
+    assert text.ends_with("gamepad_connected: false\n")
+    assert !text.contains("[fields]") == false
+    let json: str = render_json(report)
+    let parsed: std.json.Value = (try std.json.decode<std.json.Value>(json)).ok() ?? std.json.Value.Null
+    assert json_str(parsed, "schema") == "dust.diagnostics.report"
+    assert json_u64(parsed, "version") == 1u64
+    let fields_len: u64 = match json_get(parsed, "fields") {
+        .Some(std.json.Value.List { items }) => items.len()
+        _ => 0u64
+    }
+    assert fields_len == 11u64
+    let sections_len: u64 = match json_get(parsed, "sections") {
+        .Some(std.json.Value.List { items }) => items.len()
+        _ => 0u64
+    }
+    assert sections_len == 0u64
+}
+
+test "json renderer emits ordered schema fields sections and parse roundtrip" {
+    let report: DiagnosticReport = DiagnosticReport.new(sample_system(), sample_runtime())
+    report.add_field("extra", "say \"hi\"\nline2\ttab \\ é ✓")
+    report.add_section("Env\nSection", ["A=1", "quote \" here"])
+    let json: str = render_json(report)
+    let again: str = render_json(report)
+    assert json == again
+    assert json.starts_with("{\"schema\":\"dust.diagnostics.report\",\"version\":1,\"fields\":[{\"key\":\"os\",\"value\":\"linux\"},")
+    assert json.contains("\"key\":\"extra\",\"value\":\"say \\\"hi\\\"\\nline2\\ttab \\\\ é ✓\"")
+    assert json.contains("{\"title\":\"Env\\nSection\",\"lines\":[\"A=1\",\"quote \\\" here\"]}")
+    assert json.ends_with("]}")
+    let parsed: std.json.Value = (try std.json.decode<std.json.Value>(json)).ok() ?? std.json.Value.Null
+    assert json_str(parsed, "schema") == "dust.diagnostics.report"
+    assert json_u64(parsed, "version") == 1u64
+    let fields: std.json.Value = json_get(parsed, "fields") ?? std.json.Value.Null
+    match fields {
+        std.json.Value.List { items } => {
+            assert items.len() == 15u64
+            let extra: std.json.Value = items[14u64]
+            assert json_str(extra, "key") == "extra"
+            assert json_str(extra, "value") == "say \"hi\"\nline2\ttab \\ é ✓"
+        }
+        _ => assert false
+    }
+    let sections: std.json.Value = json_get(parsed, "sections") ?? std.json.Value.Null
+    match sections {
+        std.json.Value.List { items } => {
+            assert items.len() == 1u64
+            assert json_str(items[0u64], "title") == "Env\nSection"
+        }
+        _ => assert false
+    }
+}
+
+test "redact value replaces home path and username on word boundaries" {
+    assert redact_value("/home/alice/project/file", Redaction.new("/home/alice", "alice")) == "~/project/file"
+    assert redact_value("/home/alice", Redaction.new("/home/alice", "alice")) == "~"
+    assert redact_value("/home/alice2/file", Redaction.new("/home/alice", "alice")) == "/home/alice2/file"
+    assert redact_value("user=alice host=alice@example.com", Redaction.new("/home/alice", "alice")) == "user=[user] host=[user]@example.com"
+    assert redact_value("malice is not alice", Redaction.new("/home/alice", "alice")) == "malice is not [user]"
+    assert redact_value("plain", Redaction.new("", "")) == "plain"
+    assert redact_value("/a/b", Redaction.new("/", "alice")) == "/a/b"
+}
+
+test "sensitive keys are case insensitive and redact_field hides values" {
+    assert is_sensitive_key("token")
+    assert is_sensitive_key("DUST_API_TOKEN")
+    assert is_sensitive_key("Client_Secret")
+    assert is_sensitive_key("PASSWORD")
+    assert is_sensitive_key("Api_Key")
+    assert is_sensitive_key("Authorization")
+    assert is_sensitive_key("session_cookie")
+    assert !is_sensitive_key("username")
+    assert !is_sensitive_key("display_name")
+    assert redact_field("Auth_Token", "abc123", Redaction.new("/home/alice", "alice")) == REDACTED
+    assert redact_field("MySecret", "abc123", Redaction.new("/home/alice", "alice")) == REDACTED
+    assert redact_field("config_path", "/home/alice/.config/a", Redaction.new("/home/alice", "alice")) == "~/.config/a"
+    assert redact_field("user", "alice", Redaction.new("/home/alice", "alice")) == REDACTED_USER
+}
+
+test "redact_report redacts system runtime fields sections and preserves ordering" {
+    let report: DiagnosticReport = DiagnosticReport.new(sample_system(), sample_runtime())
+    report.add_field("token", "secret-value")
+    report.add_field("note", "created by alice under /home/alice")
+    report.add_section("Env", ["HOME=/home/alice", "TOKEN=keep-out"])
+    let redacted: DiagnosticReport = redact_report(report, Redaction.new("/home/alice", "alice"))
+    assert redacted.runtime.config_path == "~/.config/dust/blood_desktop.json"
+    assert redacted.runtime.log_path == "~/.cache/dust/ui.log"
+    assert redacted.runtime.screenshot_dir == "~/Pictures/dust"
+    assert redacted.field_value("config_path") is .Some("~/.config/dust/blood_desktop.json")
+    assert redacted.field_value("token") is .Some("[REDACTED]")
+    assert redacted.field_value("note") is .Some("created by [user] under ~")
+    assert redacted.sections[0u64].lines[0u64] == "HOME=~"
+    let json: str = render_json(redacted)
+    assert !json.contains("secret-value")
+    assert !json.contains("/home/alice")
+    assert !json.contains("\"alice\"")
+}
+
+test "environment capture takes env map in fixed order and redacts values" {
+    let env_map: std.Map<str, str> = env([
+        "HOME", "/home/alice",
+        "USER", "alice",
+        "DUST_TOKEN", "top-secret",
+        "DUST_SCALE", "2",
+        "XDG_CONFIG_HOME", "/home/alice/.config",
+        "IGNORED", "nope"
+    ])
+    assert env_value(env_map, "DUST_SCALE") == "2"
+    assert env_value(env_map, "missing") == ""
+    assert env_or(env_map, "missing", "fallback") == "fallback"
+    assert env_or(env_map, "DUST_SCALE", "fallback") == "2"
+
+    let captured: Vec<ReportField> = capture_environment(env_map)
+    assert captured.len() == 4u64
+    assert captured[0u64].key == "XDG_CONFIG_HOME"
+    assert captured[0u64].value == "~/.config"
+    assert captured[1u64].key == "HOME"
+    assert captured[1u64].value == "~"
+    assert captured[2u64].key == "USER"
+    assert captured[2u64].value == REDACTED_USER
+    assert captured[3u64].key == "DUST_SCALE"
+    assert captured[3u64].value == "2"
+
+    let custom: Vec<ReportField> = capture_env_fields(env_map, ["DUST_TOKEN", "DUST_CONFIG", "HOME"])
+    assert custom.len() == 2u64
+    assert custom[0u64].key == "DUST_TOKEN"
+    assert custom[0u64].value == REDACTED
+    assert custom[1u64].key == "HOME"
+    assert custom[1u64].value == "~"
+}
+
+test "report add_environment appends redacted section only when fields exist" {
+    let report: DiagnosticReport = DiagnosticReport.empty()
+    report.add_environment(env([]))
+    assert report.sections.len() == 0u64
+    report.add_environment(env(["HOME", "/home/alice", "USER", "alice"]))
+    assert report.sections.len() == 1u64
+    assert report.sections[0u64].title == "Environment"
+    assert report.sections[0u64].lines[0u64] == "HOME=~"
+    assert report.sections[0u64].lines[1u64] == "USER=[user]"
+}
+
+test "log helpers detect error warn and panic lines case insensitively" {
+    let lines: [str] = [
+        "[INFO] started",
+        "[WARN] low memory",
+        "[ERROR] audio device lost",
+        "panic: index out of bounds",
+        "fatal crash in renderer",
+        "mysterious",
+        "warning again"
+    ]
+    let summary: LogSummary = summarize_log(lines)
+    assert summary.total_lines == 7u64
+    assert summary.errors == 3u64
+    assert summary.warnings == 2u64
+    assert summary.panics == 2u64
+    assert is_error_line("ERROR: x")
+    assert !is_error_line("all good")
+    assert is_warn_line("Warning: x")
+    assert !is_warn_line("warm")
+    assert is_panic_line("PANIC at 0x0")
+    assert !is_panic_line("normal")
+}
+
+test "last_errors returns newest matching lines in order with limit" {
+    let lines: [str] = [
+        "error one",
+        "info",
+        "panic two",
+        "warn",
+        "ERROR three",
+        "crash four"
+    ]
+    assert last_errors(lines, 0u64).len() == 0u64
+    let two: Vec<str> = last_errors(lines, 2u64)
+    assert two.len() == 2u64
+    assert two[0u64] == "ERROR three"
+    assert two[1u64] == "crash four"
+    let all: Vec<str> = last_errors(lines, 99u64)
+    assert all.len() == 4u64
+    assert all[0u64] == "error one"
+    assert all[3u64] == "crash four"
+    assert last_errors(["nothing here"], 3u64).len() == 0u64
+}
+
+test "last panic context returns surrounding lines clamped at edges" {
+    let lines: [str] = [
+        "a",
+        "b",
+        "burst",
+        "panic: boom",
+        "d",
+        "e",
+        "f"
+    ]
+    let context: Vec<str> = last_panic_context(lines, 2u64)
+    assert context.len() == 5u64
+    assert context[0u64] == "b"
+    assert context[1u64] == "burst"
+    assert context[2u64] == "panic: boom"
+    assert context[4u64] == "e"
+
+    let edge: Vec<str> = last_panic_context(["a", "panic one", "c", "d", "fatal two"], 10u64)
+    assert edge.len() == 5u64
+    assert edge[0u64] == "a"
+    assert edge[4u64] == "fatal two"
+    assert last_panic_context(["no issue"], 2u64).len() == 0u64
+    assert last_panic_context([], 2u64).len() == 0u64
+}
+
+test "platform expectation notes cover linux mac windows and unknown" {
+    let linux: Vec<str> = platform_expectation_notes("Linux")
+    assert linux.len() == 3u64
+    assert linux[0u64].contains("official native desktop host")
+    let mac: Vec<str> = platform_expectation_notes("macOS")
+    assert mac.len() == 1u64
+    assert mac[0u64].contains("not yet")
+    let win: Vec<str> = platform_expectation_notes("Windows 11")
+    assert win.len() == 1u64
+    let unknown: Vec<str> = platform_expectation_notes("")
+    assert unknown.len() == 1u64
+    assert unknown[0u64].contains("Unrecognized OS")
+
+    let report: DiagnosticReport = DiagnosticReport.new(sample_system(), sample_runtime())
+    report.add_platform_notes()
+    assert report.sections[0u64].title == "Platform expectations"
+    assert report.sections[0u64].lines.len() == 3u64
+}
+
+test "report log summary adds count fields and error panic sections" {
+    let report: DiagnosticReport = DiagnosticReport.empty()
+    let lines: [str] = [
+        "[ERROR] one",
+        "[WARN] two",
+        "info",
+        "panic: three",
+        "crash four"
+    ]
+    report.add_log_summary(lines, 2u64)
+    assert report.field_value("log.total_lines") is .Some("5")
+    assert report.field_value("log.errors") is .Some("3")
+    assert report.field_value("log.warnings") is .Some("1")
+    assert report.field_value("log.panics") is .Some("2")
+    assert report.sections.len() == 2u64
+    assert report.sections[0u64].title == "Recent errors"
+    assert report.sections[0u64].lines.len() == 2u64
+    assert report.sections[0u64].lines[0u64] == "panic: three"
+    assert report.sections[0u64].lines[1u64] == "crash four"
+    assert report.sections[1u64].title == "Panic context"
+
+    let quiet: DiagnosticReport = DiagnosticReport.empty()
+    quiet.add_log_summary(["info only"], 4u64)
+    assert quiet.field_value("log.errors") is .Some("0")
+    assert quiet.sections.len() == 0u64
+}
+
+test "report path helper validates directory and names file by timestamp" {
+    assert report_file_name(123u64) == "dust-report-123.json"
+    let path: Result<str, str> = report_path("/tmp/reports", 42u64)
+    match path {
+        .Ok(p) => assert p == "/tmp/reports/dust-report-42.json",
+        .Err(_) => assert false,
+    }
+    let trimmed: Result<str, str> = report_path("  /tmp/reports  ", 42u64)
+    match trimmed {
+        .Ok(p) => assert p == "/tmp/reports/dust-report-42.json",
+        .Err(_) => assert false,
+    }
+    let empty: Result<str, str> = report_path("   ", 42u64)
+    assert empty is .Err
+    match empty {
+        .Err(message) => assert message.contains("empty"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "save_report writes atomically overwrites and reads back valid JSON" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/reports")?
+        let path: str = match report_path("/reports", 7u64) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert false
+                ""
+            }
+        }
+        let first: DiagnosticReport = DiagnosticReport.new(sample_system(), sample_runtime())
+        first.add_field("note", "first ✓")
+        let written: Result<u64, str> = save_report(path, first)
+        match written {
+            .Ok(n) => assert n > 0u64,
+            .Err(_) => assert false,
+        }
+        let text: str = std.sys.Fs.read_text(path)?
+        assert text == render_json(first)
+        let parsed: std.json.Value = (try std.json.decode<std.json.Value>(text)).ok() ?? std.json.Value.Null
+        assert json_str(parsed, "schema") == "dust.diagnostics.report"
+
+        let second: DiagnosticReport = DiagnosticReport.empty()
+        let rewritten: Result<u64, str> = save_report(path, second)
+        assert rewritten is .Ok
+        let updated: str = std.sys.Fs.read_text(path)?
+        assert updated == render_json(second)
+        assert !updated.contains("first ✓")
+    }
+}
+
+test "save_report reports empty path and write errors" {
+    provide { std.sys.MemFs } {
+        let report: DiagnosticReport = DiagnosticReport.empty()
+        let empty: Result<u64, str> = save_report("   ", report)
+        assert empty is .Err
+        match empty {
+            .Err(message) => assert message.contains("empty"),
+            .Ok(_) => assert false,
+        }
+        let missing_dir: Result<u64, str> = save_report("/no-such-dir/report.json", report)
+        assert missing_dir is .Err
+        match missing_dir {
+            .Err(message) => {
+                assert message.contains("failed to write")
+                assert message.contains("/no-such-dir/report.json")
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}

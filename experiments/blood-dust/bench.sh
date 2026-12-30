@@ -2,15 +2,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if ! command -v blood >/dev/null 2>&1 && [[ -x "$HOME/.blood/bin/blood" ]]; then
-  export PATH="$HOME/.blood/bin:$PATH"
-fi
-if command -v blood >/dev/null 2>&1 && [[ -z "${BLOOD_TOOLCHAIN:-}" ]]; then
-  BLOOD_VERSION="$(blood --version 2>&1 | head -n 1)"
-  if [[ "$BLOOD_VERSION" != *"0.0.23"* ]]; then
-    export BLOOD_TOOLCHAIN=local
-  fi
-fi
 
 RUNS=5
 RUNS_EXPLICIT=0
@@ -21,9 +12,17 @@ ROM=""
 ROM_FRAMES=30
 ROM_ONLY=0
 ROM_HOMEBREW=0
+WITH_RUST=0
+if [[ "${BENCH_WITH_RUST:-0}" == "1" ]]; then
+  WITH_RUST=1
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --with-rust)
+      WITH_RUST=1
+      shift
+      ;;
     --rom)
       [[ $# -ge 2 ]] || { echo "error: missing value for --rom" >&2; exit 1; }
       ROM="$2"
@@ -79,10 +78,13 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      echo "usage: ./bench.sh [--runs N] [--suite all|ds|3ds|switch|e2e|homebrew] [--homebrew] [--skip-wasm]"
-      echo "       ./bench.sh --rom <rom.nds> [--rom-frames N] [--runs N] [--rom-only] [--skip-wasm]"
-      echo "       ./bench.sh --rom-homebrew [--rom-frames N] [--runs N]"
+      echo "usage: ./bench.sh [--with-rust] [--runs N] [--suite all|ds|3ds|switch|e2e|homebrew] [--homebrew] [--skip-wasm]"
+      echo "       ./bench.sh --with-rust --rom <rom.nds> [--rom-frames N] [--runs N] [--rom-only] [--skip-wasm]"
+      echo "       ./bench.sh --with-rust --rom-homebrew [--rom-frames N] [--runs N]"
       echo
+      echo "  --with-rust        Legacy opt-in: build/run Rust bench and Blood vs Rust comparisons"
+      echo "                     (also BENCH_WITH_RUST=1). Without it this script exits; use"
+      echo "                     tools/verify_oracle.sh or tools/bench_desktop_ui.sh for Blood-only checks."
       echo "  --rom <path>       Run interleaved Blood vs Rust on a DS ROM and verify ROM_RESULT hashes."
       echo "  --rom-frames <N>   Frames per ROM run (default: 30)."
       echo "  --rom-only         Run only the ROM comparison (skip the micro/e2e suite)."
@@ -124,6 +126,15 @@ if [[ "$ROM_HOMEBREW" -eq 1 && -n "$ROM" ]]; then
   exit 1
 fi
 
+if [[ "$WITH_RUST" -ne 1 ]]; then
+  echo "error: bench.sh compares Blood vs Rust and builds Rust only with explicit opt-in." >&2
+  echo "Use --with-rust or BENCH_WITH_RUST=1 for the legacy Blood vs Rust benchmark." >&2
+  echo "Blood-only alternatives:" >&2
+  echo "  tools/verify_oracle.sh            # frozen Rust oracle baseline (no Rust build)" >&2
+  echo "  tools/bench_desktop_ui.sh --headless" >&2
+  exit 2
+fi
+
 if [[ -n "$ROM" && ! -f "$ROM" ]]; then
   echo "error: ROM not found: $ROM" >&2
   exit 1
@@ -132,6 +143,134 @@ fi
 if [[ "$SUITE" == "homebrew" && "$RUNS_EXPLICIT" -eq 0 ]]; then
   RUNS=1
 fi
+
+canonicalize_path() {
+  local path="$1" out dir base physical target link cur count
+  [[ -n "$path" ]] || return 1
+  if out="$(readlink -f -- "$path" 2>/dev/null)" && [[ -n "$out" ]]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  if command -v realpath >/dev/null 2>&1; then
+    if out="$(realpath -- "$path" 2>/dev/null)" && [[ -n "$out" ]]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    if out="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$path" 2>/dev/null)" && [[ -n "$out" ]]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  # Portable fallback: physical parent dirs plus symlink-chain resolution.
+  case "$path" in
+    /*) cur="$path" ;;
+    *) cur="$PWD/$path" ;;
+  esac
+  while [[ "$cur" == */ && "$cur" != "/" ]]; do
+    cur="${cur%/}"
+  done
+  [[ -n "$cur" ]] || cur="/"
+  count=0
+  while [[ "$count" -lt 40 ]]; do
+    count=$((count + 1))
+    if [[ "$cur" == "/" ]]; then
+      printf '/\n'
+      return 0
+    fi
+    dir="$(dirname -- "$cur")" || return 1
+    base="$(basename -- "$cur")" || return 1
+    if [[ "$base" == "." ]]; then
+      cur="$dir"
+      while [[ "$cur" == */ && "$cur" != "/" ]]; do
+        cur="${cur%/}"
+      done
+      continue
+    fi
+    if ! physical="$(cd -P -- "$dir" 2>/dev/null && pwd -P)"; then
+      return 1
+    fi
+    [[ -n "$physical" ]] || physical="/"
+    if [[ "$base" == ".." ]]; then
+      if [[ "$physical" == "/" ]]; then
+        cur="/"
+      else
+        cur="$(dirname -- "$physical")" || return 1
+      fi
+      continue
+    fi
+    if [[ "$physical" == "/" ]]; then
+      cur="/$base"
+    else
+      cur="$physical/$base"
+    fi
+    if [[ -L "$cur" ]]; then
+      target=""
+      if command -v readlink >/dev/null 2>&1; then
+        target="$(readlink "$cur" 2>/dev/null)" || target=""
+      fi
+      if [[ -z "$target" ]]; then
+        link="$(ls -ld "$cur" 2>/dev/null)" || link=""
+        case "$link" in
+          l*' -> '*) target="${link##* -> }" ;;
+        esac
+      fi
+      [[ -n "$target" ]] || return 1
+      case "$target" in
+        /*) cur="$target" ;;
+        *) cur="$physical/$target" ;;
+      esac
+      while [[ "$cur" == */ && "$cur" != "/" ]]; do
+        cur="${cur%/}"
+      done
+      continue
+    fi
+    printf '%s\n' "$cur"
+    return 0
+  done
+  return 1
+}
+
+LOCAL_BLOOD_026="/tmp/opencode/bloodtc/.toolchain/0.0.26/blood"
+LOCAL_STD_STORE_026="/tmp/opencode/bloodtc/.toolchain/0.0.26/std-store"
+LOCAL_BLOOD_026_CANON="$(canonicalize_path "$LOCAL_BLOOD_026" 2>/dev/null || true)"
+[[ -n "$LOCAL_BLOOD_026_CANON" ]] || LOCAL_BLOOD_026_CANON="$LOCAL_BLOOD_026"
+LOCAL_STD_STORE_026_CANON="$(canonicalize_path "$LOCAL_STD_STORE_026" 2>/dev/null || true)"
+[[ -n "$LOCAL_STD_STORE_026_CANON" ]] || LOCAL_STD_STORE_026_CANON="$LOCAL_STD_STORE_026"
+
+BLOOD_026=""
+FOUND_BLOOD_VERSIONS=()
+for candidate in \
+  "${BLOOD_026_BIN:-}" \
+  "$(command -v blood 2>/dev/null || true)" \
+  "$LOCAL_BLOOD_026" \
+  "${HOME:-}/.blood/bin/blood"; do
+  [[ -n "$candidate" && -x "$candidate" ]] || continue
+  candidate="$(canonicalize_path "$candidate")" || continue
+  [[ -n "$candidate" && -x "$candidate" ]] || continue
+  version="$("$candidate" --version 2>&1 | head -n 1 || true)"
+  if [[ "$version" =~ ^blood[[:space:]]+0\.0\.26([[:space:]]|$) ]]; then
+    BLOOD_026="$candidate"
+    break
+  fi
+  FOUND_BLOOD_VERSIONS+=("$candidate: ${version:-<no version output>}")
+done
+if [[ -z "$BLOOD_026" ]]; then
+  if [[ ${#FOUND_BLOOD_VERSIONS[@]} -gt 0 ]]; then
+    found_list="$(printf '%s; ' "${FOUND_BLOOD_VERSIONS[@]}")"
+    found_list="${found_list%; }"
+    echo "error: Blood 0.0.26 required (found $found_list); set BLOOD_026_BIN or install Blood 0.0.26" >&2
+  else
+    echo "error: Blood 0.0.26 not found (set BLOOD_026_BIN or add Blood 0.0.26 to PATH)" >&2
+  fi
+  exit 1
+fi
+if [[ "$BLOOD_026" == "$LOCAL_BLOOD_026_CANON" ]]; then
+  export BLOOD_STD_STORE="${BLOOD_STD_STORE:-$LOCAL_STD_STORE_026_CANON}"
+fi
+export PATH="$(dirname "$BLOOD_026"):$PATH"
+export BLOOD_026_BIN="$BLOOD_026"
 
 now_s() {
   python3 -c 'import time; print(f"{time.perf_counter():.6f}")'
@@ -155,7 +294,7 @@ stripped_size() {
 }
 
 echo "## Toolchain Versions"
-echo "- blood: $(blood --version 2>&1 | head -n 1)"
+echo "- blood: $("$BLOOD_026" --version 2>&1 | head -n 1)"
 echo "- rustc: $(rustc --version 2>&1 | head -n 1)"
 echo "- cargo: $(cargo --version 2>&1 | head -n 1)"
 echo "- clang: $(clang --version 2>&1 | head -n 1 || echo unavailable)"
@@ -174,7 +313,7 @@ RUST_BIN="$ROOT/rust-bench/target/release/dust-rust-bench"
 ensure_native_bins() {
   if [[ ! -x "$BLOOD_BIN" ]]; then
     echo "==> Building Blood native (BLOOD_CPU=x86-64-v3 --release --opt 3 --lto full)..."
-    (cd "$ROOT" && BLOOD_CPU=x86-64-v3 blood build dust_bench_cli.main --release --opt 3 --lto full -o "$BLOOD_BIN")
+    (cd "$ROOT" && BLOOD_CPU=x86-64-v3 "$BLOOD_026" build dust_bench_cli.main --release --opt 3 --lto full -o "$BLOOD_BIN")
   fi
   if [[ ! -x "$RUST_BIN" ]]; then
     echo "==> Building Rust native (RUSTFLAGS=-C target-cpu=x86-64-v3 --release)..."
@@ -323,7 +462,7 @@ fi
 
 echo "==> Typechecking Blood workspace..."
 t0="$(now_s)"
-(cd "$ROOT" && blood check)
+(cd "$ROOT" && "$BLOOD_026" check)
 t1="$(now_s)"
 BLOOD_CHECK_S="$(elapsed_s "$t0" "$t1")"
 
@@ -336,7 +475,7 @@ RUST_CHECK_S="$(elapsed_s "$t0" "$t1")"
 BLOOD_BIN="$ROOT/target/dust-blood-bench"
 echo "==> Building Blood native (BLOOD_CPU=x86-64-v3 --release --opt 3 --lto full)..."
 t0="$(now_s)"
-(cd "$ROOT" && BLOOD_CPU=x86-64-v3 blood build dust_bench_cli.main --release --opt 3 --lto full -o "$BLOOD_BIN")
+(cd "$ROOT" && BLOOD_CPU=x86-64-v3 "$BLOOD_026" build dust_bench_cli.main --release --opt 3 --lto full -o "$BLOOD_BIN")
 t1="$(now_s)"
 BLOOD_BUILD_S="$(elapsed_s "$t0" "$t1")"
 
@@ -349,9 +488,9 @@ E2E_WASM_BUILD_S="0"
 E2E_WASM_SIZE=0
 E2E_WASM_GZIP_SIZE=0
 if [[ "$SKIP_WASM" -eq 0 ]]; then
-  echo "==> Building Blood WASM smoke (wasm32-unknown-unknown --emit cdylib --opt z)..."
+  echo "==> Building Blood WASM smoke (wasm32-unknown-unknown --emit cdylib --opt 3 --lto full)..."
   t0="$(now_s)"
-  (cd "$ROOT" && blood build dust_wasm_bench --target wasm32-unknown-unknown --emit cdylib --opt z -o "$WASM_PATH")
+  (cd "$ROOT" && "$BLOOD_026" build dust_wasm_bench --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full -o "$WASM_PATH")
   t1="$(now_s)"
   WASM_BUILD_S="$(elapsed_s "$t0" "$t1")"
   WASM_SIZE="$(wc -c < "$WASM_PATH" | tr -d ' ')"
@@ -359,7 +498,7 @@ if [[ "$SKIP_WASM" -eq 0 ]]; then
 
   echo "==> Building Blood WASM full cores (dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full)..."
   t0="$(now_s)"
-  (cd "$ROOT" && blood build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full -o "$E2E_WASM_PATH")
+  (cd "$ROOT" && "$BLOOD_026" build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full -o "$E2E_WASM_PATH")
   t1="$(now_s)"
   E2E_WASM_BUILD_S="$(elapsed_s "$t0" "$t1")"
   E2E_WASM_SIZE="$(wc -c < "$E2E_WASM_PATH" | tr -d ' ')"

@@ -200,6 +200,204 @@ pub fn dust_wasm_main_ram(handle: u64, mut out: [u8]) -> i32 {
     }
 }
 
+// Two-phase savestate ABI matching packages/cabi and web/app.js:
+// query with out_buf empty writes the required byte size to out_needed[0] and
+// returns -2; copy into a big enough out_buf returns 0. -1 = bad handle.
+@export("dust_wasm_save_state")
+pub fn dust_wasm_save_state(handle: u64, mut out_buf: [u8], mut out_needed: [u64]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let saved: Vec<u8> = Vec.new()
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => { saved = c.save_state(); .Ds(c) }
+            .Ctr(c) => { saved = c.save_state(); .Ctr(c) }
+            .Nx(c) => { saved = c.save_state(); .Nx(c) }
+        }
+        inst.kind = updated
+        let need: u64 = saved.len()
+        if out_needed.len() > 0u64 {
+            out_needed[0u64] = need
+        }
+        if out_buf.len() < need {
+            return -2i32
+        }
+        for i in 0u64..need {
+            out_buf[i] = saved[i]
+        }
+        0i32
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
+@export("dust_wasm_load_state")
+pub fn dust_wasm_load_state(handle: u64, data: [u8]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let ok: bool = false
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => { ok = c.load_state(data).is_ok(); .Ds(c) }
+            .Ctr(c) => { ok = c.load_state(data).is_ok(); .Ctr(c) }
+            .Nx(c) => { ok = c.load_state(data).is_ok(); .Nx(c) }
+        }
+        inst.kind = updated
+        if ok { 0i32 } else { -1i32 }
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
+// Battery backup ABI (DS Slot-1 EEPROM/FRAM/FLASH). Backup kinds match
+// dust_ds.DS_CART_BACKUP_*: 0 none, 1 EEPROM4K(0x200), 2 FRAM8K(0x2000),
+// 3 FRAM64K(0x10000), 4 FRAM128K(0x20000), 5 FLASH256K(0x40000),
+// 6 FLASH512K(0x80000), 7 FLASH1M(0x100000).
+// set_backup: 0 ok, -1 bad handle, -2 bad kind or unsupported core (wipes
+// backup to 0xFF). backup_kind: kind 0..7, -1 bad handle. battery_size: byte
+// size, 0 on bad handle/none/unsupported core. battery_read: bytes copied
+// (>=0), -1 bad handle, -2 buffer too small/unsupported core. battery_write:
+// 0 ok, -1 bad handle, -2 size mismatch/unsupported core.
+
+@export("dust_wasm_set_backup")
+pub fn dust_wasm_set_backup(handle: u64, kind: u32) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    if kind > 7u32 { return -2i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let code: i32 = -2i32
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => {
+                let has_ir: bool = c.mem.cart.backup_has_ir
+                let empty: Vec<u8> = Vec.with_capacity<u8>(0u64)
+                if dust_ds.ds_cart_set_backup(mut c.mem.cart, kind.to_u8(), empty.view_of(), has_ir) {
+                    code = 0i32
+                }
+                .Ds(c)
+            }
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.kind = updated
+        code
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
+@export("dust_wasm_backup_kind")
+pub fn dust_wasm_backup_kind(handle: u64) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let code: i32 = 0i32
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => {
+                code = c.mem.cart.backup_kind.to_i32()
+                .Ds(c)
+            }
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.kind = updated
+        code
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
+@export("dust_wasm_battery_size")
+pub fn dust_wasm_battery_size(handle: u64) -> u64 {
+    if handle == 0u64 { return 0u64 }
+    let res: Option<u64> = std.hot.try_with_box_mut<WasmInstance, u64>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let size: u64 = 0u64
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => {
+                size = dust_ds.ds_cart_backup_len(c.mem.cart)
+                .Ds(c)
+            }
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.kind = updated
+        size
+    }
+    match res {
+        .Some(v) => v
+        .None => 0u64
+    }
+}
+
+@export("dust_wasm_battery_read")
+pub fn dust_wasm_battery_read(handle: u64, mut out_buf: [u8]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let code: i32 = -2i32
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => {
+                let n: u64 = dust_ds.ds_cart_backup_len(c.mem.cart)
+                if out_buf.len() < n {
+                    code = -2i32
+                } else {
+                    let src: [u8] = dust_ds.ds_cart_backup_view(c.mem.cart)
+                    for i in 0u64..n {
+                        out_buf[i] = src[i]
+                    }
+                    code = n.to_i32()
+                }
+                .Ds(c)
+            }
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.kind = updated
+        code
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
+@export("dust_wasm_battery_write")
+pub fn dust_wasm_battery_write(handle: u64, data: [u8]) -> i32 {
+    if handle == 0u64 { return -1i32 }
+    let res: Option<i32> = std.hot.try_with_box_mut<WasmInstance, i32>(handle) { mut inst =>
+        let k: WasmCoreKind = move inst.kind
+        let code: i32 = -2i32
+        let updated: WasmCoreKind = match move k {
+            .Ds(c) => {
+                let n: u64 = dust_ds.ds_cart_backup_len(c.mem.cart)
+                if data.len() == n {
+                    for i in 0u64..n {
+                        let _ = dust_ds.ds_cart_backup_write(mut c.mem.cart, i, data[i])
+                    }
+                    code = 0i32
+                }
+                .Ds(c)
+            }
+            .Ctr(c) => .Ctr(c)
+            .Nx(c) => .Nx(c)
+        }
+        inst.kind = updated
+        code
+    }
+    match res {
+        .Some(v) => v
+        .None => -1i32
+    }
+}
+
 @export("ds_wasm_60f")
 pub fn ds_wasm_60f() -> u64 {
     dust_ds.run_ds_e2e_checksum(dust_ds.DS_E2E_FRAMES)

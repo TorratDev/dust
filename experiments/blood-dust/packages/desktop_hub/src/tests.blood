@@ -1,0 +1,3188 @@
+namespace desktop_hub
+
+priv fn sample_recents() -> Vec<RomEntry> {
+    let list: Vec<RomEntry> = []
+    list.push(RomEntry { name: "Chrono Trigger.nds", path: "/roms/chrono.nds", last_played: "2 min ago" })
+    list.push(RomEntry { name: "HeartGold.nds", path: "/roms/hg.nds", last_played: "Yesterday" })
+    list.push(RomEntry { name: "Mario Kart.nds", path: "/roms/mk.nds", last_played: "Last week" })
+    list
+}
+
+priv fn sample_saves() -> Vec<SaveSlot> {
+    let list: Vec<SaveSlot> = []
+    list.push(SaveSlot { index: 0u64, name: "Slot 1", summary: "Route 29 - 12:34", used: true })
+    list.push(SaveSlot { index: 1u64, name: "Slot 2", summary: "Empty", used: false })
+    list.push(SaveSlot { index: 2u64, name: "Slot 3", summary: "Empty", used: false })
+    list
+}
+
+priv fn step_msg(mut s: HubState, move msg: Msg) {
+    let _ = on(mut s, move msg, ui.Cmds.new<Msg>())
+}
+
+priv fn frame_text_buf(w: ui.Scene<Msg>, sh: ui.Window) -> [u8] {
+    if sh.core.fb.text.len() > 0u64 { sh.core.fb.text.view_of() } else { w.slab.v.decl.bytes.view_of() }
+}
+
+priv fn frame_has(w: ui.Scene<Msg>, sh: ui.Window, want: str) -> bool {
+    let buf: [u8] = frame_text_buf(w, sh)
+    for r in sh.core.fb.runs {
+        let lo: u64 = r.byte_off.to_u64()
+        let n: u64 = r.byte_len.to_u64()
+        if lo <= buf.len() && n <= buf.len() - lo {
+            if std.text.from_utf8_lossy(buf[lo..lo + n]) == want {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "hub reducer wraps recent selection and emits launch actions" {
+    let s = HubState { recents: sample_recents() }
+    step_msg(mut s, .Move(-1i64))
+    assert s.selected_recent == 2u64
+    step_msg(mut s, .Move(1i64))
+    assert s.selected_recent == 0u64
+    step_msg(mut s, .Move(1i64))
+    assert s.selected_recent == 1u64
+    step_msg(mut s, .Activate)
+    assert match s.last_hub_action {
+        .Some(.LaunchRom(path)) => path == "/roms/hg.nds",
+        _ => false,
+    }
+
+    step_msg(mut s, .Hub(.LaunchRom("/roms/other.nds")))
+    assert match s.last_hub_action {
+        .Some(.LaunchRom(path)) => path == "/roms/other.nds",
+        _ => false,
+    }
+
+    let empty = HubState {}
+    step_msg(mut empty, .Move(1i64))
+    assert empty.selected_recent == 0u64
+    step_msg(mut empty, .Activate)
+    assert empty.last_hub_action is .None
+}
+
+test "hub reducer navigates screens, toggles settings and quits" {
+    let s = HubState { recents: sample_recents(), saves: sample_saves() }
+    step_msg(mut s, .Hub(.OpenSettings))
+    assert s.screen is .Settings && s.selected_setting == 0u64
+    step_msg(mut s, .Move(1i64))
+    assert s.selected_setting == 1u64
+    step_msg(mut s, .Activate)
+    assert !s.settings.vsync
+    assert match s.last_settings_action {
+        .Some(.ToggleVsync) => true,
+        _ => false,
+    }
+    step_msg(mut s, .Settings(.ToggleTheme))
+    assert !s.settings.dark_theme
+    step_msg(mut s, .Settings(.Back))
+    assert s.screen is .Hub
+    assert s.last_settings_action is .Some(.Back)
+
+    step_msg(mut s, .Hub(.OpenSaves))
+    assert s.screen is .Saves
+    step_msg(mut s, .Saves(.Back))
+    assert s.screen is .Hub
+
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    cmds = on(mut s, .Hub(.Quit), move cmds)
+    assert s.last_hub_action is .Some(.Quit)
+    assert match cmds.pop() {
+        .Some(.Quit) => true,
+        _ => false,
+    }
+}
+
+test "saves reducer selects, saves and loads only used slots" {
+    let s = HubState { screen: .Saves, saves: sample_saves() }
+    step_msg(mut s, .Saves(.Select(1u64)))
+    assert s.selected_save == 1u64
+    assert s.last_saves_action is .Some(.Select(1u64))
+
+    step_msg(mut s, .Saves(.Load(1u64)))
+    assert s.last_saves_action is .None
+
+    step_msg(mut s, .Saves(.Save(1u64)))
+    assert s.saves[1u64].used
+    assert s.saves[1u64].summary == "Saved just now"
+    assert s.last_saves_action is .Some(.Save(1u64))
+
+    step_msg(mut s, .Saves(.Load(1u64)))
+    assert s.last_saves_action is .Some(.Load(1u64))
+
+    step_msg(mut s, .Saves(.Select(9u64)))
+    assert s.selected_save == 1u64
+    assert s.last_saves_action is .None
+
+    step_msg(mut s, .Move(-1i64))
+    assert s.selected_save == 0u64
+    step_msg(mut s, .Activate)
+    assert s.saves[0u64].used
+    assert s.last_saves_action is .Some(.Save(0u64))
+}
+
+test "start hub renders title, recent entries, controls and quads headlessly" {
+    let s = HubState { recents: sample_recents() }
+    let app = HubApp { state: s }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert frame_has(w, sh, "Dust")
+    assert frame_has(w, sh, "Start Hub")
+    assert frame_has(w, sh, "Recent ROMs")
+    assert frame_has(w, sh, "Chrono Trigger.nds")
+    assert frame_has(w, sh, "/roms/chrono.nds")
+    assert frame_has(w, sh, "2 min ago")
+    assert frame_has(w, sh, "Launch")
+    assert frame_has(w, sh, "Saves")
+    assert frame_has(w, sh, "Settings")
+    assert frame_has(w, sh, "Quit")
+    assert sh.core.fb.runs.len() >= 10u64
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+}
+
+test "start hub renders empty state and ignores launch keys without recents" {
+    let s = HubState {}
+    let w = ui.Scene.open<Msg>(128u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "No recent ROMs. Open a ROM to get started.")
+    assert frame_has(w, sh, "Launch")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+    assert w.rect_of(ui.key("root").child("actions").child("launch")) is .Some(_)
+
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert s.last_hub_action is .None
+}
+
+test "hub keyboard selection and button activation drive reducer state" {
+    let s = HubState { recents: sample_recents() }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    w.input_with(mut s, .Key { key: .Down }, draw, on)
+    assert s.selected_recent == 1u64
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert match s.last_hub_action {
+        .Some(.LaunchRom(path)) => path == "/roms/hg.nds",
+        _ => false,
+    }
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("settings") }, draw, on)
+    assert s.screen is .Settings
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Desktop settings")
+    assert frame_has(w, sh, "VSync")
+}
+
+test "settings screen renders labels and values and toggles headlessly" {
+    let s = HubState { screen: .Settings }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Settings")
+    assert frame_has(w, sh, "Display")
+    assert frame_has(w, sh, "Integer scale")
+    assert frame_has(w, sh, "VSync")
+    assert frame_has(w, sh, "Dark")
+    assert frame_has(w, sh, "Audio")
+    assert frame_has(w, sh, "Gamepad")
+    assert frame_has(w, sh, "On")
+    assert frame_has(w, sh, "Back")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("display").child("vsync") }, draw, on)
+    assert !s.settings.vsync
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Off")
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("back") }, draw, on)
+    assert s.screen is .Hub
+}
+
+test "saves screen renders slots, saves an empty slot and loads a used one" {
+    let s = HubState { screen: .Saves, saves: sample_saves(), selected_save: 1u64 }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Savestates")
+    assert frame_has(w, sh, "Slot 1")
+    assert frame_has(w, sh, "Route 29 - 12:34")
+    assert frame_has(w, sh, "Slot 2")
+    assert frame_has(w, sh, "Empty")
+    assert frame_has(w, sh, "Save")
+    assert frame_has(w, sh, "Load")
+    assert frame_has(w, sh, "Back")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("save") }, draw, on)
+    assert s.saves[1u64].used
+    assert s.saves[1u64].summary == "Saved just now"
+    assert s.last_saves_action is .Some(.Save(1u64))
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Saved just now")
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("slots").index(0u64) }, draw, on)
+    assert s.selected_save == 0u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("load") }, draw, on)
+    assert s.last_saves_action is .Some(.Load(0u64))
+}
+
+priv fn sample_cpu(is_arm9: bool, pc: u32, cycles: u64) -> desktop_debug.CpuSnapshot {
+    let regs: [u32; 16] = [0u32; 16]
+    regs[0] = 0x12u32
+    regs[13] = 0x023F_FFFCu32
+    regs[14] = 0x0200_0010u32
+    regs[15] = pc
+    desktop_debug.CpuSnapshot {
+        is_arm9: is_arm9
+        regs: regs
+        cpsr: 0x1Fu32
+        pc: pc
+        sp: regs[13]
+        lr: regs[14]
+        thumb: false
+        mode: 0x1Fu32
+        halted: false
+        irq_disabled: true
+        cycles: cycles
+    }
+}
+
+priv fn sample_hex_line(i: u64) -> str {
+    let data: [u8] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+    desktop_debug.hex_line(0x0200_0000u64 + i * 16u64, data)
+}
+
+priv fn sample_disasm_line(i: u64) -> str {
+    let addr: u32 = 0x0200_0000u32 + (i * 4u64).to_u32()
+    desktop_debug.disasm_row_line(desktop_debug.disasm_row(addr, 0xE3A0_0018u32))
+}
+
+priv fn sample_debug_data() -> desktop_debug.DebugViewModel {
+    let hex_rows: Vec<str> = []
+    for i in 0..24u64 {
+        hex_rows.push(sample_hex_line(i))
+    }
+    let disasm_rows: Vec<desktop_debug.DisasmRow> = []
+    for i in 0..24u64 {
+        let addr: u32 = 0x0200_0000u32 + (i * 4u64).to_u32()
+        disasm_rows.push(desktop_debug.disasm_row(addr, 0xE3A0_0018u32))
+    }
+    let bg: desktop_debug.BgView = desktop_debug.BgView {
+        index: 0u8
+        enabled: true
+        priority: 1u8
+        char_base: 0x8000u32
+        screen_base: 0x1800u32
+        color_256: true
+        size: 1u8
+        overflow: false
+        tile_count: 2u32
+        map_hash: 0x1234u64
+    }
+    let vram_summary: desktop_debug.VramSummary = desktop_debug.VramSummary {
+        engine_a: true
+        dispcnt: 0x0001_1101u32
+        bg_mode: 1u8
+        obj_enabled: true
+        bg_enabled_mask: 1u8
+        bgs: [bg]
+        palette_hash: 0xABu64
+        oam_hash: 0xCDu64
+        oam_used: 1u32
+        vram_hash: 0xEFu64
+        vram_nonzero: 2u64
+    }
+    let ch: desktop_debug.AudioChannelView = desktop_debug.AudioChannelView {
+        index: 0u8
+        active: true
+        format: 1u8
+        format_name: "PCM16"
+        volume: 128i32
+        pan: 64i32
+        repeat_mode: 0u8
+        src_addr: 0x0200_0000u32
+        timer_reload: 0x1000u32
+        total_samples: 16u32
+        cur_sample_index: 0i32
+    }
+    let audio_summary: desktop_debug.AudioSummary = desktop_debug.AudioSummary {
+        sample_rate: 32768u32
+        control: 0x7Fu16
+        master_volume: 128i64
+        samples: 64u64
+        frames: 32u64
+        sample_hash: 0xDEAD_BEEFu64
+        generated: 32u64
+        channels: [ch]
+    }
+    let rom_info: desktop_debug.RomInfo = desktop_debug.RomInfo {
+        title: "DUSTTEST"
+        publisher: "Homebrew"
+        title_id: 7u64
+        console: "Nintendo DS"
+        game_code: "DUST"
+        maker_code: "00"
+        version: 3u8
+        size_bytes: 0x20000u64
+        arm9_entry: 0x0200_0000u32
+        arm7_entry: 0x0238_0000u32
+    }
+    desktop_debug.DebugViewModel {
+        arm9: desktop_debug.cpu_view(sample_cpu(true, 0x0200_0100u32, 1234u64))
+        arm7: desktop_debug.cpu_view(sample_cpu(false, 0x0238_0000u32, 5678u64))
+        memory: desktop_debug.HexView {
+            base_addr: 0x0200_0000u64
+            region_size: 384u64
+            total_rows: 24u64
+            first_row: 0u64
+            lines: hex_rows
+        }
+        rom: desktop_debug.rom_view(rom_info)
+        vram: desktop_debug.vram_view(vram_summary)
+        audio: desktop_debug.audio_view(audio_summary)
+        disasm: desktop_debug.DisasmView { start_addr: 0x0200_0000u32, rows: disasm_rows }
+    }
+}
+
+test "debug reducer opens selects categories scrolls pages and returns" {
+    let s = HubState { debug_data: sample_debug_data() }
+    step_msg(mut s, .Hub(.OpenDebug))
+    assert s.debug_open
+    assert s.debug_category == 0u64 && s.debug_scroll == 0u64
+    assert s.last_hub_action is .Some(.OpenDebug)
+
+    step_msg(mut s, .Debug(.Select(1u64)))
+    assert s.debug_category == 1u64
+    assert s.last_debug_action is .Some(.Select(1u64))
+    step_msg(mut s, .Debug(.ScrollDown))
+    assert s.debug_scroll == 1u64
+    assert s.last_debug_action is .Some(.ScrollDown)
+    step_msg(mut s, .Debug(.PageDown))
+    assert s.debug_scroll == 9u64
+    step_msg(mut s, .Debug(.PageDown))
+    assert s.debug_scroll == 16u64
+    step_msg(mut s, .Debug(.PageDown))
+    assert s.debug_scroll == 16u64
+    step_msg(mut s, .Debug(.ScrollUp))
+    assert s.debug_scroll == 15u64
+    step_msg(mut s, .Debug(.PageUp))
+    assert s.debug_scroll == 7u64
+    assert s.last_debug_action is .Some(.PageUp)
+
+    step_msg(mut s, .Debug(.Select(5u64)))
+    assert s.debug_category == 5u64 && s.debug_scroll == 0u64
+    step_msg(mut s, .Debug(.Select(99u64)))
+    assert s.debug_category == 5u64
+
+    step_msg(mut s, .Move(1i64))
+    assert s.debug_category == 0u64
+    step_msg(mut s, .Move(-1i64))
+    assert s.debug_category == 5u64
+
+    step_msg(mut s, .Debug(.Back))
+    assert !s.debug_open
+    assert s.screen is .Hub
+    assert s.last_debug_action is .Some(.Back)
+
+    let (f0, e0) = debug_visible_range(0u64, 4u64)
+    assert f0 == 0u64 && e0 == 0u64
+    let (f1, e1) = debug_visible_range(5u64, 99u64)
+    assert f1 == 0u64 && e1 == 5u64
+    let (f2, e2) = debug_visible_range(24u64, 99u64)
+    assert f2 == 16u64 && e2 == 24u64
+}
+
+test "hub debug button opens debug screen headlessly" {
+    {
+        let s = HubState { recents: sample_recents(), debug_data: sample_debug_data() }
+        let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Debug")
+        assert frame_has(w, sh, "Start Hub")
+        assert sh.core.fb.quads.len() > 0u64
+
+        w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("debug") }, draw, on)
+        assert s.debug_open
+        assert s.screen is .Hub
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Core debug views")
+        assert frame_has(w, sh, "CPU ARM9/ARM7")
+        assert frame_has(w, sh, "Memory Hex")
+        assert frame_has(w, sh, "ROM Info")
+        assert frame_has(w, sh, "VRAM/2D")
+        assert frame_has(w, sh, "Audio")
+        assert frame_has(w, sh, "Disassembler")
+        assert frame_has(w, sh, "Back")
+        assert sh.core.fb.quads.len() > 0u64
+        assert sh.core.fb.images.len() == 0u64
+    }
+}
+
+test "debug cpu view renders arm9 and arm7 pc and registers headlessly" {
+    {
+        let s = HubState {
+            debug_open: true
+            debug_data: sample_debug_data()
+            debug_category: 0u64
+        }
+        let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "CPU ARM9/ARM7")
+        assert frame_has(w, sh, "ARM9  PC 0x02000100  SP 0x023ffffc  LR 0x02000010")
+        assert frame_has(w, sh, "ARM9  CPSR 0x0000001f  mode 0x1f  ARM  running  IRQ off  cycles 1234")
+        assert frame_has(w, sh, "ARM7  PC 0x02380000  SP 0x023ffffc  LR 0x02000010")
+        assert frame_has(w, sh, "ARM7  CPSR 0x0000001f  mode 0x1f  ARM  running  IRQ off  cycles 5678")
+        assert frame_has(w, sh, "r0  0x00000012")
+        assert frame_has(w, sh, "sp  0x023ffffc")
+        assert frame_has(w, sh, "pc  0x02000100")
+        assert sh.core.fb.quads.len() > 0u64
+        assert sh.core.fb.images.len() == 0u64
+    }
+}
+
+test "debug memory hex view renders only the visible scroll slice" {
+    {
+        let s = HubState {
+            debug_open: true
+            debug_data: sample_debug_data()
+            debug_category: 1u64
+        }
+        let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Memory Hex")
+        assert frame_has(w, sh, "Rows 0..8 of 24")
+        assert frame_has(w, sh, sample_hex_line(0u64))
+        assert frame_has(w, sh, sample_hex_line(7u64))
+        assert !frame_has(w, sh, sample_hex_line(8u64))
+
+        w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("scroll_down") }, draw, on)
+        assert s.debug_scroll == 1u64
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Rows 1..9 of 24")
+        assert !frame_has(w, sh, sample_hex_line(0u64))
+        assert frame_has(w, sh, sample_hex_line(8u64))
+        assert !frame_has(w, sh, sample_hex_line(9u64))
+
+        w.input_with(mut s, .Key { key: .PageDown }, draw, on)
+        assert s.debug_scroll == 9u64
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Rows 9..17 of 24")
+        assert frame_has(w, sh, sample_hex_line(9u64))
+        assert frame_has(w, sh, sample_hex_line(16u64))
+        assert !frame_has(w, sh, sample_hex_line(8u64))
+        assert sh.core.fb.images.len() == 0u64
+    }
+}
+
+test "debug rom info view renders title and header fields headlessly" {
+    {
+        let s = HubState {
+            debug_open: true
+            debug_data: sample_debug_data()
+            debug_category: 2u64
+        }
+        let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "ROM Info")
+        assert frame_has(w, sh, "ROM DUSTTEST")
+        assert frame_has(w, sh, "Title       DUSTTEST")
+        assert frame_has(w, sh, "Publisher   Homebrew")
+        assert frame_has(w, sh, "Console     Nintendo DS")
+        assert frame_has(w, sh, "Game code   DUST")
+        assert frame_has(w, sh, "Maker code  00")
+        assert frame_has(w, sh, "Version     3")
+        assert frame_has(w, sh, "Size        131072 bytes")
+        assert frame_has(w, sh, "ARM9 entry  0x02000000")
+        assert frame_has(w, sh, "ARM7 entry  0x02380000")
+        assert sh.core.fb.images.len() == 0u64
+    }
+}
+
+test "debug vram and audio views render summaries headlessly" {
+    {
+        let s = HubState {
+            debug_open: true
+            debug_data: sample_debug_data()
+            debug_category: 3u64
+        }
+        let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "VRAM/2D")
+        assert frame_has(w, sh, "Engine A  DISPCNT 0x00011101  mode 1  BG mask 0x01  OBJ on")
+        assert frame_has(w, sh, "BG0  on  prio 1  char 0x00008000  screen 0x00001800  256-color  size 1  tiles 2")
+        assert frame_has(w, sh, "Palette hash  00000000000000ab")
+        assert frame_has(w, sh, "VRAM hash     00000000000000ef  nonzero 2")
+
+        w.input_with(mut s, .Key { key: .Down }, draw, on)
+        assert s.debug_category == 4u64
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Audio")
+        assert frame_has(w, sh, "Rate 32768 Hz  control 0x007f  master 128  samples 64  frames 32  hash 0x00000000deadbeef")
+        assert frame_has(w, sh, "CH0  on  PCM16  vol 128  pan 64  src 0x02000000  timer 0x00001000  sample 0/16")
+        assert sh.core.fb.images.len() == 0u64
+    }
+}
+
+test "debug disassembler view virtualizes rows and pages headlessly" {
+    {
+        let s = HubState {
+            debug_open: true
+            debug_data: sample_debug_data()
+            debug_category: 5u64
+        }
+        let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Disassembler")
+        assert frame_has(w, sh, "Rows 0..8 of 24")
+        assert frame_has(w, sh, sample_disasm_line(0u64))
+        assert frame_has(w, sh, sample_disasm_line(7u64))
+        assert !frame_has(w, sh, sample_disasm_line(8u64))
+
+        w.input_with(mut s, .Key { key: .PageDown }, draw, on)
+        assert s.debug_scroll == 8u64
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Rows 8..16 of 24")
+        assert !frame_has(w, sh, sample_disasm_line(0u64))
+        assert frame_has(w, sh, sample_disasm_line(8u64))
+
+        w.input_with(mut s, .Key { key: .PageDown }, draw, on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Rows 16..24 of 24")
+        assert frame_has(w, sh, sample_disasm_line(23u64))
+        w.input_with(mut s, .Key { key: .PageDown }, draw, on)
+        assert s.debug_scroll == 16u64
+        assert sh.core.fb.quads.len() > 0u64
+        assert sh.core.fb.images.len() == 0u64
+    }
+}
+
+test "debug back button returns to start hub headlessly" {
+    {
+        let s = HubState {
+            debug_open: true
+            recents: sample_recents()
+            debug_data: sample_debug_data()
+        }
+        let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("back") }, draw, on)
+        assert !s.debug_open
+        assert s.screen is .Hub
+        assert s.last_debug_action is .Some(.Back)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Start Hub")
+        assert frame_has(w, sh, "Recent ROMs")
+    }
+}
+
+priv fn sample_meta(slot_id: u32, name: str, frame: u64) -> desktop_saves.SaveMetadata {
+    desktop_saves.SaveMetadata {
+        slot_id: slot_id
+        name: name.clone()
+        frame: frame
+        timestamp: 1_700_000_000u64
+        rom_hash: 0x1122_3344_5566_7788u64
+        title: "DUSTTEST"
+        state_len: 512u64
+        fb_hash: 0xAABB_CCDD_EEFF_0011u64
+    }
+}
+
+test "hub settings conversion helpers map config fields and preserve paths" {
+    let cfg: desktop_config.Config = desktop_config.Config.default()
+    cfg.paths.rom_dir = "roms/custom"
+    cfg.paths.saves_dir = "saves/custom"
+    cfg.ui.scale = 3u8
+    cfg.ui.integer_scale = false
+    cfg.ui.rotation = 90u16
+    cfg.ui.show_fps = true
+    cfg.audio.enabled = false
+    cfg.audio.volume_percent = 40u8
+    cfg.emulation.vsync = false
+    cfg.debug.debug_views = true
+    cfg.agent.enabled = true
+
+    let settings: SettingsModel = settings_from_config(cfg, true)
+    assert settings.scale == 3u8 && !settings.integer_scale
+    assert settings.rotation == 90u16 && settings.show_fps
+    assert !settings.audio && settings.volume == 40u8
+    assert !settings.vsync && settings.debug_views && settings.agent_enabled
+    assert settings.dark_theme && settings.gamepad
+
+    let updated: SettingsModel = settings_from_config(desktop_config.Config.default(), false)
+    let out: desktop_config.Config = apply_settings_to_config(cfg, updated)
+    assert out.paths.rom_dir == "roms/custom"
+    assert out.paths.saves_dir == "saves/custom"
+    assert out.ui.scale == desktop_config.DEFAULT_SCALE
+    assert out.ui.integer_scale && out.ui.rotation == 0u16 && !out.ui.show_fps
+    assert out.audio.enabled && out.audio.volume_percent == 100u8
+    assert out.emulation.vsync && !out.debug.debug_views && !out.agent.enabled
+
+    let merged: desktop_config.Config = effective_config(HubState {
+        settings: SettingsModel { scale: 4u8, volume: 70u8, debug_views: true }
+    })
+    assert merged.ui.scale == 4u8
+    assert merged.audio.volume_percent == 70u8
+    assert merged.debug.debug_views
+}
+
+test "settings screen renders config-derived sections and values headlessly" {
+    let cfg: desktop_config.Config = desktop_config.Config.default()
+    cfg.paths.rom_dir = "roms/alt"
+    cfg.paths.saves_dir = "saves/alt"
+    cfg.paths.states_dir = "states/alt"
+    cfg.paths.firmware_dir = "fw/alt"
+    cfg.ui.scale = 3u8
+    cfg.ui.rotation = 180u16
+    cfg.ui.show_fps = true
+    cfg.audio.volume_percent = 42u8
+    cfg.emulation.frame_limit_hz = 120u32
+    cfg.emulation.pause_on_focus_loss = false
+    cfg.agent.socket_path = "/tmp/dust-agent.sock"
+    let s = HubState {
+        screen: .Settings
+        config: cfg
+        settings: settings_from_config(cfg, true)
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Paths")
+    assert frame_has(w, sh, "UI")
+    assert frame_has(w, sh, "Audio")
+    assert frame_has(w, sh, "Emulation")
+    assert frame_has(w, sh, "Input")
+    assert frame_has(w, sh, "Debug")
+    assert frame_has(w, sh, "Agent")
+    assert frame_has(w, sh, "roms/alt")
+    assert frame_has(w, sh, "saves/alt")
+    assert frame_has(w, sh, "states/alt")
+    assert frame_has(w, sh, "fw/alt")
+    assert frame_has(w, sh, "3x")
+    assert frame_has(w, sh, "180°")
+    assert frame_has(w, sh, "42%")
+    assert frame_has(w, sh, "120 Hz")
+    assert frame_has(w, sh, "/tmp/dust-agent.sock")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+}
+
+test "settings reducer clamps sets cycles rotation volume and toggles config flags" {
+    let s = HubState { screen: .Settings }
+    step_msg(mut s, .Settings(.SetScale(99u8)))
+    assert s.config.ui.scale == 4u8 && s.settings.scale == 4u8
+    assert s.last_settings_action is .Some(.SetScale(4u8))
+    step_msg(mut s, .Settings(.SetScale(0u8)))
+    assert s.config.ui.scale == 1u8 && s.settings.scale == 1u8
+    step_msg(mut s, .Settings(.CycleScale(-1i64)))
+    assert s.config.ui.scale == 1u8
+    assert s.last_settings_action is .Some(.CycleScale(-1i64))
+    step_msg(mut s, .Settings(.CycleScale(1i64)))
+    assert s.config.ui.scale == 2u8 && s.settings.scale == 2u8
+
+    step_msg(mut s, .Settings(.SetRotation(181u16)))
+    assert s.config.ui.rotation == 180u16 && s.settings.rotation == 180u16
+    assert s.last_settings_action is .Some(.SetRotation(180u16))
+    step_msg(mut s, .Settings(.CycleRotation(1i64)))
+    assert s.config.ui.rotation == 270u16
+    step_msg(mut s, .Settings(.CycleRotation(1i64)))
+    assert s.config.ui.rotation == 0u16
+    step_msg(mut s, .Settings(.CycleRotation(-1i64)))
+    assert s.config.ui.rotation == 270u16
+
+    step_msg(mut s, .Settings(.SetVolume(250u8)))
+    assert s.config.audio.volume_percent == 100u8 && s.settings.volume == 100u8
+    assert s.last_settings_action is .Some(.SetVolume(100u8))
+    step_msg(mut s, .Settings(.CycleVolume(-1i64)))
+    assert s.config.audio.volume_percent == 90u8 && s.settings.volume == 90u8
+    assert s.last_settings_action is .Some(.CycleVolume(-1i64))
+    step_msg(mut s, .Settings(.SetVolume(0u8)))
+    step_msg(mut s, .Settings(.CycleVolume(-1i64)))
+    assert s.config.audio.volume_percent == 0u8
+
+    step_msg(mut s, .Settings(.ToggleShowFps))
+    assert s.config.ui.show_fps && s.settings.show_fps
+    assert s.last_settings_action is .Some(.ToggleShowFps)
+    step_msg(mut s, .Settings(.ToggleDebugViews))
+    assert s.config.debug.debug_views && s.settings.debug_views
+    assert s.last_settings_action is .Some(.ToggleDebugViews)
+    step_msg(mut s, .Settings(.ToggleAgent))
+    assert s.config.agent.enabled && s.settings.agent_enabled
+    assert s.last_settings_action is .Some(.ToggleAgent)
+    step_msg(mut s, .Settings(.ToggleIntegerScale))
+    assert !s.config.ui.integer_scale && !s.settings.integer_scale
+    step_msg(mut s, .Settings(.ToggleAudio))
+    assert !s.config.audio.enabled && !s.settings.audio
+}
+
+test "settings screen rows click through to config mutations headlessly" {
+    let s = HubState { screen: .Settings }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("main").child("left").child("ui").child("ui_scale") }, draw, on)
+    assert s.config.ui.scale == 3u8
+    w.input_with(mut s, .Activate { id: ui.key("root").child("main").child("left").child("ui").child("rotation") }, draw, on)
+    assert s.config.ui.rotation == 90u16
+    w.input_with(mut s, .Activate { id: ui.key("root").child("main").child("left").child("ui").child("show_fps") }, draw, on)
+    assert s.config.ui.show_fps && s.last_settings_action is .Some(.ToggleShowFps)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("main").child("left").child("audio").child("volume") }, draw, on)
+    assert s.config.audio.volume_percent == 90u8
+    assert s.last_settings_action is .Some(.CycleVolume(-1i64))
+    w.input_with(mut s, .Activate { id: ui.key("root").child("main").child("right").child("debug").child("debug_views") }, draw, on)
+    assert s.config.debug.debug_views
+    w.input_with(mut s, .Activate { id: ui.key("root").child("main").child("right").child("agent").child("agent_enabled") }, draw, on)
+    assert s.config.agent.enabled
+
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "3x")
+    assert frame_has(w, sh, "90°")
+    assert frame_has(w, sh, "90%")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+}
+
+test "save metadata converts to hub slots preserving quick and numbered ids" {
+    let metas: Vec<desktop_saves.SaveMetadata> = []
+    metas.push(sample_meta(0u32, "quicksave", 120u64))
+    metas.push(sample_meta(3u32, "", 900u64))
+    let slots: Vec<SaveSlot> = save_slots_from_metadata(metas)
+    assert slots.len() == 2u64
+    assert slots[0u64].index == 0u64 && slots[0u64].slot_id == 0u32
+    assert slots[0u64].name == "quicksave" && slots[0u64].used
+    assert slots[0u64].summary == "DUSTTEST"
+    assert slots[0u64].frame == 120u64 && slots[0u64].state_len == 512u64
+    assert slots[0u64].fb_hash == 0xAABB_CCDD_EEFF_0011u64
+    assert slots[0u64].rom_hash == 0x1122_3344_5566_7788u64
+    assert slots[0u64].timestamp == 1_700_000_000u64
+    assert slots[1u64].index == 3u64 && slots[1u64].slot_id == 3u32
+    assert slots[1u64].name == "slot-3" && slots[1u64].frame == 900u64
+}
+
+test "saves screen renders real slot metadata and emits select delete requests" {
+    let metas: Vec<desktop_saves.SaveMetadata> = []
+    metas.push(sample_meta(0u32, "quicksave", 120u64))
+    metas.push(sample_meta(3u32, "slot-3", 900u64))
+    let s = HubState { screen: .Saves, saves: save_slots_from_metadata(metas) }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "quicksave")
+    assert frame_has(w, sh, "slot-3")
+    assert frame_has(w, sh, "Frame 120")
+    assert frame_has(w, sh, "Size 512 B")
+    assert frame_has(w, sh, "Hash aabbccddeeff0011")
+    assert frame_has(w, sh, "ROM 1122334455667788")
+    assert frame_has(w, sh, "Time 1700000000")
+    assert frame_has(w, sh, "Delete")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("slots").index(1u64) }, draw, on)
+    assert s.selected_save == 1u64
+    assert s.last_saves_action is .Some(.Select(1u64))
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Frame 900")
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("delete") }, draw, on)
+    assert s.last_saves_action is .Some(.Delete(1u64))
+    assert !s.saves[1u64].used
+    assert s.saves[1u64].summary == "Empty"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !frame_has(w, sh, "Frame 900")
+    assert frame_has(w, sh, "Empty")
+}
+
+test "saves reducer emits save load and delete requests with metadata slots" {
+    let metas: Vec<desktop_saves.SaveMetadata> = []
+    metas.push(sample_meta(0u32, "quicksave", 120u64))
+    metas.push(sample_meta(2u32, "slot-2", 300u64))
+    let s = HubState { screen: .Saves, saves: save_slots_from_metadata(metas) }
+    step_msg(mut s, .Saves(.Select(1u64)))
+    assert s.selected_save == 1u64
+    assert s.last_saves_action is .Some(.Select(1u64))
+    step_msg(mut s, .Activate)
+    assert s.last_saves_action is .Some(.Save(1u64))
+    assert s.saves[1u64].summary == "Saved just now"
+    step_msg(mut s, .Saves(.Load(1u64)))
+    assert s.last_saves_action is .Some(.Load(1u64))
+    step_msg(mut s, .Saves(.Delete(1u64)))
+    assert s.last_saves_action is .Some(.Delete(1u64))
+    assert !s.saves[1u64].used
+    assert s.saves[1u64].frame == 0u64 && s.saves[1u64].state_len == 0u64
+    step_msg(mut s, .Saves(.Load(1u64)))
+    assert s.last_saves_action is .None
+    step_msg(mut s, .Saves(.Delete(9u64)))
+    assert s.last_saves_action is .None
+}
+
+test "saves screen renders empty state headlessly and ignores save key without slots" {
+    let s = HubState { screen: .Saves, saves: [] }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "No save slots available.")
+    assert frame_has(w, sh, "Save")
+    assert frame_has(w, sh, "Load")
+    assert frame_has(w, sh, "Delete")
+    assert frame_has(w, sh, "Back")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert s.last_saves_action is .None
+}
+
+priv fn sample_recent_model(
+    path: str,
+    title: str,
+    console: desktop_recents.ConsoleKind,
+    last_played: u64,
+    play_count: u64,
+) -> desktop_recents.RomEntry {
+    desktop_recents.RomEntry {
+        path: path.clone()
+        title: title.clone()
+        game_code: "ABCE"
+        maker_code: "01"
+        version: 2u8
+        rom_size: 0x200_0000u64
+        file_size: 0x200_0000u64
+        fnv1a: 0x1122_3344_5566_7788u64
+        console: console
+        last_played: last_played
+        play_count: play_count
+    }
+}
+
+priv fn sample_recent_models() -> Vec<desktop_recents.RomEntry> {
+    let out: Vec<desktop_recents.RomEntry> = []
+    out.push(sample_recent_model("/roms/chrono.nds", "Chrono Trigger", .Ds, 100u64, 3u64))
+    out.push(sample_recent_model("/roms/hg.nds", "HeartGold", .Ds, 50u64, 1u64))
+    out.push(sample_recent_model("/roms/dust.3dsx", "Dust 3DS", .Ctr, 10u64, 2u64))
+    out
+}
+
+test "recent entries convert to views with console labels and play metadata" {
+    let views: Vec<RecentRomView> = recent_entries_to_view(sample_recent_models())
+    assert views.len() == 3u64
+    assert views[0u64].title == "Chrono Trigger"
+    assert views[0u64].path == "/roms/chrono.nds"
+    assert views[0u64].console == "DS"
+    assert views[0u64].last_played == "Last played 100"
+    assert views[0u64].play_count == 3u64
+    assert views[0u64].size_bytes == 0x200_0000u64
+    assert views[2u64].console == "3DS"
+
+    let never: Vec<desktop_recents.RomEntry> = []
+    never.push(sample_recent_model("/roms/new.nds", "New Game", .Ds, 0u64, 0u64))
+    let never_views: Vec<RecentRomView> = recent_entries_to_view(never)
+    assert never_views[0u64].last_played == "Never played"
+    assert never_views[0u64].play_count == 0u64
+}
+
+test "start hub renders real recent entries with console and metadata headlessly" {
+    let s = HubState { recent_entries: sample_recent_models() }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Chrono Trigger")
+    assert frame_has(w, sh, "/roms/chrono.nds")
+    assert frame_has(w, sh, "DS")
+    assert frame_has(w, sh, "3 plays")
+    assert frame_has(w, sh, "33554432 B")
+    assert frame_has(w, sh, "Last played 100")
+    assert frame_has(w, sh, "Launch")
+    assert frame_has(w, sh, "Remove")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+}
+
+test "hub reducer selects and launches real recent entries" {
+    let s = HubState { recent_entries: sample_recent_models() }
+    step_msg(mut s, .Move(1i64))
+    assert s.selected_recent == 1u64
+    step_msg(mut s, .Recents(.Select(2u64)))
+    assert s.selected_recent == 2u64
+    assert s.last_recent_action is .Some(.Select(2u64))
+    step_msg(mut s, .Activate)
+    assert match s.last_hub_action {
+        .Some(.LaunchRom(path)) => path == "/roms/dust.3dsx",
+        _ => false,
+    }
+    step_msg(mut s, .Recents(.Launch(0u64)))
+    assert match s.last_hub_action {
+        .Some(.LaunchRom(path)) => path == "/roms/chrono.nds",
+        _ => false,
+    }
+    assert s.last_recent_action is .Some(.Launch(0u64))
+    step_msg(mut s, .Recents(.Select(99u64)))
+    assert s.selected_recent == 0u64
+    assert s.last_recent_action is .None
+}
+
+test "hub real recent rows click select and launch via keyboard headlessly" {
+    let s = HubState { recent_entries: sample_recent_models() }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("recents").index(1u64) }, draw, on)
+    assert s.selected_recent == 1u64
+    assert s.last_recent_action is .Some(.Select(1u64))
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert match s.last_hub_action {
+        .Some(.LaunchRom(path)) => path == "/roms/hg.nds",
+        _ => false,
+    }
+}
+
+test "hub reducer removes recent entries and clamps selection" {
+    let s = HubState { recent_entries: sample_recent_models(), selected_recent: 2u64 }
+    step_msg(mut s, .Recents(.RemoveSelected))
+    assert s.recent_entries.len() == 2u64
+    assert s.selected_recent == 1u64
+    assert s.last_recent_action is .Some(.Remove(2u64))
+    let views: Vec<RecentRomView> = recent_entries_to_view(s.recent_entries)
+    assert views[0u64].title == "Chrono Trigger"
+    assert views[1u64].title == "HeartGold"
+
+    step_msg(mut s, .Recents(.Remove(0u64)))
+    assert s.recent_entries.len() == 1u64
+    assert s.selected_recent == 0u64
+    assert s.last_recent_action is .Some(.Remove(0u64))
+    step_msg(mut s, .Recents(.Remove(9u64)))
+    assert s.recent_entries.len() == 1u64
+    assert s.last_recent_action is .None
+}
+
+test "hub remove button and delete key remove selected recent entry headlessly" {
+    let s = HubState { recent_entries: sample_recent_models(), selected_recent: 1u64 }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "HeartGold")
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("remove") }, draw, on)
+    assert s.recent_entries.len() == 2u64
+    assert s.selected_recent == 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !frame_has(w, sh, "HeartGold")
+    assert frame_has(w, sh, "Dust 3DS")
+
+    w.input_with(mut s, .Key { key: .Delete }, draw, on)
+    assert s.recent_entries.len() == 1u64
+    assert s.last_recent_action is .Some(.Remove(1u64))
+}
+
+test "hub recent search filters titles case-insensitively and clears" {
+    let s = HubState { recent_entries: sample_recent_models() }
+    step_msg(mut s, .Recents(.SetSearch("  CHRONO ")))
+    assert s.recent_query == "  CHRONO "
+    assert s.selected_recent == 0u64
+    let views: Vec<RecentRomView> = visible_recent_views(s)
+    assert views.len() == 1u64
+    assert views[0u64].title == "Chrono Trigger"
+
+    step_msg(mut s, .Recents(.SetSearch("heart")))
+    let heart: Vec<RecentRomView> = visible_recent_views(s)
+    assert heart.len() == 1u64 && heart[0u64].title == "HeartGold"
+
+    step_msg(mut s, .Recents(.SetSearch("zzz")))
+    assert visible_recent_views(s).len() == 0u64
+
+    step_msg(mut s, .Recents(.ClearSearch))
+    assert s.recent_query == ""
+    assert visible_recent_views(s).len() == 3u64
+    assert s.last_recent_action is .Some(.ClearSearch)
+}
+
+test "hub search filters rendered recents and shows no-match state" {
+    let s = HubState { recent_entries: sample_recent_models(), recent_query: "heart" }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Search: heart")
+    assert frame_has(w, sh, "HeartGold")
+    assert !frame_has(w, sh, "Chrono Trigger")
+    w.input_with(mut s, .Key { key: .Enter }, draw, on)
+    assert match s.last_hub_action {
+        .Some(.LaunchRom(path)) => path == "/roms/hg.nds",
+        _ => false,
+    }
+
+    let s2 = HubState { recent_entries: sample_recent_models(), recent_query: "nomatch" }
+    let w2 = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w2.step_with(s2, mut sh2, ui.OutlineText {}, draw)
+    assert frame_has(w2, sh2, "No matching ROMs.")
+    assert !frame_has(w2, sh2, "HeartGold")
+    w2.input_with(mut s2, .Key { key: .Enter }, draw, on)
+    assert s2.last_hub_action is .None
+}
+
+test "hub touch action bumps play count and moves recent entry to front" {
+    let s = HubState { recent_entries: sample_recent_models(), selected_recent: 1u64 }
+    step_msg(mut s, .Recents(.Touch(2u64, 500u64)))
+    assert s.recent_entries[0u64].path == "/roms/dust.3dsx"
+    assert s.recent_entries[0u64].play_count == 3u64
+    assert s.recent_entries[0u64].last_played == 500u64
+    assert s.selected_recent == 0u64
+    assert s.last_recent_action is .Some(.Touch(2u64, 500u64))
+    step_msg(mut s, .Recents(.Touch(9u64, 600u64)))
+    assert s.last_recent_action is .None
+}
+
+test "start hub empty state remains unchanged with empty recent entries" {
+    let s = HubState { recent_entries: [] }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "No recent ROMs. Open a ROM to get started.")
+    assert frame_has(w, sh, "Launch")
+    assert !frame_has(w, sh, "Remove")
+    assert w.rect_of(ui.key("root").child("actions").child("launch")) is .Some(_)
+}
+
+test "real recent entries take precedence over legacy placeholders" {
+    let s = HubState { recents: sample_recents(), recent_entries: sample_recent_models() }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Chrono Trigger")
+    assert frame_has(w, sh, "DS")
+    assert !frame_has(w, sh, "Chrono Trigger.nds")
+    assert frame_has(w, sh, "Remove")
+}
+
+priv fn firmware_set_all_found() -> desktop_firmware.FirmwareSet {
+    let set: desktop_firmware.FirmwareSet = desktop_firmware.FirmwareSet.empty()
+    set.found_bios7 = true
+    set.bios7_size = desktop_firmware.BIOS7_SIZE
+    set.bios7_hash = 0x1111_2222_3333_4444u64
+    set.bios7_path = "/fw/bios7.bin"
+    set.found_bios9 = true
+    set.bios9_size = desktop_firmware.BIOS9_SIZE
+    set.bios9_hash = 0x5555_6666_7777_8888u64
+    set.bios9_path = "/fw/bios9.bin"
+    set.found_firmware = true
+    set.firmware_size = desktop_firmware.FIRMWARE_SIZE
+    set.firmware_hash = 0x9999_AAAA_BBBB_CCCCu64
+    set.firmware_path = "/fw/firmware.bin"
+    set
+}
+
+test "firmware set converts to ready rows with sizes hashes and fingerprint" {
+    let set: desktop_firmware.FirmwareSet = firmware_set_all_found()
+    let expected_fp: u64 = set.fingerprint()
+    let view: FirmwareViewModel = firmware_view_from_set(set, "/fw")
+    assert view.loaded
+    assert view.overall is .Ready
+    assert view.dir == "/fw"
+    assert view.fingerprint == expected_fp
+    assert view.fingerprint != 0u64
+    assert view.error == ""
+    assert view.rows.len() == 3u64
+    assert view.rows[0u64].kind is desktop_firmware.FirmwareKind.Bios7
+    assert view.rows[0u64].label == "BIOS7"
+    assert view.rows[0u64].file_name == "bios7.bin"
+    assert view.rows[0u64].path == "/fw/bios7.bin"
+    assert view.rows[0u64].status is .Found
+    assert view.rows[0u64].size_bytes == desktop_firmware.BIOS7_SIZE
+    assert view.rows[0u64].expected_bytes == desktop_firmware.BIOS7_SIZE
+    assert view.rows[0u64].hash == 0x1111_2222_3333_4444u64
+    assert view.rows[1u64].label == "BIOS9"
+    assert view.rows[1u64].file_name == "bios9.bin"
+    assert view.rows[1u64].size_bytes == desktop_firmware.BIOS9_SIZE
+    assert view.rows[1u64].hash == 0x5555_6666_7777_8888u64
+    assert view.rows[2u64].label == "Firmware"
+    assert view.rows[2u64].file_name == "firmware.bin"
+    assert view.rows[2u64].size_bytes == desktop_firmware.FIRMWARE_SIZE
+    assert view.rows[2u64].hash == 0x9999_AAAA_BBBB_CCCCu64
+    assert firmware_summary_label(view) == "Ready"
+}
+
+test "firmware status classifies missing truncated invalid and partial overall" {
+    assert firmware_status_for(false, 0u64, 10u64) is .Missing
+    assert firmware_status_for(true, 10u64, 10u64) is .Found
+    assert firmware_status_for(true, 4u64, 10u64) is .Truncated
+    assert firmware_status_for(true, 0u64, 10u64) is .Invalid
+    assert firmware_status_for(true, 11u64, 10u64) is .Invalid
+
+    let set: desktop_firmware.FirmwareSet = desktop_firmware.FirmwareSet.empty()
+    set.found_bios7 = true
+    set.bios7_size = desktop_firmware.BIOS7_SIZE - 1u64
+    set.bios7_hash = 1u64
+    set.bios7_path = "/fw/bios7.bin"
+    set.found_bios9 = true
+    set.bios9_size = desktop_firmware.BIOS9_SIZE + 1u64
+    set.bios9_path = "/fw/bios9.bin"
+    let view: FirmwareViewModel = firmware_view_from_set(set, "/fw")
+    assert view.overall is .Partial
+    assert view.rows[0u64].status is .Truncated
+    assert view.rows[0u64].size_bytes == desktop_firmware.BIOS7_SIZE - 1u64
+    assert view.rows[1u64].status is .Invalid
+    assert view.rows[1u64].size_bytes == desktop_firmware.BIOS9_SIZE + 1u64
+    assert view.rows[2u64].status is .Missing
+    assert view.rows[2u64].size_bytes == 0u64
+    assert view.rows[2u64].expected_bytes == desktop_firmware.FIRMWARE_SIZE
+}
+
+test "firmware paths convert found and missing files to view statuses" {
+    let some: desktop_firmware.FirmwarePaths = desktop_firmware.FirmwarePaths {
+        bios7: .Some("/fw/bios7.bin")
+        bios9: .Some("   ")
+        firmware: .None
+    }
+    let view: FirmwareViewModel = firmware_view_from_paths(some, "/fw")
+    assert view.loaded
+    assert view.overall is .Partial
+    assert view.dir == "/fw"
+    assert view.fingerprint == 0u64
+    assert view.rows[0u64].status is .Found
+    assert view.rows[0u64].path == "/fw/bios7.bin"
+    assert view.rows[0u64].size_bytes == 0u64
+    assert view.rows[0u64].expected_bytes == desktop_firmware.BIOS7_SIZE
+    assert view.rows[1u64].status is .Missing
+    assert view.rows[1u64].path == ""
+    assert view.rows[2u64].status is .Missing
+
+    let none: FirmwareViewModel = firmware_view_from_paths(desktop_firmware.FirmwarePaths {}, "/empty")
+    assert none.overall is .Missing
+    assert firmware_summary_label(none) == "Missing"
+
+    let all_paths: desktop_firmware.FirmwarePaths = desktop_firmware.FirmwarePaths {
+        bios7: .Some("/fw/bios7.bin")
+        bios9: .Some("/fw/bios9.bin")
+        firmware: .Some("/fw/firmware.bin")
+    }
+    let ready: FirmwareViewModel = firmware_view_from_paths(all_paths, "/fw")
+    assert ready.overall is .Ready
+    assert firmware_summary_label(ready) == "Ready"
+}
+
+test "firmware error view and enum labels cover missing directory state" {
+    let view: FirmwareViewModel = firmware_error_view("/missing", "failed to list firmware directory: /missing")
+    assert view.loaded
+    assert view.overall is .Error
+    assert view.dir == "/missing"
+    assert view.error == "failed to list firmware directory: /missing"
+    assert view.rows.len() == 0u64
+    assert firmware_summary_label(view) == "Error"
+
+    let found: FirmwareFileStatus = .Found
+    let missing: FirmwareFileStatus = .Missing
+    let invalid: FirmwareFileStatus = .Invalid
+    let truncated: FirmwareFileStatus = .Truncated
+    assert found.label() == "Found"
+    assert missing.label() == "Missing"
+    assert invalid.label() == "Invalid"
+    assert truncated.label() == "Truncated"
+    let ready: FirmwareOverallStatus = .Ready
+    let partial: FirmwareOverallStatus = .Partial
+    let miss_overall: FirmwareOverallStatus = .Missing
+    let err: FirmwareOverallStatus = .Error
+    assert ready.label() == "Ready"
+    assert partial.label() == "Partial"
+    assert miss_overall.label() == "Missing"
+    assert err.label() == "Error"
+}
+
+test "firmware state helpers and reducer handle open refresh rescan back" {
+    let s = HubState {}
+    assert !s.firmware_open
+    assert !s.firmware_view.loaded
+    set_firmware_from_set(mut s, firmware_set_all_found(), "/fw")
+    assert s.firmware_view.loaded && s.firmware_view.dir == "/fw"
+    assert s.firmware_view.overall is .Ready
+    set_firmware_from_paths(mut s, desktop_firmware.FirmwarePaths {}, "/none")
+    assert s.firmware_view.overall is .Missing
+    set_firmware_error(mut s, "/bad", "failed to stat firmware directory: /bad")
+    assert s.firmware_view.overall is .Error
+    assert s.firmware_view.error.contains("/bad")
+    set_firmware_view(mut s, firmware_error_view("/other", "boom"))
+    assert s.firmware_view.dir == "/other" && s.firmware_view.error == "boom"
+
+    step_msg(mut s, .Hub(.OpenFirmware))
+    assert s.firmware_open && !s.debug_open
+    assert s.last_hub_action is .Some(.OpenFirmware)
+    step_msg(mut s, .Firmware(.Refresh))
+    assert s.firmware_refresh_count == 1u64
+    assert s.last_firmware_action is .Some(.Refresh)
+    step_msg(mut s, .Firmware(.Rescan))
+    assert s.firmware_refresh_count == 2u64
+    assert s.last_firmware_action is .Some(.Rescan)
+    let before_recent: u64 = s.selected_recent
+    step_msg(mut s, .Move(1i64))
+    assert s.selected_recent == before_recent
+    step_msg(mut s, .Firmware(.Back))
+    assert !s.firmware_open
+    assert s.last_firmware_action is .Some(.Back)
+
+    step_msg(mut s, .Settings(.OpenFirmware))
+    assert s.firmware_open && !s.debug_open
+    assert s.last_settings_action is .Some(.OpenFirmware)
+    step_msg(mut s, .Firmware(.Back))
+    assert !s.firmware_open
+    step_msg(mut s, .Hub(.OpenDebug))
+    assert s.debug_open && !s.firmware_open
+}
+
+test "firmware screen renders ready files sizes hashes and fingerprint headlessly" {
+    let set: desktop_firmware.FirmwareSet = firmware_set_all_found()
+    let fp: str = std.text.fmt_hex_u64(set.fingerprint(), 16u64)
+    let s = HubState {
+        firmware_open: true
+        firmware_view: firmware_view_from_set(set, "/fw")
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Firmware")
+    assert frame_has(w, sh, "DS BIOS and firmware files")
+    assert frame_has(w, sh, "Status")
+    assert frame_has(w, sh, "Ready")
+    assert frame_has(w, sh, "/fw")
+    assert frame_has(w, sh, fp)
+    assert frame_has(w, sh, "BIOS7")
+    assert frame_has(w, sh, "bios7.bin")
+    assert frame_has(w, sh, "/fw/bios7.bin")
+    assert frame_has(w, sh, "BIOS9")
+    assert frame_has(w, sh, "bios9.bin")
+    assert frame_has(w, sh, "firmware.bin")
+    assert frame_has(w, sh, "Found")
+    assert frame_has(w, sh, "Size 16384 / 16384 B")
+    assert frame_has(w, sh, "Size 262144 / 262144 B")
+    assert frame_has(w, sh, "Hash 1111222233334444")
+    assert frame_has(w, sh, "Hash 5555666677778888")
+    assert frame_has(w, sh, "Hash 9999aaaabbbbcccc")
+    assert frame_has(w, sh, "Refresh")
+    assert frame_has(w, sh, "Rescan")
+    assert frame_has(w, sh, "Back")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+}
+
+test "firmware screen renders partial truncated invalid and missing rows headlessly" {
+    let set: desktop_firmware.FirmwareSet = desktop_firmware.FirmwareSet.empty()
+    set.found_bios7 = true
+    set.bios7_size = desktop_firmware.BIOS7_SIZE - 1u64
+    set.bios7_hash = 1u64
+    set.bios7_path = "/fw/bios7.bin"
+    set.found_bios9 = true
+    set.bios9_size = desktop_firmware.BIOS9_SIZE + 1u64
+    set.bios9_path = "/fw/bios9.bin"
+    let s = HubState {
+        firmware_open: true
+        firmware_view: firmware_view_from_set(set, "/fw")
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Partial")
+    assert frame_has(w, sh, "Truncated")
+    assert frame_has(w, sh, "Invalid")
+    assert frame_has(w, sh, "Missing")
+    assert frame_has(w, sh, "Size 16383 / 16384 B")
+    assert frame_has(w, sh, "Size 16385 / 16384 B")
+    assert frame_has(w, sh, "Size 0 / 262144 B")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+}
+
+test "firmware screen renders missing directory error state headlessly" {
+    let s = HubState {
+        firmware_open: true
+        firmware_view: firmware_error_view("/no-fw", "failed to list firmware directory: /no-fw")
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Error")
+    assert frame_has(w, sh, "/no-fw")
+    assert frame_has(w, sh, "failed to list firmware directory: /no-fw")
+    assert frame_has(w, sh, "Refresh")
+    assert frame_has(w, sh, "Rescan")
+    assert frame_has(w, sh, "Back")
+    assert !frame_has(w, sh, "BIOS7")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+}
+
+test "firmware screen empty legacy state renders actions and escape returns" {
+    let cfg: desktop_config.Config = desktop_config.Config.default()
+    cfg.paths.firmware_dir = "fw/custom"
+    let s = HubState {
+        firmware_open: true
+        config: cfg
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Firmware")
+    assert frame_has(w, sh, "Not scanned")
+    assert frame_has(w, sh, "fw/custom")
+    assert frame_has(w, sh, "No firmware data loaded. Refresh or rescan to check firmware files.")
+    assert frame_has(w, sh, "Refresh")
+    assert frame_has(w, sh, "Rescan")
+    assert frame_has(w, sh, "Back")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !s.firmware_open
+    assert s.last_firmware_action is .Some(.Back)
+}
+
+test "firmware screen buttons drive refresh rescan and back headlessly" {
+    let s = HubState {
+        firmware_open: true
+        firmware_view: firmware_view_from_set(firmware_set_all_found(), "/fw")
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("refresh") }, draw, on)
+    assert s.firmware_refresh_count == 1u64
+    assert s.last_firmware_action is .Some(.Refresh)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("rescan") }, draw, on)
+    assert s.firmware_refresh_count == 2u64
+    assert s.last_firmware_action is .Some(.Rescan)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("back") }, draw, on)
+    assert !s.firmware_open
+    assert s.last_firmware_action is .Some(.Back)
+}
+
+test "hub and settings open firmware screen and show firmware summary headlessly" {
+    let s = HubState {
+        firmware_view: firmware_view_from_set(firmware_set_all_found(), "/fw")
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Firmware")
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("firmware") }, draw, on)
+    assert s.firmware_open
+    assert s.last_hub_action is .Some(.OpenFirmware)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "DS BIOS and firmware files")
+    assert frame_has(w, sh, "Ready")
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("back") }, draw, on)
+    assert !s.firmware_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("settings") }, draw, on)
+    assert s.screen is .Settings
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Firmware status")
+    assert frame_has(w, sh, "Ready")
+    w.input_with(mut s, .Activate { id: ui.key("root").child("main").child("right").child("paths").child("firmware_status") }, draw, on)
+    assert s.firmware_open
+    assert s.last_settings_action is .Some(.OpenFirmware)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "DS BIOS and firmware files")
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !s.firmware_open
+}
+
+priv fn write_fixture(path: str, size: u64, fill: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data: Vec<u8> = Vec.filled(size, fill)
+    std.sys.Fs.write_atomic(path, data.view_of())?
+}
+
+test "library scan populates recent entries and records skipped and errors" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/roms/sub")?
+        write_fixture("/roms/Zelda.3dsx", 16u64, 0x41u8)?
+        write_fixture("/roms/sub/Mario.nro", 16u64, 0x42u8)?
+        write_fixture("/roms/bad.nds", 4u64, 0x00u8)?
+        write_fixture("/roms/readme.txt", 8u64, 0x43u8)?
+
+        let s = HubState { rom_dir: "/roms" }
+        scan_library_into_state(mut s, "/roms", 16u64, 1u64)
+        assert s.library_scanned
+        assert s.recent_entries.len() == 2u64
+        assert s.library_skipped == 1u64
+        assert s.library_error_count == 1u64
+        assert s.library_error.contains("bad.nds")
+        assert s.library_summary.contains("2 ROMs")
+        assert s.library_summary.contains("1 skipped")
+        assert s.library_summary.contains("1 errors")
+        assert s.recent_entries[0u64].title == "Zelda"
+        assert s.recent_entries[0u64].console.short_name() == "3DS"
+        assert s.recent_entries[1u64].title == "Mario"
+        assert s.recent_entries[1u64].console.short_name() == "Switch"
+    }
+}
+
+test "library scan reports missing directories non-directories and empty config" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/roms")?
+        write_fixture("/roms/file.txt", 8u64, 0x41u8)?
+
+        let missing = HubState { rom_dir: "/missing" }
+        scan_library_into_state(mut missing, "/missing")
+        assert missing.library_scanned
+        assert missing.library_summary == "Scan failed"
+        assert missing.library_error.contains("failed to stat ROM directory: /missing")
+        assert missing.library_error_count == 1u64
+        assert missing.recent_entries.len() == 0u64
+
+        let not_dir = HubState { rom_dir: "/roms/file.txt" }
+        scan_library_into_state(mut not_dir, "/roms/file.txt")
+        assert not_dir.library_summary == "Scan failed"
+        assert not_dir.library_error.contains("not a directory")
+        assert not_dir.library_error_count == 1u64
+
+        let cfg: desktop_config.Config = desktop_config.Config.default()
+        cfg.paths.rom_dir = ""
+        let empty = HubState { config: cfg }
+        scan_library_for_state(mut empty)
+        assert empty.library_scanned
+        assert empty.library_summary == "No ROM directory configured"
+        assert empty.library_error == ""
+        assert empty.recent_entries.len() == 0u64
+    }
+}
+
+test "library scan of empty directory yields zero roms and respects max files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/empty")?
+        let empty = HubState { rom_dir: "/empty" }
+        scan_library_into_state(mut empty, "/empty")
+        assert empty.library_scanned
+        assert empty.recent_entries.len() == 0u64
+        assert empty.library_summary == "0 ROMs"
+        assert empty.library_skipped == 0u64
+        assert empty.library_error_count == 0u64
+
+        std.sys.Fs.make_dir_all("/many")?
+        write_fixture("/many/A.nro", 16u64, 0x41u8)?
+        write_fixture("/many/B.nro", 16u64, 0x42u8)?
+        let limited = HubState { rom_dir: "/many" }
+        scan_library_into_state(mut limited, "/many", 1u64, 0u64)
+        assert limited.recent_entries.len() == 1u64
+        assert limited.recent_entries[0u64].title == "A"
+        assert limited.library_summary == "1 ROMs"
+    }
+}
+
+test "on_fs scans configured rom dir and Start Hub displays library status" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/library")?
+        write_fixture("/library/Alpha.3dsx", 16u64, 0x41u8)?
+        let s = HubState { rom_dir: "/library" }
+        let _ = on_fs(mut s, .Hub(.ScanLibrary), ui.Cmds.new<Msg>())
+        assert s.last_hub_action is .Some(.ScanLibrary)
+        assert s.recent_entries.len() == 1u64
+        assert s.recent_entries[0u64].title == "Alpha"
+        assert s.library_summary == "1 ROMs"
+        assert visible_recent_views(s).len() == 1u64
+
+        let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "1 ROMs")
+        assert frame_has(w, sh, "Alpha")
+        assert frame_has(w, sh, "Scan Library")
+        assert sh.core.fb.quads.len() > 0u64
+        assert sh.core.fb.images.len() == 0u64
+    }
+}
+
+test "on_fs library scan falls back to effective config rom dir" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfgroms")?
+        write_fixture("/cfgroms/Beta.nro", 16u64, 0x42u8)?
+        let cfg: desktop_config.Config = desktop_config.Config.default()
+        cfg.paths.rom_dir = "/cfgroms"
+        let s = HubState { config: cfg }
+        let _ = on_fs(mut s, .Hub(.ScanLibrary), ui.Cmds.new<Msg>())
+        assert s.rom_dir == ""
+        assert s.recent_entries.len() == 1u64
+        assert s.recent_entries[0u64].title == "Beta"
+        assert s.library_summary == "1 ROMs"
+    }
+}
+
+test "Start Hub scan button and legacy empty state remain compatible" {
+    let s = HubState { recent_entries: sample_recent_models() }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Scan Library")
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("scan") }, draw, on)
+    assert s.last_hub_action is .Some(.ScanLibrary)
+
+    let empty = HubState {}
+    let w2 = ui.Scene.open<Msg>(128u64, 720.0, 480.0)
+    let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w2.step_with(empty, mut sh2, ui.OutlineText {}, draw)
+    assert frame_has(w2, sh2, "No recent ROMs. Open a ROM to get started.")
+    assert !frame_has(w2, sh2, "Scan failed")
+    assert !frame_has(w2, sh2, "0 ROMs")
+}
+
+test "library status label formats plain skipped and error counts" {
+    assert library_status_label(0u64, 0u64, 0u64) == "0 ROMs"
+    assert library_status_label(3u64, 0u64, 0u64) == "3 ROMs"
+    assert library_status_label(3u64, 1u64, 0u64) == "3 ROMs, 1 skipped"
+    assert library_status_label(3u64, 1u64, 2u64) == "3 ROMs, 1 skipped, 2 errors"
+}
+
+test "firmware view from dir loads valid BIOS and firmware files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fw")?
+        write_fixture("/fw/bios7.bin", desktop_firmware.BIOS7_SIZE, 0x11u8)?
+        write_fixture("/fw/bios9.bin", desktop_firmware.BIOS9_SIZE, 0x22u8)?
+        write_fixture("/fw/firmware.bin", desktop_firmware.FIRMWARE_SIZE, 0x33u8)?
+
+        let view: FirmwareViewModel = firmware_view_from_dir("/fw")
+        assert view.loaded
+        assert view.overall is .Ready
+        assert view.dir == "/fw"
+        assert view.error == ""
+        assert view.fingerprint != 0u64
+        assert view.rows.len() == 3u64
+        assert view.rows[0u64].status is .Found
+        assert view.rows[0u64].size_bytes == 16384u64
+        assert view.rows[0u64].path == "/fw/bios7.bin"
+        assert view.rows[0u64].hash != 0u64
+        assert view.rows[1u64].status is .Found
+        assert view.rows[1u64].size_bytes == 16384u64
+        assert view.rows[1u64].hash != 0u64
+        assert view.rows[2u64].status is .Found
+        assert view.rows[2u64].size_bytes == 262144u64
+        assert view.rows[2u64].hash != 0u64
+        assert firmware_summary_label(view) == "Ready"
+    }
+}
+
+test "firmware view from dir distinguishes partial and missing files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/partial")?
+        write_fixture("/partial/bios7.bin", desktop_firmware.BIOS7_SIZE, 0x44u8)?
+
+        let partial: FirmwareViewModel = firmware_view_from_dir("/partial")
+        assert partial.loaded
+        assert partial.overall is .Partial
+        assert partial.rows[0u64].status is .Found
+        assert partial.rows[0u64].hash != 0u64
+        assert partial.rows[1u64].status is .Missing
+        assert partial.rows[1u64].size_bytes == 0u64
+        assert partial.rows[2u64].status is .Missing
+        assert partial.fingerprint != 0u64
+
+        std.sys.Fs.make_dir_all("/empty")?
+        let empty: FirmwareViewModel = firmware_view_from_dir("/empty")
+        assert empty.loaded
+        assert empty.overall is .Missing
+        assert empty.rows.len() == 3u64
+        assert empty.rows[0u64].status is .Missing
+        assert empty.rows[1u64].status is .Missing
+        assert empty.rows[2u64].status is .Missing
+        assert firmware_summary_label(empty) == "Missing"
+    }
+}
+
+test "firmware view from dir marks wrong-sized files truncated or invalid" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/bad")?
+        write_fixture("/bad/bios7.bin", desktop_firmware.BIOS7_SIZE - 1u64, 0x11u8)?
+        write_fixture("/bad/bios9.bin", desktop_firmware.BIOS9_SIZE + 1u64, 0x22u8)?
+        write_fixture("/bad/firmware.bin", 0u64, 0x33u8)?
+
+        let view: FirmwareViewModel = firmware_view_from_dir("/bad")
+        assert view.loaded
+        assert view.overall is .Partial
+        assert view.rows[0u64].status is .Truncated
+        assert view.rows[0u64].size_bytes == desktop_firmware.BIOS7_SIZE - 1u64
+        assert view.rows[0u64].expected_bytes == desktop_firmware.BIOS7_SIZE
+        assert view.rows[0u64].hash == 0u64
+        assert view.rows[1u64].status is .Invalid
+        assert view.rows[1u64].size_bytes == desktop_firmware.BIOS9_SIZE + 1u64
+        assert view.rows[2u64].status is .Invalid
+        assert view.rows[2u64].size_bytes == 0u64
+        assert firmware_summary_label(view) == "Partial"
+    }
+}
+
+test "firmware view from dir errors on missing non-directory and empty paths" {
+    provide { std.sys.MemFs } {
+        let missing: FirmwareViewModel = firmware_view_from_dir("/nope")
+        assert missing.loaded
+        assert missing.overall is .Error
+        assert missing.dir == "/nope"
+        assert missing.error.contains("failed to stat firmware directory: /nope")
+        assert firmware_summary_label(missing) == "Error"
+
+        std.sys.Fs.make_dir_all("/files")?
+        write_fixture("/files/notdir", 8u64, 0x55u8)?
+        let not_dir: FirmwareViewModel = firmware_view_from_dir("/files/notdir")
+        assert not_dir.overall is .Error
+        assert not_dir.error.contains("not a directory")
+
+        let blank: FirmwareViewModel = firmware_view_from_dir("   ")
+        assert blank.overall is .Error
+        assert blank.error.contains("not configured")
+    }
+}
+
+test "on_fs firmware refresh and rescan load files and update view" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fw")?
+        write_fixture("/fw/bios7.bin", desktop_firmware.BIOS7_SIZE, 0x11u8)?
+
+        let s = HubState { firmware_dir: "/fw", firmware_open: true }
+        let _ = on_fs(mut s, .Firmware(.Refresh), ui.Cmds.new<Msg>())
+        assert s.firmware_refresh_count == 1u64
+        assert s.last_firmware_action is .Some(.Refresh)
+        assert s.firmware_view.loaded
+        assert s.firmware_view.dir == "/fw"
+        assert s.firmware_view.overall is .Partial
+        assert s.firmware_view.rows[0u64].status is .Found
+        assert s.firmware_view.rows[1u64].status is .Missing
+        assert s.firmware_view.rows[2u64].status is .Missing
+
+        write_fixture("/fw/bios9.bin", desktop_firmware.BIOS9_SIZE, 0x22u8)?
+        let _ = on_fs(mut s, .Firmware(.Rescan), ui.Cmds.new<Msg>())
+        assert s.firmware_refresh_count == 2u64
+        assert s.last_firmware_action is .Some(.Rescan)
+        assert s.firmware_view.rows[0u64].status is .Found
+        assert s.firmware_view.rows[1u64].status is .Found
+        assert s.firmware_view.rows[2u64].status is .Missing
+    }
+}
+
+test "on_fs firmware refresh falls back to effective config firmware dir" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfgfw")?
+        write_fixture("/cfgfw/firmware.bin", desktop_firmware.FIRMWARE_SIZE, 0x33u8)?
+
+        let cfg: desktop_config.Config = desktop_config.Config.default()
+        cfg.paths.firmware_dir = "/cfgfw"
+        let s = HubState { config: cfg, firmware_open: true }
+        let _ = on_fs(mut s, .Firmware(.Refresh), ui.Cmds.new<Msg>())
+        assert s.firmware_refresh_count == 1u64
+        assert s.firmware_view.dir == "/cfgfw"
+        assert s.firmware_view.overall is .Partial
+        assert s.firmware_view.rows[2u64].status is .Found
+        assert s.firmware_view.rows[2u64].size_bytes == 262144u64
+    }
+}
+
+test "firmware screen renders rows loaded from disk with mixed statuses" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mix")?
+        write_fixture("/mix/bios7.bin", desktop_firmware.BIOS7_SIZE, 0x11u8)?
+        write_fixture("/mix/bios9.bin", desktop_firmware.BIOS9_SIZE + 1u64, 0x22u8)?
+        let view: FirmwareViewModel = firmware_view_from_dir("/mix")
+        let s = HubState { firmware_open: true, firmware_view: view }
+        let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Partial")
+        assert frame_has(w, sh, "Found")
+        assert frame_has(w, sh, "Invalid")
+        assert frame_has(w, sh, "Missing")
+        assert frame_has(w, sh, "/mix/bios7.bin")
+        assert frame_has(w, sh, "Size 16384 / 16384 B")
+        assert sh.core.fb.quads.len() > 0u64
+        assert sh.core.fb.images.len() == 0u64
+    }
+}
+
+test "firmware screen renders missing directory error loaded from disk" {
+    provide { std.sys.MemFs } {
+        let view: FirmwareViewModel = firmware_view_from_dir("/no-fw")
+        let s = HubState { firmware_open: true, firmware_view: view }
+        let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert frame_has(w, sh, "Error")
+        assert frame_has(w, sh, "/no-fw")
+        assert frame_has(w, sh, "failed to stat firmware directory: /no-fw")
+        assert frame_has(w, sh, "Refresh")
+        assert sh.core.fb.quads.len() > 0u64
+        assert sh.core.fb.images.len() == 0u64
+    }
+}
+
+priv fn sample_slot_info(
+    slot_id: u32,
+    name: str,
+    with_preview: bool,
+) -> desktop_saves.SlotInfo {
+    let preview: Option<desktop_saves.PreviewInfo> = if with_preview {
+        .Some(desktop_saves.PreviewInfo {
+            width: 256u32
+            height: 192u32
+            png_len: 4096u64
+            png_hash: 0xCAFE_BABE_1234_5678u64
+        })
+    } else {
+        .None
+    }
+    desktop_saves.SlotInfo {
+        meta: sample_meta(slot_id, name, if with_preview { 456u64 } else { 123u64 })
+        preview: preview
+    }
+}
+
+test "save metadata conversion keeps preview fields defaulted" {
+    let slot: SaveSlot = save_slot_from_metadata(sample_meta(2u32, "plain", 77u64))
+    assert slot.used && slot.slot_id == 2u32 && slot.name == "plain"
+    assert !slot.has_preview
+    assert slot.preview_width == 0u32 && slot.preview_height == 0u32
+    assert slot.preview_bytes == 0u64 && slot.preview_hash == 0u64
+}
+
+test "slot info without preview converts to preview free hub slot" {
+    let slot: SaveSlot = save_slot_from_slot_info(sample_slot_info(1u32, "v1", false))
+    assert slot.slot_id == 1u32 && slot.name == "v1" && slot.used
+    assert slot.frame == 123u64 && slot.state_len == 512u64
+    assert !slot.has_preview
+    assert slot.preview_width == 0u32 && slot.preview_height == 0u32
+    assert slot.preview_bytes == 0u64 && slot.preview_hash == 0u64
+}
+
+test "slot info with preview converts dimensions bytes and hash" {
+    let slot: SaveSlot = save_slot_from_slot_info(sample_slot_info(3u32, "v2", true))
+    assert slot.slot_id == 3u32 && slot.name == "v2" && slot.frame == 456u64
+    assert slot.has_preview
+    assert slot.preview_width == 256u32 && slot.preview_height == 192u32
+    assert slot.preview_bytes == 4096u64
+    assert slot.preview_hash == 0xCAFE_BABE_1234_5678u64
+
+    let infos: Vec<desktop_saves.SlotInfo> = []
+    infos.push(sample_slot_info(0u32, "quicksave", false))
+    infos.push(sample_slot_info(4u32, "checkpoint", true))
+    let slots: Vec<SaveSlot> = save_slots_from_slot_infos(infos)
+    assert slots.len() == 2u64
+    assert !slots[0u64].has_preview && slots[0u64].slot_id == 0u32
+    assert slots[1u64].has_preview && slots[1u64].preview_width == 256u32
+    assert slots[1u64].preview_height == 192u32
+    assert slots[1u64].preview_bytes == 4096u64
+    assert slots[1u64].preview_hash == 0xCAFE_BABE_1234_5678u64
+}
+
+test "apply preview info sets and clears slot preview metadata" {
+    let base = SaveSlot {
+        index: 1u64
+        name: "Slot 2"
+        summary: "Saved state"
+        used: true
+        slot_id: 1u32
+    }
+    let preview = desktop_saves.PreviewInfo {
+        width: 64u32
+        height: 32u32
+        png_len: 300u64
+        png_hash: 0x1122_3344_5566_7788u64
+    }
+    let with_preview: SaveSlot = apply_preview_info(base, .Some(preview))
+    assert with_preview.has_preview && with_preview.preview_width == 64u32
+    assert with_preview.preview_height == 32u32
+    assert with_preview.preview_bytes == 300u64
+    assert with_preview.preview_hash == 0x1122_3344_5566_7788u64
+    let cleared: SaveSlot = apply_preview_info(with_preview, .None)
+    assert !cleared.has_preview
+    assert cleared.preview_width == 0u32 && cleared.preview_height == 0u32
+    assert cleared.preview_bytes == 0u64 && cleared.preview_hash == 0u64
+}
+
+test "merge slot infos fills preview metadata into metadata slots preserving order" {
+    let metas: Vec<desktop_saves.SaveMetadata> = []
+    metas.push(sample_meta(0u32, "quicksave", 120u64))
+    metas.push(sample_meta(3u32, "checkpoint", 900u64))
+    let base: Vec<SaveSlot> = save_slots_from_metadata(metas)
+    let infos: Vec<desktop_saves.SlotInfo> = []
+    infos.push(sample_slot_info(0u32, "quicksave", false))
+    infos.push(sample_slot_info(3u32, "checkpoint", true))
+    infos.push(sample_slot_info(9u32, "extra", true))
+    let merged: Vec<SaveSlot> = merge_save_slots_with_infos(base, infos)
+    assert merged.len() == 2u64
+    assert merged[0u64].slot_id == 0u32 && merged[0u64].name == "quicksave"
+    assert merged[0u64].frame == 120u64 && !merged[0u64].has_preview
+    assert merged[1u64].slot_id == 3u32 && merged[1u64].name == "checkpoint"
+    assert merged[1u64].frame == 900u64
+    assert merged[1u64].has_preview && merged[1u64].preview_width == 256u32
+    assert merged[1u64].preview_height == 192u32
+    assert merged[1u64].preview_bytes == 4096u64
+    assert merged[1u64].preview_hash == 0xCAFE_BABE_1234_5678u64
+}
+
+test "saves screen renders selected slot preview dimensions hash and bytes headlessly" {
+    let infos: Vec<desktop_saves.SlotInfo> = []
+    infos.push(sample_slot_info(0u32, "quicksave", true))
+    infos.push(sample_slot_info(1u32, "slot-1", false))
+    let s = HubState { screen: .Saves, saves: save_slots_from_slot_infos(infos) }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Preview 256x192")
+    assert frame_has(w, sh, "Preview hash cafebabe12345678")
+    assert frame_has(w, sh, "Preview 4096 B")
+    assert !frame_has(w, sh, "No preview")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+}
+
+test "saves screen selection switches between preview metadata and no preview" {
+    let infos: Vec<desktop_saves.SlotInfo> = []
+    infos.push(sample_slot_info(0u32, "quicksave", true))
+    infos.push(sample_slot_info(1u32, "slot-1", false))
+    let s = HubState { screen: .Saves, saves: save_slots_from_slot_infos(infos), selected_save: 1u64 }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "No preview")
+    assert !frame_has(w, sh, "Preview 256x192")
+    w.input_with(mut s, .Activate { id: ui.key("root").child("slots").index(0u64) }, draw, on)
+    assert s.selected_save == 0u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Preview 256x192")
+    assert frame_has(w, sh, "Preview hash cafebabe12345678")
+    assert !frame_has(w, sh, "No preview")
+    w.input_with(mut s, .Activate { id: ui.key("root").child("slots").index(1u64) }, draw, on)
+    assert s.selected_save == 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "No preview")
+    assert !frame_has(w, sh, "Preview 256x192")
+}
+
+test "delete slot clears preview metadata fields" {
+    let infos: Vec<desktop_saves.SlotInfo> = []
+    infos.push(sample_slot_info(2u32, "with-preview", true))
+    let s = HubState { screen: .Saves, saves: save_slots_from_slot_infos(infos) }
+    assert s.saves[0u64].has_preview
+    step_msg(mut s, .Saves(.Delete(0u64)))
+    assert !s.saves[0u64].used && s.saves[0u64].summary == "Empty"
+    assert !s.saves[0u64].has_preview
+    assert s.saves[0u64].preview_width == 0u32 && s.saves[0u64].preview_height == 0u32
+    assert s.saves[0u64].preview_bytes == 0u64 && s.saves[0u64].preview_hash == 0u64
+    assert s.last_saves_action is .Some(.Delete(0u64))
+}
+
+priv fn sample_state_bytes() -> Vec<u8> {
+    let state: Vec<u8> = Vec.with_capacity(12u64)
+    state.push_bytes([68u8, 83u8, 83u8, 86u8, 8u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8])
+    state
+}
+
+priv fn sample_png_bytes() -> Vec<u8> {
+    let png: Vec<u8> = Vec.with_capacity(77u64)
+    png.push_bytes([
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x08u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0xf4u8, 0x22u8, 0x7fu8,
+        0x8au8, 0x00u8, 0x00u8, 0x00u8, 0x14u8, 0x49u8, 0x44u8, 0x41u8,
+        0x54u8, 0x78u8, 0x01u8, 0x01u8, 0x09u8, 0x00u8, 0xf6u8, 0xffu8,
+        0x00u8, 0x0au8, 0x14u8, 0x1eu8, 0xffu8, 0x28u8, 0x32u8, 0x3cu8,
+        0x80u8, 0x08u8, 0xc2u8, 0x02u8, 0x52u8, 0x4eu8, 0x42u8, 0x84u8,
+        0x2bu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x49u8, 0x45u8, 0x4eu8,
+        0x44u8, 0xaeu8, 0x42u8, 0x60u8, 0x82u8,
+    ])
+    png
+}
+
+priv fn save_sample_slot(
+    dir: str,
+    slot_id: u32,
+    name: str,
+    frame: u64,
+    with_preview: bool,
+) needs { std.sys.Fs } {
+    let meta: desktop_saves.SaveMetadata = sample_meta(slot_id, name, frame)
+    meta.state_len = 12u64
+    let preview: Option<desktop_saves.SavePreview> = if with_preview {
+        .Some(desktop_saves.SavePreview {
+            width: 2u32
+            height: 1u32
+            png: sample_png_bytes()
+        })
+    } else {
+        .None
+    }
+    match desktop_saves.save_slot(dir, desktop_saves.SaveEnvelope {
+        meta: meta
+        state: sample_state_bytes()
+        preview: preview
+    }) {
+        .Ok(()) => {}
+        .Err(_) => assert false
+    }
+}
+
+test "refresh saves from dir loads v1 and v2 slot metadata and previews" {
+    provide { std.sys.MemFs } {
+        save_sample_slot("/saves", 1u32, "plain", 10u64, false)
+        save_sample_slot("/saves", 4u32, "with-preview", 20u64, true)
+        let s = HubState { screen: .Saves, selected_save: 7u64 }
+        refresh_saves_from_dir(mut s, "/saves")
+        assert s.saves.len() == 2u64
+        assert s.selected_save == 1u64
+        let saw_v1: bool = false
+        let saw_v2: bool = false
+        for i in 0u64..s.saves.len() {
+            if s.saves[i].slot_id == 1u32 {
+                saw_v1 = true
+                assert s.saves[i].name == "plain" && s.saves[i].used
+                assert s.saves[i].frame == 10u64
+                assert !s.saves[i].has_preview
+                assert s.saves[i].preview_width == 0u32 && s.saves[i].preview_height == 0u32
+                assert s.saves[i].preview_bytes == 0u64 && s.saves[i].preview_hash == 0u64
+            } else if s.saves[i].slot_id == 4u32 {
+                saw_v2 = true
+                assert s.saves[i].name == "with-preview" && s.saves[i].used
+                assert s.saves[i].frame == 20u64
+                assert s.saves[i].has_preview
+                assert s.saves[i].preview_width == 2u32 && s.saves[i].preview_height == 1u32
+                let png: Vec<u8> = sample_png_bytes()
+                assert s.saves[i].preview_bytes == png.len()
+                assert s.saves[i].preview_hash == desktop_saves.preview_hash(png.view_of())
+            }
+        }
+        assert saw_v1 && saw_v2
+    }
+}
+
+test "refresh saves from dir handles missing directory and clears slots" {
+    provide { std.sys.MemFs } {
+        let s = HubState { screen: .Saves, saves: sample_saves(), selected_save: 2u64 }
+        refresh_saves_from_dir(mut s, "/no-saves")
+        assert s.saves.len() == 0u64
+        assert s.selected_save == 0u64
+    }
+}
+
+test "load save preview dims decodes v2 preview and rejects v1 slot" {
+    provide { std.sys.MemFs } {
+        save_sample_slot("/saves", 1u32, "plain", 10u64, false)
+        save_sample_slot("/saves", 2u32, "preview", 20u64, true)
+        match load_save_preview_dims("/saves", 2u32) {
+            .Ok(dims) => {
+                let (w, h) = dims
+                assert w == 2u32 && h == 1u32
+            }
+            .Err(_) => assert false
+        }
+        assert load_save_preview_dims("/saves", 1u32).is_err()
+        assert load_save_preview_dims("/saves", 99u32).is_err()
+    }
+}
+
+priv fn a11y_speak(w: ui.Scene<Msg>, id: ui.Id) -> str {
+    w.a11y.speak(id)
+}
+
+priv fn a11y_has_label(w: ui.Scene<Msg>, want: str) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    for n in nodes {
+        let at: u64 = n.label_at.to_u64()
+        let len: u64 = n.label_len.to_u64()
+        if at <= bytes.len() && len <= bytes.len() - at {
+            if std.text.from_utf8_lossy(bytes[at..at + len]) == want {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn mix_hash(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x100000001B3u64)
+}
+
+priv fn hash_bytes_u64(h: u64, bytes: [u8]) -> u64 {
+    let out: u64 = h
+    for b in bytes {
+        out = mix_hash(out, b.to_u64())
+    }
+    out
+}
+
+priv fn frame_digest(w: ui.Scene<Msg>, sh: ui.Window) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    h = hash_bytes_u64(h, frame_text_buf(w, sh))
+    h = mix_hash(h, sh.core.fb.quads.len())
+    h = mix_hash(h, sh.core.fb.tris.len())
+    h = mix_hash(h, sh.core.fb.runs.len())
+    h = mix_hash(h, sh.core.fb.glyphs.len())
+    h = mix_hash(h, sh.core.fb.icons.len())
+    h = mix_hash(h, sh.core.fb.strokes.len())
+    h = mix_hash(h, sh.core.fb.images.len())
+    h = mix_hash(h, sh.core.fb.clips.len())
+    for q in sh.core.fb.quads {
+        let r: [f32; 4] = std.simd.f32x4.to_array(q.rect)
+        let c: [f32; 4] = std.simd.f32x4.to_array(q.clip)
+        let f: [f16; 4] = std.simd.f16x4.to_array(q.fill)
+        for i in 0..4u64 {
+            h = mix_hash(h, r[i].to_bits().to_u64())
+            h = mix_hash(h, c[i].to_bits().to_u64())
+            h = mix_hash(h, f[i].to_f32().to_bits().to_u64())
+        }
+        h = mix_hash(h, q.kind.to_u64())
+        h = mix_hash(h, q.flags.to_u64())
+    }
+    for run in sh.core.fb.runs {
+        let r: [f32; 4] = std.simd.f32x4.to_array(run.rect)
+        for i in 0..4u64 {
+            h = mix_hash(h, r[i].to_bits().to_u64())
+        }
+        h = mix_hash(h, run.byte_off.to_u64())
+        h = mix_hash(h, run.byte_len.to_u64())
+        h = mix_hash(h, run.size_milli.to_u64())
+        h = mix_hash(h, run.face.to_u64())
+        h = mix_hash(h, run.align.to_u64())
+        for i in 0..4u64 { h = mix_hash(h, run.rgba[i].to_u64()) }
+    }
+    h
+}
+
+test "a11y helpers expose stable screen titles labels values and selection flags" {
+    assert screen_a11y_title(.Hub) == "Dust Start Hub"
+    assert screen_a11y_title(.Settings) == "Settings"
+    assert screen_a11y_title(.Saves) == "Savestates"
+    assert screen_a11y_hint(.Hub).contains("Enter")
+    assert screen_a11y_hint(.Settings).contains("setting")
+    assert screen_a11y_hint(.Saves).contains("slot")
+    assert selection_flags(false) == ui.SELECTABLE
+    assert selection_flags(true) == (ui.SELECTABLE | ui.SELECTED)
+    assert selection_next(0u64, 3u64, -1i64) == 2u64
+    assert selection_next(2u64, 3u64, 1i64) == 0u64
+    assert selection_next(1u64, 0u64, 1i64) == 0u64
+
+    let views: Vec<RecentRomView> = recent_entries_to_view(sample_recent_models())
+    assert recent_row_a11y_label(views[0u64]) == "Chrono Trigger, DS"
+    assert recent_row_a11y_value(views[0u64]) == "3 plays, 33554432 B, DS ABCE v2, Digest 1122334455667788, Last played 100"
+
+    let slots: Vec<SaveSlot> = save_slots_from_slot_infos(sample_slot_infos_for_a11y())
+    assert save_slot_a11y_label(slots[0u64]) == "quicksave"
+    assert save_slot_a11y_value(slots[0u64]) == "Used, DUSTTEST, Preview 256x192"
+    assert save_slot_a11y_value(slots[1u64]) == "Used, DUSTTEST"
+
+    let fw_rows: Vec<FirmwareFileRow> = firmware_view_from_set(firmware_set_all_found(), "/fw").rows
+    assert firmware_row_a11y_label(fw_rows[0u64]) == "BIOS7"
+    assert firmware_row_a11y_value(fw_rows[0u64]) == "Found, 16384 of 16384 bytes"
+
+    let debug_state = HubState {
+        debug_open: true
+        debug_data: sample_debug_data()
+        debug_category: 1u64
+    }
+    assert debug_detail_a11y_value(debug_state) == "Rows 0..8 of 24"
+}
+
+priv fn sample_slot_infos_for_a11y() -> Vec<desktop_saves.SlotInfo> {
+    let infos: Vec<desktop_saves.SlotInfo> = []
+    infos.push(sample_slot_info(0u32, "quicksave", true))
+    infos.push(sample_slot_info(1u32, "slot-1", false))
+    infos
+}
+
+test "start hub exposes accessible screen title headings recents and actions" {
+    let s = HubState { recents: sample_recents(), selected_recent: 1u64 }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let root_id = ui.key("root")
+    assert a11y_speak(w, root_id).contains("Dust Start Hub")
+    assert a11y_speak(w, root_id.child("header").child("title")).contains("Dust")
+    assert a11y_speak(w, root_id.child("header").child("title")).contains("heading")
+    let row1 = root_id.child("recents").index(1u64)
+    assert a11y_speak(w, row1).contains("HeartGold.nds")
+    assert a11y_speak(w, row1).contains("button")
+    assert a11y_speak(w, row1).contains("selected")
+    assert a11y_speak(w, root_id.child("actions").child("launch")).contains("Launch selected ROM")
+    assert a11y_speak(w, root_id.child("actions").child("remove")) == ""
+    assert a11y_speak(w, root_id.child("actions").child("settings")).contains("Open settings")
+    assert a11y_speak(w, root_id.child("actions").child("debug")).contains("Open debug views")
+    assert w.a11y.update.nodes.len() > 0u64
+}
+
+test "start hub real recents expose metadata values and update selected state" {
+    let s = HubState { recent_entries: sample_recent_models(), selected_recent: 0u64 }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let row0 = ui.key("root").child("recents").index(0u64)
+    let row1 = ui.key("root").child("recents").index(1u64)
+    assert a11y_speak(w, row0).contains("Chrono Trigger, DS")
+    assert a11y_speak(w, row0).contains("3 plays")
+    assert a11y_speak(w, row0).contains("selected")
+    assert a11y_speak(w, row1).contains("HeartGold, DS")
+    assert !a11y_speak(w, row1).contains("selected")
+    assert a11y_has_label(w, "Chrono Trigger, DS")
+    assert a11y_has_label(w, "Scan ROM library")
+
+    w.input_with(mut s, .Key { key: .Down }, draw, on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert a11y_speak(w, row0).contains("Chrono Trigger, DS")
+    assert !a11y_speak(w, row0).contains("selected")
+    assert a11y_speak(w, row1).contains("HeartGold, DS")
+    assert a11y_speak(w, row1).contains("selected")
+    assert w.a11y.update.nodes.len() > 0u64
+}
+
+test "start hub library status and errors emit live accessible labels" {
+    let s = HubState {
+        recent_entries: sample_recent_models()
+        library_scanned: true
+        library_summary: "3 ROMs, 1 skipped, 1 errors"
+        library_error: "failed to stat bad.nds"
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let status_id = ui.key("root").child("header").child("library_status")
+    let err_id = ui.key("root").child("header").child("library_error")
+    assert a11y_speak(w, status_id).contains("3 ROMs, 1 skipped, 1 errors")
+    assert a11y_speak(w, err_id).contains("failed to stat bad.nds")
+    let live_marks: u64 = 0u64
+    for mk in w.slab.v.decl.marks {
+        if mk.extra == ui.engine.MARK_LIVE_POLITE { live_marks += 1u64 }
+    }
+    assert live_marks >= 2u64
+}
+
+test "settings screen exposes switch semantics headings values and toggles" {
+    let cfg: desktop_config.Config = desktop_config.Config.default()
+    cfg.paths.rom_dir = "roms/alt"
+    cfg.ui.scale = 3u8
+    let s = HubState {
+        screen: .Settings
+        config: cfg
+        settings: settings_from_config(cfg, true)
+        selected_setting: 0u64
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let root_id = ui.key("root")
+    assert a11y_speak(w, root_id).contains("Settings")
+    assert a11y_speak(w, root_id.child("header").child("title")).contains("heading")
+    assert a11y_speak(w, root_id.child("display").child("heading")).contains("Display")
+    assert a11y_speak(w, root_id.child("display").child("heading")).contains("heading")
+    let scale_id = root_id.child("display").child("scale")
+    let vsync_id = root_id.child("display").child("vsync")
+    let ui_scale_id = root_id.child("main").child("left").child("ui").child("ui_scale")
+    let rom_id = root_id.child("main").child("right").child("paths").child("rom_dir")
+    assert a11y_speak(w, scale_id).contains("Integer scale")
+    assert a11y_speak(w, scale_id).contains("switch")
+    assert a11y_speak(w, scale_id).contains("On")
+    assert a11y_speak(w, scale_id).contains("selected")
+    assert a11y_speak(w, vsync_id).contains("VSync")
+    assert a11y_speak(w, vsync_id).contains("switch")
+    assert a11y_speak(w, vsync_id).contains("On")
+    assert a11y_speak(w, ui_scale_id).contains("UI scale")
+    assert a11y_speak(w, ui_scale_id).contains("3x")
+    assert a11y_speak(w, rom_id).contains("ROMs")
+    assert a11y_speak(w, rom_id).contains("roms/alt")
+    assert a11y_speak(w, root_id.child("actions").child("back")).contains("Back to Start Hub")
+
+    w.input_with(mut s, .Activate { id: vsync_id }, draw, on)
+    assert !s.settings.vsync
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert a11y_speak(w, vsync_id).contains("Off")
+    assert w.a11y.update.nodes.len() > 0u64
+}
+
+test "settings focus selection exposes selected value on moved row" {
+    let s = HubState { screen: .Settings }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let scale_id = ui.key("root").child("display").child("scale")
+    let vsync_id = ui.key("root").child("display").child("vsync")
+    w.input_with(mut s, .Key { key: .Down }, draw, on)
+    assert s.selected_setting == 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !a11y_speak(w, scale_id).contains("selected")
+    assert a11y_speak(w, vsync_id).contains("selected")
+    assert a11y_speak(w, vsync_id).contains("On")
+}
+
+test "saves screen exposes accessible slot rows preview values and actions" {
+    let infos: Vec<desktop_saves.SlotInfo> = sample_slot_infos_for_a11y()
+    let s = HubState {
+        screen: .Saves
+        saves: save_slots_from_slot_infos(infos)
+        selected_save: 0u64
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let root_id = ui.key("root")
+    assert a11y_speak(w, root_id).contains("Savestates")
+    assert a11y_speak(w, root_id.child("header").child("title")).contains("heading")
+    let slot0 = root_id.child("slots").index(0u64)
+    let slot1 = root_id.child("slots").index(1u64)
+    assert a11y_speak(w, slot0).contains("quicksave")
+    assert a11y_speak(w, slot0).contains("Used, DUSTTEST, Preview 256x192")
+    assert a11y_speak(w, slot0).contains("selected")
+    assert a11y_speak(w, slot1).contains("slot-1")
+    assert !a11y_speak(w, slot1).contains("selected")
+    let preview_id = root_id.child("preview")
+    assert a11y_speak(w, preview_id).contains("Selected save preview")
+    assert a11y_speak(w, preview_id).contains("256x192")
+    assert a11y_speak(w, root_id.child("actions").child("save")).contains("Save to selected slot")
+    assert a11y_speak(w, root_id.child("actions").child("load")).contains("Load selected slot")
+    assert a11y_speak(w, root_id.child("actions").child("delete")).contains("Delete selected slot")
+    assert a11y_speak(w, root_id.child("actions").child("back")).contains("Back to Start Hub")
+}
+
+test "saves selection updates selected flags preview value and disabled action state" {
+    let infos: Vec<desktop_saves.SlotInfo> = sample_slot_infos_for_a11y()
+    let saves = save_slots_from_slot_infos(infos)
+    saves[1u64].used = false
+    saves[1u64].summary = "Empty"
+    let s = HubState { screen: .Saves, saves: saves, selected_save: 0u64 }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let slot0 = ui.key("root").child("slots").index(0u64)
+    let slot1 = ui.key("root").child("slots").index(1u64)
+    let load_id = ui.key("root").child("actions").child("load")
+    assert a11y_speak(w, load_id).contains("Load selected slot")
+    assert !a11y_speak(w, load_id).contains("dimmed")
+    w.input_with(mut s, .Activate { id: slot1 }, draw, on)
+    assert s.selected_save == 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !a11y_speak(w, slot0).contains("selected")
+    assert a11y_speak(w, slot1).contains("selected")
+    assert a11y_speak(w, slot1).contains("Empty")
+    assert a11y_speak(w, ui.key("root").child("preview")).contains("No preview")
+    assert a11y_speak(w, load_id).contains("dimmed")
+}
+
+test "debug screen exposes accessible categories detail values and action labels" {
+    let s = HubState {
+        debug_open: true
+        debug_data: sample_debug_data()
+        debug_category: 1u64
+        debug_scroll: 2u64
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let root_id = ui.key("root")
+    assert a11y_speak(w, root_id).contains("Debug")
+    assert a11y_speak(w, root_id.child("header").child("title")).contains("heading")
+    let cat0 = root_id.child("body").child("categories").index(0u64)
+    let cat1 = root_id.child("body").child("categories").index(1u64)
+    assert a11y_speak(w, cat0).contains("CPU ARM9/ARM7")
+    assert !a11y_speak(w, cat0).contains("selected")
+    assert a11y_speak(w, cat1).contains("Memory Hex")
+    assert a11y_speak(w, cat1).contains("selected")
+    let detail = root_id.child("body").child("detail")
+    assert a11y_speak(w, detail).contains("Debug view: Memory Hex")
+    assert a11y_speak(w, detail).contains("Rows 2..10 of 24")
+    assert a11y_speak(w, root_id.child("body").child("categories").child("heading")).contains("heading")
+    assert a11y_speak(w, root_id.child("actions").child("scroll_down")).contains("Scroll down")
+    assert a11y_speak(w, root_id.child("actions").child("page_up")).contains("Page up")
+    assert a11y_speak(w, root_id.child("actions").child("back")).contains("Back to Start Hub")
+
+    w.input_with(mut s, .Key { key: .Down }, draw, on)
+    assert s.debug_category == 2u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !a11y_speak(w, cat1).contains("selected")
+    assert a11y_speak(w, root_id.child("body").child("categories").index(2u64)).contains("selected")
+    assert a11y_speak(w, detail).contains("Debug view: ROM Info")
+    assert a11y_speak(w, detail).contains("ROM Info")
+    assert w.a11y.update.nodes.len() > 0u64
+}
+
+test "firmware screen exposes accessible status rows actions and errors" {
+    let set: desktop_firmware.FirmwareSet = desktop_firmware.FirmwareSet.empty()
+    set.found_bios7 = true
+    set.bios7_size = desktop_firmware.BIOS7_SIZE
+    set.bios7_hash = 0x1111_2222_3333_4444u64
+    set.bios7_path = "/fw/bios7.bin"
+    let s = HubState {
+        firmware_open: true
+        firmware_view: firmware_view_from_set(set, "/fw")
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let root_id = ui.key("root")
+    assert a11y_speak(w, root_id).contains("Firmware")
+    assert a11y_speak(w, root_id.child("header").child("title")).contains("heading")
+    assert a11y_speak(w, root_id.child("overview").child("status")).contains("Partial")
+    let row0 = root_id.child("files").index(0u64)
+    let row1 = root_id.child("files").index(1u64)
+    assert a11y_speak(w, row0).contains("BIOS7")
+    assert a11y_speak(w, row0).contains("Found, 16384 of 16384 bytes")
+    assert a11y_speak(w, row1).contains("BIOS9")
+    assert a11y_speak(w, row1).contains("Missing")
+    assert a11y_speak(w, root_id.child("actions").child("refresh")).contains("Refresh firmware status")
+    assert a11y_speak(w, root_id.child("actions").child("rescan")).contains("Rescan firmware files")
+    assert a11y_speak(w, root_id.child("actions").child("back")).contains("Back to previous screen")
+
+    let err_state = HubState {
+        firmware_open: true
+        firmware_view: firmware_error_view("/no-fw", "failed to stat firmware directory: /no-fw")
+    }
+    let w2 = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w2.step_with(err_state, mut sh2, ui.OutlineText {}, draw)
+    assert a11y_speak(w2, ui.key("root").child("files").child("error")).contains("failed to stat firmware directory")
+    let live_marks: u64 = 0u64
+    for mk in w2.slab.v.decl.marks {
+        if mk.extra == ui.engine.MARK_LIVE_POLITE { live_marks += 1u64 }
+    }
+    assert live_marks >= 1u64
+}
+
+test "hub interactive controls keep unique ids and non-empty labels across screens" {
+    let cases: Vec<(str, HubState)> = []
+    cases.push(("hub", HubState { recents: sample_recents() }))
+    cases.push(("settings", HubState { screen: .Settings }))
+    cases.push(("saves", HubState { screen: .Saves, saves: sample_saves() }))
+    cases.push(("debug", HubState { debug_open: true, debug_data: sample_debug_data() }))
+    cases.push(("firmware", HubState { firmware_open: true, firmware_view: firmware_view_from_set(firmware_set_all_found(), "/fw") }))
+    for pair in cases {
+        let (name, state) = pair
+        let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+        let nodes: Vec<ui.engine.A11yNode> = []
+        let removed: Vec<u64> = []
+        let bytes: Vec<u8> = []
+        let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+        assert nodes.len() > 0u64
+        for i in 0..nodes.len() {
+            let n = nodes[i]
+            for j in 0..i {
+                assert nodes[j].id != n.id
+            }
+            let role = n.role
+            if role == ui.engine.Role.Button.raw() || role == ui.engine.Role.Switch.raw()
+                || role == ui.engine.Role.Heading.raw() || role == ui.engine.Role.ListItem.raw()
+            {
+                assert n.label_len > 0u32
+                let at: u64 = n.label_at.to_u64()
+                let len: u64 = n.label_len.to_u64()
+                assert at <= bytes.len() && len <= bytes.len() - at
+            }
+        }
+        let _ = name
+    }
+}
+
+test "hub render snapshot digest is deterministic across screens and frames" {
+    let cases: Vec<HubState> = []
+    cases.push(HubState { recents: sample_recents() })
+    cases.push(HubState { screen: .Settings })
+    cases.push(HubState { screen: .Saves, saves: sample_saves() })
+    cases.push(HubState { debug_open: true, debug_data: sample_debug_data(), debug_category: 1u64 })
+    cases.push(HubState { firmware_open: true, firmware_view: firmware_view_from_set(firmware_set_all_found(), "/fw") })
+    for state in cases {
+        let w1 = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh1 = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w1.step_with(state, mut sh1, ui.OutlineText {}, draw)
+        let d1: u64 = frame_digest(w1, sh1)
+        let _ = w1.step_with(state, mut sh1, ui.OutlineText {}, draw)
+        let d1_again: u64 = frame_digest(w1, sh1)
+        assert d1 != 0u64 && d1 == d1_again
+
+        let w2 = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+        let sh2 = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w2.step_with(state, mut sh2, ui.OutlineText {}, draw)
+        let d2: u64 = frame_digest(w2, sh2)
+        assert d1 == d2
+    }
+}
+
+test "hub light and dark theme snapshots are deterministic and distinct" {
+    let state = HubState { recents: sample_recents() }
+    let wd1 = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sd1 = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = wd1.step_with(state, mut sd1, ui.OutlineText {}, draw)
+    let dark1: u64 = frame_digest(wd1, sd1)
+    let wd2 = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sd2 = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = wd2.step_with(state, mut sd2, ui.OutlineText {}, draw)
+    assert frame_digest(wd2, sd2) == dark1
+
+    let light_state = HubState {
+        recents: sample_recents()
+        settings: SettingsModel { dark_theme: false }
+    }
+    let wl1 = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sl1 = ui.Window.headless(ui.tokens.Theme.Light)
+    let _ = wl1.step_with(light_state, mut sl1, ui.OutlineText {}, draw)
+    let light1: u64 = frame_digest(wl1, sl1)
+    let wl2 = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sl2 = ui.Window.headless(ui.tokens.Theme.Light)
+    let _ = wl2.step_with(light_state, mut sl2, ui.OutlineText {}, draw)
+    assert frame_digest(wl2, sl2) == light1
+    assert light1 != dark1
+}
+
+priv fn sample_log_entry(
+    level: desktop_log.LogLevel,
+    tag: str,
+    message: str,
+    timestamp: u64,
+) -> desktop_log.LogEntry {
+    desktop_log.LogEntry {
+        level: level
+        tag: tag.clone()
+        message: message.clone()
+        timestamp: timestamp
+    }
+}
+
+priv fn sample_log_level(i: u64) -> desktop_log.LogLevel {
+    match i % 5u64 {
+        0u64 => .Trace
+        1u64 => .Debug
+        2u64 => .Info
+        3u64 => .Warn
+        _ => .Error
+    }
+}
+
+priv fn sample_log_tag(i: u64) -> str {
+    match i % 4u64 {
+        0u64 => "ui"
+        1u64 => "net"
+        2u64 => "audio"
+        _ => "saves"
+    }
+}
+
+priv fn sample_log_state(count: u64) -> HubState {
+    let s = HubState {}
+    let i: u64 = 0u64
+    while i < count {
+        let msg: str = if i == 4u64 || i == 9u64 {
+            "needle event ${i}"
+        } else {
+            "event ${i}"
+        }
+        let _ = log_push(mut s, sample_log_entry(sample_log_level(i), sample_log_tag(i), msg, i))
+        i = i + 1u64
+    }
+    s
+}
+
+test "log overlay opens closes and keeps legacy screens intact" {
+    let s = HubState { recents: sample_recents() }
+    assert !s.log_open
+    assert s.last_log_action is .None
+    assert s.log_viewer.total_count() == 0u64
+    assert s.log_viewer.page_size == LOG_VISIBLE_ROWS
+
+    step_msg(mut s, .Hub(.OpenLog))
+    assert s.log_open && !s.debug_open && !s.firmware_open
+    assert s.screen is .Hub
+    assert s.last_hub_action is .Some(.OpenLog)
+    assert s.last_log_action is .None
+
+    step_msg(mut s, .Log(.Close))
+    assert !s.log_open
+    assert s.last_log_action is .Some(.Close)
+
+    step_msg(mut s, .Hub(.OpenDebug))
+    assert s.debug_open && !s.log_open
+    step_msg(mut s, .Hub(.OpenLog))
+    assert s.log_open && !s.debug_open
+    step_msg(mut s, .Hub(.OpenFirmware))
+    assert s.firmware_open && !s.log_open
+    step_msg(mut s, .Log(.Open))
+    assert s.log_open && !s.firmware_open
+    assert s.last_log_action is .Some(.Open)
+    step_msg(mut s, .Settings(.OpenFirmware))
+    assert s.firmware_open && !s.log_open
+}
+
+test "log level filter cycles levels updates counts and summary" {
+    let s = sample_log_state(12u64)
+    assert s.log_viewer.row_count() == 12u64
+    assert s.log_viewer.summary() == "12 shown / 12 total, level >= TRACE"
+
+    step_msg(mut s, .Log(.LevelNext))
+    assert s.log_viewer.min_level is desktop_log.LogLevel.Debug
+    assert s.log_viewer.matched_count() == 9u64
+    assert s.log_viewer.total_count() == 12u64
+    assert s.last_log_action is .Some(.LevelNext)
+
+    step_msg(mut s, .Log(.LevelNext))
+    assert s.log_viewer.min_level is desktop_log.LogLevel.Info
+    assert s.log_viewer.matched_count() == 6u64
+    step_msg(mut s, .Log(.LevelNext))
+    assert s.log_viewer.min_level is desktop_log.LogLevel.Warn
+    assert s.log_viewer.matched_count() == 4u64
+    step_msg(mut s, .Log(.LevelNext))
+    assert s.log_viewer.min_level is desktop_log.LogLevel.Error
+    assert s.log_viewer.matched_count() == 2u64
+    let err_counts: desktop_log.LogCounts = s.log_viewer.counts()
+    assert err_counts.error == 2u64 && err_counts.total() == 2u64
+    step_msg(mut s, .Log(.LevelNext))
+    assert s.log_viewer.min_level is desktop_log.LogLevel.Trace
+    assert s.log_viewer.matched_count() == 12u64
+
+    step_msg(mut s, .Log(.LevelPrev))
+    assert s.log_viewer.min_level is desktop_log.LogLevel.Error
+    assert s.last_log_action is .Some(.LevelPrev)
+    step_msg(mut s, .Log(.LevelPrev))
+    assert s.log_viewer.min_level is desktop_log.LogLevel.Warn
+    assert s.log_viewer.matched_count() == 4u64
+    assert s.log_viewer.summary() == "4 shown / 12 total, level >= WARN"
+
+    assert log_level_cycle(.Trace, -1i64) is desktop_log.LogLevel.Error
+    assert log_level_cycle(.Error, 1i64) is desktop_log.LogLevel.Trace
+    assert log_level_cycle(.Info, 1i64) is desktop_log.LogLevel.Warn
+}
+
+test "log viewer navigation scrolls pages and clamps bounds" {
+    let s = sample_log_state(25u64)
+    assert s.log_viewer.page_size == 10u64
+    assert s.log_viewer.visible_count() == 10u64
+
+    step_msg(mut s, .Log(.ScrollDown))
+    assert s.log_viewer.first == 1u64
+    assert s.last_log_action is .Some(.ScrollDown)
+    step_msg(mut s, .Log(.ScrollUp))
+    assert s.log_viewer.first == 0u64
+    assert s.last_log_action is .Some(.ScrollUp)
+    step_msg(mut s, .Log(.ScrollUp))
+    assert s.log_viewer.first == 0u64
+
+    step_msg(mut s, .Log(.PageDown))
+    assert s.log_viewer.first == 10u64
+    assert s.last_log_action is .Some(.PageDown)
+    step_msg(mut s, .Log(.PageDown))
+    assert s.log_viewer.first == 15u64
+    step_msg(mut s, .Log(.PageDown))
+    assert s.log_viewer.first == 15u64
+    step_msg(mut s, .Log(.ScrollUp))
+    assert s.log_viewer.first == 14u64
+    step_msg(mut s, .Log(.PageUp))
+    assert s.log_viewer.first == 4u64
+    assert s.last_log_action is .Some(.PageUp)
+
+    step_msg(mut s, .Log(.Home))
+    assert s.log_viewer.first == 0u64 && s.log_viewer.selected == 0u64
+    assert s.last_log_action is .Some(.Home)
+    step_msg(mut s, .Log(.End))
+    assert s.log_viewer.first == 15u64 && s.log_viewer.selected == 24u64
+    assert s.log_viewer.visible_count() == 10u64
+    assert s.last_log_action is .Some(.End)
+    step_msg(mut s, .Log(.PageUp))
+    assert s.log_viewer.first == 5u64
+    step_msg(mut s, .Log(.ScrollDown))
+    assert s.log_viewer.first == 6u64
+    step_msg(mut s, .Log(.Home))
+    assert s.log_viewer.first == 0u64 && s.log_viewer.selected == 0u64
+    step_msg(mut s, .Log(.ScrollUp))
+    assert s.log_viewer.first == 0u64
+    step_msg(mut s, .Log(.PageUp))
+    assert s.log_viewer.first == 0u64
+}
+
+test "log selection moves highlights and keeps selected row visible" {
+    let s = sample_log_state(25u64)
+    s.log_open = true
+    step_msg(mut s, .Log(.Select(12u64)))
+    assert s.log_viewer.selected == 12u64
+    assert s.log_viewer.first == 3u64
+    assert s.last_log_action is .Some(.Select(12u64))
+    assert s.log_viewer.row_text(12u64) == "> [INFO] ui: event 12"
+    assert s.log_viewer.row_text(11u64).starts_with("  ")
+
+    step_msg(mut s, .Log(.Next))
+    assert s.log_viewer.selected == 13u64 && s.log_viewer.first == 4u64
+    assert s.last_log_action is .Some(.Next)
+    step_msg(mut s, .Log(.Prev))
+    assert s.log_viewer.selected == 12u64 && s.log_viewer.first == 4u64
+    assert s.last_log_action is .Some(.Prev)
+
+    step_msg(mut s, .Move(1i64))
+    assert s.log_viewer.selected == 13u64
+    assert s.last_log_action is .None
+    step_msg(mut s, .Move(-1i64))
+    assert s.log_viewer.selected == 12u64
+    step_msg(mut s, .Move(0i64))
+    assert s.log_viewer.selected == 12u64
+
+    step_msg(mut s, .Log(.Select(99u64)))
+    assert s.log_viewer.selected == 24u64 && s.log_viewer.first == 15u64
+    step_msg(mut s, .Log(.Next))
+    assert s.log_viewer.selected == 24u64
+    step_msg(mut s, .Log(.Select(0u64)))
+    assert s.log_viewer.selected == 0u64 && s.log_viewer.first == 0u64
+    step_msg(mut s, .Log(.Prev))
+    assert s.log_viewer.selected == 0u64
+    assert s.log_viewer.selected_line() == "[TRACE] ui: event 0"
+}
+
+test "log search filters query edits and clears" {
+    let s = sample_log_state(12u64)
+    step_msg(mut s, .Log(.SearchAppend("nee")))
+    assert s.log_viewer.query == "nee"
+    assert s.log_viewer.matched_count() == 2u64
+    assert s.last_log_action is .Some(.SearchAppend("nee"))
+    let hits: Vec<desktop_log.LogEntry> = s.log_viewer.matched_entries()
+    assert hits[0u64].message == "needle event 4"
+    assert hits[1u64].message == "needle event 9"
+
+    step_msg(mut s, .Log(.SearchAppend("dle")))
+    assert s.log_viewer.query == "needle"
+    assert s.log_viewer.matched_count() == 2u64
+    step_msg(mut s, .Log(.SearchBackspace))
+    assert s.log_viewer.query == "needl"
+    assert s.log_viewer.matched_count() == 2u64
+    assert s.last_log_action is .Some(.SearchBackspace)
+
+    step_msg(mut s, .Log(.SetSearch("event 1")))
+    assert s.log_viewer.query == "event 1"
+    assert s.log_viewer.matched_count() == 3u64
+    assert s.last_log_action is .Some(.SetSearch("event 1"))
+    step_msg(mut s, .Log(.SetSearch("missing")))
+    assert s.log_viewer.matched_count() == 0u64
+    assert s.log_viewer.row_count() == 0u64
+    assert s.log_viewer.visible_count() == 0u64
+    assert s.log_viewer.summary() == "0 shown / 12 total, level >= TRACE"
+
+    step_msg(mut s, .Log(.ClearSearch))
+    assert s.log_viewer.query == ""
+    assert s.log_viewer.matched_count() == 12u64
+    assert s.log_viewer.selected == 0u64 && s.log_viewer.first == 0u64
+    assert s.last_log_action is .Some(.ClearSearch)
+}
+
+test "log clear resets buffer selection scroll and empty state" {
+    let s = sample_log_state(12u64)
+    s.log_open = true
+    step_msg(mut s, .Log(.Select(5u64)))
+    step_msg(mut s, .Log(.Clear))
+    assert s.log_viewer.total_count() == 0u64
+    assert s.log_viewer.matched_count() == 0u64
+    assert s.log_viewer.selected == 0u64 && s.log_viewer.first == 0u64
+    assert s.last_log_action is .Some(.Clear)
+    assert s.log_viewer.summary() == "0 shown / 0 total, level >= TRACE"
+
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "No log entries.")
+    assert frame_has(w, sh, "0 shown / 0 total, level >= TRACE")
+
+    let _ = log_push(mut s, sample_log_entry(.Warn, "net", "after clear", 9u64))
+    assert s.log_viewer.matched_count() == 1u64
+    assert s.log_viewer.row_text(0u64) == "> [WARN] net: after clear"
+}
+
+test "log empty state renders actions and exposes a11y labels" {
+    let s = HubState { log_open: true }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Log")
+    assert frame_has(w, sh, "Runtime log")
+    assert frame_has(w, sh, "Entries")
+    assert frame_has(w, sh, "No log entries.")
+    assert frame_has(w, sh, "Level >= TRACE")
+    assert frame_has(w, sh, "TRACE 0  DEBUG 0  INFO 0  WARN 0  ERROR 0")
+    assert frame_has(w, sh, "0 shown / 0 total, level >= TRACE")
+    assert frame_has(w, sh, "Level -")
+    assert frame_has(w, sh, "Level +")
+    assert frame_has(w, sh, "Clear")
+    assert frame_has(w, sh, "Back")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+
+    let root_id = ui.key("root")
+    assert a11y_speak(w, root_id).contains("Log viewer")
+    assert a11y_speak(w, root_id.child("header").child("title")).contains("heading")
+    assert a11y_speak(w, root_id.child("entries").child("heading")).contains("Entries")
+    assert a11y_speak(w, root_id.child("entries").child("empty")).contains("No log entries.")
+    assert a11y_speak(w, root_id.child("filters").child("level")).contains("Level >= TRACE")
+    assert a11y_speak(w, root_id.child("filters").child("summary")).contains("0 shown / 0 total")
+    assert a11y_speak(w, root_id.child("actions").child("clear")).contains("Clear log entries")
+    assert a11y_speak(w, root_id.child("actions").child("back")).contains("Close log viewer")
+    assert a11y_has_label(w, "Log viewer")
+    assert log_a11y_hint().contains("Escape")
+}
+
+test "log screen renders virtualized rows markers counts filter and a11y" {
+    let s = sample_log_state(12u64)
+    s.log_open = true
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let rows: Vec<desktop_log.LogEntry> = s.log_viewer.matched_entries()
+    let row0_selected: str = desktop_log.format_row(rows[0u64], true)
+    let row1_plain: str = desktop_log.format_row(rows[1u64], false)
+    let row10_plain: str = desktop_log.format_row(rows[10u64], false)
+    assert frame_has(w, sh, row0_selected)
+    assert frame_has(w, sh, row1_plain)
+    assert !frame_has(w, sh, row10_plain)
+    assert frame_has(w, sh, "12 shown / 12 total, level >= TRACE")
+    assert frame_has(w, sh, "TRACE 3  DEBUG 3  INFO 2  WARN 2  ERROR 2")
+    assert frame_has(w, sh, "Level >= TRACE")
+    assert frame_has(w, sh, "Runtime log")
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.images.len() == 0u64
+
+    let root_id = ui.key("root")
+    let r0 = root_id.child("entries").index(0u64)
+    let r1 = root_id.child("entries").index(1u64)
+    assert a11y_speak(w, r0).contains("TRACE ui: event 0")
+    assert a11y_speak(w, r0).contains("Selected")
+    assert a11y_speak(w, r0).contains("selected")
+    assert a11y_speak(w, r1).contains("DEBUG net: event 1")
+    assert a11y_speak(w, r1).contains("Not selected")
+    assert !a11y_speak(w, r1).contains("Selected")
+
+    w.input_with(mut s, .Activate { id: r1 }, draw, on)
+    assert s.log_viewer.selected == 1u64
+    assert s.last_log_action is .Some(.Select(1u64))
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, desktop_log.format_row(rows[1u64], true))
+    assert frame_has(w, sh, desktop_log.format_row(rows[0u64], false))
+
+    w.input_with(mut s, .Key { key: .End }, draw, on)
+    assert s.log_viewer.first == 2u64 && s.log_viewer.selected == 11u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, desktop_log.format_row(rows[11u64], true))
+    assert !frame_has(w, sh, desktop_log.format_row(rows[0u64], false))
+}
+
+test "hub log button and log key bindings drive reducer headlessly" {
+    let s = HubState { recents: sample_recents() }
+    let i: u64 = 0u64
+    while i < 15u64 {
+        let _ = log_push(mut s, sample_log_entry(.Info, "ui", "line ${i}", i))
+        i = i + 1u64
+    }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Start Hub")
+    assert frame_has(w, sh, "Log")
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("log") }, draw, on)
+    assert s.log_open && s.last_hub_action is .Some(.OpenLog)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Runtime log")
+    assert frame_has(w, sh, "15 shown / 15 total, level >= TRACE")
+    assert frame_has(w, sh, "> [INFO] ui: line 0")
+
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("level_next") }, draw, on)
+    assert s.log_viewer.min_level is desktop_log.LogLevel.Debug
+    assert s.last_log_action is .Some(.LevelNext)
+    assert s.log_viewer.matched_count() == 15u64
+    w.input_with(mut s, .Activate { id: ui.key("root").child("actions").child("level_prev") }, draw, on)
+    assert s.log_viewer.min_level is desktop_log.LogLevel.Trace
+    assert s.last_log_action is .Some(.LevelPrev)
+
+    w.input_with(mut s, .Key { key: .Down }, draw, on)
+    assert s.log_viewer.selected == 1u64
+    w.input_with(mut s, .Key { key: .PageDown }, draw, on)
+    assert s.log_viewer.first == 5u64
+    assert s.last_log_action is .Some(.PageDown)
+    w.input_with(mut s, .Key { key: .End }, draw, on)
+    assert s.log_viewer.first == 5u64 && s.log_viewer.selected == 14u64
+    w.input_with(mut s, .Key { key: .Home }, draw, on)
+    assert s.log_viewer.first == 0u64 && s.log_viewer.selected == 0u64
+    assert s.last_log_action is .Some(.Home)
+    w.input_with(mut s, .Key { key: .Escape }, draw, on)
+    assert !s.log_open && s.last_log_action is .Some(.Close)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Start Hub")
+    assert frame_has(w, sh, "Recent ROMs")
+}
+
+test "log a11y helpers expose labels counts levels and selection" {
+    assert log_a11y_title() == "Log viewer"
+    assert log_a11y_hint().contains("Escape")
+    assert log_filter_label(.Warn) == "Level >= WARN"
+    let counts: desktop_log.LogCounts = desktop_log.LogCounts {
+        trace: 1u64
+        debug: 2u64
+        info: 3u64
+        warn: 4u64
+        error: 5u64
+    }
+    assert log_counts_label(counts) == "TRACE 1  DEBUG 2  INFO 3  WARN 4  ERROR 5"
+    let entry: desktop_log.LogEntry = sample_log_entry(.Error, "net", "down", 9u64)
+    assert log_row_a11y_label(entry) == "ERROR net: down"
+    assert log_row_a11y_value(true) == "Selected"
+    assert log_row_a11y_value(false) == "Not selected"
+    assert screen_a11y_title(.Hub) == "Dust Start Hub"
+    assert screen_a11y_title(.Settings) == "Settings"
+    assert screen_a11y_title(.Saves) == "Savestates"
+    assert selection_flags(true) == (ui.SELECTABLE | ui.SELECTED)
+    assert selection_flags(false) == ui.SELECTABLE
+}
+
+test "log push and sync helpers update viewer and refresh state" {
+    let s = HubState {}
+    assert log_push(mut s, sample_log_entry(.Warn, "net", "pushed", 3u64))
+    assert s.log_viewer.total_count() == 1u64
+    assert s.log_viewer.matched_count() == 1u64
+    assert s.log_viewer.matched_entries()[0u64].message == "pushed"
+
+    let buf: desktop_log.LogBuffer = desktop_log.LogBuffer.new(4u64, .Info)
+    assert !buf.push(sample_log_entry(.Debug, "drop", "below min", 1u64))
+    let _ = buf.push(sample_log_entry(.Info, "a", "one", 1u64))
+    let _ = buf.push(sample_log_entry(.Error, "b", "two", 2u64))
+    log_sync_buffer(mut s, move buf)
+    assert s.log_viewer.total_count() == 2u64
+    assert s.log_viewer.matched_count() == 2u64
+    assert s.log_viewer.matched_entries()[1u64].message == "two"
+    step_msg(mut s, .Log(.LevelNext))
+    assert s.log_viewer.matched_count() == 2u64
+    step_msg(mut s, .Log(.LevelNext))
+    assert s.log_viewer.matched_count() == 2u64
+    step_msg(mut s, .Log(.LevelNext))
+    assert s.log_viewer.matched_count() == 1u64
+    assert s.log_viewer.matched_entries()[0u64].message == "two"
+}
+
+test "log search combines with level filter and renders empty no-match state" {
+    let s = sample_log_state(12u64)
+    s.log_open = true
+    step_msg(mut s, .Log(.LevelNext))
+    step_msg(mut s, .Log(.LevelNext))
+    assert s.log_viewer.min_level is desktop_log.LogLevel.Info
+    assert s.log_viewer.matched_count() == 6u64
+    step_msg(mut s, .Log(.SearchAppend("event 2")))
+    assert s.log_viewer.query == "event 2"
+    assert s.log_viewer.matched_count() == 1u64
+
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Search: event 2")
+    assert frame_has(w, sh, "Level >= INFO")
+    assert frame_has(w, sh, "1 shown / 12 total, level >= INFO")
+    assert frame_has(w, sh, "TRACE 0  DEBUG 0  INFO 1  WARN 0  ERROR 0")
+    assert frame_has(w, sh, "> [INFO] audio: event 2")
+
+    step_msg(mut s, .Log(.SetSearch("event 0")))
+    assert s.log_viewer.matched_count() == 0u64
+    assert s.log_open
+    assert s.log_viewer.query == "event 0"
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Search: event 0")
+    assert frame_has(w, sh, "0 shown / 12 total, level >= INFO")
+    assert frame_has(w, sh, "No log entries match the search.")
+    assert a11y_speak(w, ui.key("root").child("entries").child("empty")).contains("No log entries match the search.")
+
+    step_msg(mut s, .Log(.ClearSearch))
+    assert s.log_viewer.matched_count() == 6u64
+    step_msg(mut s, .Log(.LevelPrev))
+    assert s.log_viewer.min_level is desktop_log.LogLevel.Debug
+    assert s.log_viewer.matched_count() == 9u64
+}
+
+priv fn sample_console_recent_entries() -> Vec<desktop_recents.RomEntry> {
+    let out: Vec<desktop_recents.RomEntry> = []
+    let ds = sample_recent_model("/roms/ds.nds", "DS Game", .Ds, 300u64, 4u64)
+    ds.fnv1a = 0xAAAA_0000_0000_0001u64
+    out.push(ds)
+    let ctr = sample_recent_model("/roms/app.3dsx", "CTR Game", .Ctr, 200u64, 2u64)
+    ctr.fnv1a = 0xBBBB_0000_0000_0002u64
+    out.push(ctr)
+    let nx = sample_recent_model("/roms/app.nro", "NX Game", .Nx, 100u64, 1u64)
+    nx.fnv1a = 0xCCCC_0000_0000_0003u64
+    out.push(nx)
+    out
+}
+
+test "recent views expose per-console launch metadata digest and launch console" {
+    let entries: Vec<desktop_recents.RomEntry> = sample_console_recent_entries()
+    let views: Vec<RecentRomView> = recent_entries_to_view(entries.clone())
+    assert views.len() == 3u64
+    assert views[0u64].console == "DS"
+    assert views[0u64].game_code == "ABCE" && views[0u64].version == 2u8
+    assert views[0u64].digest == 0xAAAA_0000_0000_0001u64
+    assert views[0u64].file_size == 0x200_0000u64
+    assert views[0u64].console_kind == .Some(.Ds)
+    assert views[1u64].console_kind == .Some(.Ctr)
+    assert views[2u64].console_kind == .Some(.Nx)
+    assert recent_launch_meta_label(views[0u64]) == "DS ABCE v2"
+    assert recent_launch_meta_label(views[1u64]) == "3DS"
+    assert recent_launch_meta_label(views[2u64]) == "Switch"
+    assert recent_digest_label(views[0u64]) == "Digest aaaa000000000001"
+    assert recent_digest_label(views[2u64]) == "Digest cccc000000000003"
+
+    let s = HubState { recent_entries: entries }
+    assert console_for_rom_path(s, "/roms/app.nro") == .Some(.Nx)
+    assert console_for_rom_path(s, "/other/game.3dsx") == .Some(.Ctr)
+    step_msg(mut s, .Recents(.Launch(2u64)))
+    assert s.last_launch_console == .Some(.Nx)
+    step_msg(mut s, .Recents(.Select(1u64)))
+    assert s.last_launch_console is .None
+    step_msg(mut s, .Activate)
+    assert s.last_launch_console == .Some(.Ctr)
+    step_msg(mut s, .Hub(.LaunchRom("/roms/other.3dsx")))
+    assert s.last_launch_console == .Some(.Ctr)
+    step_msg(mut s, .Hub(.LaunchRom("/roms/game.nds")))
+    assert s.last_launch_console == .Some(.Ds)
+}
+
+test "start hub renders per-console recent digest and launch metadata headlessly" {
+    let s = HubState { recent_entries: sample_console_recent_entries() }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "DS Game")
+    assert frame_has(w, sh, "CTR Game")
+    assert frame_has(w, sh, "NX Game")
+    assert frame_has(w, sh, "DS")
+    assert frame_has(w, sh, "3DS")
+    assert frame_has(w, sh, "Switch")
+    assert frame_has(w, sh, "DS ABCE v2")
+    assert frame_has(w, sh, "Digest aaaa000000000001")
+    assert frame_has(w, sh, "Digest bbbb000000000002")
+    assert frame_has(w, sh, "Digest cccc000000000003")
+    assert sh.core.fb.images.len() == 0u64
+}
+
+test "save slots resolve console from recent rom digest and expose preview a11y" {
+    let entries: Vec<desktop_recents.RomEntry> = sample_console_recent_entries()
+    let meta: desktop_saves.SaveMetadata = sample_meta(2u32, "ctr-checkpoint", 300u64)
+    meta.rom_hash = 0xBBBB_0000_0000_0002u64
+    let info: desktop_saves.SlotInfo = desktop_saves.SlotInfo {
+        meta: meta
+        preview: .Some(desktop_saves.PreviewInfo {
+            width: 400u32
+            height: 240u32
+            png_len: 2048u64
+            png_hash: 0xABCD_0000_0000_1111u64
+        })
+    }
+    let infos: Vec<desktop_saves.SlotInfo> = []
+    infos.push(info)
+    let slots: Vec<SaveSlot> = save_slots_from_slot_infos(infos)
+    assert slots[0u64].console_kind is .None
+    let enriched: Vec<SaveSlot> = save_slots_with_consoles(slots.clone(), entries.clone())
+    assert enriched[0u64].console_kind == .Some(.Ctr)
+    assert save_slot_a11y_value(enriched[0u64]) == "3DS, Used, DUSTTEST, Preview 400x240"
+    assert save_slot_a11y_value_for_console(slots[0u64], .Some(.Ctr)) == "3DS, Used, DUSTTEST, Preview 400x240"
+    assert save_slot_a11y_value(slots[0u64]) == "Used, DUSTTEST, Preview 400x240"
+
+    let s = HubState {
+        screen: .Saves
+        saves: slots
+        recent_entries: entries
+        selected_save: 0u64
+    }
+    assert save_slot_console_kind(s, s.saves[0u64]) == .Some(.Ctr)
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "3DS save")
+    assert frame_has(w, sh, "3DS preview")
+    assert frame_has(w, sh, "Preview 400x240")
+    assert a11y_speak(w, ui.key("root").child("slots").index(0u64)).contains("3DS, Used, DUSTTEST, Preview 400x240")
+    assert sh.core.fb.images.len() == 0u64
+}
+
+priv fn sample_small_fb(w: u32, h: u32, px: u32) -> dust_common.FrameBuffer {
+    let layout: dust_common.ScreenLayout = dust_common.ScreenLayout {
+        top_w: w
+        top_h: h
+        bottom_w: 0u32
+        bottom_h: 0u32
+        screen_count: 1u32
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.new(layout)
+    for y in 0u64..h.to_u64() {
+        for x in 0u64..w.to_u64() {
+            dust_common.FrameBuffer.set_pixel(mut fb, 0u32, x.to_u32(), y.to_u32(), px)
+        }
+    }
+    fb
+}
+
+test "generic save slot with preview writes ctr state and roundtrips console mapping" {
+    provide { std.sys.MemFs } {
+        let state: Vec<u8> = Vec.with_capacity(8u64)
+        state.push_bytes([68u8, 51u8, 68u8, 66u8, 1u8, 0u8, 0u8, 0u8])
+        let fb: dust_common.FrameBuffer = sample_small_fb(8u32, 4u32, 0xFF33_6699u32)
+        let saved: Result<SaveSlot, str> = save_generic_slot_with_preview(
+            "/saves",
+            5u32,
+            "ctr slot",
+            move state,
+            "DUST 3DS",
+            0xBBBB_0000_0000_0002u64,
+            321u64,
+            fb,
+            999u64,
+            4u32,
+        )
+        let slot: SaveSlot = match saved {
+            .Ok(v) => v.clone()
+            .Err(_) => {
+                assert false
+                SaveSlot { index: 0u64, name: "", summary: "", used: false }
+            }
+        }
+        assert slot.slot_id == 5u32 && slot.name == "ctr slot" && slot.used
+        assert slot.title == "DUST 3DS"
+        assert slot.state_len == 8u64 && slot.rom_hash == 0xBBBB_0000_0000_0002u64
+        assert slot.has_preview
+        assert slot.preview_width == 4u32 && slot.preview_height == 2u32
+        assert slot.preview_bytes > 0u64 && slot.preview_hash != 0u64
+        assert slot.console_kind is .None
+
+        let entries: Vec<desktop_recents.RomEntry> = sample_console_recent_entries()
+        let s = HubState {
+            screen: .Saves
+            saves: []
+            recent_entries: entries
+        }
+        refresh_saves_from_dir(mut s, "/saves")
+        assert s.saves.len() == 1u64
+        assert s.saves[0u64].slot_id == 5u32
+        assert s.saves[0u64].console_kind == .Some(.Ctr)
+        assert s.saves[0u64].has_preview && s.saves[0u64].preview_width == 4u32
+        match load_save_preview_dims("/saves", 5u32) {
+            .Ok(dims) => {
+                let (w, h) = dims
+                assert w == 4u32 && h == 2u32
+            }
+            .Err(_) => assert false
+        }
+
+        let bad_state: Vec<u8> = Vec.with_capacity(4u64)
+        bad_state.push_bytes([1u8, 2u8, 3u8, 4u8])
+        let bad_fb: dust_common.FrameBuffer = sample_small_fb(8u32, 4u32, 0xFF33_6699u32)
+        assert save_generic_slot_with_preview(
+            "/saves",
+            10000u32,
+            "bad",
+            move bad_state,
+            "BAD",
+            1u64,
+            0u64,
+            bad_fb,
+            0u64,
+            4u32,
+        ).is_err()
+    }
+}
+
+test "hub debug_supported false ignores OpenDebug and hides debug button" {
+    let s = HubState { recents: sample_recents(), debug_supported: false }
+    step_msg(mut s, .Hub(.OpenDebug))
+    assert !s.debug_open
+    assert s.last_hub_action is .None
+    assert s.screen is .Hub
+
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Start Hub")
+    assert frame_has(w, sh, "Saves")
+    assert !frame_has(w, sh, "Debug")
+    assert w.rect_of(ui.key("root").child("actions").child("debug")) is .None
+    assert w.rect_of(ui.key("root").child("actions").child("saves")) is .Some(_)
+
+    let enabled = HubState { recents: sample_recents() }
+    step_msg(mut enabled, .Hub(.OpenDebug))
+    assert enabled.debug_open && enabled.last_hub_action is .Some(.OpenDebug)
+
+    let console_hub = HubState { recents: sample_recents(), launch_supported: false }
+    step_msg(mut console_hub, .Activate)
+    assert console_hub.last_hub_action is .None
+    step_msg(mut console_hub, .Hub(.LaunchRom("/roms/other.nds")))
+    assert console_hub.last_hub_action is .None
+    let launch_enabled = HubState { recents: sample_recents() }
+    step_msg(mut launch_enabled, .Activate)
+    match launch_enabled.last_hub_action {
+        .Some(.LaunchRom(path)) => assert path == "/roms/chrono.nds"
+        _ => assert false
+    }
+}
+
+
+priv fn expect_hub_action_rect(w: ui.Scene<Msg>, key: str, width: f32, height: f32) {
+    let id = ui.key("root").child("actions").child(key)
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    assert r.w >= 40.0 && r.h >= 24.0
+    assert r.x >= 0.0 && r.y >= 0.0
+    assert r.x + r.w <= width && r.y + r.h <= height
+}
+
+priv fn assert_hub_console_layout(
+    width: f32,
+    height: f32,
+    debug_supported: bool,
+    launch_supported: bool,
+) {
+    let s = HubState {
+        recents: sample_recents()
+        debug_supported: debug_supported
+        launch_supported: launch_supported
+    }
+    let w = ui.Scene.open<Msg>(256u64, width, height)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Dust")
+    assert frame_has(w, sh, "Start Hub")
+    assert frame_has(w, sh, "Recent ROMs")
+    assert frame_has(w, sh, "Chrono Trigger.nds")
+    assert frame_has(w, sh, "Launch")
+    assert frame_has(w, sh, "Scan Library")
+    assert frame_has(w, sh, "Saves")
+    assert frame_has(w, sh, "Settings")
+    assert frame_has(w, sh, "Firmware")
+    assert frame_has(w, sh, "Log")
+    assert frame_has(w, sh, "Quit")
+    if debug_supported {
+        assert frame_has(w, sh, "Debug")
+        expect_hub_action_rect(w, "debug", width, height)
+    } else {
+        assert !frame_has(w, sh, "Debug")
+        assert w.rect_of(ui.key("root").child("actions").child("debug")) is .None
+    }
+    expect_hub_action_rect(w, "launch", width, height)
+    expect_hub_action_rect(w, "saves", width, height)
+    expect_hub_action_rect(w, "settings", width, height)
+    expect_hub_action_rect(w, "firmware", width, height)
+    expect_hub_action_rect(w, "log", width, height)
+    expect_hub_action_rect(w, "quit", width, height)
+    assert sh.core.fb.quads.len() > 0u64
+}
+
+test "hub renders at DS 256x384 with debug and actions reachable" {
+    assert_hub_console_layout(256.0, 384.0, true, true)
+}
+
+test "hub renders at 3DS 400x480 with debug hidden and actions reachable" {
+    assert_hub_console_layout(400.0, 480.0, false, false)
+}
+
+test "hub renders at Switch 1280x720 with debug hidden and actions reachable" {
+    assert_hub_console_layout(1280.0, 720.0, false, false)
+}

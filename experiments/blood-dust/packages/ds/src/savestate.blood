@@ -2173,7 +2173,11 @@ priv fn ds_sv_put_core_payload(mut out: Vec<u8>, c: DsCore) {
 }
 
 @overflow(wrap)
-priv fn ds_sv_get_core_payload(mut r: std.bytes.Reader, mut c: DsCore) -> Result<(), str> {
+priv fn ds_sv_get_core_payload(
+    mut r: std.bytes.Reader,
+    mut c: DsCore,
+    is_full: bool
+) -> Result<(), str> {
     let .Some(frame_count) = r.u64_le() else { return .Err("truncated DS core") }
     let .Some(arm9_entry) = r.u32_le() else { return .Err("truncated DS core") }
     let .Some(arm7_entry) = r.u32_le() else { return .Err("truncated DS core") }
@@ -2215,6 +2219,11 @@ priv fn ds_sv_get_core_payload(mut r: std.bytes.Reader, mut c: DsCore) -> Result
     let tmp_arm7: DsCpu = ds_cpu_new(false, 0u32, 0u32)
     ds_sv_get_cpu(mut r, mut tmp_arm7)?
     let tmp_spu: DsSpu = ds_sv_get_spu(mut r)?
+    // Reject trailing bytes before committing any core field.
+    if r.remaining() != 0u64 {
+        if is_full { return .Err("trailing bytes in DS full savestate") }
+        return .Err("trailing bytes in DS core savestate")
+    }
     c.frame_count = frame_count
     c.arm9_entry = arm9_entry
     c.arm7_entry = arm7_entry
@@ -2262,8 +2271,7 @@ pub fn ds_savestate_save_core(c: DsCore) -> Vec<u8> {
 pub fn ds_savestate_load_core(mut c: DsCore, data: [u8]) -> Result<(), str> {
     let r: std.bytes.Reader = std.bytes.Reader.new(data)
     ds_sv_read_header(mut r, DS_SV_KIND_CORE)?
-    ds_sv_get_core_payload(mut r, mut c)?
-    if r.remaining() != 0u64 { return .Err("trailing bytes in DS core savestate") }
+    ds_sv_get_core_payload(mut r, mut c, false)?
     .Ok(())
 }
 
@@ -2450,8 +2458,7 @@ pub fn ds_savestate_load_full(
     ds_sv_get_spi(mut r, mut tmp_spi)?
     let tmp_rtc: DsRtc = ds_rtc_new()
     ds_sv_get_rtc(mut r, mut tmp_rtc)?
-    ds_sv_get_core_payload(mut r, mut c)?
-    if r.remaining() != 0u64 { return .Err("trailing bytes in DS full savestate") }
+    ds_sv_get_core_payload(mut r, mut c, true)?
     cart = tmp_cart
     spi = tmp_spi
     rtc = tmp_rtc

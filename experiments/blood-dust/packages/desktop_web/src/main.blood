@@ -1,0 +1,853 @@
+namespace dust_desktop_web
+
+// Pure host-side contract for the F4 web/Android bridge. No FFI, no caps:
+// shell controller state, input mapping/combining, and the 17-byte
+// little-endian input packet mirroring dust_common.InputState.
+
+pub const INPUT_PACKET_LEN: u64 = 17u64
+
+// Two-phase savestate ABI codes shared with packages/wasm and packages/cabi.
+pub const SAVE_STATE_OK: i32 = 0i32
+pub const SAVE_STATE_BAD_HANDLE: i32 = -1i32
+pub const SAVE_STATE_TOO_SMALL: i32 = -2i32
+pub const LOAD_STATE_OK: i32 = 0i32
+pub const LOAD_STATE_INVALID: i32 = -1i32
+
+pub const GAMEPAD_DEADZONE: f64 = 0.25f64
+pub const GAMEPAD_DPAD_THRESHOLD: i16 = 16384i16
+
+@derive(Eq, Show, Copy)
+pub enum ShellPhase {
+    Booting
+    Running
+    Paused
+    Failed
+}
+
+@derive(Eq, Show, Copy)
+pub struct ShellState {
+    pub phase: ShellPhase = .Booting
+    pub console_kind: u32 = 0u32
+    pub frame: u64 = 0u64
+    pub reduced_motion: bool = false
+}
+
+@derive(Eq, Show, Copy)
+pub enum ShellEvent {
+    Ready
+    Tick
+    TogglePause
+    Reset
+    Fail
+    Shutdown
+}
+
+pub fn ShellState.start(console_kind: u32, reduced_motion: bool) -> ShellState {
+    ShellState {
+        phase: .Booting
+        console_kind: console_kind
+        frame: 0u64
+        reduced_motion: reduced_motion
+    }
+}
+
+pub fn ShellState.apply(mut s: ShellState, event: ShellEvent) -> ShellState {
+    match event {
+        .Ready => {
+            if s.phase is .Booting { s.phase = .Running }
+        }
+        .Tick => {
+            if s.phase is .Running { s.frame = s.frame + 1u64 }
+        }
+        .TogglePause => {
+            if s.phase is .Running {
+                s.phase = .Paused
+            } else if s.phase is .Paused {
+                s.phase = .Running
+            }
+        }
+        .Reset => {
+            s.phase = .Booting
+            s.frame = 0u64
+        }
+        .Fail => {
+            s.phase = .Failed
+        }
+        .Shutdown => {
+            s.phase = .Booting
+            s.frame = 0u64
+        }
+    }
+    s
+}
+
+pub fn encode_input(inp: dust_common.InputState) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(INPUT_PACKET_LEN)
+    out.push_u32_le(inp.buttons)
+    out.push_u16_le(inp.lx.to_u16())
+    out.push_u16_le(inp.ly.to_u16())
+    out.push_u16_le(inp.rx.to_u16())
+    out.push_u16_le(inp.ry.to_u16())
+    out.push_byte(if inp.touch_down != 0u8 { 1u8 } else { 0u8 })
+    out.push_u16_le(inp.touch_x)
+    out.push_u16_le(inp.touch_y)
+    out
+}
+
+pub fn decode_input(src: [u8]) -> Option<dust_common.InputState> {
+    if src.len() != INPUT_PACKET_LEN { return .None }
+    let buttons: u32 = src[0u64].to_u32()
+        | (src[1u64].to_u32() << 8u32)
+        | (src[2u64].to_u32() << 16u32)
+        | (src[3u64].to_u32() << 24u32)
+    let lx: i16 = (src[4u64].to_u16() | (src[5u64].to_u16() << 8u16)).to_i16()
+    let ly: i16 = (src[6u64].to_u16() | (src[7u64].to_u16() << 8u16)).to_i16()
+    let rx: i16 = (src[8u64].to_u16() | (src[9u64].to_u16() << 8u16)).to_i16()
+    let ry: i16 = (src[10u64].to_u16() | (src[11u64].to_u16() << 8u16)).to_i16()
+    let touch_down: u8 = if src[12u64] != 0u8 { 1u8 } else { 0u8 }
+    let touch_x: u16 = src[13u64].to_u16() | (src[14u64].to_u16() << 8u16)
+    let touch_y: u16 = src[15u64].to_u16() | (src[16u64].to_u16() << 8u16)
+    .Some(dust_common.InputState {
+        buttons: buttons
+        lx: lx
+        ly: ly
+        rx: rx
+        ry: ry
+        touch_down: touch_down
+        touch_x: touch_x
+        touch_y: touch_y
+    })
+}
+
+// ---- Pure ABI helpers mirroring packages/wasm/src/lib.blood ----
+
+/// Mirrors dust_wasm_save_state(handle, out, out_len, needed, needed_len):
+/// -1 bad handle, -2 when out is too small (including the empty size query),
+/// 0 when the copy fits. `out_len` already includes the 8-byte needed buffer.
+pub fn wasm_save_state_result(handle: u64, out_len: u64, needed: u64) -> i32 {
+    if handle == 0u64 { return SAVE_STATE_BAD_HANDLE }
+    if out_len < needed { return SAVE_STATE_TOO_SMALL }
+    SAVE_STATE_OK
+}
+
+/// Buffer size returned by the size-query call, or None if the reply is not a
+/// usable positive size.
+pub fn save_state_alloc_size(rc: i32, needed: u64) -> Option<u64> {
+    if rc == SAVE_STATE_TOO_SMALL && needed > 0u64 {
+        return .Some(needed)
+    }
+    .None
+}
+
+/// Mirrors dust_wasm_load_state(handle, data): 0 accepted, -1 invalid
+/// (bad handle or empty state blob).
+pub fn wasm_load_state_result(handle: u64, data_len: u64) -> i32 {
+    if handle == 0u64 || data_len == 0u64 {
+        return LOAD_STATE_INVALID
+    }
+    LOAD_STATE_OK
+}
+
+// ---- Keyboard mapping (matches desktop_ui / wasm/web/app.js) ----
+
+@derive(Eq, Show, Copy)
+pub enum WebKey {
+    X
+    Z
+    S
+    A
+    Q
+    W
+    Up
+    Down
+    Left
+    Right
+    Enter
+    Space
+    Tab
+    RightShift
+}
+
+pub fn key_from_dom_code(code: str) -> Option<WebKey> {
+    if code == "KeyX" { .Some(.X) }
+    else if code == "KeyZ" { .Some(.Z) }
+    else if code == "KeyS" { .Some(.S) }
+    else if code == "KeyA" { .Some(.A) }
+    else if code == "KeyQ" { .Some(.Q) }
+    else if code == "KeyW" { .Some(.W) }
+    else if code == "ArrowUp" { .Some(.Up) }
+    else if code == "ArrowDown" { .Some(.Down) }
+    else if code == "ArrowLeft" { .Some(.Left) }
+    else if code == "ArrowRight" { .Some(.Right) }
+    else if code == "Enter" { .Some(.Enter) }
+    else if code == "Space" { .Some(.Space) }
+    else if code == "Tab" { .Some(.Tab) }
+    else if code == "ShiftRight" { .Some(.RightShift) }
+    else { .None }
+}
+
+/// X/Z/S/A = A/B/X/Y, Q/W = L/R, arrows = D-pad, Enter/Space = Start,
+/// Tab/RightShift = Select.
+pub fn button_for_key(k: WebKey) -> u32 {
+    match k {
+        .X => dust_common.BTN_A
+        .Z => dust_common.BTN_B
+        .S => dust_common.BTN_X
+        .A => dust_common.BTN_Y
+        .Q => dust_common.BTN_L
+        .W => dust_common.BTN_R
+        .Up => dust_common.BTN_UP
+        .Down => dust_common.BTN_DOWN
+        .Left => dust_common.BTN_LEFT
+        .Right => dust_common.BTN_RIGHT
+        .Enter => dust_common.BTN_START
+        .Space => dust_common.BTN_START
+        .Tab => dust_common.BTN_SELECT
+        .RightShift => dust_common.BTN_SELECT
+    }
+}
+
+pub fn apply_key(buttons: u32, k: WebKey, pressed: bool) -> u32 {
+    let mask: u32 = button_for_key(k)
+    if mask == 0u32 { return buttons }
+    if pressed { buttons | mask } else { buttons & ~mask }
+}
+
+// ---- Gamepad mapping ----
+
+@derive(Copy, Eq, Show)
+pub struct WebGamepad {
+    pub buttons: u32 = 0u32
+    pub lx: i16 = 0i16
+    pub ly: i16 = 0i16
+    pub rx: i16 = 0i16
+    pub ry: i16 = 0i16
+}
+
+/// Raw Web Gamepad API snapshot: bit i of pressed_mask is buttons[i].pressed,
+/// axes are standard-mapping values in [-1, 1].
+@derive(Copy)
+pub struct GamepadSample {
+    pub connected: bool = false
+    pub pressed_mask: u32 = 0u32
+    pub lx_raw: f64 = 0.0f64
+    pub ly_raw: f64 = 0.0f64
+    pub rx_raw: f64 = 0.0f64
+    pub ry_raw: f64 = 0.0f64
+}
+
+pub fn gamepad_button_bit(index: u32) -> u32 {
+    match index {
+        0u32 => dust_common.BTN_A
+        1u32 => dust_common.BTN_B
+        2u32 => dust_common.BTN_X
+        3u32 => dust_common.BTN_Y
+        4u32 => dust_common.BTN_L
+        5u32 => dust_common.BTN_R
+        6u32 => dust_common.BTN_L
+        7u32 => dust_common.BTN_R
+        8u32 => dust_common.BTN_SELECT
+        9u32 => dust_common.BTN_START
+        12u32 => dust_common.BTN_UP
+        13u32 => dust_common.BTN_DOWN
+        14u32 => dust_common.BTN_LEFT
+        15u32 => dust_common.BTN_RIGHT
+        _ => 0u32
+    }
+}
+
+pub fn gamepad_button_mask(pressed_mask: u32) -> u32 {
+    let out: u32 = 0u32
+    for i in 0u32..16u32 {
+        if (pressed_mask & (1u32 << i)) != 0u32 {
+            out = out | gamepad_button_bit(i)
+        }
+    }
+    out
+}
+
+priv fn floor_f64(x: f64) -> i64 {
+    if x >= 0.0f64 {
+        return x.to_i64()
+    }
+    let t: i64 = x.to_i64()
+    if t.to_f64() == x { t } else { t - 1i64 }
+}
+
+/// Web axis -> signed i16 with 0.25 deadzone, rescale to full range, clamp,
+/// and JS Math.round half-up semantics.
+pub fn gamepad_axis_to_i16(value: f64) -> i16 {
+    if value != value { return 0i16 }
+    let clamped: f64 = if value > 1.0f64 { 1.0f64 }
+        else if value < -1.0f64 { -1.0f64 }
+        else { value }
+    let mag: f64 = if clamped < 0.0f64 { -clamped } else { clamped }
+    if mag < GAMEPAD_DEADZONE { return 0i16 }
+    let sign: f64 = if clamped < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    let scaled: f64 = (mag - GAMEPAD_DEADZONE) / (1.0f64 - GAMEPAD_DEADZONE)
+    let raw: f64 = sign * scaled * 32768.0f64
+    let rounded: i64 = floor_f64(raw + 0.5f64)
+    let clamped_i: i64 = if rounded > 32767i64 { 32767i64 }
+        else if rounded < -32768i64 { -32768i64 }
+        else { rounded }
+    clamped_i.to_i16()
+}
+
+/// Maps a raw gamepad sample. When stick_as_dpad is true (DS), the left stick
+/// also crosses the D-pad threshold.
+pub fn map_gamepad(sample: GamepadSample, stick_as_dpad: bool) -> WebGamepad {
+    if !sample.connected {
+        return WebGamepad {}
+    }
+    let out: WebGamepad = WebGamepad {
+        buttons: gamepad_button_mask(sample.pressed_mask)
+        lx: gamepad_axis_to_i16(sample.lx_raw)
+        ly: gamepad_axis_to_i16(sample.ly_raw)
+        rx: gamepad_axis_to_i16(sample.rx_raw)
+        ry: gamepad_axis_to_i16(sample.ry_raw)
+    }
+    if stick_as_dpad {
+        if out.lx > GAMEPAD_DPAD_THRESHOLD {
+            out.buttons = out.buttons | dust_common.BTN_RIGHT
+        } else if out.lx < -GAMEPAD_DPAD_THRESHOLD {
+            out.buttons = out.buttons | dust_common.BTN_LEFT
+        }
+        if out.ly > GAMEPAD_DPAD_THRESHOLD {
+            out.buttons = out.buttons | dust_common.BTN_DOWN
+        } else if out.ly < -GAMEPAD_DPAD_THRESHOLD {
+            out.buttons = out.buttons | dust_common.BTN_UP
+        }
+    }
+    out
+}
+
+// ---- Touch mapping (DS lower screen -> TSC 12-bit coordinates) ----
+
+@derive(Copy)
+pub struct CanvasBox {
+    pub left: f64 = 0.0f64
+    pub top: f64 = 0.0f64
+    pub width: f64 = 256.0f64
+    pub height: f64 = 384.0f64
+}
+
+@derive(Eq, Show, Copy)
+pub struct TouchState {
+    pub down: bool = false
+    pub x: u16 = 0u16
+    pub y: u16 = 0u16
+    pub active_id: i64 = -1i64
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Maps client coordinates on the canvas to TSC touch coordinates. The lower
+/// DS half maps x 0..4095, y 0..3071. Without clamp_to_bottom, presses outside
+/// the lower screen are rejected (like app.js on pointerdown).
+pub fn touch_from_client(
+    console_kind: u32,
+    client_x: f64,
+    client_y: f64,
+    box: CanvasBox,
+    clamp_to_bottom: bool,
+) -> Option<(u16, u16)> {
+    if console_kind != 0u32 { return .None }
+    if box.width <= 0.0f64 || box.height <= 0.0f64 { return .None }
+    let w: f64 = 256.0f64
+    let h: f64 = 384.0f64
+    let mid: f64 = 192.0f64
+    let px0: f64 = ((client_x - box.left) * w) / box.width
+    let py0: f64 = ((client_y - box.top) * h) / box.height
+    let px: f64 = if clamp_to_bottom { clamp_f64(px0, 0.0f64, w - 1.0f64) } else { px0 }
+    let py: f64 = if clamp_to_bottom { clamp_f64(py0, mid, h - 1.0f64) } else { py0 }
+    if !clamp_to_bottom {
+        if px < 0.0f64 || py < mid || px >= w || py >= h {
+            return .None
+        }
+    }
+    let tx_i: i64 = floor_f64((px * 4096.0f64) / w)
+    let ty_i: i64 = floor_f64(((py - mid) * 3072.0f64) / mid)
+    let tx_u: i64 = if tx_i < 0i64 { 0i64 } else if tx_i > 4095i64 { 4095i64 } else { tx_i }
+    let ty_u: i64 = if ty_i < 0i64 { 0i64 } else if ty_i > 3071i64 { 3071i64 } else { ty_i }
+    .Some((tx_u.to_u16(), ty_u.to_u16()))
+}
+
+// ---- Savestate metadata and flow state machines ----
+
+@derive(Eq, Show, Copy)
+pub enum StateError {
+    Unsupported
+    BadHandle
+    TooSmall
+    OutOfMemory
+    CopyFailed
+    InvalidData
+    Empty
+    WrongConsole
+}
+
+@derive(Copy, Eq, Show)
+pub enum SaveFlow {
+    Idle
+    QuerySize
+    Allocate { bytes: u64 }
+    Transfer { bytes: u64 }
+    Done { bytes: u64 }
+    Failed { error: StateError }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoadFlow {
+    Idle
+    Allocate { bytes: u64 }
+    Transfer { bytes: u64 }
+    Done { bytes: u64 }
+    Failed { error: StateError }
+}
+
+@derive(Eq, Show)
+pub struct SaveSlot {
+    pub present: bool = false
+    pub console_kind: u32 = 0u32
+    pub size: u64 = 0u64
+    pub hash: u64 = 0u64
+    pub frame: u64 = 0u64
+    pub bytes: Vec<u8> = []
+}
+
+// ---- WebController: lifecycle + input + savestate state ----
+
+@derive(Eq, Show, Copy)
+pub enum HandleLifecycle {
+    Absent
+    Live
+    Destroyed
+}
+
+pub struct WebController {
+    pub phase: ShellPhase = .Booting
+    pub console_kind: u32 = 0u32
+    pub handle: u64 = 0u64
+    pub handle_lifecycle: HandleLifecycle = .Absent
+    pub rom_loaded: bool = false
+    pub frame: u64 = 0u64
+    pub reduced_motion: bool = false
+    pub save_state_supported: bool = true
+    pub keyboard_buttons: u32 = 0u32
+    pub gamepad: WebGamepad = WebGamepad {}
+    pub touch: TouchState = TouchState {}
+    pub save_slot: SaveSlot = SaveSlot {}
+    pub save_flow: SaveFlow = .Idle
+    pub load_flow: LoadFlow = .Idle
+}
+
+pub fn WebController.new(console_kind: u32, reduced_motion: bool) -> WebController {
+    WebController {
+        phase: .Booting
+        console_kind: console_kind
+        handle: 0u64
+        handle_lifecycle: .Absent
+        rom_loaded: false
+        frame: 0u64
+        reduced_motion: reduced_motion
+        save_state_supported: true
+        keyboard_buttons: 0u32
+        gamepad: WebGamepad {}
+        touch: TouchState {}
+        save_slot: SaveSlot {}
+        save_flow: .Idle
+        load_flow: .Idle
+    }
+}
+
+priv fn controller_live(c: WebController) -> bool {
+    c.handle_lifecycle is .Live && c.handle != 0u64 && c.rom_loaded
+}
+
+pub fn WebController.is_live(c: WebController) -> bool {
+    controller_live(c)
+}
+
+pub fn WebController.has_rom(c: WebController) -> bool {
+    c.rom_loaded
+}
+
+pub fn WebController.set_save_state_supported(mut c: WebController, supported: bool) {
+    c.save_state_supported = supported
+}
+
+/// Registers a newly created core handle. handle == 0 models dust_wasm_create
+/// failure and leaves the controller failed without a live handle.
+pub fn WebController.load_rom(mut c: WebController, handle: u64) -> bool {
+    c.frame = 0u64
+    c.keyboard_buttons = 0u32
+    c.gamepad = WebGamepad {}
+    c.touch = TouchState {}
+    c.save_slot = SaveSlot {}
+    c.save_flow = .Idle
+    c.load_flow = .Idle
+    if handle == 0u64 {
+        c.handle = 0u64
+        c.handle_lifecycle = .Absent
+        c.rom_loaded = false
+        c.phase = .Failed
+        return false
+    }
+    c.handle = handle
+    c.handle_lifecycle = .Live
+    c.rom_loaded = true
+    c.phase = .Running
+    true
+}
+
+/// Destroys the core handle and clears per-ROM state, mirroring app.js freeCore.
+/// Returns true when a live handle was actually destroyed.
+pub fn WebController.destroy(mut c: WebController) -> bool {
+    let was_live: bool = controller_live(c)
+    c.handle = 0u64
+    c.handle_lifecycle = .Destroyed
+    c.rom_loaded = false
+    c.phase = .Booting
+    c.frame = 0u64
+    c.keyboard_buttons = 0u32
+    c.gamepad = WebGamepad {}
+    c.touch = TouchState {}
+    c.save_slot = SaveSlot {}
+    c.save_flow = .Idle
+    c.load_flow = .Idle
+    was_live
+}
+
+pub fn WebController.pause(mut c: WebController) -> bool {
+    if controller_live(c) && c.phase is .Running {
+        c.phase = .Paused
+        return true
+    }
+    false
+}
+
+pub fn WebController.resume(mut c: WebController) -> bool {
+    if controller_live(c) && c.phase is .Paused {
+        c.phase = .Running
+        return true
+    }
+    false
+}
+
+pub fn WebController.toggle_pause(mut c: WebController) -> bool {
+    if controller_live(c) && c.phase is .Running {
+        c.phase = .Paused
+        true
+    } else if controller_live(c) && c.phase is .Paused {
+        c.phase = .Running
+        true
+    } else {
+        false
+    }
+}
+
+pub fn WebController.tick(mut c: WebController) -> bool {
+    if controller_live(c) && c.phase is .Running {
+        c.frame = c.frame + 1u64
+        return true
+    }
+    false
+}
+
+/// Soft reset (dust_wasm_reset): clears frame counter, touch, and in-flight
+/// savestate operations while keeping the save slot and pause state.
+pub fn WebController.reset(mut c: WebController) -> bool {
+    if !controller_live(c) { return false }
+    c.frame = 0u64
+    c.touch = TouchState {}
+    c.save_flow = .Idle
+    c.load_flow = .Idle
+    if c.phase is .Failed { c.phase = .Running }
+    true
+}
+
+pub fn WebController.fail(mut c: WebController) {
+    c.phase = .Failed
+    c.touch = TouchState {}
+    c.save_flow = .Idle
+    c.load_flow = .Idle
+}
+
+// ---- Keyboard state ----
+
+pub fn WebController.key_down(mut c: WebController, key: WebKey) -> u32 {
+    let mask: u32 = button_for_key(key)
+    c.keyboard_buttons = apply_key(c.keyboard_buttons, key, true)
+    mask
+}
+
+pub fn WebController.key_up(mut c: WebController, key: WebKey) -> u32 {
+    let mask: u32 = button_for_key(key)
+    c.keyboard_buttons = apply_key(c.keyboard_buttons, key, false)
+    mask
+}
+
+pub fn WebController.key_code_down(mut c: WebController, code: str) -> bool {
+    match key_from_dom_code(code) {
+        .Some(key) => {
+            c.keyboard_buttons = apply_key(c.keyboard_buttons, key, true)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn WebController.key_code_up(mut c: WebController, code: str) -> bool {
+    match key_from_dom_code(code) {
+        .Some(key) => {
+            c.keyboard_buttons = apply_key(c.keyboard_buttons, key, false)
+            true
+        }
+        .None => false
+    }
+}
+
+// ---- Combined input and host lifecycle helpers ----
+
+pub fn WebController.input_state(c: WebController) -> dust_common.InputState {
+    let inp: dust_common.InputState = dust_common.InputState.default()
+    inp.buttons = c.keyboard_buttons | c.gamepad.buttons
+    inp.lx = c.gamepad.lx
+    inp.ly = c.gamepad.ly
+    inp.rx = c.gamepad.rx
+    inp.ry = c.gamepad.ry
+    if c.console_kind == 0u32 && c.rom_loaded && c.touch.down {
+        inp.touch_down = 1u8
+        inp.touch_x = c.touch.x
+        inp.touch_y = c.touch.y
+    }
+    inp
+}
+
+pub fn WebController.update_gamepad(mut c: WebController, sample: GamepadSample) -> WebGamepad {
+    if !controller_live(c) {
+        c.gamepad = WebGamepad {}
+        return c.gamepad
+    }
+    c.gamepad = map_gamepad(sample, c.console_kind == 0u32)
+    c.gamepad
+}
+
+pub fn WebController.reset_touch(mut c: WebController) {
+    c.touch = TouchState {}
+}
+
+pub fn WebController.on_blur(mut c: WebController) {
+    c.keyboard_buttons = 0u32
+    c.touch = TouchState {}
+}
+
+pub fn WebController.touch_down(
+    mut c: WebController,
+    pointer_id: i64,
+    client_x: f64,
+    client_y: f64,
+    box: CanvasBox,
+) -> bool {
+    if !controller_live(c) || c.console_kind != 0u32 { return false }
+    if c.touch.active_id != -1i64 { return false }
+    match touch_from_client(c.console_kind, client_x, client_y, box, false) {
+        .Some(pt) => {
+            let (tx, ty): (u16, u16) = pt
+            c.touch.down = true
+            c.touch.x = tx
+            c.touch.y = ty
+            c.touch.active_id = pointer_id
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn WebController.touch_move(
+    mut c: WebController,
+    pointer_id: i64,
+    client_x: f64,
+    client_y: f64,
+    box: CanvasBox,
+) -> bool {
+    if c.touch.active_id != pointer_id { return false }
+    match touch_from_client(c.console_kind, client_x, client_y, box, true) {
+        .Some(pt) => {
+            let (tx, ty): (u16, u16) = pt
+            c.touch.down = true
+            c.touch.x = tx
+            c.touch.y = ty
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn WebController.touch_up(mut c: WebController, pointer_id: i64) -> bool {
+    if c.touch.active_id != pointer_id { return false }
+    c.touch = TouchState {}
+    true
+}
+
+// ---- Savestate flows ----
+
+priv fn fail_save(mut c: WebController, error: StateError) -> SaveFlow {
+    c.save_flow = .Failed { error: error }
+    c.save_flow
+}
+
+priv fn fail_load(mut c: WebController, error: StateError) -> LoadFlow {
+    c.load_flow = .Failed { error: error }
+    c.load_flow
+}
+
+pub fn WebController.begin_save(mut c: WebController) -> SaveFlow {
+    if !c.save_state_supported {
+        return fail_save(mut c, .Unsupported)
+    }
+    if !controller_live(c) {
+        return fail_save(mut c, .BadHandle)
+    }
+    c.save_flow = .QuerySize
+    c.save_flow
+}
+
+/// Handles the -2 size-query reply and advances to Allocate{needed}.
+pub fn WebController.save_size_queried(mut c: WebController, rc: i32, needed: u64) -> SaveFlow {
+    if c.save_flow is .QuerySize {
+        if !controller_live(c) {
+            return fail_save(mut c, .BadHandle)
+        }
+        if rc == SAVE_STATE_BAD_HANDLE {
+            return fail_save(mut c, .BadHandle)
+        }
+        if rc == SAVE_STATE_TOO_SMALL {
+            match save_state_alloc_size(rc, needed) {
+                .Some(bytes) => {
+                    c.save_flow = .Allocate { bytes: bytes }
+                    return c.save_flow
+                }
+                .None => return fail_save(mut c, .Empty)
+            }
+        }
+        return fail_save(mut c, .CopyFailed)
+    }
+    c.save_flow
+}
+
+pub fn WebController.save_allocated(mut c: WebController, ok: bool) -> SaveFlow {
+    match c.save_flow {
+        .Allocate { bytes } => {
+            if !controller_live(c) {
+                return fail_save(mut c, .BadHandle)
+            }
+            if !ok {
+                return fail_save(mut c, .OutOfMemory)
+            }
+            c.save_flow = .Transfer { bytes: bytes }
+            c.save_flow
+        }
+        _ => c.save_flow
+    }
+}
+
+pub fn WebController.save_copied(mut c: WebController, rc: i32, bytes: [u8]) -> SaveFlow {
+    match c.save_flow {
+        .Transfer { bytes: expected } => {
+            if !controller_live(c) {
+                return fail_save(mut c, .BadHandle)
+            }
+            if rc == SAVE_STATE_BAD_HANDLE {
+                return fail_save(mut c, .BadHandle)
+            }
+            if rc == SAVE_STATE_TOO_SMALL {
+                return fail_save(mut c, .TooSmall)
+            }
+            if rc != SAVE_STATE_OK {
+                return fail_save(mut c, .CopyFailed)
+            }
+            if bytes.len() == 0u64 {
+                return fail_save(mut c, .Empty)
+            }
+            if bytes.len() != expected {
+                return fail_save(mut c, .CopyFailed)
+            }
+            let stored: Vec<u8> = Vec.with_capacity(bytes.len())
+            stored.push_bytes(bytes)
+            let hash: u64 = dust_common.fnv1a_bytes(dust_common.fnv1a_init(), bytes)
+            c.save_slot = SaveSlot {
+                present: true
+                console_kind: c.console_kind
+                size: bytes.len()
+                hash: hash
+                frame: c.frame
+                bytes: stored
+            }
+            c.save_flow = .Done { bytes: bytes.len() }
+            c.save_flow
+        }
+        _ => c.save_flow
+    }
+}
+
+pub fn WebController.begin_load(mut c: WebController) -> LoadFlow {
+    if !c.save_state_supported {
+        return fail_load(mut c, .Unsupported)
+    }
+    if !controller_live(c) {
+        return fail_load(mut c, .BadHandle)
+    }
+    if !c.save_slot.present {
+        return fail_load(mut c, .Empty)
+    }
+    if c.save_slot.console_kind != c.console_kind {
+        return fail_load(mut c, .WrongConsole)
+    }
+    if c.save_slot.size == 0u64 || c.save_slot.bytes.len() == 0u64 {
+        return fail_load(mut c, .Empty)
+    }
+    if c.save_slot.size != c.save_slot.bytes.len() {
+        return fail_load(mut c, .InvalidData)
+    }
+    c.load_flow = .Allocate { bytes: c.save_slot.size }
+    c.load_flow
+}
+
+pub fn WebController.load_allocated(mut c: WebController, ok: bool) -> LoadFlow {
+    match c.load_flow {
+        .Allocate { bytes } => {
+            if !controller_live(c) {
+                return fail_load(mut c, .BadHandle)
+            }
+            if !ok {
+                return fail_load(mut c, .OutOfMemory)
+            }
+            c.load_flow = .Transfer { bytes: bytes }
+            c.load_flow
+        }
+        _ => c.load_flow
+    }
+}
+
+pub fn WebController.load_copied(mut c: WebController, rc: i32) -> LoadFlow {
+    match c.load_flow {
+        .Transfer { bytes } => {
+            if !controller_live(c) {
+                return fail_load(mut c, .BadHandle)
+            }
+            if rc == LOAD_STATE_OK {
+                c.touch = TouchState {}
+                c.load_flow = .Done { bytes: bytes }
+                return c.load_flow
+            }
+            if rc == LOAD_STATE_INVALID {
+                return fail_load(mut c, .InvalidData)
+            }
+            fail_load(mut c, .CopyFailed)
+        }
+        _ => c.load_flow
+    }
+}

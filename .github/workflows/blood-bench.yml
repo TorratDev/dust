@@ -7,6 +7,12 @@ on:
       - 'common/emu-api/src/blood.rs'
       - '.github/workflows/blood-bench.yml'
   workflow_dispatch:
+    inputs:
+      rust_parity:
+        description: 'Build/run legacy Rust bench and Blood vs Rust parity'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,6 +28,8 @@ jobs:
   blood-bench:
     name: Blood vs Rust Parity & Homebrew ROMs
     runs-on: ubuntu-latest
+    env:
+      BLOOD_TOOLCHAIN: local
 
     steps:
       - name: Checkout repository
@@ -33,11 +41,13 @@ jobs:
           node-version: '22'
 
       - name: Install Rust stable toolchain
+        if: github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
 
       - name: Cache Cargo registry
+        if: github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         uses: actions/cache@v4
         with:
           path: |
@@ -53,30 +63,106 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.blood
-          key: blood-toolchain-${{ runner.os }}-${{ hashFiles('.github/workflows/blood-bench.yml') }}
+          key: blood-toolchain-0.0.26-${{ runner.os }}-${{ hashFiles('.github/workflows/blood-bench.yml') }}
           restore-keys: |
-            blood-toolchain-${{ runner.os }}-
+            blood-toolchain-0.0.26-${{ runner.os }}-
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libsdl2-dev clang lld
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libsdl2-dev clang clang-19 lld lld-19 \
+            libharfbuzz-dev libfreetype-dev libfontconfig-dev libwayland-dev \
+            libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libdbus-1-dev libvulkan-dev wayland-protocols \
+            xvfb xdotool mesa-vulkan-drivers
+
+      - name: Install wgpu-native v29.0.1.1
+        run: |
+          set -euo pipefail
+          wgpu_dir="$RUNNER_TEMP/wgpu-native"
+          rm -rf "$wgpu_dir"
+          mkdir -p "$wgpu_dir"
+          curl --fail --location --silent --show-error \
+            --output "$RUNNER_TEMP/wgpu-native.zip" \
+            https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          unzip -q "$RUNNER_TEMP/wgpu-native.zip" -d "$wgpu_dir"
+          sudo cp -r "$wgpu_dir/include/." /usr/local/include/
+          sudo cp -r "$wgpu_dir/lib/." /usr/local/lib/
+          sudo ldconfig
 
       - name: Validate benchmark scripts & generate homebrew test ROMs
         run: |
-          bash -n experiments/blood-dust/bench.sh
-          bash -n experiments/blood-dust/bench_desktop.sh
-          python3 -m py_compile \
-            experiments/blood-dust/tools/gen_homebrew_roms.py \
-            experiments/blood-dust/report.py
+          for script in \
+            experiments/blood-dust/bench.sh \
+            experiments/blood-dust/bench_desktop.sh \
+            experiments/blood-dust/tools/verify_desktop_ui.sh \
+            experiments/blood-dust/tools/bench_desktop_ui.sh \
+            experiments/blood-dust/tools/smoke_desktop_ui_interactive.sh \
+            experiments/blood-dust/tools/package_desktop_ui.sh \
+            experiments/blood-dust/tools/ci_checks.sh \
+            experiments/blood-dust/tools/verify_packaging_repro.sh \
+            experiments/blood-dust/tools/verify_web.sh \
+            experiments/blood-dust/tools/verify_android.sh \
+            experiments/blood-dust/tools/verify_oracle.sh \
+            experiments/blood-dust/tools/soak_desktop_ui.sh \
+            experiments/blood-dust/tools/audit_rust_migration.sh \
+            experiments/blood-dust/tools/verify_all.sh \
+            experiments/blood-dust/platform/linux/install.sh \
+            experiments/blood-dust/platform/macos/package.sh \
+            experiments/blood-dust/platform/android/build_apk.sh \
+            experiments/blood-dust/packages/android_jni/build_test.sh \
+            experiments/blood-dust/packages/desktop_audio/build.sh \
+            experiments/blood-dust/packages/desktop_control_client_ipc/build.sh \
+            experiments/blood-dust/packages/desktop_gamepad/build.sh \
+            experiments/blood-dust/packages/desktop_gpu/build.sh \
+            experiments/blood-dust/packages/desktop_gpu_integration/build.sh \
+            experiments/blood-dust/packages/desktop_presence_ipc/build.sh
+          do
+            if [[ ! -f "$script" ]]; then
+              echo "::error::Expected script not found: $script"
+              exit 1
+            fi
+            bash -n "$script"
+          done
+          python3 - <<'PY'
+          import ast
+          import pathlib
+
+          paths = [
+              "experiments/blood-dust/tools/gen_homebrew_roms.py",
+              "experiments/blood-dust/report.py",
+              "experiments/blood-dust/tools/compare_roms.py",
+              "experiments/blood-dust/packages/desktop_control/tests/smoke.py",
+              "experiments/blood-dust/packages/desktop_control_cli/tests/smoke.py",
+              "experiments/blood-dust/packages/desktop_gdb/tests/smoke.py",
+              "experiments/blood-dust/packages/wasm/web/check_static.py",
+              "experiments/blood-dust/packages/wasm/web/server.py",
+              "experiments/blood-dust/packages/wasm/web/tests/test_server.py",
+              "experiments/blood-dust/platform/android/check_static.py",
+              "experiments/blood-dust/platform/check_packaging_static.py",
+          ]
+          missing = []
+          for p in paths:
+              path = pathlib.Path(p)
+              if not path.is_file():
+                  print(f"::error::Expected Python file not found: {p}")
+                  missing.append(p)
+                  continue
+              ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+          if missing:
+              raise SystemExit(1)
+          PY
           python3 experiments/blood-dust/tools/gen_homebrew_roms.py experiments/blood-dust/target/roms
 
       - name: Build Rust benchmark harness (release)
+        if: github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         run: |
           RUSTFLAGS="-C target-cpu=x86-64-v3" \
             cargo build --release --manifest-path experiments/blood-dust/rust-bench/Cargo.toml
 
       - name: Verify Rust harness on generated homebrew ROMs
+        if: github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         run: |
           RUST_BIN="experiments/blood-dust/rust-bench/target/release/dust-rust-bench"
           for rom in homebrew_ds.nds homebrew_3ds.3dsx homebrew_nx.nro; do
@@ -142,12 +228,25 @@ jobs:
             blood --version
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Blood compiler not found (~/.blood/bin/blood missing and vars.BLOOD_DOWNLOAD_URL unset). To enable full Blood checks, C-ABI tests, WASM E2E, and Blood vs Rust benchmark runs in CI, set the repository variable BLOOD_DOWNLOAD_URL (Settings -> Secrets and variables -> Actions -> Variables) to a verified Blood release archive or pre-populate ~/.blood in the cache."
+            echo "::notice::Blood compiler not found (~/.blood/bin/blood missing and vars.BLOOD_DOWNLOAD_URL unset). To enable full Blood checks, C-ABI tests, frozen oracle, WASM E2E, and desktop_ui bench in CI, set the repository variable BLOOD_DOWNLOAD_URL (Settings -> Secrets and variables -> Actions -> Variables) to a verified Blood release archive or pre-populate ~/.blood in the cache. Default CI is Blood-only; the legacy Blood vs Rust bench/parity is opt-in via manual workflow_dispatch with rust_parity=true."
+          fi
+
+      - name: Verify Blood toolchain version
+        if: steps.blood.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          version="$(blood --version 2>&1 | head -n 1)"
+          echo "Blood toolchain: $version"
+          if [[ ! "$version" =~ ^blood[[:space:]]+0\.0\.26([[:space:]]|$) ]]; then
+            echo "::error::Blood toolchain 0.0.26 is required (workspace.blood pin), but found: $version. Expected exact token 'blood 0.0.26'; ensure vars.BLOOD_DOWNLOAD_URL points to a Blood 0.0.26 release archive or clear the stale blood toolchain cache."
+            exit 1
           fi
 
       - name: Blood typecheck and unit tests
         if: steps.blood.outputs.available == 'true'
         working-directory: experiments/blood-dust
+        env:
+          BLOOD_CC: clang-19
         run: |
           blood check --all-errors
           blood test
@@ -177,12 +276,85 @@ jobs:
             --bench-frames 30 --no-audio --no-vsync | tee /tmp/desktop_bench.txt
           grep -q 'fb_hash=0xbc52c854787b4034' /tmp/desktop_bench.txt
 
+      - name: Build Blood desktop_ui frontend and headless smoke
+        if: steps.blood.outputs.available == 'true'
+        working-directory: experiments/blood-dust
+        env:
+          BLOOD_CC: clang-19
+        run: |
+          mkdir -p target
+          blood build dust_desktop_ui.main --release --opt 3 --lto full \
+            -o target/dust-desktop-ui
+          ./target/dust-desktop-ui --rom target/roms/homebrew_ds_3d.nds \
+            --headless-frames 30 | tee /tmp/desktop_ui_bench.txt
+          grep -q 'backend=blood_ui_headless' /tmp/desktop_ui_bench.txt
+          grep -q 'fb_hash=0xbc52c854787b4034' /tmp/desktop_ui_bench.txt
+          ./target/dust-desktop-ui --console 3ds --rom target/roms/homebrew_3ds.3dsx \
+            --headless-frames 5 | tee /tmp/desktop_ui_3ds_bench.txt
+          grep -q 'backend=blood_ui_headless' /tmp/desktop_ui_3ds_bench.txt
+          grep -q 'fb_hash=0x119d609d8730178c' /tmp/desktop_ui_3ds_bench.txt
+          ./target/dust-desktop-ui --console switch --rom target/roms/homebrew_nx.nro \
+            --headless-frames 5 | tee /tmp/desktop_ui_switch_bench.txt
+          grep -q 'backend=blood_ui_headless' /tmp/desktop_ui_switch_bench.txt
+          grep -q 'fb_hash=0x52bda05e66a4a325' /tmp/desktop_ui_switch_bench.txt
+
+      - name: Run desktop_ui interactive smoke under Xvfb
+        if: steps.blood.outputs.available == 'true'
+        working-directory: experiments/blood-dust
+        run: |
+          timeout 120 bash tools/smoke_desktop_ui_interactive.sh --skip-build --strict
+
+      - name: Run supplementary desktop package and C checks
+        if: steps.blood.outputs.available == 'true'
+        env:
+          BLOOD_CC: clang-19
+        run: |
+          bash experiments/blood-dust/tools/ci_checks.sh
+
+      - name: Audit Rust migration (F5 burn-down)
+        working-directory: experiments/blood-dust
+        run: |
+          set -euo pipefail
+          if [[ ! -f tools/audit_rust_migration.sh ]]; then
+            echo "::error::tools/audit_rust_migration.sh not found"
+            exit 1
+          fi
+          mkdir -p target
+          bash tools/audit_rust_migration.sh --json > target/rust-migration-audit.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("target/rust-migration-audit.json").read_text(encoding="utf-8"))
+          if report.get("schema") != "dust-rust-migration-audit":
+              raise SystemExit(f"unexpected audit schema: {report.get('schema')!r}")
+          print("F5 Rust migration audit summary:")
+          for key, value in report["summary"].items():
+              print(f"  {key}: {value}")
+          PY
+
+      - name: Run desktop_ui headless benchmark
+        if: steps.blood.outputs.available == 'true'
+        working-directory: experiments/blood-dust
+        run: |
+          tools/bench_desktop_ui.sh --headless --frames 30 --skip-build \
+            | tee target/desktop-ui-bench-report.md
+
+      - name: Windowed desktop_ui smoke under Xvfb (informational, needs Vulkan)
+        if: steps.blood.outputs.available == 'true'
+        continue-on-error: true
+        working-directory: experiments/blood-dust
+        run: |
+          timeout 60 env DESKTOP_AUDIO_PCM=null xvfb-run -a ./target/dust-desktop-ui \
+            --rom target/roms/homebrew_ds_3d.nds --bench-frames 5 \
+            --no-audio --no-gamepad
+
       - name: Build Blood WASM core (`dust_wasm`)
         if: steps.blood.outputs.available == 'true'
         working-directory: experiments/blood-dust
         run: |
           mkdir -p target
-          blood build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt z \
+          blood build dust_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full \
             -o target/dust_blood.wasm
           ls -l target/dust_blood.wasm
 
@@ -193,28 +365,45 @@ jobs:
           node packages/wasm/run_e2e_wasm.mjs target/dust_blood.wasm
           node packages/wasm/run_e2e_wasm_rom.mjs target/dust_blood.wasm
 
-      - name: Run Blood vs Rust full benchmark suite (3 interleaved runs)
+      - name: Setup Chrome for WASM browser CDP E2E
+        id: chrome
         if: steps.blood.outputs.available == 'true'
+        uses: browser-actions/setup-chrome@v1
+        with:
+          install-dependencies: true
+
+      - name: Run Blood WASM browser CDP E2E
+        if: steps.blood.outputs.available == 'true'
+        working-directory: experiments/blood-dust
+        env:
+          DUST_REQUIRE_BROWSER: '1'
+          DUST_BROWSER_BIN: ${{ steps.chrome.outputs['chrome-path'] }}
         run: |
-          ./experiments/blood-dust/bench.sh --suite all --runs 3 \
+          node packages/wasm/web/tests/test_browser.mjs \
+            target/dust_blood.wasm target/roms/homebrew_ds.nds
+
+      - name: Run Blood vs Rust full benchmark suite (3 interleaved runs)
+        if: steps.blood.outputs.available == 'true' && github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
+        run: |
+          ./experiments/blood-dust/bench.sh --with-rust --suite all --runs 3 \
             | tee experiments/blood-dust/target/blood-bench-report.md
 
       - name: Run Blood vs Rust homebrew ROM parity suite
-        if: steps.blood.outputs.available == 'true'
+        if: steps.blood.outputs.available == 'true' && github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         run: |
-          ./experiments/blood-dust/bench.sh --homebrew \
+          ./experiments/blood-dust/bench.sh --with-rust --homebrew \
             | tee experiments/blood-dust/target/blood-homebrew-report.md
 
       - name: Run Blood vs Rust ROM comparison (homebrew DS ROM, 30 frames)
-        if: steps.blood.outputs.available == 'true'
+        if: steps.blood.outputs.available == 'true' && github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         run: |
-          ./experiments/blood-dust/bench.sh --rom-only \
+          ./experiments/blood-dust/bench.sh --with-rust --rom-only \
             --rom experiments/blood-dust/target/roms/homebrew_ds.nds \
             --rom-frames 30 --runs 1 \
             | tee experiments/blood-dust/target/blood-rom-report.md
 
       - name: Run Blood vs Rust ROM parity (5 homebrew DS ROMs, 30 frames)
-        if: steps.blood.outputs.available == 'true'
+        if: steps.blood.outputs.available == 'true' && github.event_name == 'workflow_dispatch' && inputs.rust_parity == true
         run: |
           set -euo pipefail
           for rom in homebrew_ds.nds homebrew_ds_bg4.nds homebrew_ds_obj.nds homebrew_ds_affine.nds homebrew_ds_3d.nds; do
@@ -228,7 +417,6 @@ jobs:
           done | tee experiments/blood-dust/target/blood-rom-parity-report.md
 
       - name: Upload benchmark report artifacts
-        if: steps.blood.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: blood-bench-reports
@@ -237,5 +425,7 @@ jobs:
             experiments/blood-dust/target/blood-homebrew-report.md
             experiments/blood-dust/target/blood-rom-report.md
             experiments/blood-dust/target/blood-rom-parity-report.md
+            experiments/blood-dust/target/desktop-ui-bench-report.md
+            experiments/blood-dust/target/rust-migration-audit.json
           if-no-files-found: warn
           retention-days: 14

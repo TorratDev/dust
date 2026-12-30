@@ -1,0 +1,437 @@
+namespace dust_desktop_control
+
+// Minimal HTTP/1.1 transport over loopback TCP for browser/agent automation.
+// One request per connection (Connection: close), no TLS, no chunked bodies.
+
+pub const MAX_HTTP_BODY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+// 413 responses report this sentinel length, which DUST_HTTP_DRAIN_MAX drains.
+pub const MAX_HTTP_DRAIN_BYTES: u64 = MAX_HTTP_BODY_BYTES + 1u64
+const MAX_HTTP_HEADER_BYTES: u64 = 65536u64
+
+pub const HTTP_ROUTE_NONE: u8 = 0u8
+pub const HTTP_ROUTE_RPC: u8 = 1u8
+pub const HTTP_ROUTE_HEALTH: u8 = 2u8
+pub const HTTP_ROUTE_EVENTS: u8 = 3u8
+pub const HTTP_ROUTE_METHOD_NOT_ALLOWED: u8 = 4u8
+
+extern service HttpHost {
+    fn dust_http_listen(port: u32) -> i32 = "dust_http_listen"
+    fn dust_http_accept(listen_fd: i32) -> i32 = "dust_http_accept"
+    fn dust_http_read_p(fd: i32, @ptr mut buf: [u8], cap: u64) -> i64 = "dust_http_read"
+    fn dust_http_write_p(fd: i32, @ptr buf: [u8], len: u64) -> i64 = "dust_http_write"
+    fn dust_http_close(fd: i32) = "dust_http_close"
+    fn dust_http_finish(fd: i32, remaining: u64) = "dust_http_finish"
+}
+
+pub struct HttpRequestHead {
+    pub method: str
+    pub path: str
+    pub content_length: u64
+    pub has_content_length: bool
+    pub error_status: u16
+    pub error_message: str
+}
+
+pub struct HttpRoute {
+    pub kind: u8
+    pub allow: str
+}
+
+pub fn parse_http_port(s: str) -> Option<u32> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 65535u64 {
+            return .None
+        }
+    }
+    if acc == 0u64 {
+        return .None
+    }
+    .Some(acc.to_u32())
+}
+
+fn strip_query(target: str) -> str {
+    for i in 0u64..target.len() {
+        if target.byte(i) == 63u8 {
+            return target[0u64..i].clone()
+        }
+    }
+    target.clone()
+}
+
+fn parse_content_length(raw: str) -> Result<u64, u16> {
+    if raw.len() == 0u64 {
+        return .Err(400u16)
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .Err(400u16)
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > MAX_HTTP_BODY_BYTES {
+            return .Err(413u16)
+        }
+    }
+    .Ok(acc)
+}
+
+pub fn parse_http_head(head: str) -> HttpRequestHead {
+    let out: HttpRequestHead = HttpRequestHead {
+        method: ""
+        path: ""
+        content_length: 0u64
+        has_content_length: false
+        error_status: 0u16
+        error_message: ""
+    }
+    let lines = head.split("\r\n")
+    if lines.len() == 0u64 {
+        out.error_status = 400u16
+        out.error_message = "bad request"
+        return out
+    }
+    let request_line: str = lines[0u64].clone()
+    let parts = request_line.split(" ")
+    if parts.len() != 3u64 {
+        out.error_status = 400u16
+        out.error_message = "bad request"
+        return out
+    }
+    let method: str = parts[0u64].clone()
+    let target: str = parts[1u64].clone()
+    let version: str = parts[2u64].clone()
+    if method.len() == 0u64 || target.len() == 0u64 || !target.starts_with("/")
+        || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        out.error_status = 400u16
+        out.error_message = "bad request"
+        return out
+    }
+    out.method = method
+    out.path = strip_query(target)
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        i = i + 1u64
+        if line.len() == 0u64 {
+            continue
+        }
+        let colon: Option<u64> = find_byte(line, 58u8)
+        let idx: u64 = match colon {
+            .Some(c) => c
+            .None => {
+                out.error_status = 400u16
+                out.error_message = "bad request"
+                return out
+            }
+        }
+        if idx == 0u64 {
+            out.error_status = 400u16
+            out.error_message = "bad request"
+            return out
+        }
+        let name: str = std.text.ascii_lower_str(std.text.trim(line[0u64..idx]))
+        let value: str = std.text.trim(line[idx + 1u64..line.len()])
+        if name == "content-length" {
+            if out.has_content_length {
+                out.error_status = 400u16
+                out.error_message = "bad request"
+                return out
+            }
+            out.has_content_length = true
+            match parse_content_length(value) {
+                .Ok(n) => {
+                    out.content_length = n
+                }
+                .Err(status) => {
+                    out.error_status = status
+                    out.error_message = if status == 413u16 { "payload too large" } else { "bad request" }
+                    if status == 413u16 {
+                        out.content_length = MAX_HTTP_DRAIN_BYTES
+                    }
+                    return out
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_byte(s: str, needle: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4u64 {
+        return .None
+    }
+    let limit: u64 = data.len() - 3u64
+    for i in 0u64..limit {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8
+            && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+pub fn http_reason(status: u16) -> str {
+    if status == 200u16 { "OK" }
+    else if status == 204u16 { "No Content" }
+    else if status == 400u16 { "Bad Request" }
+    else if status == 404u16 { "Not Found" }
+    else if status == 405u16 { "Method Not Allowed" }
+    else if status == 411u16 { "Length Required" }
+    else if status == 413u16 { "Payload Too Large" }
+    else if status == 431u16 { "Request Header Fields Too Large" }
+    else if status == 500u16 { "Internal Server Error" }
+    else { "OK" }
+}
+
+pub fn http_head(status: u16, content_type: str, content_length: u64, extra_headers: str) -> str {
+    let ct_line: str = if content_type.len() > 0u64 {
+        "Content-Type: ${content_type}\r\n"
+    } else {
+        ""
+    }
+    "HTTP/1.1 ${status} ${http_reason(status)}\r\n${ct_line}Content-Length: ${content_length}\r\nConnection: close\r\n${extra_headers}\r\n"
+}
+
+pub fn http_health_json() -> str {
+    "{\"ok\":true,\"version\":${jstr(PROTOCOL_VERSION)}}"
+}
+
+pub fn http_sse_body(st: SessionStatus) -> str {
+    "data: ${status_json(st)}\n\n"
+}
+
+pub fn http_error_body(message: str) -> str {
+    "{\"error\":${jstr(message)}}"
+}
+
+pub fn route_http(method: str, path: str) -> HttpRoute {
+    if path == "/rpc" {
+        if method == "POST" {
+            return HttpRoute { kind: HTTP_ROUTE_RPC, allow: "" }
+        }
+        return HttpRoute { kind: HTTP_ROUTE_METHOD_NOT_ALLOWED, allow: "POST" }
+    }
+    if path == "/health" {
+        if method == "GET" {
+            return HttpRoute { kind: HTTP_ROUTE_HEALTH, allow: "" }
+        }
+        return HttpRoute { kind: HTTP_ROUTE_METHOD_NOT_ALLOWED, allow: "GET" }
+    }
+    if path == "/events" {
+        if method == "GET" {
+            return HttpRoute { kind: HTTP_ROUTE_EVENTS, allow: "" }
+        }
+        return HttpRoute { kind: HTTP_ROUTE_METHOD_NOT_ALLOWED, allow: "GET" }
+    }
+    HttpRoute { kind: HTTP_ROUTE_NONE, allow: "" }
+}
+
+fn http_listen(port: u32) -> i32 needs { HttpHost } {
+    HttpHost.dust_http_listen(port)
+}
+
+fn http_accept(listen_fd: i32) -> i32 needs { HttpHost } {
+    HttpHost.dust_http_accept(listen_fd)
+}
+
+fn http_read(fd: i32, mut buf: [u8]) -> i64 needs { HttpHost } {
+    if buf.len() == 0u64 {
+        return 0i64
+    }
+    HttpHost.dust_http_read_p(fd, mut buf, buf.len())
+}
+
+fn http_write(fd: i32, data: [u8]) -> i64 needs { HttpHost } {
+    if data.len() == 0u64 {
+        return 0i64
+    }
+    HttpHost.dust_http_write_p(fd, data, data.len())
+}
+
+fn http_close(fd: i32) needs { HttpHost } {
+    HttpHost.dust_http_close(fd)
+}
+
+fn http_finish(fd: i32, remaining: u64) needs { HttpHost } {
+    HttpHost.dust_http_finish(fd, remaining)
+}
+
+fn unread_http_body(buf_len: u64, body_start: u64, content_length: u64) -> u64 {
+    let have: u64 = if buf_len > body_start { buf_len - body_start } else { 0u64 }
+    if content_length > have { content_length - have } else { 0u64 }
+}
+
+fn send_http_bytes(client_fd: i32, status: u16, content_type: str, extra_headers: str, body: [u8]) needs { HttpHost } {
+    let head: str = http_head(status, content_type, body.len(), extra_headers)
+    let head_bytes: Vec<u8> = std.bytes.of_str(head)
+    let _ = http_write(client_fd, head_bytes.view_of())
+    if body.len() > 0u64 {
+        let _ = http_write(client_fd, body)
+    }
+}
+
+fn send_http_text(client_fd: i32, status: u16, content_type: str, extra_headers: str, body: str) needs { HttpHost } {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    send_http_bytes(client_fd, status, content_type, extra_headers, bytes.view_of())
+}
+
+fn send_http_error(client_fd: i32, status: u16, message: str) needs { HttpHost } {
+    send_http_text(client_fd, status, "application/json", "", http_error_body(message))
+}
+
+fn send_http_rpc<T: Session>(mut session: T, client_fd: i32, body: str) needs { HttpHost, std.sys.Fs } {
+    let req: RpcRequest = match parse_request(body) {
+        .Ok(r) => r
+        .Err(e) => {
+            send_http_text(client_fd, 400u16, "application/json", "", error_json(e))
+            return
+        }
+    }
+    let id: str = req.id.clone()
+    let result: Result<str, RpcError> = dispatch_call(mut session, id.clone(), req.method, req.params)
+    if !req.has_id {
+        let empty: Vec<u8> = Vec.new()
+        send_http_bytes(client_fd, 204u16, "", "", empty.view_of())
+        return
+    }
+    match result {
+        .Ok(payload) => {
+            send_http_text(client_fd, 200u16, "application/json", "", result_json(id, payload))
+        }
+        .Err(e) => {
+            send_http_text(client_fd, 200u16, "application/json", "", error_json(e))
+        }
+    }
+}
+
+fn serve_http_client<T: Session>(mut session: T, client_fd: i32) -> u64 needs { HttpHost, std.sys.Fs } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let scratch: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let header_end: Option<u64> = .None
+    let header_overflow: bool = false
+    while header_end is .None && !header_overflow {
+        let n: i64 = http_read(client_fd, mut scratch.slice_mut(0u64, 4096u64))
+        if n <= 0i64 {
+            break
+        }
+        buf.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+        let view: [u8] = buf.view_of()
+        match find_header_end(view) {
+            .Some(e) => {
+                if e > MAX_HTTP_HEADER_BYTES {
+                    header_overflow = true
+                } else {
+                    header_end = .Some(e)
+                }
+            }
+            .None => {
+                if buf.len() > MAX_HTTP_HEADER_BYTES {
+                    header_overflow = true
+                }
+            }
+        }
+    }
+    if header_overflow {
+        send_http_error(client_fd, 431u16, "request header fields too large")
+        return 0u64
+    }
+    let end: u64 = match header_end {
+        .Some(e) => e
+        .None => {
+            if buf.len() > 0u64 {
+                send_http_error(client_fd, 400u16, "bad request")
+            }
+            return 0u64
+        }
+    }
+    let head_text: str = std.bytes.to_str(buf.view_of()[0u64..end]) ?? ""
+    if head_text.len() == 0u64 {
+        send_http_error(client_fd, 400u16, "bad request")
+        return 0u64
+    }
+    let head: HttpRequestHead = parse_http_head(head_text)
+    if head.error_status != 0u16 {
+        send_http_error(client_fd, head.error_status, head.error_message)
+        return unread_http_body(buf.len(), end, head.content_length)
+    }
+    let unread: u64 = unread_http_body(buf.len(), end, head.content_length)
+    let route: HttpRoute = route_http(head.method, head.path)
+    if route.kind == HTTP_ROUTE_NONE {
+        send_http_error(client_fd, 404u16, "not found")
+        return unread
+    }
+    if route.kind == HTTP_ROUTE_METHOD_NOT_ALLOWED {
+        let extra: str = "Allow: ${route.allow}\r\n"
+        send_http_text(client_fd, 405u16, "application/json", extra, http_error_body("method not allowed"))
+        return unread
+    }
+    if route.kind == HTTP_ROUTE_HEALTH {
+        send_http_text(client_fd, 200u16, "application/json", "", http_health_json())
+        return unread
+    }
+    if route.kind == HTTP_ROUTE_EVENTS {
+        let body: str = http_sse_body(Session.status(session))
+        send_http_text(client_fd, 200u16, "text/event-stream", "Cache-Control: no-cache\r\n", body)
+        return unread
+    }
+
+    if !head.has_content_length {
+        send_http_error(client_fd, 411u16, "length required")
+        return 0u64
+    }
+    let needed: u64 = end + head.content_length
+    while buf.len() < needed {
+        let n: i64 = http_read(client_fd, mut scratch.slice_mut(0u64, 4096u64))
+        if n <= 0i64 {
+            break
+        }
+        buf.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+    }
+    if buf.len() < needed {
+        send_http_error(client_fd, 400u16, "incomplete body")
+        return 0u64
+    }
+    let body_text: str = std.bytes.to_str(buf.view_of()[end..needed]) ?? ""
+    send_http_rpc(mut session, client_fd, body_text)
+    0u64
+}
+
+pub fn run_http<T: Session>(mut session: T, port: u32) -> u8 needs { HttpHost, std.sys.Stdio, std.sys.Fs } {
+    let listen_fd: i32 = http_listen(port)
+    if listen_fd < 0i32 {
+        std.sys.Stdio.eprintln("error: failed to listen on http port ${port} (code ${listen_fd})")
+        return 1u8
+    }
+    let failed: bool = false
+    while Session.is_running(session) {
+        let client_fd: i32 = http_accept(listen_fd)
+        if client_fd < 0i32 {
+            std.sys.Stdio.eprintln("error: http accept failed (code ${client_fd})")
+            failed = true
+            break
+        }
+        let remaining: u64 = serve_http_client(mut session, client_fd)
+        http_finish(client_fd, remaining)
+    }
+    http_close(listen_fd)
+    if failed { 1u8 } else { 0u8 }
+}

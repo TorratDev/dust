@@ -1,0 +1,48 @@
+namespace dust_desktop_control
+
+// Thin wrapper over c/uds_server.c. Only byte-stream I/O and socket lifecycle live in C.
+
+extern service UdsHost {
+    fn dust_uds_listen_p(@ptr path: [u8], len: u64) -> i32 = "dust_uds_listen"
+    fn dust_uds_accept(listen_fd: i32) -> i32 = "dust_uds_accept"
+    fn dust_uds_read_p(fd: i32, @ptr mut buf: [u8], cap: u64) -> i64 = "dust_uds_read"
+    fn dust_uds_write_p(fd: i32, @ptr buf: [u8], len: u64) -> i64 = "dust_uds_write"
+    fn dust_uds_finish(fd: i32) = "dust_uds_finish"
+    fn dust_uds_close(fd: i32) = "dust_uds_close"
+    fn dust_uds_cleanup() = "dust_uds_cleanup"
+}
+
+pub fn uds_listen(path: str) -> i32 needs { UdsHost } {
+    let bytes: Vec<u8> = std.bytes.of_str(path)
+    UdsHost.dust_uds_listen_p(bytes.view_of(), bytes.len())
+}
+
+pub fn uds_accept(listen_fd: i32) -> i32 needs { UdsHost } {
+    UdsHost.dust_uds_accept(listen_fd)
+}
+
+pub fn uds_read(fd: i32, mut buf: [u8]) -> i64 needs { UdsHost } {
+    if buf.len() == 0u64 {
+        return 0i64
+    }
+    UdsHost.dust_uds_read_p(fd, mut buf, buf.len())
+}
+
+pub fn uds_write(fd: i32, data: [u8]) -> i64 needs { UdsHost } {
+    if data.len() == 0u64 {
+        return 0i64
+    }
+    UdsHost.dust_uds_write_p(fd, data, data.len())
+}
+
+pub fn uds_finish(fd: i32) needs { UdsHost } {
+    UdsHost.dust_uds_finish(fd)
+}
+
+pub fn uds_close(fd: i32) needs { UdsHost } {
+    UdsHost.dust_uds_close(fd)
+}
+
+pub fn uds_cleanup() needs { UdsHost } {
+    UdsHost.dust_uds_cleanup()
+}

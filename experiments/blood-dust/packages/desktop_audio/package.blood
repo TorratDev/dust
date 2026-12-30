@@ -1,0 +1,44 @@
+Package {
+    name: "desktop_audio"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "desktop_audio_open",
+            "desktop_audio_close",
+            "desktop_audio_queue",
+            "desktop_audio_queued_bytes",
+            "desktop_audio_underrun_count",
+            "desktop_audio_set_drift_ppm",
+            "desktop_audio_set_adjust",
+            "desktop_audio_set_volume",
+            "desktop_audio_set_muted",
+            "desktop_audio_set_paused",
+            "desktop_audio_paused",
+            "desktop_audio_set_fast_forward",
+            "desktop_audio_fast_forward",
+            "desktop_audio_queued_frames",
+            "desktop_audio_capacity_frames",
+            "desktop_audio_overflow_count",
+            "desktop_audio_dropped_frames",
+            "desktop_audio_latency_ms",
+            "desktop_audio_sample_rate",
+            "desktop_audio_volume_milli",
+            "desktop_audio_muted",
+            "desktop_audio_drift_ppm"
+        ]
+        common: Link {
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            c_sources: ["c/desktop_audio_alsa.c"]
+            libs: ["asound", "pthread"]
+        }
+        macos: Link {
+            c_sources: ["c/desktop_audio_null.c"]
+        }
+        windows: Link {
+            c_sources: ["c/desktop_audio_null.c"]
+        }
+    }
+}

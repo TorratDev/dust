@@ -1,0 +1,19 @@
+Package {
+    name: "desktop_core"
+    version: "0.1.0"
+    caps: [.Clock]
+    test_caps: [.Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "blood_ui_image",
+        ]
+        common: Link {
+            c_sources: []
+            libs: []
+        }
+    }
+    deps: [
+        Dep { name: "dust_common" }
+        Dep { name: "dust_ds" }
+    ]
+}

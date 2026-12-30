@@ -1,0 +1,190 @@
+namespace dust_desktop_ui
+
+// Optional Discord rich presence wiring for interactive sessions. The session
+// owns a PresenceRunner and is driven by the host frame loop; tests inject a
+// fake PresenceTransport through the service capability.
+
+pub const DISCORD_CLIENT_ID_ENV: str = "DUST_DISCORD_CLIENT_ID"
+pub const PRESENCE_TICK_INTERVAL_MS: u64 = 1000u64
+
+pub fn validate_presence_client_id(raw: str) -> Result<str, str> {
+    let id: str = std.text.trim(raw)
+    if id.len == 0u64 {
+        return .Err("client id must not be empty")
+    }
+    if id.len > desktop_presence.MAX_FIELD_CHARS {
+        return .Err("client id exceeds maximum length")
+    }
+    if id.starts_with("-") {
+        return .Err("client id must not start with '-'")
+    }
+    .Ok(id.clone())
+}
+
+// Explicit flag wins over env; --no-presence disables both. Empty env means
+// disabled, while an explicitly supplied blank/too-long value is rejected.
+pub fn resolve_presence_client_id(flag_id: str, no_presence: bool, env_value: str) -> Result<str, str> {
+    if no_presence {
+        return .Ok("")
+    }
+    if flag_id.len > 0u64 {
+        return validate_presence_client_id(flag_id)
+    }
+    let env_id: str = std.text.trim(env_value)
+    if env_id.len == 0u64 {
+        return .Ok("")
+    }
+    validate_presence_client_id(env_id)
+}
+
+pub fn apply_presence_env(mut cli: UiConfig, env_value: str) -> Option<str> {
+    match resolve_presence_client_id(cli.discord_client_id, !cli.presence_enabled, env_value) {
+        .Ok(id) => {
+            cli.discord_client_id = id
+            .None
+        }
+        .Err(msg) => .Some(msg)
+    }
+}
+
+priv fn presence_paused(menu_open: bool, user_paused: bool) -> bool {
+    menu_open || user_paused
+}
+
+pub fn presence_game_title(kind: desktop_console.ConsoleKind, rom_path: str) -> str {
+    let name: str = std.text.trim(rom_display_name(rom_path))
+    if name.len > 0u64 {
+        return name.clone()
+    }
+    desktop_console_ui.view_title(kind)
+}
+
+pub struct PresenceSession {
+    runner: desktop_presence_ipc.PresenceRunner
+    client_id: str
+    start_timestamp: u64
+    started: bool
+    tick_interval_ms: u64
+    next_tick_ms: u64
+    has_game: bool
+    last_title: str
+    last_paused: bool
+    notice_sent: bool
+}
+
+pub fn PresenceSession.new(client_id: str, pid: u32, tick_interval_ms: u64) -> PresenceSession {
+    let clean: str = std.text.trim(client_id).clone()
+    let cfg: desktop_presence_ipc.PresenceConfig = if clean.len == 0u64 {
+        desktop_presence_ipc.PresenceConfig.disabled(pid)
+    } else {
+        desktop_presence_ipc.PresenceConfig.default(pid)
+    }
+    PresenceSession {
+        runner: desktop_presence_ipc.PresenceRunner.new(cfg)
+        client_id: clean
+        start_timestamp: 0u64
+        started: false
+        tick_interval_ms: tick_interval_ms
+        next_tick_ms: 0u64
+        has_game: false
+        last_title: ""
+        last_paused: false
+        notice_sent: false
+    }
+}
+
+pub fn PresenceSession.enabled(s: PresenceSession) -> bool {
+    s.client_id.len > 0u64
+}
+
+pub fn PresenceSession.is_ready(s: PresenceSession) -> bool {
+    s.runner.is_ready()
+}
+
+pub fn PresenceSession.status(s: PresenceSession) -> desktop_presence_ipc.PresenceStatus {
+    s.runner.status()
+}
+
+pub fn PresenceSession.start(
+    mut s: PresenceSession,
+    title: str,
+    paused: bool,
+    start_timestamp: u64,
+    now_ms: u64,
+) -> bool needs { desktop_presence_ipc.PresenceTransport } {
+    if !s.enabled() {
+        return false
+    }
+    s.start_timestamp = start_timestamp
+    let started: bool = s.runner.start(s.client_id.clone(), now_ms)
+    if !started {
+        return false
+    }
+    s.started = true
+    s.next_tick_ms = now_ms + s.tick_interval_ms
+    s.has_game = false
+    let _ = s.apply_game(title, paused)
+    started
+}
+
+// Applies activity state changes immediately (queued by the service until
+// ready/ungated) and ticks the connection at the configured cadence.
+pub fn PresenceSession.update(
+    mut s: PresenceSession,
+    title: str,
+    paused: bool,
+    now_ms: u64,
+) -> bool needs { desktop_presence_ipc.PresenceTransport } {
+    if !s.enabled() || !s.started {
+        return false
+    }
+    let _ = s.apply_game(title, paused)
+    s.tick(now_ms)
+}
+
+pub fn PresenceSession.tick(mut s: PresenceSession, now_ms: u64) -> bool needs { desktop_presence_ipc.PresenceTransport } {
+    if !s.enabled() || !s.started {
+        return false
+    }
+    if now_ms < s.next_tick_ms {
+        return false
+    }
+    let _ = s.runner.on_tick(now_ms)
+    s.next_tick_ms = now_ms + s.tick_interval_ms
+    true
+}
+
+pub fn PresenceSession.stop(mut s: PresenceSession) needs { desktop_presence_ipc.PresenceTransport } {
+    if !s.enabled() || !s.started {
+        return
+    }
+    let _ = s.runner.clear_game()
+    s.runner.stop()
+    s.started = false
+    s.has_game = false
+}
+
+// Reports the first transport/connect failure once so the host can log a
+// single notice without spamming stderr while the service backs off.
+pub fn PresenceSession.take_unavailable_notice(mut s: PresenceSession) -> bool {
+    if !s.enabled() || !s.started || s.notice_sent || s.is_ready() {
+        return false
+    }
+    let st: desktop_presence_ipc.PresenceStatus = s.status()
+    if (st.phase is .Stopped) || st.last_error.len > 0u64 {
+        s.notice_sent = true
+        return true
+    }
+    false
+}
+
+fn PresenceSession.apply_game(mut s: PresenceSession, title: str, paused: bool) -> bool needs { desktop_presence_ipc.PresenceTransport } {
+    if s.has_game && s.last_title == title && s.last_paused == paused {
+        return false
+    }
+    let ok: bool = s.runner.set_game(title, paused, s.start_timestamp)
+    s.last_title = title.clone()
+    s.last_paused = paused
+    s.has_game = true
+    ok
+}

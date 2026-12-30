@@ -1,0 +1,15 @@
+Package {
+    name: "desktop_hub"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "dust_common" }
+        Dep { name: "desktop_debug" }
+        Dep { name: "desktop_config", caps: [.Fs] }
+        Dep { name: "desktop_saves", caps: [.Fs, .Env] }
+        Dep { name: "desktop_recents", caps: [.Fs] }
+        Dep { name: "desktop_firmware", caps: [.Fs] }
+        Dep { name: "desktop_log", caps: [.Fs] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

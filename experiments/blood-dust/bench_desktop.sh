@@ -3,8 +3,12 @@
 # frontend desktop Rust y los benchmarks headless de ambos cores.
 set -euo pipefail
 
+CALLER_PWD="$PWD"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
+if [[ -n "${BLOOD_026_BIN:-}" && "$BLOOD_026_BIN" != /* ]]; then
+    BLOOD_026_BIN="$CALLER_PWD/$BLOOD_026_BIN"
+fi
 cd "$ROOT"
 
 BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-local}"
@@ -14,7 +18,10 @@ FRAMES=30
 RUNS=3
 ROM_HOMEBREW=0
 ROM_PATH=""
-SKIP_RUST_DESKTOP=0
+WITH_RUST=0
+if [[ "${BENCH_WITH_RUST:-0}" == "1" ]]; then
+    WITH_RUST=1
+fi
 DUMMY_SDL=0
 
 BLOOD_DESKTOP_BIN="${DUST_BLOOD_DESKTOP_BIN:-$ROOT/target/dust-blood-desktop}"
@@ -41,8 +48,12 @@ while [[ $# -gt 0 ]]; do
             RUNS="$2"
             shift 2
             ;;
+        --with-rust)
+            WITH_RUST=1
+            shift
+            ;;
         --skip-rust-desktop)
-            SKIP_RUST_DESKTOP=1
+            WITH_RUST=0
             shift
             ;;
         --dummy-sdl)
@@ -50,7 +61,14 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            echo "usage: bench_desktop.sh [--rom <path> | --rom-homebrew] [--frames N] [--runs R] [--skip-rust-desktop] [--dummy-sdl]"
+            echo "usage: bench_desktop.sh [--rom <path> | --rom-homebrew] [--frames N] [--runs R] [--with-rust] [--skip-rust-desktop] [--dummy-sdl]"
+            echo
+            echo "  Default is Blood-only (blood_desktop + blood_headless)."
+            echo "  --with-rust            Also run prebuilt legacy Rust desktop/headless/C ABI comparison"
+            echo "                         (also BENCH_WITH_RUST=1). Does not build Rust; requires"
+            echo "                         executable DUST_RUST_DESKTOP_BIN / DUST_RUST_BENCH_BIN"
+            echo "                         (or default prebuilt paths)."
+            echo "  --skip-rust-desktop    Alias for the Blood-only default (skip all Rust backends)."
             exit 0
             ;;
         *)
@@ -69,17 +87,152 @@ if [[ "$RUNS" -lt 1 || "$FRAMES" -lt 1 ]]; then
     exit 1
 fi
 
-BLOOD_BIN="$HOME/.blood/bin/blood"
-if [[ ! -x "$BLOOD_BIN" ]]; then
-    BLOOD_BIN="blood"
+if [[ "$WITH_RUST" -eq 1 ]]; then
+    missing=""
+    [[ -x "$RUST_DESKTOP_BIN" ]] || missing+=" $RUST_DESKTOP_BIN (DUST_RUST_DESKTOP_BIN)"
+    [[ -x "$RUST_HEADLESS_BIN" ]] || missing+=" $RUST_HEADLESS_BIN (DUST_RUST_BENCH_BIN)"
+    if [[ -n "$missing" ]]; then
+        echo "error: --with-rust/BENCH_WITH_RUST=1 requires prebuilt Rust binaries (this script does not build them):$missing" >&2
+        echo "       build them first or use --skip-rust-desktop for Blood-only." >&2
+        exit 1
+    fi
 fi
+
+canonicalize_path() {
+    local path="$1" out dir base physical target link cur count
+    [[ -n "$path" ]] || return 1
+    if out="$(readlink -f -- "$path" 2>/dev/null)" && [[ -n "$out" ]]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if command -v realpath >/dev/null 2>&1; then
+        if out="$(realpath -- "$path" 2>/dev/null)" && [[ -n "$out" ]]; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        if out="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$path" 2>/dev/null)" && [[ -n "$out" ]]; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+    fi
+    # Portable fallback: physical parent dirs plus symlink-chain resolution.
+    case "$path" in
+        /*) cur="$path" ;;
+        *) cur="$PWD/$path" ;;
+    esac
+    while [[ "$cur" == */ && "$cur" != "/" ]]; do
+        cur="${cur%/}"
+    done
+    [[ -n "$cur" ]] || cur="/"
+    count=0
+    while [[ "$count" -lt 40 ]]; do
+        count=$((count + 1))
+        if [[ "$cur" == "/" ]]; then
+            printf '/\n'
+            return 0
+        fi
+        dir="$(dirname -- "$cur")" || return 1
+        base="$(basename -- "$cur")" || return 1
+        if [[ "$base" == "." ]]; then
+            cur="$dir"
+            while [[ "$cur" == */ && "$cur" != "/" ]]; do
+                cur="${cur%/}"
+            done
+            continue
+        fi
+        if ! physical="$(cd -P -- "$dir" 2>/dev/null && pwd -P)"; then
+            return 1
+        fi
+        [[ -n "$physical" ]] || physical="/"
+        if [[ "$base" == ".." ]]; then
+            if [[ "$physical" == "/" ]]; then
+                cur="/"
+            else
+                cur="$(dirname -- "$physical")" || return 1
+            fi
+            continue
+        fi
+        if [[ "$physical" == "/" ]]; then
+            cur="/$base"
+        else
+            cur="$physical/$base"
+        fi
+        if [[ -L "$cur" ]]; then
+            target=""
+            if command -v readlink >/dev/null 2>&1; then
+                target="$(readlink "$cur" 2>/dev/null)" || target=""
+            fi
+            if [[ -z "$target" ]]; then
+                link="$(ls -ld "$cur" 2>/dev/null)" || link=""
+                case "$link" in
+                    l*' -> '*) target="${link##* -> }" ;;
+                esac
+            fi
+            [[ -n "$target" ]] || return 1
+            case "$target" in
+                /*) cur="$target" ;;
+                *) cur="$physical/$target" ;;
+            esac
+            while [[ "$cur" == */ && "$cur" != "/" ]]; do
+                cur="${cur%/}"
+            done
+            continue
+        fi
+        printf '%s\n' "$cur"
+        return 0
+    done
+    return 1
+}
+
+LOCAL_BLOOD_026="/tmp/opencode/bloodtc/.toolchain/0.0.26/blood"
+LOCAL_STD_STORE_026="/tmp/opencode/bloodtc/.toolchain/0.0.26/std-store"
+LOCAL_BLOOD_026_CANON="$(canonicalize_path "$LOCAL_BLOOD_026" 2>/dev/null || true)"
+[[ -n "$LOCAL_BLOOD_026_CANON" ]] || LOCAL_BLOOD_026_CANON="$LOCAL_BLOOD_026"
+LOCAL_STD_STORE_026_CANON="$(canonicalize_path "$LOCAL_STD_STORE_026" 2>/dev/null || true)"
+[[ -n "$LOCAL_STD_STORE_026_CANON" ]] || LOCAL_STD_STORE_026_CANON="$LOCAL_STD_STORE_026"
+
+BLOOD_026=""
+FOUND_BLOOD_VERSIONS=()
+for candidate in \
+    "${BLOOD_026_BIN:-}" \
+    "$(command -v blood 2>/dev/null || true)" \
+    "$LOCAL_BLOOD_026" \
+    "${HOME:-}/.blood/bin/blood"; do
+    [[ -n "$candidate" && -x "$candidate" ]] || continue
+    candidate="$(canonicalize_path "$candidate")" || continue
+    [[ -n "$candidate" && -x "$candidate" ]] || continue
+    version="$("$candidate" --version 2>&1 | head -n 1 || true)"
+    if [[ "$version" =~ ^blood[[:space:]]+0\.0\.26([[:space:]]|$) ]]; then
+        BLOOD_026="$candidate"
+        break
+    fi
+    FOUND_BLOOD_VERSIONS+=("$candidate: ${version:-<no version output>}")
+done
+if [[ -z "$BLOOD_026" ]]; then
+    if [[ ${#FOUND_BLOOD_VERSIONS[@]} -gt 0 ]]; then
+        found_list="$(printf '%s; ' "${FOUND_BLOOD_VERSIONS[@]}")"
+        found_list="${found_list%; }"
+        echo "error: Blood 0.0.26 required (found $found_list); set BLOOD_026_BIN or install Blood 0.0.26" >&2
+    else
+        echo "error: Blood 0.0.26 not found (set BLOOD_026_BIN or add Blood 0.0.26 to PATH)" >&2
+    fi
+    exit 1
+fi
+if [[ "$BLOOD_026" == "$LOCAL_BLOOD_026_CANON" ]]; then
+    export BLOOD_STD_STORE="${BLOOD_STD_STORE:-$LOCAL_STD_STORE_026_CANON}"
+fi
+export PATH="$(dirname "$BLOOD_026"):$PATH"
+export BLOOD_026_BIN="$BLOOD_026"
+BLOOD_BIN="$BLOOD_026"
 
 echo "==> Building Blood desktop frontend (release --opt 3 --lto full)..."
 BLOOD_CPU=x86-64-v3 "$BLOOD_BIN" build dust_desktop.main --release --opt 3 --lto full -o "$BLOOD_DESKTOP_BIN"
 if [[ ! -x "$BLOOD_HEADLESS_BIN" ]]; then
     BLOOD_CPU=x86-64-v3 "$BLOOD_BIN" build dust_bench_cli.main --release --opt 3 --lto full -o "$BLOOD_HEADLESS_BIN"
 fi
-if [[ "$SKIP_RUST_DESKTOP" -eq 0 && -x "$RUST_DESKTOP_BIN" && ! -f "$BLOOD_CORE_LIB" ]]; then
+if [[ "$WITH_RUST" -eq 1 && -x "$RUST_DESKTOP_BIN" && ! -f "$BLOOD_CORE_LIB" ]]; then
     "$BLOOD_BIN" build dust_cabi --release --opt 3 --lto full --emit cdylib -o "$BLOOD_CORE_LIB"
 fi
 
@@ -157,13 +310,13 @@ for run in $(seq 1 "$RUNS"); do
         if [[ -x "$BLOOD_HEADLESS_BIN" ]]; then
             run_backend blood_headless "$rom" "$run"
         fi
-        if [[ "$SKIP_RUST_DESKTOP" -eq 0 && -x "$RUST_DESKTOP_BIN" ]]; then
+        if [[ "$WITH_RUST" -eq 1 && -x "$RUST_DESKTOP_BIN" ]]; then
             run_backend rust_desktop "$rom" "$run"
             if [[ -f "$BLOOD_CORE_LIB" ]]; then
                 run_backend rust_desktop_blood "$rom" "$run"
             fi
         fi
-        if [[ -x "$RUST_HEADLESS_BIN" ]]; then
+        if [[ "$WITH_RUST" -eq 1 && -x "$RUST_HEADLESS_BIN" ]]; then
             run_backend rust_headless "$rom" "$run"
         fi
     done

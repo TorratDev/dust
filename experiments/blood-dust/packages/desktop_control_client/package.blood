@@ -1,0 +1,8 @@
+Package {
+    name: "desktop_control_client"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "dust_common" }
+    ]
+}

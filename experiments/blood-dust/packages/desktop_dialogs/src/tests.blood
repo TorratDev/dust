@@ -1,0 +1,859 @@
+namespace desktop_dialogs
+
+priv fn env(pairs: [str]) -> std.Map<str, str> {
+    let m: std.Map<str, str> = std.Map.new()
+    let i: u64 = 0u64
+    while i + 1u64 < pairs.len() {
+        m.insert(pairs[i].clone(), pairs[i + 1u64].clone())
+        i = i + 2u64
+    }
+    m
+}
+
+priv fn expect_argv(r: Result<Vec<str>, str>) -> Vec<str> {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(_) => {
+            assert false
+            Vec.new<str>()
+        }
+    }
+}
+
+priv fn expect_str(r: Result<str, str>) -> str {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn expect_err_str(r: Result<str, str>) -> str {
+    match r {
+        .Err(e) => e.clone()
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn expect_err_argv(r: Result<Vec<str>, str>) -> str {
+    match r {
+        .Err(e) => e.clone()
+        .Ok(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn has_arg(argv: Vec<str>, want: str) -> bool {
+    for i in 0u64..argv.len() {
+        if argv[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn index_of(argv: Vec<str>, want: str) -> i32 {
+    for i in 0u64..argv.len() {
+        if argv[i] == want {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+test "request constructors cover rom firmware state directory and config kinds" {
+    let rom: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    assert rom.kind is .OpenRom
+    assert rom.title == "Open ROM"
+    assert rom.initial_dir == "/roms"
+    assert rom.default_name == ""
+    assert rom.extensions.len() == 6u64
+    assert rom.extensions[0u64] == ".nds"
+    assert !rom.multiple
+    assert validate_request(rom).is_ok()
+
+    let fw: FileDialogRequest = FileDialogRequest.open_firmware_dir("/fw")
+    assert fw.kind is .OpenFirmwareDir
+    assert fw.title == "Select Firmware Directory"
+    assert fw.extensions.len() == 0u64
+
+    let save: FileDialogRequest = FileDialogRequest.save_state("/states", "slot-1")
+    assert save.kind is .SaveState
+    assert save.title == "Save State"
+    assert save.default_name == "slot-1"
+    assert save.extensions[0u64] == ".slot"
+    assert validate_request(save).is_ok()
+
+    let load: FileDialogRequest = FileDialogRequest.open_state("/states")
+    assert load.kind is .OpenState
+    assert load.extensions[0u64] == ".slot"
+
+    let dir: FileDialogRequest = FileDialogRequest.select_directory("/work")
+    assert dir.kind is .SelectDirectory
+    assert validate_request(dir).is_ok()
+
+    let cfg: FileDialogRequest = FileDialogRequest.save_config("/cfg", "dust")
+    assert cfg.kind is .SaveConfig
+    assert cfg.extensions[0u64] == ".json"
+    assert ensure_save_name(cfg, "/cfg/dust").is_ok()
+
+    assert kind_label(.OpenRom) == "ROM files"
+    assert kind_label(.OpenState) == "Savestate files"
+    assert save_extension(.SaveState) == ".slot"
+    assert save_extension(.SaveConfig) == ".json"
+    assert save_extension(.OpenRom) == ""
+}
+
+test "zenity open rom save state multiple and folder argv builders" {
+    let rom: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    let open_argv: Vec<str> = expect_argv(zenity_argv(rom))
+    assert open_argv[0u64] == "zenity"
+    assert open_argv[1u64] == "--file-selection"
+    assert has_arg(open_argv, "--title=Open ROM")
+    assert has_arg(open_argv, "--filename=/roms/")
+    assert has_arg(open_argv, "--file-filter=ROM files | *.nds *.dsi *.srl *.3ds *.3dsx *.nro")
+    assert index_of(open_argv, "--save") < 0i32
+    assert index_of(open_argv, "--directory") < 0i32
+
+    let save: FileDialogRequest = FileDialogRequest.save_state("/states", "slot-3")
+    let save_argv: Vec<str> = expect_argv(zenity_argv(save))
+    assert has_arg(save_argv, "--save")
+    assert has_arg(save_argv, "--filename=/states/slot-3.slot")
+    assert has_arg(save_argv, "--file-filter=Savestate files | *.slot")
+
+    let multi: FileDialogRequest = FileDialogRequest.open_state("/states")
+    multi.multiple = true
+    let multi_argv: Vec<str> = expect_argv(zenity_argv(multi))
+    assert has_arg(multi_argv, "--multiple")
+    assert has_arg(multi_argv, "--separator=\n")
+
+    let folder: FileDialogRequest = FileDialogRequest.open_firmware_dir("/fw")
+    let folder_argv: Vec<str> = expect_argv(zenity_argv(folder))
+    assert has_arg(folder_argv, "--directory")
+    assert has_arg(folder_argv, "--filename=/fw/")
+    assert !has_arg(folder_argv, "--file-filter=Savestate files | *.slot")
+}
+
+test "zenity passes titles with spaces quotes and newlines verbatim in argv" {
+    let req: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    req.title = "Open \"Dust\" ROM\nsecond line"
+    let argv: Vec<str> = expect_argv(zenity_argv(req))
+    assert has_arg(argv, "--title=Open \"Dust\" ROM\nsecond line")
+}
+
+test "kdialog open save multiple and folder argv builders" {
+    let rom: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    rom.title = "Pick a ROM"
+    let open_argv: Vec<str> = expect_argv(kdialog_argv(rom))
+    assert open_argv[0u64] == "kdialog"
+    assert has_arg(open_argv, "--title")
+    assert has_arg(open_argv, "Pick a ROM")
+    assert has_arg(open_argv, "--getopenfilename")
+    assert has_arg(open_argv, "/roms")
+    assert has_arg(open_argv, "ROM files (*.nds *.dsi *.srl *.3ds *.3dsx *.nro)")
+
+    let save: FileDialogRequest = FileDialogRequest.save_state("/states", "slot-1")
+    let save_argv: Vec<str> = expect_argv(kdialog_argv(save))
+    assert has_arg(save_argv, "--getsavefilename")
+    assert has_arg(save_argv, "/states/slot-1.slot")
+    assert has_arg(save_argv, "Savestate files (*.slot)")
+
+    let multi: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    multi.multiple = true
+    let multi_argv: Vec<str> = expect_argv(kdialog_argv(multi))
+    assert has_arg(multi_argv, "--multiple")
+    assert has_arg(multi_argv, "--getopenfilename")
+
+    let folder: FileDialogRequest = FileDialogRequest.select_directory("")
+    let folder_argv: Vec<str> = expect_argv(kdialog_argv(folder))
+    assert has_arg(folder_argv, "--getexistingdirectory")
+    assert has_arg(folder_argv, ".")
+    assert !has_arg(folder_argv, "Folder (*.*)")
+}
+
+test "macos script builds open folder save and multiple osascript calls" {
+    let rom: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    rom.title = "Open \"Dust\"\nROM"
+    let script: str = expect_str(macos_script(rom))
+    assert script.contains("choose file with prompt \"Open \\\"Dust\\\"\\nROM\"")
+    assert script.contains("of type {\"nds\", \"dsi\", \"srl\", \"3ds\", \"3dsx\", \"nro\"}")
+    assert script.contains("default location (POSIX file \"/roms\" as alias)")
+    assert script.contains("return POSIX path of chosen")
+    let argv: Vec<str> = expect_argv(macos_argv(rom))
+    assert argv[0u64] == "osascript"
+    assert argv[1u64] == "-e"
+    assert argv[2u64] == script
+
+    let multi: FileDialogRequest = FileDialogRequest.open_state("/states")
+    multi.multiple = true
+    let multi_script: str = expect_str(macos_script(multi))
+    assert multi_script.contains("with multiple selections allowed")
+    assert multi_script.contains("repeat with f in chosen")
+    assert multi_script.contains("linefeed")
+
+    let folder: FileDialogRequest = FileDialogRequest.open_firmware_dir("/fw")
+    let folder_script: str = expect_str(macos_script(folder))
+    assert folder_script.contains("choose folder with prompt \"Select Firmware Directory\"")
+    assert folder_script.contains("default location (POSIX file \"/fw\" as alias)")
+
+    let save: FileDialogRequest = FileDialogRequest.save_state("/states", "slot-2")
+    let save_script: str = expect_str(macos_script(save))
+    assert save_script.contains("choose file name with prompt \"Save State\" default name \"slot-2.slot\"")
+    assert save_script.contains("default location (POSIX file \"/states\" as alias)")
+}
+
+test "powershell scripts build open save folder dialogs and argv wrappers" {
+    let rom: FileDialogRequest = FileDialogRequest.open_rom("C:\\roms")
+    rom.title = "Open 'Dust'\nROM"
+    let script: str = expect_str(powershell_script(rom))
+    assert script.contains("System.Windows.Forms.OpenFileDialog")
+    assert script.contains("System.Windows.Forms.DialogResult]::OK")
+    assert script.contains("$$dialog.Title = 'Open ''Dust''' + [char]10 + 'ROM'")
+    assert script.contains("$$dialog.InitialDirectory = 'C:\\roms'")
+    assert script.contains("$$dialog.Filter = 'ROM files (*.nds;*.dsi;*.srl;*.3ds;*.3dsx;*.nro)|*.nds;*.dsi;*.srl;*.3ds;*.3dsx;*.nro'")
+    assert script.contains("$$dialog.Multiselect = $$false")
+    assert script.contains("FileNames | ForEach-Object")
+    let argv: Vec<str> = expect_argv(powershell_argv(rom))
+    assert argv[0u64] == "powershell.exe"
+    assert argv[1u64] == "-NoProfile"
+    assert argv[2u64] == "-STA"
+    assert argv[3u64] == "-Command"
+    assert argv[4u64] == script
+
+    let multi: FileDialogRequest = FileDialogRequest.open_rom("C:\\roms")
+    multi.multiple = true
+    assert expect_str(powershell_script(multi)).contains("$$dialog.Multiselect = $$true")
+
+    let save: FileDialogRequest = FileDialogRequest.save_state("C:\\states", "slot-1")
+    let save_script: str = expect_str(powershell_script(save))
+    assert save_script.contains("System.Windows.Forms.SaveFileDialog")
+    assert save_script.contains("$$dialog.FileName = 'slot-1.slot'")
+    assert save_script.contains("$$dialog.DefaultExt = 'slot'")
+    assert save_script.contains("$$dialog.AddExtension = $$true")
+    assert save_script.contains("$$dialog.Filter = 'Savestate files (*.slot)|*.slot'")
+    assert save_script.contains("OverwritePrompt")
+
+    let folder: FileDialogRequest = FileDialogRequest.open_firmware_dir("C:\\fw")
+    let folder_script: str = expect_str(powershell_script(folder))
+    assert folder_script.contains("System.Windows.Forms.FolderBrowserDialog")
+    assert folder_script.contains("$$dialog.Description = 'Select Firmware Directory'")
+    assert folder_script.contains("$$dialog.SelectedPath = 'C:\\fw'")
+    assert folder_script.contains("Write-Output $$dialog.SelectedPath")
+}
+
+test "result parser handles cancel single multiple crlf and error exits" {
+    let cancel: DialogResult = parse_result(.Zenity, 1i32, "", "ignored")
+    assert cancel is .Cancelled
+    assert parse_result(.LinuxXdg, 1i32, "", "") is .Cancelled
+    assert parse_result(.Kdialog, 1i32, "", "") is .Cancelled
+    assert parse_result(.MacOS, 1i32, "", "execution error: User canceled. (-128)") is .Cancelled
+    assert parse_result(.MacOS, 1i32, "", "") is .Cancelled
+    assert parse_result(.PowerShell, 1i32, "", "") is .Cancelled
+
+    let single: DialogResult = parse_result(.Zenity, 0i32, "/roms/game.nds\n", "")
+    match single {
+        .Selected(path) => assert path == "/roms/game.nds"
+        _ => assert false
+    }
+
+    let multi: DialogResult = parse_result(.Zenity, 0i32, "/a.nds\r\n/b.3dsx\r\n", "")
+    match multi {
+        .SelectedMany(paths) => {
+            assert paths.len() == 2u64
+            assert paths[0u64] == "/a.nds"
+            assert paths[1u64] == "/b.3dsx"
+        }
+        _ => assert false
+    }
+
+    match parse_result(.Kdialog, 5i32, "", "") {
+        .Error { code, message } => {
+            assert code == "exit_5"
+            assert message.contains("exit code 5")
+        }
+        _ => assert false
+    }
+    match parse_result(.Zenity, 2i32, "", "  zenity exploded  ") {
+        .Error { code, message } => {
+            assert code == "exit_2"
+            assert message == "zenity exploded"
+        }
+        _ => assert false
+    }
+    match parse_result(.MacOS, 1i32, "", "execution error: some applescript failure") {
+        .Error { .. } => {}
+        _ => assert false
+    }
+    match parse_result(.PowerShell, 1i32, "", "powershell error") {
+        .Error { .. } => {}
+        _ => assert false
+    }
+    match parse_result(.None, 0i32, "/x", "") {
+        .Error { code, .. } => assert code == "no_backend"
+        _ => assert false
+    }
+    match parse_result(.Zenity, 0i32, "\n\r\n", "") {
+        .Error { code, .. } => assert code == "empty_selection"
+        _ => assert false
+    }
+}
+
+test "ensure_extension forces slot nds json and validates extensions" {
+    assert expect_str(ensure_extension("/saves/a", ".slot")) == "/saves/a.slot"
+    assert expect_str(ensure_extension("/saves/a.slot", ".slot")) == "/saves/a.slot"
+    assert expect_str(ensure_extension("/saves/A.SLOT", ".slot")) == "/saves/A.SLOT"
+    assert expect_str(ensure_extension("/roms/game.nds", ".nds")) == "/roms/game.nds"
+    assert expect_str(ensure_extension("/roms/game", ".nds")) == "/roms/game.nds"
+    assert expect_str(ensure_extension("/roms/game.nds", ".slot")) == "/roms/game.nds.slot"
+    assert expect_str(ensure_extension("/cfg/dust", ".json")) == "/cfg/dust.json"
+    assert expect_err_str(ensure_extension("", ".slot")).contains("must not be empty")
+    assert expect_err_str(ensure_extension("/a\nb", ".slot")).contains("control")
+    assert expect_err_str(ensure_extension("/a", "slot")).contains("invalid file extension")
+    assert expect_err_str(ensure_extension("/a", ".nd s")).contains("invalid file extension")
+    assert expect_err_str(ensure_extension("/a", ".")).contains("invalid file extension")
+
+    let save: FileDialogRequest = FileDialogRequest.save_state("/states", "slot-1")
+    assert expect_str(ensure_save_name(save, "/states/slot-1")) == "/states/slot-1.slot"
+    assert expect_str(ensure_save_name(save, "/states/slot-1.SLOT")) == "/states/slot-1.SLOT"
+    let open: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    assert expect_str(ensure_save_name(open, "/roms/game")) == "/roms/game"
+    assert expect_err_str(ensure_save_name(save, "   ")).contains("must not be empty")
+
+    let applied: DialogResult = match apply_save_extension(save, .Selected("/states/slot-4")) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            .Cancelled
+        }
+    }
+    match applied {
+        .Selected(path) => assert path == "/states/slot-4.slot"
+        _ => assert false
+    }
+    match apply_save_extension(save, .Cancelled) {
+        .Ok(r) => assert r is .Cancelled
+        .Err(_) => assert false
+    }
+    match apply_save_extension(save, .SelectedMany(["/saves/a", "/saves/b.slot"])) {
+        .Ok(r) => match r {
+            .SelectedMany(paths) => {
+                assert paths.len() == 2u64
+                assert paths[0u64] == "/saves/a.slot"
+                assert paths[1u64] == "/saves/b.slot"
+            }
+            _ => assert false
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "shell applescript and powershell escaping handle spaces quotes and controls" {
+    assert shell_quote("plain") == "'plain'"
+    assert shell_quote("") == "''"
+    assert shell_quote("a b") == "'a b'"
+    assert shell_quote("it's") == "'it'\\''s'"
+    assert shell_quote("a\nb") == "'a\nb'"
+    let cmd: str = argv_to_command_line(["zenity", "two words", "it's"])
+    assert cmd == "'zenity' 'two words' 'it'\\''s'"
+
+    assert applescript_quote("a\"b\\c\nd\te\rf") == "\"a\\\"b\\\\c\\nd\\te\\rf\""
+    assert applescript_quote("") == "\"\""
+
+    assert powershell_quote("it's") == "'it''s'"
+    assert powershell_quote("a\nb\tc\rd") == "'a' + [char]10 + 'b' + [char]9 + 'c' + [char]13 + 'd'"
+    assert powershell_quote("") == "''"
+}
+
+test "backend selection honors force env platform desktop tools and headless fallback" {
+    let flags_none: DialogFlags = DialogFlags {}
+    let flags_zenity: DialogFlags = DialogFlags { has_zenity: true }
+    let flags_both: DialogFlags = DialogFlags { has_zenity: true, has_kdialog: true }
+    let flags_kde: DialogFlags = DialogFlags { has_kdialog: true }
+
+    assert select_backend(env([]), flags_none) is .None
+    assert select_backend(env(["DISPLAY", ":0"]), flags_none) is .None
+    assert select_backend(env(["WAYLAND_DISPLAY", "wayland-0"]), flags_none) is .None
+    assert select_backend(env(["DISPLAY", ":0"]), flags_zenity) is .Zenity
+    assert select_backend(env(["WAYLAND_DISPLAY", "wayland-0"]), flags_zenity) is .Zenity
+    assert select_backend(env(["DISPLAY", ":0"]), flags_kde) is .Kdialog
+    assert select_backend(env(["DISPLAY", ":0", "XDG_CURRENT_DESKTOP", "KDE"]), flags_both) is .Kdialog
+    assert select_backend(env(["DISPLAY", ":0", "XDG_CURRENT_DESKTOP", "GNOME"]), flags_both) is .Zenity
+    assert select_backend(env(["DISPLAY", ":0", "XDG_CURRENT_DESKTOP", "KDE"]), flags_zenity) is .Zenity
+    assert select_backend(env(["DISPLAY", ":0", "DESKTOP_SESSION", "plasma"]), flags_both) is .Kdialog
+
+    assert select_backend(env(["OS", "Windows_NT"]), flags_none) is .PowerShell
+    assert select_backend(env(["OS", "Darwin"]), flags_none) is .MacOS
+    assert select_backend(env(["OSTYPE", "darwin23"]), flags_none) is .MacOS
+    assert select_backend(env(["WINDIR", "C:\\Windows"]), flags_none) is .PowerShell
+
+    let forced_zenity: DialogFlags = DialogFlags { force: .Some(.Kdialog) }
+    assert select_backend(env(["OS", "Windows_NT"]), forced_zenity) is .Kdialog
+    let forced_none: DialogFlags = DialogFlags { force: .Some(.None) }
+    assert select_backend(env(["OS", "Windows_NT"]), forced_none) is .None
+
+    assert select_backend(env(["DUST_DIALOG_BACKEND", "zenity"]), flags_none) is .Zenity
+    assert select_backend(env(["DUST_DIALOG_BACKEND", "kdialog"]), flags_none) is .Kdialog
+    assert select_backend(env(["DUST_DIALOG_BACKEND", "none"]), flags_none) is .None
+    assert select_backend(env(["DUST_DIALOG_BACKEND", "auto", "DISPLAY", ":0"]), flags_zenity) is .Zenity
+    assert select_backend(env(["DUST_DIALOG_BACKEND", "bogus"]), flags_zenity) is .None
+    assert select_backend(env(["OS", "Windows_NT", "DUST_DIALOG_BACKEND", "macos"]), flags_none) is .MacOS
+
+    assert backend_from_name("ZENITY") is .Some(.Zenity)
+    assert backend_from_name("linux") is .Some(.LinuxXdg)
+    assert backend_from_name("powershell.exe") is .Some(.PowerShell)
+    assert backend_from_name("off") is .Some(.None)
+    assert backend_from_name("unknown") is .None
+    assert DialogBackend.name(.MacOS) == "macos"
+    assert DialogBackend.name(.PowerShell) == "powershell"
+}
+
+test "host env target fallback injects OS only when OS and OSTYPE absent" {
+    let flags_none: DialogFlags = DialogFlags {}
+    let mac_env: std.Map<str, str> = env_with_target_fallback(env([]), .MacOs)
+    match mac_env.lookup("OS") {
+        .Some(v) => assert v == "macos"
+        .None => assert false
+    }
+    assert mac_env.lookup("OSTYPE") is .None
+    assert select_backend(mac_env, flags_none) is .MacOS
+
+    let win_env: std.Map<str, str> = env_with_target_fallback(env([]), .Windows)
+    match win_env.lookup("OS") {
+        .Some(v) => assert v == "Windows_NT"
+        .None => assert false
+    }
+    assert win_env.lookup("OSTYPE") is .None
+    assert select_backend(win_env, flags_none) is .PowerShell
+
+    let linux_env: std.Map<str, str> = env_with_target_fallback(env([]), .Linux)
+    assert linux_env.lookup("OS") is .None
+    assert linux_env.lookup("OSTYPE") is .None
+    assert select_backend(linux_env, flags_none) is .None
+
+    let wasm_env: std.Map<str, str> = env_with_target_fallback(env([]), .Wasm)
+    assert wasm_env.lookup("OS") is .None
+    assert wasm_env.lookup("OSTYPE") is .None
+    assert select_backend(wasm_env, flags_none) is .None
+
+    let explicit_os: std.Map<str, str> = env_with_target_fallback(env(["OS", "Linux"]), .MacOs)
+    match explicit_os.lookup("OS") {
+        .Some(v) => assert v == "Linux"
+        .None => assert false
+    }
+    assert explicit_os.lookup("OSTYPE") is .None
+
+    let explicit_ostype: std.Map<str, str> = env_with_target_fallback(env(["OSTYPE", "darwin23"]), .Windows)
+    assert explicit_ostype.lookup("OS") is .None
+    match explicit_ostype.lookup("OSTYPE") {
+        .Some(v) => assert v == "darwin23"
+        .None => assert false
+    }
+    assert select_backend(explicit_ostype, flags_none) is .MacOS
+}
+
+test "host options and probe flags expose host env defaults" {
+    provide { std.sys.Host } {
+        let flags: DialogFlags = probe_flags()
+        let options: DialogOptions = host_options()
+        assert flags == options.flags
+        assert options.timeout_ns == DEFAULT_TIMEOUT_NS
+        assert options.env.lookup("PATH") is .None
+        assert host_env().lookup("PATH") is .None
+    }
+}
+
+test "validation rejects invalid titles paths names filters and multiple save" {
+    let no_title: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    no_title.title = "   "
+    assert validate_request(no_title).is_err()
+    assert expect_err_argv(zenity_argv(no_title)).contains("title")
+
+    let nul_title: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    nul_title.title = "bad${std.text.from_scalar(0u32)}title"
+    assert validate_request(nul_title).is_err()
+
+    let bad_dir: FileDialogRequest = FileDialogRequest.open_rom("/roms\nbad")
+    assert validate_request(bad_dir).is_err()
+
+    let bad_name: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    bad_name.default_name = "../evil.nds"
+    assert validate_request(bad_name).is_err()
+
+    let no_name: FileDialogRequest = FileDialogRequest.save_state("/states", "")
+    assert validate_request(no_name).is_err()
+
+    let multi_save: FileDialogRequest = FileDialogRequest.save_state("/states", "slot")
+    multi_save.multiple = true
+    assert validate_request(multi_save).is_err()
+
+    let multi_folder: FileDialogRequest = FileDialogRequest.select_directory("/work")
+    multi_folder.multiple = true
+    assert validate_request(multi_folder).is_err()
+
+    let folder_name: FileDialogRequest = FileDialogRequest.select_directory("/work")
+    folder_name.default_name = "bad"
+    assert validate_request(folder_name).is_err()
+
+    let folder_filter: FileDialogRequest = FileDialogRequest.select_directory("/work")
+    folder_filter.extensions.push(".nds")
+    assert validate_request(folder_filter).is_err()
+
+    let bad_ext: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    bad_ext.extensions.push("nds")
+    assert validate_request(bad_ext).is_err()
+
+    let bad_ext2: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    bad_ext2.extensions.push(".nds*")
+    assert validate_request(bad_ext2).is_err()
+
+    let bad_name_result: Result<str, str> = ensure_extension("/a", ".bad ext")
+    assert bad_name_result.is_err()
+}
+
+test "command dispatch returns builder argv and errors for no backend" {
+    let req: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    assert expect_argv(command_argv(req, .Zenity))[0u64] == "zenity"
+    assert expect_argv(command_argv(req, .LinuxXdg))[0u64] == "zenity"
+    assert expect_argv(command_argv(req, .Kdialog))[0u64] == "kdialog"
+    assert expect_argv(command_argv(req, .MacOS))[0u64] == "osascript"
+    assert expect_argv(command_argv(req, .PowerShell))[0u64] == "powershell.exe"
+    let err: str = expect_err_argv(command_argv(req, .None))
+    assert err.contains("no native dialog backend")
+
+    let line: str = expect_str(command_line(req, .Zenity))
+    assert line.starts_with("'zenity' '--file-selection'")
+    assert line.contains("'--title=Open ROM'")
+    assert expect_err_str(command_line(req, .None)).contains("no native dialog backend")
+}
+
+test "zenity initial path joining handles empty dirs trailing slashes and default extension" {
+    let open_empty: FileDialogRequest = FileDialogRequest.open_rom("")
+    let argv_empty: Vec<str> = expect_argv(zenity_argv(open_empty))
+    assert !has_arg(argv_empty, "--filename=")
+
+    let open_slash: FileDialogRequest = FileDialogRequest.open_rom("/roms/")
+    let argv_slash: Vec<str> = expect_argv(zenity_argv(open_slash))
+    assert has_arg(argv_slash, "--filename=/roms/")
+
+    let save_empty_dir: FileDialogRequest = FileDialogRequest.save_state("", "slot-9")
+    let argv_save: Vec<str> = expect_argv(zenity_argv(save_empty_dir))
+    assert has_arg(argv_save, "--filename=slot-9.slot")
+
+    let save_trailing: FileDialogRequest = FileDialogRequest.save_state("/states/", "slot-9")
+    let argv_trailing: Vec<str> = expect_argv(zenity_argv(save_trailing))
+    assert has_arg(argv_trailing, "--filename=/states/slot-9.slot")
+
+    let kdialog_save_empty: FileDialogRequest = FileDialogRequest.save_state("", "slot-9")
+    let kdialog_argv_empty: Vec<str> = expect_argv(kdialog_argv(kdialog_save_empty))
+    assert has_arg(kdialog_argv_empty, "slot-9.slot")
+
+    let kdialog_folder: FileDialogRequest = FileDialogRequest.select_directory("/work")
+    let kdialog_folder_argv: Vec<str> = expect_argv(kdialog_argv(kdialog_folder))
+    assert has_arg(kdialog_folder_argv, "/work")
+}
+
+priv fn fake_exit(exit_code: i32, stdout: str, stderr: str) -> RunnerOutput {
+    .Exited {
+        exit_code: exit_code
+        stdout: stdout.clone()
+        stderr: stderr.clone()
+    }
+}
+
+test "run request with fake runner builds argv and applies save extension" {
+    let save: FileDialogRequest = FileDialogRequest.save_state("/states", "slot-1")
+    let expected_argv: Vec<str> = expect_argv(zenity_argv(save))
+    let options: DialogOptions = DialogOptions {
+        flags: DialogFlags { force: .Some(.Zenity) }
+        timeout_ns: 7_000u64
+    }
+    let runner: FakeRunner = FakeRunner {
+        outcome: fake_exit(0i32, "/states/slot-9\n", "")
+        expected_argv: expected_argv
+        expected_timeout_ns: 7_000u64
+    }
+    let result: DialogResult = run_request_with(save, options, runner)
+    match result {
+        .Selected(path) => assert path == "/states/slot-9.slot"
+        _ => assert false
+    }
+}
+
+test "fake runner cancel and multiple selection follow parser semantics" {
+    let open: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    let zenity_options: DialogOptions = DialogOptions {
+        flags: DialogFlags { force: .Some(.Zenity) }
+    }
+    let cancelled: DialogResult = run_request_with(open, zenity_options, FakeRunner {
+        outcome: fake_exit(1i32, "", "ignored")
+    })
+    assert cancelled is .Cancelled
+
+    let multi_req: FileDialogRequest = FileDialogRequest.open_state("/states")
+    multi_req.multiple = true
+    let multi: DialogResult = run_request_with(multi_req, zenity_options, FakeRunner {
+        outcome: fake_exit(0i32, "/a.slot\r\n/b.slot\n", "")
+    })
+    match multi {
+        .SelectedMany(paths) => {
+            assert paths.len() == 2u64
+            assert paths[0u64] == "/a.slot"
+            assert paths[1u64] == "/b.slot"
+        }
+        _ => assert false
+    }
+
+    let config: FileDialogRequest = FileDialogRequest.save_config("/cfg", "dust")
+    let cfg_options: DialogOptions = DialogOptions {
+        flags: DialogFlags { force: .Some(.Kdialog) }
+    }
+    let saved: DialogResult = run_request_with(config, cfg_options, FakeRunner {
+        outcome: fake_exit(0i32, "/cfg/dust\n", "")
+        expected_argv: expect_argv(kdialog_argv(config))
+    })
+    match saved {
+        .Selected(path) => assert path == "/cfg/dust.json"
+        _ => assert false
+    }
+}
+
+test "fake runner error exits stderr and empty selection map to errors" {
+    let open: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    let zenity_options: DialogOptions = DialogOptions {
+        flags: DialogFlags { force: .Some(.Zenity) }
+    }
+    let failed: DialogResult = run_request_with(open, zenity_options, FakeRunner {
+        outcome: fake_exit(2i32, "", "  zenity exploded  ")
+    })
+    match failed {
+        .Error { code, message } => {
+            assert code == "exit_2"
+            assert message == "zenity exploded"
+        }
+        _ => assert false
+    }
+
+    let empty: DialogResult = run_request_with(open, zenity_options, FakeRunner {
+        outcome: fake_exit(0i32, "\n\r\n", "")
+    })
+    match empty {
+        .Error { code, .. } => assert code == "empty_selection"
+        _ => assert false
+    }
+
+    let mac_options: DialogOptions = DialogOptions {
+        flags: DialogFlags { force: .Some(.MacOS) }
+    }
+    let mac_failed: DialogResult = run_request_with(open, mac_options, FakeRunner {
+        outcome: fake_exit(1i32, "", "osascript failure")
+    })
+    match mac_failed {
+        .Error { code, message } => {
+            assert code == "exit_1"
+            assert message == "osascript failure"
+        }
+        _ => assert false
+    }
+}
+
+test "fake runner timeout and spawn failure map to dialog errors" {
+    let open: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    let options: DialogOptions = DialogOptions {
+        flags: DialogFlags { force: .Some(.Zenity) }
+    }
+    let timed: DialogResult = run_request_with(open, options, FakeRunner {
+        outcome: .TimedOut
+    })
+    match timed {
+        .Error { code, message } => {
+            assert code == "timeout"
+            assert message.contains("timed out")
+        }
+        _ => assert false
+    }
+
+    let missing: DialogResult = run_request_with(open, options, FakeRunner {
+        outcome: .SpawnFailed { message: "dialog program not found: zenity" }
+    })
+    match missing {
+        .Error { code, message } => {
+            assert code == "spawn_failed"
+            assert message.contains("zenity")
+        }
+        _ => assert false
+    }
+}
+
+test "fake runner rejects unexpected argv and timeout plumbing" {
+    let open: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    let options: DialogOptions = DialogOptions {
+        flags: DialogFlags { force: .Some(.Zenity) }
+        timeout_ns: 123_000u64
+    }
+    let wrong_argv: DialogResult = run_request_with(open, options, FakeRunner {
+        outcome: fake_exit(0i32, "/roms/game.nds\n", "")
+        expected_argv: ["kdialog"]
+        expected_timeout_ns: 123_000u64
+    })
+    match wrong_argv {
+        .Error { code, message } => {
+            assert code == "spawn_failed"
+            assert message.contains("argv")
+        }
+        _ => assert false
+    }
+
+    let wrong_timeout: DialogResult = run_request_with(open, options, FakeRunner {
+        outcome: fake_exit(0i32, "/roms/game.nds\n", "")
+        expected_timeout_ns: 999_000u64
+    })
+    match wrong_timeout {
+        .Error { code, message } => {
+            assert code == "spawn_failed"
+            assert message.contains("timeout")
+        }
+        _ => assert false
+    }
+}
+
+test "run request no backend forced none and invalid request errors without spawning" {
+    let open: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    let untouched: FakeRunner = FakeRunner {
+        outcome: .SpawnFailed { message: "runner should not be called" }
+    }
+    let no_backend: DialogResult = run_request_with(open, DialogOptions {}, untouched)
+    match no_backend {
+        .Error { code, .. } => assert code == "no_backend"
+        _ => assert false
+    }
+
+    let forced_none_options: DialogOptions = DialogOptions {
+        env: env(["OS", "Windows_NT"])
+        flags: DialogFlags { force: .Some(.None) }
+    }
+    let forced_none: DialogResult = run_request_with(open, forced_none_options, FakeRunner {
+        outcome: .SpawnFailed { message: "runner should not be called" }
+    })
+    match forced_none {
+        .Error { code, .. } => assert code == "no_backend"
+        _ => assert false
+    }
+
+    let bad: FileDialogRequest = FileDialogRequest.open_rom("/roms")
+    bad.title = "   "
+    let invalid_options: DialogOptions = DialogOptions {
+        flags: DialogFlags { force: .Some(.Zenity) }
+    }
+    let invalid: DialogResult = run_request_with(bad, invalid_options, FakeRunner {
+        outcome: .SpawnFailed { message: "runner should not be called" }
+    })
+    match invalid {
+        .Error { code, message } => {
+            assert code == "invalid_request"
+            assert message.contains("title")
+        }
+        _ => assert false
+    }
+
+    provide { std.sys.Host } {
+        let host_no_backend: DialogResult = run_request(open, DialogOptions {})
+        match host_no_backend {
+            .Error { code, .. } => assert code == "no_backend"
+            _ => assert false
+        }
+    }
+}
+
+test "process runner captures stdout stderr exit code and timeout" {
+    provide { std.sys.Host } {
+        let runner: ProcessRunner = ProcessRunner {}
+        let outcome: RunnerOutput = ProcessRunner.run(
+            runner,
+            ["sh", "-c", "printf out; printf err >&2; exit 3"],
+            0u64,
+        )
+        match outcome {
+            .Exited { exit_code, stdout, stderr } => {
+                assert exit_code == 3i32
+                assert stdout == "out"
+                assert stderr == "err"
+                match parse_result(.Zenity, exit_code, stdout, stderr) {
+                    .Error { code, message } => {
+                        assert code == "exit_3"
+                        assert message == "err"
+                    }
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+
+        let slow: ProcessRunner = ProcessRunner {}
+        let timed: RunnerOutput = ProcessRunner.run(slow, ["sh", "-c", "sleep 2"], 50_000_000u64)
+        match timed {
+            .TimedOut => {}
+            _ => assert false
+        }
+    }
+}
+
+test "process runner executes temp zenity wrapper end to end with save extension" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("desktop-dialogs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = std.test.TempDir.path(t)
+        let script_path: str = std.path.join(root, "zenity")
+        let script: str = "#!/bin/sh\nif [ \"$$1\" = \"--file-selection\" ]; then\n  printf '/states/wrapped'\n  exit 0\nfi\nprintf 'bad args' >&2\nexit 2\n"
+        std.sys.write_text(script_path, script)?
+        let chmod_cmd: std.sys.Command = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, script_path)
+        let chmod_out: std.sys.Output = std.sys.Process.run_status(chmod_cmd)?
+        match chmod_out.status {
+            .Code { code } => assert code == 0u8
+            _ => assert false
+        }
+
+        let save: FileDialogRequest = FileDialogRequest.save_state("/states", "slot-1")
+        let options: DialogOptions = DialogOptions {
+            flags: DialogFlags { force: .Some(.Zenity) }
+            timeout_ns: 5_000_000_000u64
+        }
+        let runner: ProcessRunner = ProcessRunner { program: .Some(script_path.clone()) }
+        let result: DialogResult = run_request_with_process_runner(save, options, runner)
+        match result {
+            .Selected(path) => assert path == "/states/wrapped.slot"
+            _ => assert false
+        }
+    }
+}
+
+test "process runner missing dialog executable returns spawn failed error" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("desktop-dialogs-empty")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = std.test.TempDir.path(t)
+        let empty_dir: str = std.path.join(root, "empty")
+        std.sys.Fs.make_dir_all(empty_dir)?
+        let options: DialogOptions = DialogOptions {
+            flags: DialogFlags { force: .Some(.Zenity) }
+            timeout_ns: 1_000_000_000u64
+        }
+        let runner: ProcessRunner = ProcessRunner { program: .Some("${empty_dir}/zenity") }
+        let result: DialogResult = run_request_with_process_runner(FileDialogRequest.open_rom("/roms"), options, runner)
+        match result {
+            .Error { code, message } => {
+                assert code == "spawn_failed"
+                assert message.contains("zenity")
+            }
+            _ => assert false
+        }
+    }
+}

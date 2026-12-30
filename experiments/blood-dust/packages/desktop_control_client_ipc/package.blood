@@ -1,0 +1,24 @@
+Package {
+    name: "desktop_control_client_ipc"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "control_socket_connect_uds",
+            "control_socket_connect_tcp",
+            "control_socket_send",
+            "control_socket_recv_exact",
+            "control_socket_recv_line",
+            "control_socket_recv_http",
+            "control_socket_close",
+            "control_socket_last_error"
+        ]
+        common: Link {
+            c_sources: ["c/control_socket.c"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+    deps: [
+        Dep { name: "desktop_control_client" }
+    ]
+}

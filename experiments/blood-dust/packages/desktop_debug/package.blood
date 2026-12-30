@@ -1,0 +1,9 @@
+Package {
+    name: "desktop_debug"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "dust_common" }
+        Dep { name: "dust_ds" }
+    ]
+}

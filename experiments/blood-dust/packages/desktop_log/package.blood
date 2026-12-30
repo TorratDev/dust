@@ -1,0 +1,5 @@
+Package {
+    name: "desktop_log"
+    version: "0.1.0"
+    caps: [.Fs]
+}

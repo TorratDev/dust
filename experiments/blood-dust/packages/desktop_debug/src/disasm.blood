@@ -1,0 +1,561 @@
+namespace desktop_debug
+
+// Minimal ARM (ARMv4T/v5TE subset) disassembler for debug views:
+// branches, BX/BLX, LDR/STR, and basic data processing.
+
+priv fn cond_suffix(cond: u32) -> str {
+    match cond {
+        0u32 => "eq"
+        1u32 => "ne"
+        2u32 => "cs"
+        3u32 => "cc"
+        4u32 => "mi"
+        5u32 => "pl"
+        6u32 => "vs"
+        7u32 => "vc"
+        8u32 => "hi"
+        9u32 => "ls"
+        10u32 => "ge"
+        11u32 => "lt"
+        12u32 => "gt"
+        13u32 => "le"
+        14u32 => ""
+        _ => "nv"
+    }
+}
+
+priv fn reg_name(r: u32) -> str {
+    match r {
+        0u32 => "r0"
+        1u32 => "r1"
+        2u32 => "r2"
+        3u32 => "r3"
+        4u32 => "r4"
+        5u32 => "r5"
+        6u32 => "r6"
+        7u32 => "r7"
+        8u32 => "r8"
+        9u32 => "r9"
+        10u32 => "r10"
+        11u32 => "r11"
+        12u32 => "r12"
+        13u32 => "sp"
+        14u32 => "lr"
+        _ => "pc"
+    }
+}
+
+priv fn hex_u32(v: u32) -> str {
+    std.text.fmt_hex_u64(v.to_u64(), 1u64)
+}
+
+priv fn hex_addr(v: u32) -> str {
+    std.text.fmt_hex_u64(v.to_u64(), 8u64)
+}
+
+priv fn shift_name(t: u32) -> str {
+    match t & 3u32 {
+        0u32 => "lsl"
+        1u32 => "lsr"
+        2u32 => "asr"
+        _ => "ror"
+    }
+}
+
+@overflow(wrap)
+priv fn ror32(v: u32, amt: u32) -> u32 {
+    let s: u32 = amt & 31u32
+    if s == 0u32 {
+        return v
+    }
+    (v >> s) | (v << (32u32 - s))
+}
+
+priv fn immediate_operand(word: u32) -> u32 {
+    let imm: u32 = word & 0xFFu32
+    let rot: u32 = ((word >> 8u32) & 0xFu32) * 2u32
+    ror32(imm, rot)
+}
+
+priv fn operand2(word: u32) -> str {
+    if (word & (1u32 << 25u32)) != 0u32 {
+        return "#0x${hex_u32(immediate_operand(word))}"
+    }
+    let rm: u32 = word & 0xFu32
+    let by_reg: bool = (word & (1u32 << 4u32)) != 0u32
+    let st: u32 = (word >> 5u32) & 3u32
+    if by_reg {
+        let rs: u32 = (word >> 8u32) & 0xFu32
+        return "${reg_name(rm)}, ${shift_name(st)} ${reg_name(rs)}"
+    }
+    let sa: u32 = (word >> 7u32) & 0x1Fu32
+    if sa == 0u32 && st == 0u32 {
+        return reg_name(rm)
+    }
+    "${reg_name(rm)}, ${shift_name(st)} #${sa}"
+}
+
+@overflow(wrap)
+priv fn branch_target(word: u32, pc: u32) -> u32 {
+    let raw: u32 = word & 0x00FF_FFFFu32
+    let off: i64 = if (raw & 0x0080_0000u32) != 0u32 {
+        raw.to_i64() - 0x0100_0000i64
+    } else {
+        raw.to_i64()
+    }
+    let target: i64 = pc.to_i64() + 8i64 + off * 4i64
+    (target & 0xFFFF_FFFFi64).to_u32()
+}
+
+priv fn dp_opcode_name(op: u32) -> str {
+    match op {
+        0u32 => "and"
+        1u32 => "eor"
+        2u32 => "sub"
+        3u32 => "rsb"
+        4u32 => "add"
+        5u32 => "adc"
+        6u32 => "sbc"
+        7u32 => "rsc"
+        8u32 => "tst"
+        9u32 => "teq"
+        10u32 => "cmp"
+        11u32 => "cmn"
+        12u32 => "orr"
+        13u32 => "mov"
+        14u32 => "bic"
+        _ => "mvn"
+    }
+}
+
+priv fn offset_register(word: u32, negative: bool) -> str {
+    let rm: u32 = word & 0xFu32
+    let by_reg: bool = (word & (1u32 << 4u32)) != 0u32
+    let st: u32 = (word >> 5u32) & 3u32
+    let sign: str = if negative { "-" } else { "" }
+    let base: str = "${sign}${reg_name(rm)}"
+    if by_reg {
+        let rs: u32 = (word >> 8u32) & 0xFu32
+        return "${base}, ${shift_name(st)} ${reg_name(rs)}"
+    }
+    let sa: u32 = (word >> 7u32) & 0x1Fu32
+    if sa != 0u32 || st != 0u32 {
+        return "${base}, ${shift_name(st)} #${sa}"
+    }
+    base
+}
+
+priv fn disasm_single_transfer(word: u32, cond: str) -> str {
+    let load: bool = (word & (1u32 << 20u32)) != 0u32
+    let byte: bool = (word & (1u32 << 22u32)) != 0u32
+    let add: bool = (word & (1u32 << 23u32)) != 0u32
+    let pre: bool = (word & (1u32 << 24u32)) != 0u32
+    let writeback: bool = (word & (1u32 << 21u32)) != 0u32
+    let rn: u32 = (word >> 16u32) & 0xFu32
+    let rd: u32 = (word >> 12u32) & 0xFu32
+    let base: str = if load { "ldr" } else { "str" }
+    let b_suffix: str = if byte { "b" } else { "" }
+    let name: str = "${base}${cond}${b_suffix}"
+
+    let by_imm: bool = (word & (1u32 << 25u32)) == 0u32
+    let imm: u32 = word & 0xFFFu32
+    let offset_text: str = ""
+    if by_imm {
+        if imm != 0u32 {
+            if add {
+                offset_text = "#0x${hex_u32(imm)}"
+            } else {
+                offset_text = "#-0x${hex_u32(imm)}"
+            }
+        }
+    } else {
+        offset_text = offset_register(word, !add)
+    }
+
+    if pre {
+        if offset_text.len() == 0u64 {
+            let bang: str = if writeback { "!" } else { "" }
+            return "${name} ${reg_name(rd)}, [${reg_name(rn)}]${bang}"
+        }
+        let bang: str = if writeback { "!" } else { "" }
+        return "${name} ${reg_name(rd)}, [${reg_name(rn)}, ${offset_text}]${bang}"
+    }
+    if offset_text.len() == 0u64 {
+        return "${name} ${reg_name(rd)}, [${reg_name(rn)}]"
+    }
+    "${name} ${reg_name(rd)}, [${reg_name(rn)}], ${offset_text}"
+}
+
+priv fn disasm_data_processing(word: u32, cond: str) -> str {
+    let op: u32 = (word >> 21u32) & 0xFu32
+    let set_flags: bool = (word & (1u32 << 20u32)) != 0u32
+    let rn: u32 = (word >> 16u32) & 0xFu32
+    let rd: u32 = (word >> 12u32) & 0xFu32
+    let is_compare: bool = op >= 8u32 && op <= 11u32
+    let s_suffix: str = if set_flags && !is_compare { "s" } else { "" }
+    let name: str = "${dp_opcode_name(op)}${cond}${s_suffix}"
+    let op2: str = operand2(word)
+    if is_compare {
+        return "${name} ${reg_name(rn)}, ${op2}"
+    }
+    if op == 13u32 || op == 14u32 {
+        return "${name} ${reg_name(rd)}, ${op2}"
+    }
+    "${name} ${reg_name(rd)}, ${reg_name(rn)}, ${op2}"
+}
+
+pub fn disassemble_arm(word: u32, pc: u32) -> str {
+    let cond: u32 = (word >> 28u32) & 0xFu32
+    let cs: str = cond_suffix(cond)
+
+    if (word & 0x0FFF_FFF0u32) == 0x012F_FF10u32 {
+        return "bx${cs} ${reg_name(word & 0xFu32)}"
+    }
+    if (word & 0x0FFF_FFF0u32) == 0x012F_FF30u32 {
+        return "blx${cs} ${reg_name(word & 0xFu32)}"
+    }
+    if (word & 0x0E00_0000u32) == 0x0A00_0000u32 {
+        let link: bool = (word & (1u32 << 24u32)) != 0u32
+        let op: str = if link { "bl" } else { "b" }
+        return "${op}${cs} 0x${hex_addr(branch_target(word, pc))}"
+    }
+    if (word & 0x0C00_0000u32) == 0x0400_0000u32 {
+        return disasm_single_transfer(word, cs)
+    }
+    if (word & 0x0C00_0000u32) == 0x0000_0000u32 {
+        return disasm_data_processing(word, cs)
+    }
+    ".word 0x${hex_addr(word)}"
+}
+
+// Thumb-1 (16-bit) disassembler for DS ARM9/ARM7 Thumb code.
+// BL is a 32-bit pair: decode it with thumb_disasm_pair, using addr as the
+// address of the first halfword. Plain thumb_disasm treats a BL prefix or
+// suffix as undefined (.hword).
+
+priv fn thumb_undef(w: u32) -> str {
+    ".hword 0x${std.text.fmt_hex_u64(w.to_u64(), 4u64)}"
+}
+
+priv fn thumb_sext8(raw: u32) -> i64 {
+    let v: i64 = (raw & 0xFFu32).to_i64()
+    if (v & 0x80i64) != 0i64 {
+        v - 0x100i64
+    } else {
+        v
+    }
+}
+
+priv fn thumb_sext11(raw: u32) -> i64 {
+    let v: i64 = (raw & 0x7FFu32).to_i64()
+    if (v & 0x400i64) != 0i64 {
+        v - 0x800i64
+    } else {
+        v
+    }
+}
+
+@overflow(wrap)
+priv fn thumb_cond_target(w: u32, addr: u32) -> u32 {
+    let off: i64 = thumb_sext8(w) * 2i64
+    let target: i64 = addr.to_i64() + 4i64 + off
+    (target & 0xFFFF_FFFFi64).to_u32()
+}
+
+@overflow(wrap)
+priv fn thumb_b_target(w: u32, addr: u32) -> u32 {
+    let off: i64 = thumb_sext11(w) * 2i64
+    let target: i64 = addr.to_i64() + 4i64 + off
+    (target & 0xFFFF_FFFFi64).to_u32()
+}
+
+@overflow(wrap)
+pub fn thumb_bl_target(hw1: u16, hw2: u16, addr: u32) -> u32 {
+    let raw: u32 = ((hw1.to_u32() & 0x7FFu32) << 12u32)
+        | ((hw2.to_u32() & 0x7FFu32) << 1u32)
+    let off: i64 = if (raw & 0x0040_0000u32) != 0u32 {
+        raw.to_i64() - 0x0080_0000i64
+    } else {
+        raw.to_i64()
+    }
+    let target: i64 = addr.to_i64() + 4i64 + off
+    (target & 0xFFFF_FFFFi64).to_u32()
+}
+
+pub fn thumb_is_bl_prefix(hw: u16) -> bool {
+    (hw & 0xF800u16) == 0xF000u16
+}
+
+// Size in bytes of the Thumb instruction starting with hw (BL pair is 4).
+pub fn thumb_insn_size(hw: u16) -> u8 {
+    if thumb_is_bl_prefix(hw) {
+        4u8
+    } else {
+        2u8
+    }
+}
+
+pub fn thumb_disasm_pair(hw1: u16, hw2: u16, addr: u32) -> str {
+    if thumb_is_bl_prefix(hw1) && (hw2 & 0xF800u16) == 0xF800u16 {
+        return "bl 0x${hex_addr(thumb_bl_target(hw1, hw2, addr))}"
+    }
+    thumb_disasm(hw1, addr)
+}
+
+priv fn thumb_shift_name(op: u32) -> str {
+    match op {
+        0u32 => "lsl"
+        1u32 => "lsr"
+        _ => "asr"
+    }
+}
+
+priv fn thumb_alu_name(op: u32) -> str {
+    match op {
+        0u32 => "and"
+        1u32 => "eor"
+        2u32 => "lsl"
+        3u32 => "lsr"
+        4u32 => "asr"
+        5u32 => "adc"
+        6u32 => "sbc"
+        7u32 => "ror"
+        8u32 => "tst"
+        9u32 => "neg"
+        10u32 => "cmp"
+        11u32 => "cmn"
+        12u32 => "orr"
+        13u32 => "mul"
+        14u32 => "bic"
+        _ => "mvn"
+    }
+}
+
+priv fn thumb_mem_imm(base: str, offset: u32) -> str {
+    if offset == 0u32 {
+        "[${base}]"
+    } else {
+        "[${base}, #0x${hex_u32(offset)}]"
+    }
+}
+
+priv fn thumb_reg_list(low: u32, extra: u32, has_extra: bool) -> str {
+    let regs: Vec<str> = Vec.new<str>()
+    let i: u32 = 0u32
+    while i < 8u32 {
+        if (low & (1u32 << i)) != 0u32 {
+            regs.push(reg_name(i))
+        }
+        i = i + 1u32
+    }
+    if has_extra {
+        regs.push(reg_name(extra))
+    }
+    std.text.join(regs, ", ")
+}
+
+pub fn thumb_disasm(halfword: u16, addr: u32) -> str {
+    let w: u32 = halfword.to_u32()
+
+    // Format 1/2: move shifted register, add/sub register or 3-bit immediate.
+    if (w & 0xE000u32) == 0x0000u32 {
+        let sub: u32 = (w >> 11u32) & 3u32
+        let rs: u32 = (w >> 3u32) & 7u32
+        let rd: u32 = w & 7u32
+        if sub < 3u32 {
+            let imm: u32 = (w >> 6u32) & 0x1Fu32
+            let amt: u32 = if sub != 0u32 && imm == 0u32 { 32u32 } else { imm }
+            return "${thumb_shift_name(sub)} ${reg_name(rd)}, ${reg_name(rs)}, #${amt}"
+        }
+        let reg_form: bool = (w & (1u32 << 10u32)) == 0u32
+        let is_sub: bool = (w & (1u32 << 9u32)) != 0u32
+        let op: str = if is_sub { "sub" } else { "add" }
+        let operand: u32 = (w >> 6u32) & 7u32
+        if reg_form {
+            return "${op} ${reg_name(rd)}, ${reg_name(rs)}, ${reg_name(operand)}"
+        }
+        return "${op} ${reg_name(rd)}, ${reg_name(rs)}, #0x${hex_u32(operand)}"
+    }
+
+    // Format 3: move/compare/add/subtract immediate.
+    if (w & 0xE000u32) == 0x2000u32 {
+        let op: u32 = (w >> 11u32) & 3u32
+        let rd: u32 = (w >> 8u32) & 7u32
+        let imm: u32 = w & 0xFFu32
+        let name: str = match op {
+            0u32 => "mov"
+            1u32 => "cmp"
+            2u32 => "add"
+            _ => "sub"
+        }
+        return "${name} ${reg_name(rd)}, #0x${hex_u32(imm)}"
+    }
+
+    // Format 4: ALU operations.
+    if (w & 0xFC00u32) == 0x4000u32 {
+        let op: u32 = (w >> 6u32) & 0xFu32
+        let rs: u32 = (w >> 3u32) & 7u32
+        let rd: u32 = w & 7u32
+        return "${thumb_alu_name(op)} ${reg_name(rd)}, ${reg_name(rs)}"
+    }
+
+    // Format 5: hi-register add/cmp/mov and BX/BLX.
+    if (w & 0xFC00u32) == 0x4400u32 {
+        let op: u32 = (w >> 8u32) & 3u32
+        if op == 3u32 {
+            let rm: u32 = (w >> 3u32) & 0xFu32
+            if (w & 0xFF87u32) == 0x4700u32 {
+                return "bx ${reg_name(rm)}"
+            }
+            if (w & 0xFF87u32) == 0x4780u32 {
+                return "blx ${reg_name(rm)}"
+            }
+            return thumb_undef(w)
+        }
+        let rd: u32 = ((w >> 4u32) & 8u32) | (w & 7u32)
+        let rs: u32 = (w >> 3u32) & 0xFu32
+        let name: str = match op {
+            0u32 => "add"
+            1u32 => "cmp"
+            _ => "mov"
+        }
+        return "${name} ${reg_name(rd)}, ${reg_name(rs)}"
+    }
+
+    // Format 6: PC-relative load.
+    if (w & 0xF800u32) == 0x4800u32 {
+        let rd: u32 = (w >> 8u32) & 7u32
+        let off: u32 = (w & 0xFFu32) * 4u32
+        return "ldr ${reg_name(rd)}, ${thumb_mem_imm("pc", off)}"
+    }
+
+    // Format 7/8: load/store with register offset.
+    if (w & 0xF000u32) == 0x5000u32 {
+        let ro: u32 = (w >> 6u32) & 7u32
+        let rb: u32 = (w >> 3u32) & 7u32
+        let rd: u32 = w & 7u32
+        let op: str = if (w & (1u32 << 9u32)) == 0u32 {
+            let load: bool = (w & (1u32 << 11u32)) != 0u32
+            let byte: bool = (w & (1u32 << 10u32)) != 0u32
+            if load {
+                if byte { "ldrb" } else { "ldr" }
+            } else {
+                if byte { "strb" } else { "str" }
+            }
+        } else {
+            let h: bool = (w & (1u32 << 11u32)) != 0u32
+            let s: bool = (w & (1u32 << 10u32)) != 0u32
+            if !h && !s {
+                "strh"
+            } else if !h && s {
+                "ldsb"
+            } else if h && !s {
+                "ldrh"
+            } else {
+                "ldsh"
+            }
+        }
+        return "${op} ${reg_name(rd)}, [${reg_name(rb)}, ${reg_name(ro)}]"
+    }
+
+    // Format 9: load/store word/byte with 5-bit immediate offset.
+    if (w & 0xE000u32) == 0x6000u32 {
+        let byte: bool = (w & (1u32 << 12u32)) != 0u32
+        let load: bool = (w & (1u32 << 11u32)) != 0u32
+        let imm5: u32 = (w >> 6u32) & 0x1Fu32
+        let rb: u32 = (w >> 3u32) & 7u32
+        let rd: u32 = w & 7u32
+        let off: u32 = if byte { imm5 } else { imm5 * 4u32 }
+        let op: str = if load {
+            if byte { "ldrb" } else { "ldr" }
+        } else {
+            if byte { "strb" } else { "str" }
+        }
+        return "${op} ${reg_name(rd)}, ${thumb_mem_imm(reg_name(rb), off)}"
+    }
+
+    // Format 10: load/store halfword with 5-bit immediate offset.
+    if (w & 0xF000u32) == 0x8000u32 {
+        let load: bool = (w & (1u32 << 11u32)) != 0u32
+        let imm5: u32 = (w >> 6u32) & 0x1Fu32
+        let rb: u32 = (w >> 3u32) & 7u32
+        let rd: u32 = w & 7u32
+        let op: str = if load { "ldrh" } else { "strh" }
+        return "${op} ${reg_name(rd)}, ${thumb_mem_imm(reg_name(rb), imm5 * 2u32)}"
+    }
+
+    // Format 11: SP-relative load/store.
+    if (w & 0xF000u32) == 0x9000u32 {
+        let load: bool = (w & (1u32 << 11u32)) != 0u32
+        let rd: u32 = (w >> 8u32) & 7u32
+        let off: u32 = (w & 0xFFu32) * 4u32
+        let op: str = if load { "ldr" } else { "str" }
+        return "${op} ${reg_name(rd)}, ${thumb_mem_imm("sp", off)}"
+    }
+
+    // Format 12: load address from PC or SP.
+    if (w & 0xF000u32) == 0xA000u32 {
+        let sp_base: bool = (w & (1u32 << 11u32)) != 0u32
+        let rd: u32 = (w >> 8u32) & 7u32
+        let off: u32 = (w & 0xFFu32) * 4u32
+        let base: str = if sp_base { "sp" } else { "pc" }
+        return "add ${reg_name(rd)}, ${base}, #0x${hex_u32(off)}"
+    }
+
+    // Format 13: adjust SP by signed 7-bit immediate * 4.
+    if (w & 0xFF00u32) == 0xB000u32 {
+        let neg: bool = (w & (1u32 << 7u32)) != 0u32
+        let off: u32 = (w & 0x7Fu32) * 4u32
+        let op: str = if neg { "sub" } else { "add" }
+        return "${op} sp, #0x${hex_u32(off)}"
+    }
+
+    // Format 14: PUSH/POP with 8-bit register list (+ LR/PC).
+    if (w & 0xFE00u32) == 0xB400u32 {
+        let low: u32 = w & 0xFFu32
+        let extra: bool = (w & (1u32 << 8u32)) != 0u32
+        if low == 0u32 && !extra {
+            return thumb_undef(w)
+        }
+        return "push {${thumb_reg_list(low, 14u32, extra)}}"
+    }
+    if (w & 0xFE00u32) == 0xBC00u32 {
+        let low: u32 = w & 0xFFu32
+        let extra: bool = (w & (1u32 << 8u32)) != 0u32
+        if low == 0u32 && !extra {
+            return thumb_undef(w)
+        }
+        return "pop {${thumb_reg_list(low, 15u32, extra)}}"
+    }
+
+    // Format 15: LDMIA/STMIA with writeback.
+    if (w & 0xF000u32) == 0xC000u32 {
+        let load: bool = (w & (1u32 << 11u32)) != 0u32
+        let rb: u32 = (w >> 8u32) & 7u32
+        let low: u32 = w & 0xFFu32
+        if low == 0u32 {
+            return thumb_undef(w)
+        }
+        let op: str = if load { "ldmia" } else { "stmia" }
+        return "${op} ${reg_name(rb)}!, {${thumb_reg_list(low, 0u32, false)}}"
+    }
+
+    // Format 16/17: conditional branch or SWI.
+    if (w & 0xF000u32) == 0xD000u32 {
+        let cond: u32 = (w >> 8u32) & 0xFu32
+        if cond == 15u32 {
+            return "swi #0x${hex_u32(w & 0xFFu32)}"
+        }
+        if cond == 14u32 {
+            return thumb_undef(w)
+        }
+        return "b${cond_suffix(cond)} 0x${hex_addr(thumb_cond_target(w, addr))}"
+    }
+
+    // Format 18: unconditional branch.
+    if (w & 0xF800u32) == 0xE000u32 {
+        return "b 0x${hex_addr(thumb_b_target(w, addr))}"
+    }
+
+    thumb_undef(w)
+}

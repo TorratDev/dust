@@ -1,0 +1,201 @@
+namespace desktop_control_client_ipc
+
+// High-level client adapters over ControlTransport:
+// - UDS JSON-RPC: newline-delimited request/response line
+// - HTTP/1.1: requests built by desktop_control_client.http, responses parsed
+//   by desktop_control_client.parse_http_response and validated byte-for-byte.
+// Response validation reuses the pure desktop_control_client codecs.
+
+fn error_text(code: i32) -> str {
+    if code == ERR_ARGS { "invalid arguments" }
+    else if code == ERR_TIMEOUT { "timeout" }
+    else if code == ERR_CLOSED { "connection closed" }
+    else if code == ERR_SOCKET { "socket error" }
+    else if code == ERR_TOO_LARGE { "buffer too small" }
+    else if code == ERR_PROTOCOL { "protocol error" }
+    else { "error ${code}" }
+}
+
+
+fn valid_request_json(request_json: str) -> bool {
+    request_json.len() > 0u64 && !request_json.contains("\n") && !request_json.contains("\r")
+}
+
+fn strip_line_end(line: str) -> str {
+    let end: u64 = line.len()
+    while end > 0u64 {
+        let b: u8 = line.byte(end - 1u64)
+        if b == 10u8 || b == 13u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    line[0u64..end].clone()
+}
+
+fn format_host_header(host: str, port: u32) -> str {
+    if host.contains(":") && !host.starts_with("[") {
+        "[${host}]:${port}"
+    } else {
+        "${host}:${port}"
+    }
+}
+
+fn valid_http_target(host: str, port: u32) -> bool {
+    port > 0u32 && port <= 65535u32 && host.len() > 0u64
+        && !host.contains("\r") && !host.contains("\n")
+}
+
+pub fn validate_rpc_response(line: str) -> Result<desktop_control_client.RpcResponse, str> {
+    match desktop_control_client.decode_response(line) {
+        .Ok(response) => .Ok(response)
+        .Err(err) => .Err("invalid JSON-RPC response: ${err.message} (${err.code})")
+    }
+}
+
+// Sends one JSON-RPC request line over the daemon UDS socket (or
+// DUST_CONTROL_SOCKET when path is empty) and returns the response line
+// without its trailing newline. The response must be valid JSON-RPC 2.0.
+pub fn send_rpc_line(path: str, request_json: str) -> Result<str, str> needs { ControlTransport } {
+    if !valid_request_json(request_json) {
+        return .Err("invalid JSON-RPC request line")
+    }
+    let handle: i32 = ControlTransport.connect_uds(path, DEFAULT_TIMEOUT_MS)
+    if handle <= 0i32 {
+        let code = ControlTransport.last_error()
+        return .Err("uds connect failed: ${error_text(code)} (${code})")
+    }
+    let line: Vec<u8> = std.bytes.of_str("${request_json}\n")
+    let sent: i64 = ControlTransport.send(handle, line.view_of(), DEFAULT_TIMEOUT_MS)
+    if sent != line.len().to_i64() {
+        let code: i32 = ControlTransport.last_error()
+        ControlTransport.close(handle)
+        return .Err("uds send failed: ${error_text(code)} (${code})")
+    }
+    let buf: Vec<u8> = Vec.filled(MAX_LINE_BYTES, 0u8)
+    let out: [u8] = buf.slice_mut(0u64, MAX_LINE_BYTES)
+    let got: i64 = ControlTransport.recv_line(handle, mut out, DEFAULT_TIMEOUT_MS)
+    let recv_code: i32 = if got <= 0i64 { ControlTransport.last_error() } else { ERR_OK }
+    ControlTransport.close(handle)
+    if got <= 0i64 {
+        return .Err("uds recv failed: ${error_text(recv_code)} (${recv_code})")
+    }
+    let raw: str = try {
+        std.bytes.to_str(buf.view_of()[0u64..got.to_u64()])?
+    } catch {
+        std.Malformed { .. } => return .Err("uds response is not valid UTF-8")
+    }
+    let response_json: str = strip_line_end(raw)
+    match validate_rpc_response(response_json) {
+        .Ok(_) => .Ok(response_json)
+        .Err(message) => .Err(message)
+    }
+}
+
+// Sends a raw HTTP/1.1 request over loopback TCP and returns the parsed
+// response. Framing (Content-Length, 204, EOF fallback) is handled in C.
+pub fn http_exchange(host: str, port: u32, request_text: str) -> Result<desktop_control_client.HttpResponse, str> needs { ControlTransport } {
+    if !valid_http_target(host, port) || request_text.len() == 0u64 {
+        return .Err("invalid HTTP target or request")
+    }
+    let handle: i32 = ControlTransport.connect_tcp(host, port, DEFAULT_TIMEOUT_MS)
+    if handle <= 0i32 {
+        let code = ControlTransport.last_error()
+        return .Err("tcp connect failed: ${error_text(code)} (${code})")
+    }
+    let request_bytes: Vec<u8> = std.bytes.of_str(request_text)
+    let sent: i64 = ControlTransport.send(handle, request_bytes.view_of(), DEFAULT_TIMEOUT_MS)
+    let send_fail: i32 = ERR_OK
+    if sent != request_bytes.len().to_i64() {
+        let code: i32 = ControlTransport.last_error()
+        // Keep handle open on socket/closed send failure: server may have queued an HTTP error (e.g. 413) before close.
+        if code != ERR_SOCKET && code != ERR_CLOSED {
+            ControlTransport.close(handle)
+            return .Err("http send failed: ${error_text(code)} (${code})")
+        }
+        send_fail = code
+    }
+    let buf: Vec<u8> = Vec.filled(MAX_HTTP_RESPONSE_BYTES, 0u8)
+    let out: [u8] = buf.slice_mut(0u64, MAX_HTTP_RESPONSE_BYTES)
+    let got: i64 = ControlTransport.recv_http(handle, mut out, DEFAULT_TIMEOUT_MS)
+    let recv_code: i32 = if got <= 0i64 { ControlTransport.last_error() } else { ERR_OK }
+    ControlTransport.close(handle)
+    if got <= 0i64 {
+        if send_fail != ERR_OK {
+            return .Err("http send failed: ${error_text(send_fail)} (${send_fail})")
+        }
+        return .Err("http recv failed: ${error_text(recv_code)} (${recv_code})")
+    }
+    let raw: str = try {
+        std.bytes.to_str(buf.view_of()[0u64..got.to_u64()])?
+    } catch {
+        std.Malformed { .. } => {
+            if send_fail != ERR_OK {
+                return .Err("http send failed: ${error_text(send_fail)} (${send_fail})")
+            }
+            return .Err("HTTP response is not valid UTF-8")
+        }
+    }
+    match desktop_control_client.parse_http_response(raw) {
+        .Ok(response) => .Ok(response)
+        .Err(message) => if send_fail != ERR_OK {
+            .Err("http send failed: ${error_text(send_fail)} (${send_fail})")
+        } else {
+            .Err(message)
+        }
+    }
+}
+
+
+// POST /rpc using the pure request builder. Returns the JSON-RPC response body;
+// a 204 No Content (notification) returns an empty string.
+pub fn http_rpc(host: str, port: u32, request_json: str) -> Result<str, str> needs { ControlTransport } {
+    if !valid_request_json(request_json) {
+        return .Err("invalid JSON-RPC request")
+    }
+    let header: str = format_host_header(host, port)
+    let request_text: str = desktop_control_client.http_rpc_request(header, request_json)
+    let response: desktop_control_client.HttpResponse = match http_exchange(host, port, request_text) {
+        .Ok(resp) => resp
+        .Err(message) => return .Err(message)
+    }
+    if !response.is_success() {
+        return .Err("http rpc failed: HTTP ${response.status} ${response.reason}: ${response.body}")
+    }
+    if response.status == 204u16 {
+        return .Ok("")
+    }
+    match validate_rpc_response(response.body) {
+        .Ok(_) => .Ok(response.body)
+        .Err(message) => .Err(message)
+    }
+}
+
+// GET /health and return the JSON body.
+pub fn http_health(host: str, port: u32) -> Result<str, str> needs { ControlTransport } {
+    let header: str = format_host_header(host, port)
+    let request_text: str = desktop_control_client.http_health_request(header)
+    let response: desktop_control_client.HttpResponse = match http_exchange(host, port, request_text) {
+        .Ok(resp) => resp
+        .Err(message) => return .Err(message)
+    }
+    if !response.is_success() {
+        return .Err("http health failed: HTTP ${response.status} ${response.reason}: ${response.body}")
+    }
+    .Ok(response.body)
+}
+
+// GET /events and return the SSE data payloads (each usually a status JSON).
+pub fn http_events(host: str, port: u32) -> Result<Vec<str>, str> needs { ControlTransport } {
+    let header: str = format_host_header(host, port)
+    let request_text: str = desktop_control_client.http_events_request(header)
+    let response: desktop_control_client.HttpResponse = match http_exchange(host, port, request_text) {
+        .Ok(resp) => resp
+        .Err(message) => return .Err(message)
+    }
+    if !response.is_success() {
+        return .Err("http events failed: HTTP ${response.status} ${response.reason}: ${response.body}")
+    }
+    .Ok(desktop_control_client.parse_sse_events(response.body))
+}

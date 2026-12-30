@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Dust Blood UI
+Comment=Nintendo DS, 3DS and Switch emulator with the Blood UI desktop frontend
+Exec=dust-desktop-ui %f
+TryExec=dust-desktop-ui
+Icon=dust-blood-ui
+Terminal=false
+Categories=Game;Emulator;
+Keywords=DS;NDS;3DS;Switch;Nintendo;Emulator;
+MimeType=application/x-nintendo-ds-rom;application/x-nintendo-3ds-rom;application/x-nintendo-3ds-executable;
+StartupNotify=true

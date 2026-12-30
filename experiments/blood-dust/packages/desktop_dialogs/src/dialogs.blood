@@ -1,0 +1,782 @@
+namespace desktop_dialogs
+
+// Pure native-dialog request model, backend command builders, output parsers and
+// backend selection for the Dust desktop frontend. Hosts run the returned argv;
+// this package has no Process capability.
+
+pub const STATE_EXTENSION: str = ".slot"
+pub const CONFIG_EXTENSION: str = ".json"
+pub const CANCEL_EXIT_CODE: i32 = 1i32
+
+@derive(std.Eq, std.Show, Copy)
+pub enum FileDialogKind {
+    OpenRom
+    OpenFirmwareDir
+    SaveState
+    OpenState
+    SelectDirectory
+    OpenConfig
+    SaveConfig
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum DialogBackend {
+    LinuxXdg
+    Zenity
+    Kdialog
+    MacOS
+    PowerShell
+    None
+}
+
+@derive(std.Eq, std.Show)
+pub struct FileDialogRequest {
+    pub kind: FileDialogKind = .OpenRom
+    pub title: str = ""
+    pub initial_dir: str = ""
+    pub default_name: str = ""
+    pub extensions: Vec<str> = []
+    pub multiple: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub enum DialogResult {
+    Cancelled
+    Selected(str)
+    SelectedMany(Vec<str>)
+    Error { code: str, message: str }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DialogFlags {
+    pub force: Option<DialogBackend> = .None
+    pub has_zenity: bool = false
+    pub has_kdialog: bool = false
+}
+
+fn FileDialogRequest.rom_extensions() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(6u64)
+    out.push(".nds")
+    out.push(".dsi")
+    out.push(".srl")
+    out.push(".3ds")
+    out.push(".3dsx")
+    out.push(".nro")
+    out
+}
+
+pub fn FileDialogRequest.open_rom(initial_dir: str) -> FileDialogRequest {
+    FileDialogRequest {
+        kind: .OpenRom
+        title: "Open ROM"
+        initial_dir: initial_dir.clone()
+        default_name: ""
+        extensions: FileDialogRequest.rom_extensions()
+        multiple: false
+    }
+}
+
+pub fn FileDialogRequest.open_firmware_dir(initial_dir: str) -> FileDialogRequest {
+    FileDialogRequest {
+        kind: .OpenFirmwareDir
+        title: "Select Firmware Directory"
+        initial_dir: initial_dir.clone()
+        default_name: ""
+        extensions: []
+        multiple: false
+    }
+}
+
+pub fn FileDialogRequest.save_state(initial_dir: str, default_name: str) -> FileDialogRequest {
+    FileDialogRequest {
+        kind: .SaveState
+        title: "Save State"
+        initial_dir: initial_dir.clone()
+        default_name: default_name.clone()
+        extensions: [STATE_EXTENSION.clone()]
+        multiple: false
+    }
+}
+
+pub fn FileDialogRequest.open_state(initial_dir: str) -> FileDialogRequest {
+    FileDialogRequest {
+        kind: .OpenState
+        title: "Load State"
+        initial_dir: initial_dir.clone()
+        default_name: ""
+        extensions: [STATE_EXTENSION.clone()]
+        multiple: false
+    }
+}
+
+pub fn FileDialogRequest.select_directory(initial_dir: str) -> FileDialogRequest {
+    FileDialogRequest {
+        kind: .SelectDirectory
+        title: "Select Directory"
+        initial_dir: initial_dir.clone()
+        default_name: ""
+        extensions: []
+        multiple: false
+    }
+}
+
+pub fn FileDialogRequest.open_config(initial_dir: str) -> FileDialogRequest {
+    FileDialogRequest {
+        kind: .OpenConfig
+        title: "Open Config File"
+        initial_dir: initial_dir.clone()
+        default_name: ""
+        extensions: [CONFIG_EXTENSION.clone()]
+        multiple: false
+    }
+}
+
+pub fn FileDialogRequest.save_config(initial_dir: str, default_name: str) -> FileDialogRequest {
+    FileDialogRequest {
+        kind: .SaveConfig
+        title: "Save Config File"
+        initial_dir: initial_dir.clone()
+        default_name: default_name.clone()
+        extensions: [CONFIG_EXTENSION.clone()]
+        multiple: false
+    }
+}
+
+pub fn DialogBackend.name(backend: DialogBackend) -> str {
+    match backend {
+        .LinuxXdg => "linux-xdg"
+        .Zenity => "zenity"
+        .Kdialog => "kdialog"
+        .MacOS => "macos"
+        .PowerShell => "powershell"
+        .None => "none"
+    }
+}
+
+pub fn backend_from_name(raw: str) -> Option<DialogBackend> {
+    let name: str = std.text.ascii_lower_str(std.text.trim(raw))
+    if name == "xdg" || name == "linuxxdg" || name == "linux-xdg" || name == "linux" {
+        return .Some(.LinuxXdg)
+    }
+    if name == "zenity" {
+        return .Some(.Zenity)
+    }
+    if name == "kdialog" {
+        return .Some(.Kdialog)
+    }
+    if name == "macos" || name == "darwin" || name == "osascript" {
+        return .Some(.MacOS)
+    }
+    if name == "powershell" || name == "powershell.exe" || name == "windows" {
+        return .Some(.PowerShell)
+    }
+    if name == "none" || name == "off" || name == "disabled" {
+        return .Some(.None)
+    }
+    .None
+}
+
+fn is_save_kind(kind: FileDialogKind) -> bool {
+    if kind is .SaveState {
+        return true
+    }
+    kind is .SaveConfig
+}
+
+fn is_directory_kind(kind: FileDialogKind) -> bool {
+    if kind is .OpenFirmwareDir {
+        return true
+    }
+    kind is .SelectDirectory
+}
+
+fn is_open_file_kind(kind: FileDialogKind) -> bool {
+    if kind is .OpenRom {
+        return true
+    }
+    if kind is .OpenState {
+        return true
+    }
+    kind is .OpenConfig
+}
+
+pub fn save_extension(kind: FileDialogKind) -> str {
+    if kind is .SaveState {
+        return STATE_EXTENSION
+    }
+    if kind is .SaveConfig {
+        return CONFIG_EXTENSION
+    }
+    ""
+}
+
+pub fn kind_label(kind: FileDialogKind) -> str {
+    match kind {
+        .OpenRom => "ROM files"
+        .OpenFirmwareDir => "Firmware folder"
+        .SaveState => "Savestate files"
+        .OpenState => "Savestate files"
+        .SelectDirectory => "Folder"
+        .OpenConfig => "Config files"
+        .SaveConfig => "Config files"
+    }
+}
+
+fn contains_byte(s: str, needle: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn contains_control(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn valid_extension(ext: str) -> bool {
+    if ext.len() < 2u64 || ext.byte(0u64) != 46u8 {
+        return false
+    }
+    for i in 1u64..ext.len() {
+        let b: u8 = ext.byte(i)
+        let alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        let extra: bool = b == 43u8 || b == 45u8 || b == 95u8
+        if !alpha && !digit && !extra {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_request(req: FileDialogRequest) -> Result<(), str> {
+    if std.text.trim(req.title).len() == 0u64 {
+        return .Err("dialog title must not be empty")
+    }
+    if contains_byte(req.title, 0u8) {
+        return .Err("dialog title contains NUL")
+    }
+    if contains_control(req.initial_dir) {
+        return .Err("dialog initial directory contains control characters")
+    }
+    if contains_control(req.default_name) {
+        return .Err("dialog default name contains control characters")
+    }
+    if req.default_name.contains("/") || req.default_name.contains("\\") {
+        return .Err("dialog default name must not contain path separators")
+    }
+    if is_directory_kind(req.kind) && req.default_name.len() > 0u64 {
+        return .Err("directory dialog does not accept a default file name")
+    }
+    if is_save_kind(req.kind) && req.default_name.len() == 0u64 {
+        return .Err("save dialog requires a default file name")
+    }
+    if req.multiple && !is_open_file_kind(req.kind) {
+        return .Err("multiple selection is only supported for file open dialogs")
+    }
+    if is_directory_kind(req.kind) {
+        if req.extensions.len() > 0u64 {
+            return .Err("directory dialog does not accept file filters")
+        }
+    } else {
+        for i in 0u64..req.extensions.len() {
+            if !valid_extension(req.extensions[i]) {
+                return .Err("invalid file extension in dialog filter: ${req.extensions[i]}")
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn ensure_extension(path: str, extension: str) -> Result<str, str> {
+    if path.len() == 0u64 {
+        return .Err("file path must not be empty")
+    }
+    if contains_control(path) {
+        return .Err("file path contains control characters")
+    }
+    if !valid_extension(extension) {
+        return .Err("invalid file extension: ${extension}")
+    }
+    let lower_path: str = std.text.ascii_lower_str(path)
+    let lower_ext: str = std.text.ascii_lower_str(extension)
+    if lower_path.ends_with(lower_ext) {
+        return .Ok(path.clone())
+    }
+    .Ok("${path}${extension}")
+}
+
+pub fn ensure_save_name(req: FileDialogRequest, path: str) -> Result<str, str> {
+    if std.text.trim(path).len() == 0u64 {
+        return .Err("selected save path must not be empty")
+    }
+    if contains_control(path) {
+        return .Err("selected save path contains control characters")
+    }
+    if is_save_kind(req.kind) {
+        let ext: str = save_extension(req.kind)
+        return ensure_extension(path, ext)
+    }
+    .Ok(path.clone())
+}
+
+pub fn apply_save_extension(req: FileDialogRequest, result: DialogResult) -> Result<DialogResult, str> {
+    match result {
+        .Selected(path) => {
+            let fixed: str = ensure_save_name(req, path)?
+            .Ok(.Selected(fixed))
+        }
+        .SelectedMany(paths) => {
+            let out: Vec<str> = Vec.with_capacity<str>(paths.len())
+            for i in 0u64..paths.len() {
+                let fixed: str = ensure_save_name(req, paths[i].clone())?
+                out.push(fixed)
+            }
+            .Ok(.SelectedMany(out))
+        }
+        .Cancelled => .Ok(.Cancelled)
+        .Error { code, message } => .Ok(.Error { code: code.clone(), message: message.clone() })
+    }
+}
+
+pub fn shell_quote(s: str) -> str {
+    let escaped: str = std.text.replace(s, "'", "'\\''")
+    "'${escaped}'"
+}
+
+pub fn applescript_quote(s: str) -> str {
+    let out: str = std.text.replace(s, "\\", "\\\\")
+    out = std.text.replace(out, "\"", "\\\"")
+    out = std.text.replace(out, "\n", "\\n")
+    out = std.text.replace(out, "\r", "\\r")
+    out = std.text.replace(out, "\t", "\\t")
+    "\"${out}\""
+}
+
+pub fn powershell_quote(s: str) -> str {
+    let out: str = std.text.replace(s, "'", "''")
+    out = std.text.replace(out, "\n", "' + [char]10 + '")
+    out = std.text.replace(out, "\r", "' + [char]13 + '")
+    out = std.text.replace(out, "\t", "' + [char]9 + '")
+    out = std.text.replace(out, std.text.from_scalar(0u32), "' + [char]0 + '")
+    "'${out}'"
+}
+
+pub fn argv_to_command_line(argv: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..argv.len() {
+        if i > 0u64 {
+            out = "${out} "
+        }
+        out = "${out}${shell_quote(argv[i])}"
+    }
+    out
+}
+
+fn dir_initial(dir: str) -> str {
+    if dir.len() == 0u64 {
+        return ""
+    }
+    if dir.byte(dir.len() - 1u64) == 47u8 {
+        return dir.clone()
+    }
+    "${dir}/"
+}
+
+fn join_dir_name(dir: str, name: str) -> str {
+    if dir.len() == 0u64 {
+        return name.clone()
+    }
+    if name.len() == 0u64 {
+        return dir.clone()
+    }
+    let last: u8 = dir.byte(dir.len() - 1u64)
+    if last == 47u8 || last == 92u8 {
+        return "${dir}${name}"
+    }
+    "${dir}/${name}"
+}
+
+fn effective_default_name(req: FileDialogRequest) -> Result<str, str> {
+    if is_save_kind(req.kind) {
+        return ensure_extension(req.default_name, save_extension(req.kind))
+    }
+    .Ok(req.default_name.clone())
+}
+
+fn extension_patterns(extensions: [str], separator: str, with_star: bool) -> str {
+    let out: str = ""
+    for i in 0u64..extensions.len() {
+        if i > 0u64 {
+            out = "${out}${separator}"
+        }
+        if with_star {
+            out = "${out}*"
+        }
+        out = "${out}${extensions[i]}"
+    }
+    out
+}
+
+fn applescript_types(extensions: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..extensions.len() {
+        if i > 0u64 {
+            out = "${out}, "
+        }
+        let ext: str = extensions[i].clone()
+        let bare: str = ext[1u64..ext.len()].clone()
+        out = "${out}\"${bare}\""
+    }
+    out
+}
+
+fn zenity_initial(req: FileDialogRequest) -> Result<str, str> {
+    if is_save_kind(req.kind) {
+        let name: str = effective_default_name(req)?
+        return .Ok(join_dir_name(req.initial_dir, name))
+    }
+    if is_directory_kind(req.kind) {
+        return .Ok(dir_initial(req.initial_dir))
+    }
+    .Ok(dir_initial(req.initial_dir))
+}
+
+pub fn zenity_argv(req: FileDialogRequest) -> Result<Vec<str>, str> {
+    validate_request(req)?
+    let argv: Vec<str> = Vec.with_capacity<str>(16u64)
+    argv.push("zenity")
+    argv.push("--file-selection")
+    if is_save_kind(req.kind) {
+        argv.push("--save")
+    }
+    if is_directory_kind(req.kind) {
+        argv.push("--directory")
+    }
+    if req.multiple {
+        argv.push("--multiple")
+        argv.push("--separator=\n")
+    }
+    argv.push("--title=${req.title}")
+    let initial: str = zenity_initial(req)?
+    if initial.len() > 0u64 {
+        argv.push("--filename=${initial}")
+    }
+    if !is_directory_kind(req.kind) && req.extensions.len() > 0u64 {
+        let label: str = kind_label(req.kind)
+        let patterns: str = extension_patterns(req.extensions.view_of(), " ", true)
+        argv.push("--file-filter=${label} | ${patterns}")
+    }
+    .Ok(argv)
+}
+
+fn kdialog_start(req: FileDialogRequest) -> Result<str, str> {
+    if is_save_kind(req.kind) {
+        let name: str = effective_default_name(req)?
+        let joined: str = join_dir_name(req.initial_dir, name)
+        if joined.len() == 0u64 {
+            return .Ok(".")
+        }
+        return .Ok(joined)
+    }
+    if req.initial_dir.len() == 0u64 {
+        return .Ok(".")
+    }
+    .Ok(req.initial_dir.clone())
+}
+
+fn kdialog_filter(req: FileDialogRequest) -> str {
+    let label: str = kind_label(req.kind)
+    let patterns: str = extension_patterns(req.extensions.view_of(), " ", true)
+    "${label} (${patterns})"
+}
+
+pub fn kdialog_argv(req: FileDialogRequest) -> Result<Vec<str>, str> {
+    validate_request(req)?
+    let argv: Vec<str> = Vec.with_capacity<str>(12u64)
+    argv.push("kdialog")
+    argv.push("--title")
+    argv.push(req.title.clone())
+    if req.multiple {
+        argv.push("--multiple")
+    }
+    if is_directory_kind(req.kind) {
+        argv.push("--getexistingdirectory")
+        argv.push(kdialog_start(req)?)
+        return .Ok(argv)
+    }
+    let start: str = kdialog_start(req)?
+    if is_save_kind(req.kind) {
+        argv.push("--getsavefilename")
+    } else {
+        argv.push("--getopenfilename")
+    }
+    argv.push(start)
+    if req.extensions.len() > 0u64 {
+        argv.push(kdialog_filter(req))
+    }
+    .Ok(argv)
+}
+
+fn apple_default_location(dir: str) -> str {
+    if dir.len() == 0u64 {
+        return ""
+    }
+    " default location (POSIX file ${applescript_quote(dir)} as alias)"
+}
+
+pub fn macos_script(req: FileDialogRequest) -> Result<str, str> {
+    validate_request(req)?
+    let prompt: str = applescript_quote(req.title)
+    let script: str = ""
+    if is_directory_kind(req.kind) {
+        script = "set chosen to choose folder with prompt ${prompt}"
+        script = "${script}${apple_default_location(req.initial_dir)}"
+        script = "${script}\nreturn POSIX path of chosen"
+        return .Ok(script)
+    }
+    if is_save_kind(req.kind) {
+        let name: str = effective_default_name(req)?
+        let quoted_name: str = applescript_quote(name)
+        script = "set chosen to choose file name with prompt ${prompt} default name ${quoted_name}"
+        script = "${script}${apple_default_location(req.initial_dir)}"
+        script = "${script}\nreturn POSIX path of chosen"
+        return .Ok(script)
+    }
+    script = "set chosen to choose file with prompt ${prompt}"
+    if req.extensions.len() > 0u64 {
+        let types: str = applescript_types(req.extensions.view_of())
+        script = "${script} of type {${types}}"
+    }
+    script = "${script}${apple_default_location(req.initial_dir)}"
+    if req.multiple {
+        script = "${script} with multiple selections allowed"
+        script = "${script}\nset outText to \"\"\nrepeat with f in chosen\n    set outText to outText & (POSIX path of f) & linefeed\nend repeat\nreturn outText"
+    } else {
+        script = "${script}\nreturn POSIX path of chosen"
+    }
+    .Ok(script)
+}
+
+pub fn macos_argv(req: FileDialogRequest) -> Result<Vec<str>, str> {
+    let script: str = macos_script(req)?
+    let argv: Vec<str> = Vec.with_capacity<str>(3u64)
+    argv.push("osascript")
+    argv.push("-e")
+    argv.push(script)
+    .Ok(argv)
+}
+
+fn windows_filter(req: FileDialogRequest) -> str {
+    let label: str = kind_label(req.kind)
+    let all: str = extension_patterns(req.extensions.view_of(), ";", true)
+    "${label} (${all})|${all}"
+}
+
+pub fn powershell_script(req: FileDialogRequest) -> Result<str, str> {
+    validate_request(req)?
+    let out: str = "Add-Type -AssemblyName System.Windows.Forms\n"
+    if is_directory_kind(req.kind) {
+        out = "${out}$$dialog = New-Object System.Windows.Forms.FolderBrowserDialog\n"
+        out = "${out}$$dialog.Description = ${powershell_quote(req.title)}\n"
+        if req.initial_dir.len() > 0u64 {
+            out = "${out}$$dialog.SelectedPath = ${powershell_quote(req.initial_dir)}\n"
+        }
+        out = "${out}if ($$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {\n"
+        out = "${out}    Write-Output $$dialog.SelectedPath\n    exit 0\n}\nexit 1\n"
+        return .Ok(out)
+    }
+    if is_save_kind(req.kind) {
+        let name: str = effective_default_name(req)?
+        out = "${out}$$dialog = New-Object System.Windows.Forms.SaveFileDialog\n"
+        out = "${out}$$dialog.Title = ${powershell_quote(req.title)}\n"
+        if req.initial_dir.len() > 0u64 {
+            out = "${out}$$dialog.InitialDirectory = ${powershell_quote(req.initial_dir)}\n"
+        }
+        out = "${out}$$dialog.FileName = ${powershell_quote(name)}\n"
+        if req.extensions.len() > 0u64 {
+            let first: str = req.extensions[0u64].clone()
+            let bare: str = first[1u64..first.len()].clone()
+            out = "${out}$$dialog.DefaultExt = ${powershell_quote(bare)}\n"
+            out = "${out}$$dialog.AddExtension = $$true\n"
+            out = "${out}$$dialog.Filter = ${powershell_quote(windows_filter(req))}\n"
+        }
+        out = "${out}$$dialog.OverwritePrompt = $$true\n"
+        out = "${out}if ($$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {\n"
+        out = "${out}    Write-Output $$dialog.FileName\n    exit 0\n}\nexit 1\n"
+        return .Ok(out)
+    }
+    out = "${out}$$dialog = New-Object System.Windows.Forms.OpenFileDialog\n"
+    out = "${out}$$dialog.Title = ${powershell_quote(req.title)}\n"
+    if req.initial_dir.len() > 0u64 {
+        out = "${out}$$dialog.InitialDirectory = ${powershell_quote(req.initial_dir)}\n"
+    }
+    if req.extensions.len() > 0u64 {
+        out = "${out}$$dialog.Filter = ${powershell_quote(windows_filter(req))}\n"
+    }
+    let multi_text: str = if req.multiple { "$$true" } else { "$$false" }
+    out = "${out}$$dialog.Multiselect = ${multi_text}\n"
+    out = "${out}if ($$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {\n"
+    out = "${out}    $$dialog.FileNames | ForEach-Object { Write-Output $$_ }\n    exit 0\n}\nexit 1\n"
+    .Ok(out)
+}
+
+pub fn powershell_argv(req: FileDialogRequest) -> Result<Vec<str>, str> {
+    let script: str = powershell_script(req)?
+    let argv: Vec<str> = Vec.with_capacity<str>(5u64)
+    argv.push("powershell.exe")
+    argv.push("-NoProfile")
+    argv.push("-STA")
+    argv.push("-Command")
+    argv.push(script)
+    .Ok(argv)
+}
+
+pub fn command_argv(req: FileDialogRequest, backend: DialogBackend) -> Result<Vec<str>, str> {
+    match backend {
+        .LinuxXdg => zenity_argv(req)
+        .Zenity => zenity_argv(req)
+        .Kdialog => kdialog_argv(req)
+        .MacOS => macos_argv(req)
+        .PowerShell => powershell_argv(req)
+        .None => .Err("no native dialog backend available")
+    }
+}
+
+pub fn command_line(req: FileDialogRequest, backend: DialogBackend) -> Result<str, str> {
+    let argv: Vec<str> = command_argv(req, backend)?
+    .Ok(argv_to_command_line(argv.view_of()))
+}
+
+pub fn parse_selection_lines(stdout: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let lines: Vec<str> = stdout.split("\n")
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].clone()
+        let end: u64 = line.len()
+        let trimmed: str = if end > 0u64 && line.byte(end - 1u64) == 13u8 {
+            line[0u64..end - 1u64].clone()
+        } else {
+            line.clone()
+        }
+        if trimmed.len() > 0u64 {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+fn is_cancel(backend: DialogBackend, exit_code: i32, stderr: str) -> bool {
+    if exit_code != CANCEL_EXIT_CODE {
+        return false
+    }
+    if backend is .Zenity || backend is .LinuxXdg || backend is .Kdialog {
+        return true
+    }
+    if backend is .MacOS {
+        let msg: str = std.text.ascii_lower_str(std.text.trim(stderr))
+        return msg.len() == 0u64 || msg.contains("user cancel") || msg.contains("-128")
+    }
+    if backend is .PowerShell {
+        return std.text.trim(stderr).len() == 0u64
+    }
+    false
+}
+
+pub fn parse_result(backend: DialogBackend, exit_code: i32, stdout: str, stderr: str) -> DialogResult {
+    if backend is .None {
+        return .Error { code: "no_backend", message: "no native dialog backend available" }
+    }
+    if exit_code == 0i32 {
+        let paths: Vec<str> = parse_selection_lines(stdout)
+        if paths.len() == 0u64 {
+            return .Error { code: "empty_selection", message: "dialog returned no selection" }
+        }
+        if paths.len() == 1u64 {
+            return .Selected(paths[0u64].clone())
+        }
+        return .SelectedMany(paths)
+    }
+    if is_cancel(backend, exit_code, stderr) {
+        return .Cancelled
+    }
+    let detail: str = std.text.trim(stderr)
+    let message: str = if detail.len() > 0u64 {
+        detail.clone()
+    } else {
+        "dialog failed with exit code ${exit_code}"
+    }
+    .Error { code: "exit_${exit_code}", message: message }
+}
+
+fn env_value(env: std.Map<str, str>, key: str) -> str {
+    match env.lookup(key) {
+        .Some(v) => std.text.trim(v).clone()
+        .None => ""
+    }
+}
+
+pub fn select_backend(env: std.Map<str, str>, flags: DialogFlags) -> DialogBackend {
+    match flags.force {
+        .Some(forced) => return forced
+        .None => {}
+    }
+    let override_raw: str = env_value(env, "DUST_DIALOG_BACKEND")
+    if override_raw.len() > 0u64 {
+        let lower: str = std.text.ascii_lower_str(override_raw)
+        if lower != "auto" {
+            match backend_from_name(lower) {
+                .Some(parsed) => return parsed
+                .None => return .None
+            }
+        }
+    }
+    let os_name: str = std.text.ascii_lower_str(env_value(env, "OS"))
+    let os_type: str = std.text.ascii_lower_str(env_value(env, "OSTYPE"))
+    let windows: bool = os_name == "windows_nt" || os_name == "windows"
+        || env_value(env, "WINDIR").len() > 0u64
+        || env_value(env, "SYSTEMROOT").len() > 0u64
+    if windows {
+        return .PowerShell
+    }
+    if os_name == "macos" || os_name == "darwin" || os_type.contains("darwin") {
+        return .MacOS
+    }
+    let wayland: str = env_value(env, "WAYLAND_DISPLAY")
+    let display: str = env_value(env, "DISPLAY")
+    if wayland.len() == 0u64 && display.len() == 0u64 {
+        return .None
+    }
+    let desktop_raw: str = env_value(env, "XDG_CURRENT_DESKTOP")
+    let session_raw: str = env_value(env, "DESKTOP_SESSION")
+    let desktop: str = std.text.ascii_lower_str(if desktop_raw.len() > 0u64 {
+        desktop_raw
+    } else {
+        session_raw
+    })
+    let prefer_kde: bool = desktop.contains("kde") || desktop.contains("plasma")
+    if prefer_kde {
+        if flags.has_kdialog {
+            return .Kdialog
+        }
+        if flags.has_zenity {
+            return .Zenity
+        }
+        return .None
+    }
+    if flags.has_zenity {
+        return .Zenity
+    }
+    if flags.has_kdialog {
+        return .Kdialog
+    }
+    .None
+}

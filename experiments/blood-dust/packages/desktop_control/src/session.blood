@@ -1,0 +1,426 @@
+namespace dust_desktop_control
+
+// Headless Dust session abstraction. The dispatcher only talks to this trait, so tests can
+// inject a fake session without touching a GPU, files, or a real ROM.
+
+pub struct SessionStatus {
+    pub loaded: bool
+    pub running: bool
+    pub title: str
+    pub frames: u64
+    pub width: u32
+    pub height: u32
+    pub fb_hash: u64
+}
+
+pub struct FrameImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+pub trait Session {
+    fn status(s: Self) -> SessionStatus
+    fn load_rom(mut s: Self, path: str, rom: [u8]) -> Result<SessionStatus, str>
+    fn run_frames(mut s: Self, frames: u64) -> Result<SessionStatus, str>
+    fn screenshot(mut s: Self) -> Result<FrameImage, str>
+    fn memory_read(mut s: Self, addr: u64, len: u64) -> Result<Vec<u8>, str>
+    fn memory_write(mut s: Self, addr: u64, data: [u8], width: u8) -> Result<(), str>
+    fn register_read(mut s: Self, is_arm9: bool, index: u64) -> Result<u32, str>
+    fn register_write(mut s: Self, is_arm9: bool, index: u64, value: u32) -> Result<(), str>
+    fn cpu_state(mut s: Self, is_arm9: bool) -> Result<desktop_debug.CpuSnapshot, str>
+    fn disasm(mut s: Self, addr: u32, count: u64, thumb: bool) -> Result<Vec<desktop_debug.DisasmRow>, str>
+    fn reset(mut s: Self) -> Result<SessionStatus, str>
+    fn save_state(mut s: Self) -> Result<Vec<u8>, str>
+    fn load_state(mut s: Self, data: [u8]) -> Result<SessionStatus, str>
+    fn set_input(mut s: Self, input: dust_common.InputState) -> Result<SessionStatus, str>
+    fn audio_samples(mut s: Self) -> Result<Vec<i16>, str>
+    fn quit(mut s: Self)
+    fn is_running(s: Self) -> bool
+}
+
+// Real session backed by the CPU-only Dust DS core. No window, SDL, audio device, or GPU.
+enum DustCoreSlot {
+    Empty
+    Loaded { core: dust_ds.DsCore }
+}
+
+pub struct DustSession {
+    pub core: DustCoreSlot
+    pub fb: dust_common.FrameBuffer
+    pub loaded: bool
+    pub running: bool
+    pub title: str
+    pub rom_path: str
+    pub frames: u64
+    pub input: dust_common.InputState
+}
+
+pub fn DustSession.new() -> DustSession {
+    DustSession {
+        core: .Empty
+        fb: dust_common.FrameBuffer.for_console(.Ds)
+        loaded: false
+        running: true
+        title: ""
+        rom_path: ""
+        frames: 0u64
+        input: dust_common.InputState.default()
+    }
+}
+
+fn dust_status(s: DustSession) -> SessionStatus {
+    let (w, h) = s.fb.layout.canvas_size()
+    let hash: u64 = dust_common.fnv1a_init()
+    for i in 0u64..s.fb.pixels.len() {
+        hash = dust_common.fnv1a_u32(hash, s.fb.pixels[i])
+    }
+    SessionStatus {
+        loaded: s.loaded
+        running: s.running
+        title: s.title.clone()
+        frames: s.frames
+        width: w
+        height: h
+        fb_hash: hash
+    }
+}
+
+impl Session for DustSession {
+    fn status(s: DustSession) -> SessionStatus {
+        dust_status(s)
+    }
+
+    fn load_rom(mut s: DustSession, path: str, rom: [u8]) -> Result<SessionStatus, str> {
+        let core: dust_ds.DsCore = match dust_ds.DsCore.from_bytes(rom) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        s.title = core.metadata.title.clone()
+        s.rom_path = path.clone()
+        s.frames = 0u64
+        s.input = dust_common.InputState.default()
+        s.loaded = true
+        s.fb = dust_common.FrameBuffer.for_console(.Ds)
+        s.core = .Loaded { core: core }
+        .Ok(dust_status(s))
+    }
+
+    fn run_frames(mut s: DustSession, frames: u64) -> Result<SessionStatus, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let input: dust_common.InputState = s.input
+        let slot: DustCoreSlot = move s.core
+        let updated: DustCoreSlot = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                core.set_input(input)
+                let done: u64 = 0u64
+                while done < frames {
+                    let _ = core.run_frame(mut s.fb)
+                    done = done + 1u64
+                }
+                .Loaded { core: core }
+            }
+        }
+        s.core = updated
+        s.frames = s.frames + frames
+        .Ok(dust_status(s))
+    }
+
+    fn screenshot(mut s: DustSession) -> Result<FrameImage, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let rgba: Vec<u8> = Vec.new()
+        let (w, h) = s.fb.write_to_rgba_canvas(mut rgba)
+        .Ok(FrameImage { width: w, height: h, rgba: rgba })
+    }
+
+    fn memory_read(mut s: DustSession, addr: u64, len: u64) -> Result<Vec<u8>, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        if addr > 0xFFFF_FFFFu64 || addr + len > 0x1_0000_0000u64 {
+            return .Err("address range out of bounds")
+        }
+        let slot: DustCoreSlot = move s.core
+        let pair: (DustCoreSlot, Vec<u8>) = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                let out: Vec<u8> = Vec.filled(len, 0u8)
+                {
+                    let dst: [u8] = out.slice_mut(0u64, len)
+                    let _ = core.read_memory(addr, mut dst)
+                }
+                (.Loaded { core: core }, out)
+            }
+        }
+        let (updated, out) = pair
+        s.core = updated
+        .Ok(out)
+    }
+
+    fn memory_write(mut s: DustSession, addr: u64, data: [u8], width: u8) -> Result<(), str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let slot: DustCoreSlot = move s.core
+        let pair: (DustCoreSlot, Result<(), str>) = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                let r: Result<(), str> = if width == 2u8 {
+                    let v: u16 = data[0].to_u16() | (data[1].to_u16() << 8u16)
+                    desktop_debug.debug_write_u16(mut core, addr, v)
+                } else if width == 4u8 {
+                    let v: u32 = data[0].to_u32()
+                        | (data[1].to_u32() << 8u32)
+                        | (data[2].to_u32() << 16u32)
+                        | (data[3].to_u32() << 24u32)
+                    desktop_debug.debug_write_u32(mut core, addr, v)
+                } else if width == 1u8 {
+                    desktop_debug.debug_write_u8(mut core, addr, data[0])
+                } else {
+                    desktop_debug.debug_write_bytes(mut core, addr, data)
+                }
+                (.Loaded { core: core }, r)
+            }
+        }
+        let (updated, r) = pair
+        s.core = updated
+        r
+    }
+
+    fn register_read(mut s: DustSession, is_arm9: bool, index: u64) -> Result<u32, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let slot: DustCoreSlot = move s.core
+        let pair: (DustCoreSlot, Result<u32, str>) = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                let r: Result<u32, str> = desktop_debug.debug_get_register(core, is_arm9, index)
+                (.Loaded { core: core }, r)
+            }
+        }
+        let (updated, r) = pair
+        s.core = updated
+        r
+    }
+
+    fn register_write(mut s: DustSession, is_arm9: bool, index: u64, value: u32) -> Result<(), str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let slot: DustCoreSlot = move s.core
+        let pair: (DustCoreSlot, Result<(), str>) = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                let r: Result<(), str> = desktop_debug.debug_set_register(
+                    mut core, is_arm9, index, value
+                )
+                (.Loaded { core: core }, r)
+            }
+        }
+        let (updated, r) = pair
+        s.core = updated
+        r
+    }
+
+    fn cpu_state(mut s: DustSession, is_arm9: bool) -> Result<desktop_debug.CpuSnapshot, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let slot: DustCoreSlot = move s.core
+        let pair: (DustCoreSlot, desktop_debug.CpuSnapshot) = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                let snap: desktop_debug.CpuSnapshot = desktop_debug.cpu_snapshot(core, is_arm9)
+                (.Loaded { core: core }, snap)
+            }
+        }
+        let (updated, snap) = pair
+        s.core = updated
+        .Ok(snap)
+    }
+
+    fn disasm(mut s: DustSession, addr: u32, count: u64, thumb: bool) -> Result<Vec<desktop_debug.DisasmRow>, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let slot: DustCoreSlot = move s.core
+        let pair: (DustCoreSlot, Vec<desktop_debug.DisasmRow>) = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                let view: desktop_debug.DisasmView = desktop_debug.disasm_view_for(
+                    core, addr, count, thumb
+                )
+                (.Loaded { core: core }, view.rows)
+            }
+        }
+        let (updated, rows) = pair
+        s.core = updated
+        .Ok(rows)
+    }
+
+    fn reset(mut s: DustSession) -> Result<SessionStatus, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let slot: DustCoreSlot = move s.core
+        let (updated, err): (DustCoreSlot, str) = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                match core.reset() {
+                    .Ok(()) => (.Loaded { core: core }, "")
+                    .Err(msg) => (.Loaded { core: core }, msg)
+                }
+            }
+        }
+        s.core = updated
+        if err.len() > 0u64 {
+            return .Err(err)
+        }
+        s.frames = 0u64
+        s.fb = dust_common.FrameBuffer.for_console(.Ds)
+        .Ok(dust_status(s))
+    }
+
+    fn save_state(mut s: DustSession) -> Result<Vec<u8>, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let slot: DustCoreSlot = move s.core
+        let pair: (DustCoreSlot, Vec<u8>) = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                let state: Vec<u8> = core.save_state()
+                (.Loaded { core: core }, state)
+            }
+        }
+        let (updated, state) = pair
+        s.core = updated
+        .Ok(state)
+    }
+
+    fn load_state(mut s: DustSession, data: [u8]) -> Result<SessionStatus, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let slot: DustCoreSlot = move s.core
+        let pair: (DustCoreSlot, Result<(), str>, u64, dust_common.InputState) = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                let r: Result<(), str> = core.load_state(data)
+                let frames: u64 = core.frame_count
+                let input: dust_common.InputState = core.input
+                (.Loaded { core: core }, r, frames, input)
+            }
+        }
+        let (updated, r, frames, input) = pair
+        s.core = updated
+        match r {
+            .Ok(()) => {
+                s.frames = frames
+                s.input = input
+                .Ok(dust_status(s))
+            }
+            .Err(msg) => .Err(msg)
+        }
+    }
+
+    fn set_input(mut s: DustSession, input: dust_common.InputState) -> Result<SessionStatus, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let slot: DustCoreSlot = move s.core
+        let updated: DustCoreSlot = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                core.set_input(input)
+                .Loaded { core: core }
+            }
+        }
+        s.core = updated
+        s.input = input
+        .Ok(dust_status(s))
+    }
+
+    fn audio_samples(mut s: DustSession) -> Result<Vec<i16>, str> {
+        if !s.loaded {
+            return .Err("no ROM loaded")
+        }
+        let slot: DustCoreSlot = move s.core
+        let pair: (DustCoreSlot, Vec<i16>) = match move slot {
+            .Empty => {
+                s.core = .Empty
+                return .Err("no ROM loaded")
+            }
+            .Loaded { core: c } => {
+                let core: dust_ds.DsCore = c
+                let src: [i16] = core.audio_samples()
+                let out: Vec<i16> = Vec.with_capacity(src.len())
+                for i in 0u64..src.len() {
+                    out.push(src[i])
+                }
+                (.Loaded { core: core }, out)
+            }
+        }
+        let (updated, out) = pair
+        s.core = updated
+        .Ok(out)
+    }
+
+    fn quit(mut s: DustSession) {
+        s.running = false
+    }
+
+    fn is_running(s: DustSession) -> bool {
+        s.running
+    }
+}

@@ -1,0 +1,154 @@
+namespace dust_desktop_control
+
+// Minimal JSON-RPC 2.0 wire layer: request parsing, response envelopes, and small JSON helpers.
+
+pub const RPC_PARSE_ERROR: i64 = -32700i64
+pub const RPC_INVALID_REQUEST: i64 = -32600i64
+pub const RPC_METHOD_NOT_FOUND: i64 = -32601i64
+pub const RPC_INVALID_PARAMS: i64 = -32602i64
+pub const RPC_INTERNAL_ERROR: i64 = -32603i64
+pub const RPC_SERVER_ERROR: i64 = -32000i64
+
+pub struct RpcError {
+    pub id: str
+    pub code: i64
+    pub message: str
+}
+
+pub struct RpcRequest {
+    pub id: str
+    pub has_id: bool
+    pub method: str
+    pub params: std.json.Value
+}
+
+pub fn rpc_error(id: str, code: i64, message: str) -> RpcError {
+    RpcError { id: id.clone(), code: code, message: message.clone() }
+}
+
+pub fn jstr(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+pub fn jbool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn result_json(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}"
+}
+
+pub fn error_json(err: RpcError) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${err.id},\"error\":{\"code\":${err.code},\"message\":${jstr(err.message)}}}"
+}
+
+pub fn parse_request(raw: str) -> Result<RpcRequest, RpcError> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        return .Err(rpc_error("null", RPC_PARSE_ERROR, "Parse error"))
+    }
+    let parsed: Option<std.json.Value> = (try std.json.decode<std.json.Value>(trimmed)).ok()
+    let value: std.json.Value = match parsed {
+        .Some(v) => v
+        .None => return .Err(rpc_error("null", RPC_PARSE_ERROR, "Parse error"))
+    }
+    if !value.is_object() {
+        return .Err(rpc_error("null", RPC_INVALID_REQUEST, "Invalid Request: expected a JSON object"))
+    }
+
+    let id_text: str = "null"
+    let has_id: bool = false
+    match json_get(value, "id") {
+        .None => {}
+        .Some(id_value) => {
+            has_id = true
+            match id_value {
+                std.json.Value.Null => {}
+                std.json.Value.Str { value: s } => { id_text = std.json.encode<str>(s) }
+                std.json.Value.Number { value: n } => { id_text = n.text.clone() }
+                _ => return .Err(rpc_error("null", RPC_INVALID_REQUEST, "Invalid Request: id must be a string, number, or null"))
+            }
+        }
+    }
+
+    let version: str = match json_get(value, "jsonrpc") {
+        .Some(std.json.Value.Str { value: s }) => s.clone()
+        _ => ""
+    }
+    if version != "2.0" {
+        return .Err(rpc_error(id_text, RPC_INVALID_REQUEST, "Invalid Request: jsonrpc must be \"2.0\""))
+    }
+
+    let method: str = match json_get(value, "method") {
+        .Some(std.json.Value.Str { value: m }) => m.clone()
+        _ => return .Err(rpc_error(id_text, RPC_INVALID_REQUEST, "Invalid Request: method must be a string"))
+    }
+
+    let params: std.json.Value = match json_get(value, "params") {
+        .Some(p) => p
+        .None => std.json.Value.Null
+    }
+    if !(params.is_object() || params.is_array() || params.is_null()) {
+        return .Err(rpc_error(id_text, RPC_INVALID_PARAMS, "Invalid params: expected an object, array, or null"))
+    }
+
+    .Ok(RpcRequest {
+        id: id_text
+        has_id: has_id
+        method: method
+        params: params
+    })
+}
+
+pub fn param_str(params: std.json.Value, key: str) -> Option<str> {
+    match json_get(params, key) {
+        .Some(std.json.Value.Str { value: s }) => .Some(s.clone()),
+        _ => .None
+    }
+}
+
+pub fn param_u64(params: std.json.Value, key: str) -> Option<u64> {
+    match json_get(params, key) {
+        .Some(v) => v.as_u64(),
+        .None => .None
+    }
+}
+
+pub fn param_i64(params: std.json.Value, key: str) -> Option<i64> {
+    match json_get(params, key) {
+        .Some(v) => v.as_i64(),
+        .None => .None
+    }
+}
+
+pub fn param_bool(params: std.json.Value, key: str) -> Option<bool> {
+    match json_get(params, key) {
+        .Some(v) => v.as_bool(),
+        .None => .None
+    }
+}
+
+pub fn hex_bytes(data: [u8]) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for b in data {
+        let hi: u8 = b >> 4u8
+        let lo: u8 = b & 15u8
+        buf.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        buf.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    std.bytes.to_str(buf.view_of()) ?? ""
+}

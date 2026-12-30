@@ -1,0 +1,665 @@
+namespace desktop_gdb
+
+// Minimal GDB Remote Serial Protocol state machine.
+// Supports packet framing/ACK/no-ack, qSupported, ?, qAttached, g/G, m/M/X,
+// Z0/z0, s/c, vCont?, k, and returns an empty packet for unknown requests.
+
+pub const MAX_MEMORY_OP_BYTES: u64 = 65_536u64
+pub const DEFAULT_MAX_CONTINUE_STEPS: u64 = 100_000u64
+pub const SUPPORTED_FEATURES: str = "PacketSize=4000;multiprocess-;qXfer:features:read+;qXfer:memory-map:read-;qXfer:threads:read-;swbreak+;QStartNoAckMode+;vContSupported+;QPassSignals+"
+pub const STOP_SIGNAL_QUERY: str = "S05"
+pub const STOP_SIGNAL_TRAP: str = "T05"
+pub const TARGET_XML_PREFIX: str = "qXfer:features:read:target.xml:"
+
+struct RspReply {
+    pub has: bool
+    pub payload: Vec<u8>
+}
+
+fn reply_str(s: str) -> RspReply {
+    RspReply { has: true, payload: std.bytes.of_str(s) }
+}
+
+fn reply_bytes(move data: Vec<u8>) -> RspReply {
+    RspReply { has: true, payload: data }
+}
+
+fn reply_empty() -> RspReply {
+    RspReply { has: true, payload: Vec.new<u8>() }
+}
+
+fn reply_error(code: str) -> RspReply {
+    reply_str(code)
+}
+
+fn reply_suppressed() -> RspReply {
+    RspReply { has: false, payload: Vec.new<u8>() }
+}
+
+pub struct GdbStub<T: GdbTarget> {
+    pub target: T
+    pub breakpoints: Vec<u32>
+    pub no_ack: bool
+    pub killed: bool
+    pub last_stop_at_breakpoint: bool
+    pub last_steps: u64
+    pub max_steps: u64
+    state: u8
+    payload: Vec<u8>
+    sum: u32
+    checksum_hi: u8
+    last_response: Vec<u8>
+}
+
+pub fn GdbStub.new<T: GdbTarget>(move target: T) -> GdbStub<T> {
+    GdbStub {
+        target: target
+        breakpoints: Vec.new<u32>()
+        no_ack: false
+        killed: false
+        last_stop_at_breakpoint: false
+        last_steps: 0u64
+        max_steps: DEFAULT_MAX_CONTINUE_STEPS
+        state: 0u8
+        payload: Vec.new<u8>()
+        sum: 0u32
+        checksum_hi: 0u8
+        last_response: Vec.new<u8>()
+    }
+}
+
+// Clears per-connection framing/ACK state so a reconnecting client can
+// negotiate again while target state and breakpoints are preserved.
+pub fn GdbStub.reset_transport<T: GdbTarget>(mut stub: GdbStub<T>) {
+    stub.state = 0u8
+    stub.payload.clear()
+    stub.sum = 0u32
+    stub.checksum_hi = 0u8
+    stub.no_ack = false
+    stub.last_response.clear()
+}
+
+fn find_byte_str(s: str, from: u64, ch: u8) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn find_byte_view(data: [u8], from: u64, ch: u8) -> Option<u64> {
+    let i: u64 = from
+    while i < data.len() {
+        if data[i] == ch {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn parse_hex_str(s: str, start: u64, end: u64) -> Option<u64> {
+    if end <= start || end - start > 16u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let nib: u8 = match hex_nibble(s.byte(i)) {
+            .Some(v) => v
+            .None => return .None
+        }
+        acc = (acc << 4u64) | nib.to_u64()
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+fn parse_hex_view(data: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start || end - start > 16u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let nib: u8 = match hex_nibble(data[i]) {
+            .Some(v) => v
+            .None => return .None
+        }
+        acc = (acc << 4u64) | nib.to_u64()
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+fn parse_hex_pair(s: str, start: u64) -> Option<(u64, u64)> {
+    let comma: u64 = match find_byte_str(s, start, 44u8) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let a: u64 = match parse_hex_str(s, start, comma) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let b: u64 = match parse_hex_str(s, comma + 1u64, s.len()) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some((a, b))
+}
+
+fn push_u32_le_hex(mut out: std.bytes.Bytes, v: u32) {
+    for i in 0u64..4u64 {
+        let b: u8 = ((v >> (i * 8u64).to_u32()) & 0xFFu32).to_u8()
+        out.push_byte(hex_digit(b >> 4u8))
+        out.push_byte(hex_digit(b))
+    }
+}
+
+fn parse_le_u32_hex(s: str, start: u64) -> Option<u32> {
+    if start + 8u64 > s.len() {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..4u64 {
+        let hi: u8 = match hex_nibble(s.byte(start + i * 2u64)) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let lo: u8 = match hex_nibble(s.byte(start + i * 2u64 + 1u64)) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let b: u32 = ((hi << 4u8) | lo).to_u32()
+        acc = acc | (b << (i * 8u64).to_u32())
+    }
+    .Some(acc)
+}
+
+fn encode_regs(regs: ArmRegs) -> RspReply {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(136u64)
+    for i in 0u64..16u64 {
+        push_u32_le_hex(mut out, regs.r[i])
+    }
+    push_u32_le_hex(mut out, regs.cpsr)
+    let payload: Vec<u8> = std.bytes.of_str(std.bytes.to_str(out.view_of()) ?? "")
+    reply_bytes(payload)
+}
+
+fn contains_addr(addrs: [u32], addr: u32) -> bool {
+    for i in 0u64..addrs.len() {
+        if addrs[i] == addr {
+            return true
+        }
+    }
+    false
+}
+
+fn is_breakpoint_here<T: GdbTarget>(stub: GdbStub<T>) -> bool {
+    contains_addr(stub.breakpoints.view_of(), GdbTarget.pc(stub.target))
+}
+
+fn do_step<T: GdbTarget>(mut stub: GdbStub<T>) -> RspReply {
+    let ok: bool = GdbTarget.step(mut stub.target)
+    if !ok {
+        return reply_error("E01")
+    }
+    stub.last_steps = 1u64
+    stub.last_stop_at_breakpoint = is_breakpoint_here(stub)
+    reply_str(STOP_SIGNAL_TRAP)
+}
+
+fn do_continue<T: GdbTarget>(mut stub: GdbStub<T>) -> RspReply {
+    let steps: u64 = 0u64
+    let hit: bool = false
+    while steps < stub.max_steps && !hit {
+        let ok: bool = GdbTarget.step(mut stub.target)
+        if !ok {
+            break
+        }
+        steps = steps + 1u64
+        if is_breakpoint_here(stub) {
+            hit = true
+        }
+    }
+    stub.last_steps = steps
+    stub.last_stop_at_breakpoint = hit
+    reply_str(STOP_SIGNAL_TRAP)
+}
+
+fn handle_read_memory<T: GdbTarget>(mut stub: GdbStub<T>, cmd: str) -> RspReply {
+    let pair: (u64, u64) = match parse_hex_pair(cmd, 1u64) {
+        .Some(p) => p
+        .None => return reply_error("E01")
+    }
+    let addr: u64 = pair.0
+    let len: u64 = pair.1
+    if len > MAX_MEMORY_OP_BYTES {
+        return reply_error("E01")
+    }
+    match GdbTarget.read_memory(stub.target, addr, len) {
+        .Ok(data) => reply_bytes(data)
+        .Err(e) => reply_error(e)
+    }
+}
+
+fn handle_write_memory_hex<T: GdbTarget>(mut stub: GdbStub<T>, cmd: str) -> RspReply {
+    let comma: u64 = match find_byte_str(cmd, 1u64, 44u8) {
+        .Some(v) => v
+        .None => return reply_error("E01")
+    }
+    let colon: u64 = match find_byte_str(cmd, comma + 1u64, 58u8) {
+        .Some(v) => v
+        .None => return reply_error("E01")
+    }
+    let addr: u64 = match parse_hex_str(cmd, 1u64, comma) {
+        .Some(v) => v
+        .None => return reply_error("E01")
+    }
+    let len: u64 = match parse_hex_str(cmd, comma + 1u64, colon) {
+        .Some(v) => v
+        .None => return reply_error("E01")
+    }
+    if len > MAX_MEMORY_OP_BYTES {
+        return reply_error("E01")
+    }
+    let data_start: u64 = colon + 1u64
+    let hex_len: u64 = cmd.len() - data_start
+    if hex_len != len * 2u64 {
+        return reply_error("E01")
+    }
+    let data: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let hi: u8 = match hex_nibble(cmd.byte(data_start + i * 2u64)) {
+            .Some(v) => v
+            .None => return reply_error("E01")
+        }
+        let lo: u8 = match hex_nibble(cmd.byte(data_start + i * 2u64 + 1u64)) {
+            .Some(v) => v
+            .None => return reply_error("E01")
+        }
+        data.push((hi << 4u8) | lo)
+    }
+    match GdbTarget.write_memory(mut stub.target, addr, data.view_of()) {
+        .Ok(()) => reply_str("OK")
+        .Err(e) => reply_error(e)
+    }
+}
+
+fn handle_write_memory_binary<T: GdbTarget>(mut stub: GdbStub<T>, req: [u8]) -> RspReply {
+    let comma: u64 = match find_byte_view(req, 1u64, 44u8) {
+        .Some(v) => v
+        .None => return reply_error("E01")
+    }
+    let colon: u64 = match find_byte_view(req, comma + 1u64, 58u8) {
+        .Some(v) => v
+        .None => return reply_error("E01")
+    }
+    let addr: u64 = match parse_hex_view(req, 1u64, comma) {
+        .Some(v) => v
+        .None => return reply_error("E01")
+    }
+    let len: u64 = match parse_hex_view(req, comma + 1u64, colon) {
+        .Some(v) => v
+        .None => return reply_error("E01")
+    }
+    if len > MAX_MEMORY_OP_BYTES {
+        return reply_error("E01")
+    }
+    let data_start: u64 = colon + 1u64
+    if data_start > req.len() || req.len() - data_start != len {
+        return reply_error("E01")
+    }
+    let data: Vec<u8> = Vec.with_capacity(len)
+    for i in data_start..req.len() {
+        data.push(req[i])
+    }
+    match GdbTarget.write_memory(mut stub.target, addr, data.view_of()) {
+        .Ok(()) => reply_str("OK")
+        .Err(e) => reply_error(e)
+    }
+}
+
+fn handle_breakpoint<T: GdbTarget>(mut stub: GdbStub<T>, cmd: str, add: bool) -> RspReply {
+    let pair: (u64, u64) = match parse_hex_pair(cmd, 3u64) {
+        .Some(p) => p
+        .None => return reply_error("E01")
+    }
+    let addr_u64: u64 = pair.0
+    if addr_u64 > 0xFFFF_FFFFu64 {
+        return reply_error("E01")
+    }
+    let addr: u32 = addr_u64.to_u32()
+    if add {
+        if !contains_addr(stub.breakpoints.view_of(), addr) {
+            stub.breakpoints.push(addr)
+        }
+        return reply_str("OK")
+    }
+    let kept: Vec<u32> = Vec.with_capacity(stub.breakpoints.len())
+    for i in 0u64..stub.breakpoints.len() {
+        if stub.breakpoints[i] != addr {
+            kept.push(stub.breakpoints[i])
+        }
+    }
+    stub.breakpoints = kept
+    reply_str("OK")
+}
+
+fn is_valid_thread_spec(s: str, start: u64) -> bool {
+    if start >= s.len() {
+        return false
+    }
+    let rest: str = s[start..s.len()]
+    rest == "-1" || rest == "0" || rest == "1"
+}
+
+fn handle_thread_select(cmd: str) -> RspReply {
+    if cmd.len() < 3u64 {
+        return reply_error("E01")
+    }
+    let which: u8 = cmd.byte(1u64)
+    if which != 103u8 && which != 99u8 { // 'g' or 'c'
+        return reply_error("E01")
+    }
+    if !is_valid_thread_spec(cmd, 2u64) {
+        return reply_error("E01")
+    }
+    reply_str("OK")
+}
+
+fn handle_qxfer_features(cmd: str) -> RspReply {
+    if !cmd.starts_with(TARGET_XML_PREFIX) {
+        return reply_empty()
+    }
+    let pair: (u64, u64) = match parse_hex_pair(cmd, TARGET_XML_PREFIX.len()) {
+        .Some(p) => p
+        .None => return reply_error("E01")
+    }
+    let offset: u64 = pair.0
+    let length: u64 = pair.1
+    let xml: str = arm_target_xml()
+    let total: u64 = xml.len()
+    if offset >= total || length == 0u64 {
+        return reply_str("l")
+    }
+    let avail: u64 = total - offset
+    let count: u64 = if length < avail { length } else { avail }
+    let body: str = xml[offset..offset + count]
+    if count == avail {
+        reply_str("l${body}")
+    } else {
+        reply_str("m${body}")
+    }
+}
+
+fn handle_read_register<T: GdbTarget>(stub: GdbStub<T>, cmd: str) -> RspReply {
+    if cmd.len() <= 1u64 {
+        return reply_error("E01")
+    }
+    let reg: u64 = match parse_hex_str(cmd, 1u64, cmd.len()) {
+        .Some(v) => v
+        .None => return reply_error("E01")
+    }
+    if reg > 16u64 {
+        return reply_error("E01")
+    }
+    let regs: ArmRegs = GdbTarget.read_regs(stub.target)
+    let v: u32 = if reg < 16u64 { regs.r[reg] } else { regs.cpsr }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    push_u32_le_hex(mut out, v)
+    let payload: Vec<u8> = std.bytes.of_str(std.bytes.to_str(out.view_of()) ?? "")
+    reply_bytes(payload)
+}
+
+fn handle_write_register<T: GdbTarget>(mut stub: GdbStub<T>, cmd: str) -> RspReply {
+    let eq: u64 = match find_byte_str(cmd, 1u64, 61u8) { // '='
+        .Some(v) => v
+        .None => return reply_error("E01")
+    }
+    let reg: u64 = match parse_hex_str(cmd, 1u64, eq) {
+        .Some(v) => v
+        .None => return reply_error("E01")
+    }
+    if reg > 16u64 || cmd.len() - eq - 1u64 != 8u64 {
+        return reply_error("E01")
+    }
+    let v: u32 = match parse_le_u32_hex(cmd, eq + 1u64) {
+        .Some(x) => x
+        .None => return reply_error("E01")
+    }
+    let regs: ArmRegs = GdbTarget.read_regs(stub.target)
+    let r: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 {
+        r[i] = regs.r[i]
+    }
+    let cpsr: u32 = regs.cpsr
+    if reg < 16u64 {
+        r[reg] = v
+    } else {
+        cpsr = v
+    }
+    GdbTarget.write_regs(mut stub.target, ArmRegs { r: r, cpsr: cpsr })
+    reply_str("OK")
+}
+
+fn dispatch_packet<T: GdbTarget>(mut stub: GdbStub<T>, req: [u8]) -> RspReply {
+    if req.len() == 0u64 {
+        return reply_empty()
+    }
+    if req[0u64] == 88u8 { // 'X'
+        return handle_write_memory_binary(mut stub, req)
+    }
+    let cmd: str = std.bytes.to_str(req) ?? ""
+    if cmd.len() == 0u64 {
+        return reply_error("E01")
+    }
+    let c: u8 = cmd.byte(0u64)
+    if c == 33u8 { // '!' extended mode
+        return reply_str("OK")
+    }
+    if c == 63u8 { // '?'
+        return reply_str(STOP_SIGNAL_QUERY)
+    }
+    if c == 68u8 { // 'D' detach
+        return reply_str("OK")
+    }
+    if c == 72u8 { // 'H' select thread
+        return handle_thread_select(cmd)
+    }
+    if c == 103u8 && cmd.len() == 1u64 { // 'g'
+        let regs: ArmRegs = GdbTarget.read_regs(stub.target)
+        return encode_regs(regs)
+    }
+    if c == 71u8 { // 'G'
+        if cmd.len() != 137u64 {
+            return reply_error("E01")
+        }
+        let r: [u32; 16] = [0u32; 16]
+        for i in 0u64..16u64 {
+            let v: u32 = match parse_le_u32_hex(cmd, 1u64 + i * 8u64) {
+                .Some(x) => x
+                .None => return reply_error("E01")
+            }
+            r[i] = v
+        }
+        let cpsr: u32 = match parse_le_u32_hex(cmd, 1u64 + 16u64 * 8u64) {
+            .Some(x) => x
+            .None => return reply_error("E01")
+        }
+        GdbTarget.write_regs(mut stub.target, ArmRegs { r: r, cpsr: cpsr })
+        return reply_str("OK")
+    }
+    if c == 109u8 { // 'm'
+        return handle_read_memory(mut stub, cmd)
+    }
+    if c == 77u8 { // 'M'
+        return handle_write_memory_hex(mut stub, cmd)
+    }
+    if c == 112u8 { // 'p' read single register
+        return handle_read_register(stub, cmd)
+    }
+    if c == 80u8 { // 'P' write single register
+        return handle_write_register(mut stub, cmd)
+    }
+    if c == 90u8 { // 'Z'
+        if cmd.starts_with("Z0,") {
+            return handle_breakpoint(mut stub, cmd, true)
+        }
+        return reply_empty()
+    }
+    if c == 122u8 { // 'z'
+        if cmd.starts_with("z0,") {
+            return handle_breakpoint(mut stub, cmd, false)
+        }
+        return reply_empty()
+    }
+    if c == 115u8 { // 's'
+        return do_step(mut stub)
+    }
+    if c == 99u8 { // 'c'
+        return do_continue(mut stub)
+    }
+    if c == 107u8 { // 'k'
+        stub.killed = true
+        return reply_suppressed()
+    }
+    if c == 118u8 { // 'v'
+        if cmd == "vMustReplyEmpty" {
+            return reply_empty()
+        }
+        if cmd == "vCont?" {
+            return reply_str("vCont;c;C;s;S")
+        }
+        if cmd == "vCont;c" || cmd.starts_with("vCont;c:")
+            || cmd == "vCont;C" || cmd.starts_with("vCont;C:") {
+            return do_continue(mut stub)
+        }
+        if cmd == "vCont;s" || cmd.starts_with("vCont;s:")
+            || cmd == "vCont;S" || cmd.starts_with("vCont;S:") {
+            return do_step(mut stub)
+        }
+        return reply_empty()
+    }
+    if c == 113u8 { // 'q'
+        if cmd.starts_with("qSupported") {
+            return reply_str(SUPPORTED_FEATURES)
+        }
+        if cmd == "qAttached" || cmd.starts_with("qAttached:") {
+            return reply_str("1")
+        }
+        if cmd == "qC" {
+            return reply_str("QC1")
+        }
+        if cmd == "qfThreadInfo" {
+            return reply_str("m1")
+        }
+        if cmd == "qsThreadInfo" {
+            return reply_str("l")
+        }
+        if cmd.starts_with(TARGET_XML_PREFIX) {
+            return handle_qxfer_features(cmd)
+        }
+        if cmd.starts_with("qSymbol:") {
+            return reply_str("OK")
+        }
+        if cmd == "qOffsets" || cmd == "qTStatus" || cmd == "qTfV" || cmd == "qTsV" {
+            return reply_empty()
+        }
+        return reply_empty()
+    }
+    if c == 81u8 { // 'Q'
+        if cmd == "QStartNoAckMode" {
+            stub.no_ack = true
+            return reply_str("OK")
+        }
+        if cmd.starts_with("QPassSignals:") || cmd.starts_with("QProgramSignals:") {
+            return reply_str("OK")
+        }
+        return reply_empty()
+    }
+    reply_empty()
+}
+
+pub fn GdbStub.feed<T: GdbTarget>(mut stub: GdbStub<T>, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..data.len() {
+        let b: u8 = data[i]
+        if stub.state == 0u8 {
+            if b == FRAME_START {
+                stub.state = 1u8
+                stub.payload.clear()
+                stub.sum = 0u32
+            } else if b == NAK {
+                if !stub.no_ack && stub.last_response.len() > 0u64 {
+                    out.push_bytes(stub.last_response.view_of())
+                }
+            }
+        } else if stub.state == 1u8 {
+            if b == ESCAPE {
+                stub.sum = (stub.sum + b.to_u32()) & 0xFFu32
+                stub.state = 2u8
+            } else if b == FRAME_END {
+                stub.state = 3u8
+            } else {
+                stub.sum = (stub.sum + b.to_u32()) & 0xFFu32
+                if stub.payload.len() < MAX_PACKET_BYTES {
+                    stub.payload.push(b)
+                } else {
+                    stub.state = 0u8
+                }
+            }
+        } else if stub.state == 2u8 {
+            stub.sum = (stub.sum + b.to_u32()) & 0xFFu32
+            if stub.payload.len() < MAX_PACKET_BYTES {
+                stub.payload.push(b ^ 0x20u8)
+            }
+            stub.state = 1u8
+        } else if stub.state == 3u8 {
+            match hex_nibble(b) {
+                .Some(n) => {
+                    stub.checksum_hi = n
+                    stub.state = 4u8
+                }
+                .None => {
+                    if !stub.no_ack {
+                        out.push(NAK)
+                    }
+                    stub.state = 0u8
+                }
+            }
+        } else if stub.state == 4u8 {
+            stub.state = 0u8
+            match hex_nibble(b) {
+                .Some(lo) => {
+                    let got: u8 = (stub.checksum_hi << 4u8) | lo
+                    let expect: u8 = (stub.sum & 0xFFu32).to_u8()
+                    if got == expect {
+                        if !stub.no_ack {
+                            out.push(ACK)
+                        }
+                        let req: Vec<u8> = move stub.payload
+                        stub.payload = Vec.new<u8>()
+                        let reply: RspReply = dispatch_packet(mut stub, req.view_of())
+                        if reply.has {
+                            let frame: Vec<u8> = encode_packet(reply.payload.view_of())
+                            out.push_bytes(frame.view_of())
+                            stub.last_response = frame
+                        }
+                    } else if !stub.no_ack {
+                        out.push(NAK)
+                    }
+                }
+                .None => {
+                    if !stub.no_ack {
+                        out.push(NAK)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
