@@ -1708,16 +1708,15 @@ fn quick_load_console(
     }
 }
 
-// Non-DS interactive uses a simple main-thread loop with software video only;
-// F5/F9 quick save/load use generic slots for all consoles while hub, managed
-// saves, debug, firmware, and settings UI remain DS-only (audio, config,
-// logging, and input bindings are wired).
+// Non-DS interactive uses a simple main-thread loop with software video only.
+// F5/F9 quick save/load and the Hub overlay (saves, settings, firmware, log,
+// library scan) work for all consoles; debug views remain DS-only.
 fn run_console_interactive(
     mut state: desktop_console_ui.ConsoleUiState,
     cli: UiConfig,
     rom_diag: DiagnosticRom,
     env: std.Map<str, str>,
-) -> u8 needs { ui.WindowHost, desktop_core.CoreHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, desktop_presence_ipc.PresenceTransport, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+) -> u8 needs { ui.WindowHost, desktop_core.CoreHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, desktop_presence_ipc.PresenceTransport, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let log: desktop_log.LogBuffer = new_log_buffer()
     let runtime: RuntimeConfig = diag_runtime_config(cli, env)
     let cfg: desktop_config.Config = runtime.config.clone()
@@ -1748,6 +1747,7 @@ fn run_console_interactive(
     }
     log_line(mut log, desktop_log.LogLevel.Info, "window", "opened ${state.view_title}")
     let w: ui.Scene<u32> = ui.Scene.open<u32>(64u64, state.width.to_f32(), state.height.to_f32())
+    let menu_w: ui.Scene<desktop_hub.Msg> = ui.Scene.open<desktop_hub.Msg>(160u64, state.width.to_f32(), state.height.to_f32())
     let canvas: Vec<u8> = Vec.with_capacity<u8>(state.width.to_u64() * state.height.to_u64() * 4u64)
     let image: ui.ImageId = ui.ImageId.none()
     let input_setup: InputSetup = build_input_bindings(cfg)
@@ -1755,6 +1755,7 @@ fn run_console_interactive(
         log_line(mut log, desktop_log.LogLevel.Warn, "input", input_setup.note)
         eprintln(input_setup.note)
     }
+    let legacy_menu: bool = input_setup.legacy_menu_key
     let router: desktop_input.InputRouter = desktop_input.InputRouter.new(input_setup.table)
     let audio_on: bool = false
     if effective_audio(cli.audio, cfg.audio.enabled) {
@@ -1783,6 +1784,23 @@ fn run_console_interactive(
     }
     let screenshot_dir: str = screenshot_dir_or_default(cli.screenshot_dir)
     let saves_dir: str = cfg.paths.saves_dir.clone()
+    let hub_settings: desktop_hub.SettingsModel = hub_settings_from_config(cfg, cli.gamepad)
+    let hub_state: desktop_hub.HubState = hub_state_for_rom(cli.rom_path, quick_save_exists(saves_dir), hub_settings)
+    hub_state.config = cfg.clone()
+    hub_state.debug_supported = false
+    hub_state.launch_supported = false
+    refresh_hub_disk_state(mut hub_state, config_path)
+    let console_meta = state.session.rom_metadata()
+    seed_console_recent(
+        mut hub_state,
+        cli.rom_path,
+        console_meta.title,
+        desktop_recents.ConsoleKind.from_common(console_meta.console),
+        state.session.rom_hash(),
+    )
+    refresh_hub_saves(mut hub_state, saves_dir)
+    sync_hub_log(mut hub_state, log)
+    let menu_open: bool = false
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
         16u64,
         ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
@@ -1815,7 +1833,11 @@ fn run_console_interactive(
             break
         }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
-        let n: u64 = sh.poll_window(0u64, mut into, mut w, ui.OutlineText {})
+        let n: u64 = if menu_open {
+            sh.poll_window(0u64, mut into, mut menu_w, ui.OutlineText {})
+        } else {
+            sh.poll_window(0u64, mut into, mut w, ui.OutlineText {})
+        }
         for i in 0u64..n {
             let e: ui.engine.HostEvent = into[i]
             if metrics_on && metrics_input_event(e.kind, false) {
@@ -1833,15 +1855,341 @@ fn run_console_interactive(
                     if e.kind == ui.engine.EV_KEY {
                         if !screenshot_held {
                             screenshot_held = true
-                            capture_console_screenshot(mut sh, state, cli.rom_path, screenshot_dir)
+                            if !menu_open {
+                                capture_console_screenshot(mut sh, state, cli.rom_path, screenshot_dir)
+                            }
                         }
                     } else if e.kind == ui.engine.EV_KEY_UP {
                         screenshot_held = false
                     }
-                } else if e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_TEXT {
-                    let _ = apply_host_key_down(mut kb_state, key, e.mods)
+                } else if (e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_TEXT)
+                    && !(e.kind == ui.engine.EV_KEY && menu_open && hub_state.log_open && is_log_text_key(key)) {
+                    let consumed: bool = false
+                    let hub_msg: Option<desktop_hub.Msg> = .None
+                    let log_text_event: bool = menu_open && hub_state.log_open && is_log_text_key(key)
+                    if !log_text_event {
+                        let _ = apply_host_key_down(mut kb_state, key, e.mods)
+                        let frame: desktop_input.InputFrame = router.poll(kb_state, pad_input)
+                        let hotkeys: Vec<desktop_input.HotkeyAction> = frame.hotkeys
+                        if hotkeys.len() == 0u64 && legacy_menu && is_legacy_menu_key(key) {
+                            hotkeys.push(desktop_input.HotkeyAction.ToggleMenu)
+                        }
+                        consumed = hotkeys.len() > 0u64
+                        for hi in 0u64..hotkeys.len() {
+                            let hk: HotkeyAction = input_hotkey_to_ui(hotkeys[hi], menu_open)
+                            match hk {
+                                .ToggleMenu => {
+                                    menu_open = !menu_open
+                                    desktop_input.RawKeyboard.clear(mut kb_state)
+                                    router.reset()
+                                    log_line(
+                                        mut log,
+                                        desktop_log.LogLevel.Info,
+                                        "menu",
+                                        if menu_open { "opened" } else { "closed" },
+                                    )
+                                    if menu_open {
+                                        refresh_hub_saves(mut hub_state, saves_dir.clone())
+                                        hub_state.config = cfg.clone()
+                                        refresh_hub_disk_state(mut hub_state, config_path)
+                                        refresh_hub_saves(mut hub_state, saves_dir.clone())
+                                        sync_hub_log(mut hub_state, log)
+                                        menu_w.invalidate()
+                                    } else {
+                                        w.invalidate()
+                                    }
+                                }
+                                .QuickSave => {
+                                    quick_save_console(mut state, saves_dir.clone(), mut log)
+                                    if menu_open {
+                                        refresh_hub_saves(mut hub_state, saves_dir.clone())
+                                        sync_hub_log(mut hub_state, log)
+                                        menu_w.invalidate()
+                                    }
+                                }
+                                .QuickLoad => {
+                                    quick_load_console(mut state, saves_dir.clone(), mut log)
+                                    if menu_open {
+                                        refresh_hub_saves(mut hub_state, saves_dir.clone())
+                                        sync_hub_log(mut hub_state, log)
+                                        menu_w.invalidate()
+                                    } else {
+                                        w.invalidate()
+                                    }
+                                }
+                                .Quit => { open = false }
+                                .MenuBack => {
+                                    if menu_open && hub_state.screen is desktop_hub.Screen.Hub && !hub_state.debug_open && !hub_state.firmware_open && !hub_state.log_open {
+                                        menu_open = false
+                                        desktop_input.RawKeyboard.clear(mut kb_state)
+                                        router.reset()
+                                        log_line(mut log, desktop_log.LogLevel.Info, "menu", "closed")
+                                        w.invalidate()
+                                    } else if menu_open {
+                                        hub_msg = hub_key_msg_for_state(
+                                            key,
+                                            hub_state.screen,
+                                            hub_state.selected_save,
+                                            hub_state.debug_open,
+                                            hub_state.firmware_open,
+                                            hub_state.log_open,
+                                        )
+                                    }
+                                }
+                                .Pause => {
+                                    log_line(mut log, desktop_log.LogLevel.Debug, "hotkey", "pause (no-op)")
+                                }
+                                .FastForward => {
+                                    log_line(mut log, desktop_log.LogLevel.Debug, "hotkey", "fast_forward (no-op)")
+                                }
+                                .Reset => {
+                                    log_line(mut log, desktop_log.LogLevel.Debug, "hotkey", "reset (no-op)")
+                                }
+                                .ToggleFullscreen => {
+                                    log_line(mut log, desktop_log.LogLevel.Debug, "hotkey", "toggle_fullscreen (no-op)")
+                                }
+                                .CycleScale => {
+                                    log_line(mut log, desktop_log.LogLevel.Debug, "hotkey", "cycle_scale (no-op)")
+                                }
+                                .ToggleVsync => {
+                                    log_line(mut log, desktop_log.LogLevel.Debug, "hotkey", "toggle_vsync (no-op)")
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    if !consumed && menu_open {
+                        if key is ui.KeyIn.Escape {
+                            if hub_state.screen is desktop_hub.Screen.Hub && !hub_state.debug_open && !hub_state.firmware_open && !hub_state.log_open {
+                                menu_open = false
+                                desktop_input.RawKeyboard.clear(mut kb_state)
+                                router.reset()
+                                log_line(mut log, desktop_log.LogLevel.Info, "menu", "closed")
+                                w.invalidate()
+                            } else {
+                                hub_msg = hub_key_msg_for_state(
+                                    key,
+                                    hub_state.screen,
+                                    hub_state.selected_save,
+                                    hub_state.debug_open,
+                                    hub_state.firmware_open,
+                                    hub_state.log_open,
+                                )
+                            }
+                        } else {
+                            hub_msg = hub_key_msg_for_state(
+                                key,
+                                hub_state.screen,
+                                hub_state.selected_save,
+                                hub_state.debug_open,
+                                hub_state.firmware_open,
+                                hub_state.log_open,
+                            )
+                        }
+                    }
+                    match hub_msg {
+                        .Some(msg) => {
+                            let _ = desktop_hub.on_fs(mut hub_state, move msg, ui.Cmds.new<desktop_hub.Msg>())
+                            let skip_log_sync: bool = hub_state.last_log_action is .Some(.Clear)
+                            match hub_state.last_hub_action {
+                                .Some(.Quit) => { open = false }
+                                .Some(.LaunchRom(path)) => {
+                                    let msg: str = "launch unsupported in console session: ${path}"
+                                    log_line(mut log, desktop_log.LogLevel.Info, "menu", msg)
+                                    eprintln("desktop_ui: ${msg}")
+                                }
+                                .Some(.ScanLibrary) => {
+                                    if hub_scan_needs_directory_dialog(hub_state) {
+                                        let req: desktop_dialogs.FileDialogRequest = rom_dir_dialog_request(cfg)
+                                        let outcome: DialogOutcome = dialog_outcome(
+                                            desktop_dialogs.run_request(req, desktop_dialogs.host_options())
+                                        )
+                                        match outcome {
+                                            .Selected(dir) => {
+                                                cfg = apply_hub_rom_dir(mut hub_state, cfg, dir)
+                                                match save_config_file(config_path, cfg) {
+                                                    .Ok(()) => {
+                                                        log_line(mut log, desktop_log.LogLevel.Info, "config", "saved ${config_path}")
+                                                        eprintln("desktop_ui: saved config ${config_path}")
+                                                    }
+                                                    .Err(e) => {
+                                                        log_line(mut log, desktop_log.LogLevel.Error, "config", "failed to save: ${e}")
+                                                        eprintln("desktop_ui: failed to save config: ${e}")
+                                                    }
+                                                }
+                                                desktop_hub.scan_library_for_state(mut hub_state)
+                                                log_line(mut log, desktop_log.LogLevel.Info, "library", "selected ${hub_state.rom_dir}")
+                                            }
+                                            .Cancelled => {
+                                                log_line(mut log, desktop_log.LogLevel.Info, "library", "directory selection cancelled")
+                                            }
+                                            .Error { code, message } => {
+                                                log_line(mut log, desktop_log.LogLevel.Error, "library", "directory dialog failed (${code}): ${message}")
+                                                eprintln("desktop_ui: directory dialog failed (${code}): ${message}")
+                                            }
+                                        }
+                                    }
+                                    log_line(mut log, desktop_log.LogLevel.Info, "library", hub_state.library_summary)
+                                    refresh_hub_saves(mut hub_state, saves_dir.clone())
+                                }
+                                .Some(.OpenSaves) => {
+                                    log_line(mut log, desktop_log.LogLevel.Info, "menu", "open saves")
+                                    refresh_hub_saves(mut hub_state, saves_dir.clone())
+                                }
+                                .Some(.OpenDebug) => {}
+                                .Some(.OpenFirmware) => {
+                                    log_line(mut log, desktop_log.LogLevel.Info, "firmware", "open firmware screen")
+                                    desktop_hub.refresh_firmware_from_disk(mut hub_state)
+                                }
+                                .Some(.OpenLog) => {
+                                    log_line(mut log, desktop_log.LogLevel.Info, "log", "open log view")
+                                }
+                                _ => {}
+                            }
+                            match hub_state.last_firmware_action {
+                                .Some(.Refresh) => {
+                                    log_line(
+                                        mut log,
+                                        desktop_log.LogLevel.Info,
+                                        "firmware",
+                                        "refreshed ${desktop_hub.firmware_summary_label(hub_state.firmware_view)}",
+                                    )
+                                }
+                                .Some(.Rescan) => {
+                                    log_line(
+                                        mut log,
+                                        desktop_log.LogLevel.Info,
+                                        "firmware",
+                                        "rescanned ${desktop_hub.firmware_summary_label(hub_state.firmware_view)}",
+                                    )
+                                }
+                                _ => {}
+                            }
+                            match hub_state.last_settings_action {
+                                .Some(.Back) => { menu_w.invalidate() }
+                                .Some(_) => {
+                                    cfg = apply_hub_settings(cfg, hub_state.settings)
+                                    hub_state.config = cfg.clone()
+                                    match save_config_file(config_path, cfg) {
+                                        .Ok(()) => {
+                                            log_line(mut log, desktop_log.LogLevel.Info, "config", "saved ${config_path}")
+                                            eprintln("desktop_ui: saved config ${config_path}")
+                                        }
+                                        .Err(e) => {
+                                            log_line(mut log, desktop_log.LogLevel.Error, "config", "failed to save: ${e}")
+                                            eprintln("desktop_ui: failed to save config: ${e}")
+                                        }
+                                    }
+                                    let _ = sh.set_theme(if hub_state.settings.dark_theme { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
+                                    let want_audio: bool = effective_audio(cli.audio, cfg.audio.enabled)
+                                    if want_audio && !audio_on {
+                                        let audio_rate: u32 = console_audio_sample_rate(state.session)
+                                        if desktop_audio.open(audio_rate, desktop_audio.CHANNELS_STEREO) == 0i32 {
+                                            if console_audio_adjust_ds(state.kind) {
+                                                desktop_audio.set_ds_adjust()
+                                            }
+                                            apply_audio_config(cfg)
+                                            audio_on = true
+                                        } else {
+                                            log_line(mut log, desktop_log.LogLevel.Warn, "audio", "audio device unavailable; continuing muted")
+                                            eprintln("desktop_ui: audio device unavailable; continuing muted")
+                                        }
+                                    } else if want_audio && audio_on {
+                                        apply_audio_config(cfg)
+                                    } else if !want_audio && audio_on {
+                                        desktop_audio.set_muted(true)
+                                        desktop_audio.close()
+                                        audio_on = false
+                                    }
+                                    let want_pad: bool = cli.gamepad && hub_state.settings.gamepad
+                                    if want_pad && !pad_on {
+                                        if desktop_gamepad.open() == 0i32 {
+                                            pad_on = true
+                                        } else {
+                                            log_line(mut log, desktop_log.LogLevel.Warn, "gamepad", "gamepad unavailable; continuing without it")
+                                            eprintln("desktop_ui: gamepad unavailable; continuing without it")
+                                        }
+                                    } else if !want_pad && pad_on {
+                                        desktop_gamepad.close()
+                                        pad_on = false
+                                    }
+                                    if hub_state.last_settings_action is .Some(.OpenFirmware) {
+                                        desktop_hub.refresh_firmware_from_disk(mut hub_state)
+                                    }
+                                    menu_w.invalidate()
+                                }
+                                _ => {}
+                            }
+                            match hub_state.last_saves_action {
+                                .Some(.Save(i)) => {
+                                    let slot_id: u32 = hub_slot_id(hub_state, i)
+                                    let now: u64 = std.sys.Clock.now() / 1_000_000_000u64
+                                    match console_save_slot(mut state, saves_dir.clone(), slot_id, now) {
+                                        .Ok(info) => {
+                                            let note: str = match info.preview {
+                                                .Some(p) => " preview=${p.width}x${p.height}",
+                                                .None => ""
+                                            }
+                                            let msg: str = "saved ${info.meta.name} frame=${info.meta.frame} state_bytes=${info.meta.state_len}${note}"
+                                            log_line(mut log, desktop_log.LogLevel.Info, "saves", msg)
+                                            eprintln("desktop_ui: ${msg}")
+                                        }
+                                        .Err(e) => {
+                                            let msg: str = "failed to save slot ${slot_id}: ${e}"
+                                            log_line(mut log, desktop_log.LogLevel.Error, "saves", msg)
+                                            eprintln("desktop_ui: ${msg}")
+                                        }
+                                    }
+                                    refresh_hub_saves(mut hub_state, saves_dir.clone())
+                                }
+                                .Some(.Load(i)) => {
+                                    let slot_id: u32 = hub_slot_id(hub_state, i)
+                                    match console_load_slot(mut state, saves_dir.clone(), slot_id) {
+                                        .Ok(meta) => {
+                                            let msg: str = "loaded ${meta.name} frame=${meta.frame} state_bytes=${meta.state_len}"
+                                            log_line(mut log, desktop_log.LogLevel.Info, "saves", msg)
+                                            eprintln("desktop_ui: ${msg}")
+                                            w.invalidate()
+                                        }
+                                        .Err(e) => {
+                                            log_line(mut log, desktop_log.LogLevel.Error, "saves", e)
+                                            eprintln("desktop_ui: ${e}")
+                                        }
+                                    }
+                                    refresh_hub_saves(mut hub_state, saves_dir.clone())
+                                }
+                                .Some(.Delete(i)) => {
+                                    let slot_id: u32 = hub_slot_id(hub_state, i)
+                                    match desktop_saves.delete_slot(saves_dir.clone(), slot_id) {
+                                        .Ok(()) => {
+                                            let msg: str = "deleted slot ${slot_id}"
+                                            log_line(mut log, desktop_log.LogLevel.Info, "saves", msg)
+                                            eprintln("desktop_ui: ${msg}")
+                                        }
+                                        .Err(e) => {
+                                            let msg: str = "failed to delete slot ${slot_id}: ${e}"
+                                            log_line(mut log, desktop_log.LogLevel.Error, "saves", msg)
+                                            eprintln("desktop_ui: ${msg}")
+                                        }
+                                    }
+                                    refresh_hub_saves(mut hub_state, saves_dir.clone())
+                                }
+                                _ => {}
+                            }
+                            if menu_open && !skip_log_sync {
+                                sync_hub_log(mut hub_state, log)
+                            }
+                            menu_w.invalidate()
+                        }
+                        .None => {}
+                    }
+                    if e.kind == ui.engine.EV_TEXT {
+                        let _ = apply_host_key_up(mut kb_state, key, 0u32)
+                        let _ = router.poll(kb_state, pad_input)
+                    }
                 } else {
                     let _ = apply_host_key_up(mut kb_state, key, e.mods)
+                    let _ = router.poll(kb_state, pad_input)
                 }
             }
         }
@@ -1849,49 +2197,45 @@ fn run_console_interactive(
             break
         }
         let presence_now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
-        let _ = presence.update(presence_title, false, presence_now_ms)
+        let _ = presence.update(presence_title, presence_paused(menu_open, false), presence_now_ms)
         if presence.take_unavailable_notice() {
             log_line(mut log, desktop_log.LogLevel.Warn, "presence", "discord unavailable; continuing without rich presence")
             eprintln("desktop_ui: discord unavailable; continuing without rich presence")
         }
-        let pad: desktop_gamepad.GamepadState = if pad_on {
+        if audio_on {
+            desktop_audio.set_paused(menu_open)
+        }
+        let pad: desktop_gamepad.GamepadState = if pad_on && !menu_open {
             desktop_gamepad.poll()
         } else {
             desktop_gamepad.GamepadState.default()
         }
         pad_input = gamepad_input_from_state(pad)
         let input_frame: desktop_input.InputFrame = router.poll(kb_state, pad_input)
-        for hi in 0u64..input_frame.hotkeys.len() {
-            match input_hotkey_to_ui(input_frame.hotkeys[hi], false) {
-                .Quit => { open = false }
-                .QuickSave => {
-                    quick_save_console(mut state, saves_dir.clone(), mut log)
-                }
-                .QuickLoad => {
-                    quick_load_console(mut state, saves_dir.clone(), mut log)
-                }
-                _ => {}
-            }
-        }
-        if !open {
-            break
-        }
-        state.set_input(input_frame.input)
-        step_console_state(mut state)
-        if audio_on {
-            let samples: Vec<i16> = state.session.audio_samples()
-            if samples.len() > 0u64 {
-                let _ = desktop_audio.queue(samples.view_of())
-            }
-        }
         let present_start: u64 = std.sys.Clock.now()
-        image = upload_frame(mut sh, image, state.framebuffer, mut canvas)
-        let view: desktop_console_ui.ConsoleView = state.view(image)
-        let kind: ui.engine.FrameKind = w.step_host(view, mut sh)
         let presented: bool = false
-        if !(kind is ui.engine.FrameKind.Idle) {
-            let _ = sh.present(mut w, kind, w.wants_frame())
-            presented = true
+        if menu_open {
+            let kind_m: ui.engine.FrameKind = menu_w.step_host_with(hub_state, mut sh, draw_hub_state)
+            if !(kind_m is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut menu_w, kind_m, menu_w.wants_frame())
+                presented = true
+            }
+        } else {
+            state.set_input(input_frame.input)
+            step_console_state(mut state)
+            if audio_on {
+                let samples: Vec<i16> = state.session.audio_samples()
+                if samples.len() > 0u64 {
+                    let _ = desktop_audio.queue(samples.view_of())
+                }
+            }
+            image = upload_frame(mut sh, image, state.framebuffer, mut canvas)
+            let view: desktop_console_ui.ConsoleView = state.view(image)
+            let kind: ui.engine.FrameKind = w.step_host(view, mut sh)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut w, kind, w.wants_frame())
+                presented = true
+            }
         }
         let present_elapsed: Option<u64> = guarded_elapsed_ns(present_start, std.sys.Clock.now())
         if metrics_on && presented {

@@ -1344,10 +1344,53 @@ pub fn hub_saves_from_slot_infos(infos: Vec<desktop_saves.SlotInfo>) -> Vec<desk
     out
 }
 
+// Console sessions launched directly from a path may have no scanned recent
+// entry; seed the active ROM so save-slot console inference and recents match.
+pub fn seed_console_recent(
+    mut s: desktop_hub.HubState,
+    rom_path: str,
+    title: str,
+    console: desktop_recents.ConsoleKind,
+    digest: u64,
+) {
+    for i in 0u64..s.recent_entries.len() {
+        if s.recent_entries[i].path == rom_path {
+            if s.recent_entries[i].fnv1a == digest && s.recent_entries[i].console == console {
+                return
+            }
+            let updated: desktop_recents.RomEntry = s.recent_entries[i].clone()
+            updated.fnv1a = digest
+            updated.console = console
+            if updated.title.len == 0u64 && title.len > 0u64 {
+                updated.title = title.clone()
+            }
+            s.recent_entries[i] = updated
+            return
+        }
+    }
+    let out_title: str = if title.len > 0u64 { title } else { rom_display_name(rom_path) }
+    s.recent_entries.push(desktop_recents.RomEntry {
+        path: rom_path.clone()
+        title: out_title
+        game_code: ""
+        maker_code: ""
+        version: 0u8
+        rom_size: 0u64
+        file_size: 0u64
+        fnv1a: digest
+        console: console
+        last_played: 0u64
+        play_count: 1u64
+    })
+}
+
 pub fn refresh_hub_saves(mut state: desktop_hub.HubState, dir: str) needs { std.sys.Fs } {
     match desktop_saves.list_slot_infos(dir) {
         .Ok(infos) => {
-            state.saves = hub_saves_from_slot_infos(infos)
+            state.saves = desktop_hub.save_slots_with_consoles(
+                hub_saves_from_slot_infos(infos),
+                state.recent_entries.clone(),
+            )
             if state.selected_save >= state.saves.len() {
                 state.selected_save = 0u64
             }

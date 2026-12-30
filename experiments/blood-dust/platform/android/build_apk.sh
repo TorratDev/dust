@@ -268,7 +268,7 @@ else
   fi
 fi
 
-# Android NDK: same resolution/checks as frontend/android/rust/build_blood_android.sh.
+# Android NDK: same resolution/checks as the legacy Android host script build_blood_android.sh (frozen).
 if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
   NDK_ROOT="$ANDROID_NDK_HOME"
   NDK_SOURCE="ANDROID_NDK_HOME"

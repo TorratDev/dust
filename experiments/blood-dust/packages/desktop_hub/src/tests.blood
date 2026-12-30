@@ -3091,3 +3091,36 @@ test "generic save slot with preview writes ctr state and roundtrips console map
         ).is_err()
     }
 }
+
+test "hub debug_supported false ignores OpenDebug and hides debug button" {
+    let s = HubState { recents: sample_recents(), debug_supported: false }
+    step_msg(mut s, .Hub(.OpenDebug))
+    assert !s.debug_open
+    assert s.last_hub_action is .None
+    assert s.screen is .Hub
+
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "Start Hub")
+    assert frame_has(w, sh, "Saves")
+    assert !frame_has(w, sh, "Debug")
+    assert w.rect_of(ui.key("root").child("actions").child("debug")) is .None
+    assert w.rect_of(ui.key("root").child("actions").child("saves")) is .Some(_)
+
+    let enabled = HubState { recents: sample_recents() }
+    step_msg(mut enabled, .Hub(.OpenDebug))
+    assert enabled.debug_open && enabled.last_hub_action is .Some(.OpenDebug)
+
+    let console_hub = HubState { recents: sample_recents(), launch_supported: false }
+    step_msg(mut console_hub, .Activate)
+    assert console_hub.last_hub_action is .None
+    step_msg(mut console_hub, .Hub(.LaunchRom("/roms/other.nds")))
+    assert console_hub.last_hub_action is .None
+    let launch_enabled = HubState { recents: sample_recents() }
+    step_msg(mut launch_enabled, .Activate)
+    match launch_enabled.last_hub_action {
+        .Some(.LaunchRom(path)) => assert path == "/roms/chrono.nds"
+        _ => assert false
+    }
+}

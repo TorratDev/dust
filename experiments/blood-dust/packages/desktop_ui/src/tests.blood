@@ -1962,6 +1962,84 @@ test "desktop ui console slots save load preview for 3ds and switch" {
     }
 }
 
+test "desktop ui console hub saves flow infers console and roundtrips slots" {
+    provide { std.sys.MemFs } {
+        let .Some(state) = synthetic_console_state(.Ctr) else { assert false; return }
+        let _ = desktop_console_ui.run_console_frame(mut state, deterministic_input(0u64))
+        let save_dir: str = "/hub-console-saves"
+        let info: desktop_saves.SlotInfo = match console_save_slot(
+            mut state, save_dir, 4u32, 1234u64
+        ) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let rom: Vec<u8> = synthetic_console_rom(.Ctr)
+        let entry: desktop_recents.RomEntry = match desktop_recents.rom_entry_from_bytes(
+            "/roms/app.3dsx", rom.view_of(), 7u64
+        ) {
+            .Ok(e) => e
+            .Err(_) => { assert false; return }
+        }
+        assert entry.fnv1a == info.meta.rom_hash
+        assert entry.console is .Ctr
+
+        let hub: desktop_hub.HubState = hub_state_for_rom(
+            "/roms/app.3dsx", false, desktop_hub.SettingsModel {}
+        )
+        hub.debug_supported = false
+        hub.launch_supported = false
+        seed_console_recent(mut hub, "/roms/app.3dsx", "Dust 3DS", .Ctr, info.meta.rom_hash)
+        assert hub.recent_entries.len() == 1u64
+        assert hub.recent_entries[0u64].fnv1a == entry.fnv1a
+        assert hub.recent_entries[0u64].console is .Ctr
+        refresh_hub_saves(mut hub, save_dir)
+        assert hub.saves.len() == HUB_SLOT_COUNT
+        assert hub.saves[4u64].used
+        assert hub.saves[4u64].console_kind is .Some(.Ctr)
+        assert hub.saves[0u64].console_kind is .None
+
+        let _ = desktop_hub.on_fs(mut hub, .Hub(.OpenSaves), ui.Cmds.new<desktop_hub.Msg>())
+        assert hub.screen is desktop_hub.Screen.Saves
+        let _ = desktop_hub.on_fs(mut hub, .Hub(.OpenDebug), ui.Cmds.new<desktop_hub.Msg>())
+        assert !hub.debug_open
+
+        let _ = desktop_hub.on_fs(mut hub, .Saves(.Save(4u64)), ui.Cmds.new<desktop_hub.Msg>())
+        assert hub.last_saves_action is .Some(.Save(4u64))
+        let slot_id: u32 = hub_slot_id(hub, 4u64)
+        assert slot_id == 4u32
+        let saved: desktop_saves.SlotInfo = match console_save_slot(
+            mut state, save_dir, slot_id, 1235u64
+        ) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        refresh_hub_saves(mut hub, save_dir)
+        assert hub.saves[4u64].used && hub.saves[4u64].console_kind is .Some(.Ctr)
+        assert hub.saves[4u64].frame == saved.meta.frame
+
+        let _ = desktop_console_ui.run_console_frame(mut state, deterministic_input(1u64))
+        assert state.frames == 2u64
+        let _ = desktop_hub.on_fs(mut hub, .Saves(.Load(4u64)), ui.Cmds.new<desktop_hub.Msg>())
+        assert hub.last_saves_action is .Some(.Load(4u64))
+        match console_load_slot(mut state, save_dir, hub_slot_id(hub, 4u64)) {
+            .Ok(meta) => assert meta.frame == saved.meta.frame
+            .Err(_) => assert false
+        }
+        assert state.frames == saved.meta.frame
+
+        let _ = desktop_hub.on_fs(mut hub, .Saves(.Delete(4u64)), ui.Cmds.new<desktop_hub.Msg>())
+        assert hub.last_saves_action is .Some(.Delete(4u64))
+        match desktop_saves.delete_slot(save_dir, hub_slot_id(hub, 4u64)) {
+            .Ok(()) => {}
+            .Err(_) => assert false
+        }
+        refresh_hub_saves(mut hub, save_dir)
+        assert !hub.saves[4u64].used
+        assert hub.saves[4u64].console_kind is .None
+        std.sys.Fs.remove_tree(save_dir)?
+    }
+}
+
 test "desktop ui console slots cover ds quick slot and error paths" {
     provide { std.sys.MemFs } {
         let .Some(ds_state) = synthetic_console_state(.Ds) else { assert false; return }

@@ -134,13 +134,17 @@ export NOTARIZE_PROFILE="notarytool-keychain-profile"      # optional
   Finder double-click document-open events are not confirmed to reach the CLI.
   DS, 3DS and Switch are supported by the CLI: DS has interactive
   Hub/saves/debug/firmware/log/audio/battery-sidecar support, while 3DS and
-  Switch use the software renderer for headless/benchmark and basic
-  interactive runs with input, F5/F9 quick save/load, screenshots, `--log`,
-  `--diagnostics`, quit, startup config loading with keyboard overrides and
-  the same interactive audio path at the core sample rate (DS 32768, 3DS
-  32728, Switch 48000 Hz; DS DC/gain adjust is DS-only), but on macOS the null
-  audio backend fails open and stays muted (Hub, managed saves UI,
-  debug/firmware views and the Settings UI are DS-only).
+  Switch use the software renderer for headless/benchmark and interactive runs
+  with input, F5/F9 quick save/load, screenshots, `--log`, `--diagnostics`,
+  quit, startup config loading with keyboard overrides, the same interactive
+  audio path at the core sample rate (DS 32768, 3DS 32728, Switch 48000 Hz; DS
+  DC/gain adjust is DS-only; muted on macOS because the null audio backend
+  fails open), and the Hub overlay (Hub/recents, Settings, managed saves,
+  Log, Firmware; emulation and audio pause while the Hub is open, Log text input
+  does not trigger emulator hotkeys, and managed saves infer the console from
+  the seeded active ROM recent). Debug views and LaunchRom/ROM switching remain
+  DS-only (`launch_supported=false` disables the Launch button and makes
+  `LaunchRom` a logged no-op in console sessions).
 - F12 screenshots (`--screenshot-dir`), `--diagnostics <path>`, `--log <path>`,
   `--config <path>`, `--no-audio` and `--no-gamepad` are implemented by the
   current CLI; their macOS runtime behavior is included in the untested status

@@ -3,11 +3,16 @@
 `dust-desktop-ui` is the Blood UI desktop frontend for Dust, with Nintendo DS,
 3DS and Switch ROM support. Nintendo DS interactive mode provides the Hub,
 settings, saves, debug/firmware/log views, audio and battery saves; 3DS and
-Switch support headless/benchmark runs plus a basic interactive window
-(input, F5/F9 quick save/load, F12 screenshots, quit, startup config loading
-with keyboard overrides, interactive audio at the core sample rate, `--log`
-output and `--diagnostics` log summary; Hub, managed saves UI, debug/firmware
-views and the Settings UI are DS-only for now).
+Switch support headless/benchmark runs plus an interactive window (input,
+F5/F9 quick save/load, F12 screenshots, quit, startup config loading with
+keyboard overrides, interactive audio at the core sample rate, `--log` output
+and `--diagnostics` log summary, and the Hub overlay covering Hub/recents,
+Settings, managed saves slots, Log and Firmware; console Hub sessions pause
+audio while the Hub is open, route Log text input without triggering emulator
+hotkeys, seed the active ROM in recents so managed saves infer the console,
+and gate Launch with `launch_supported=false`). Debug views and launching a
+different ROM from the Hub remain DS-only; the Launch button is disabled and
+`LaunchRom` is a logged no-op in 3DS/Switch sessions.
 
 This package contains the release binary, desktop entry, icon and documentation.
 
@@ -100,19 +105,25 @@ environment information and (for interactive runs) a log summary.
 
 ### Interactive controls
 
-These controls apply to interactive DS mode; the 3DS/Switch interactive window
-uses the software renderer with basic input, F5/F9 quick save/load, F12
-screenshots, quit support, interactive audio at the core sample rate (DS 32768,
-3DS 32728, Switch 48000 Hz; DS DC/gain adjust is DS-only), keyboard overrides
-from the loaded config, startup config loading, `--log` output and
-`--diagnostics` log summary (Hub, managed saves UI, debug/firmware views and
-the Settings UI are DS-only for now).
+These controls apply to interactive DS and 3DS/Switch modes; Debug views and
+launching a recent ROM from the Hub remain DS-only (in console sessions Debug
+is hidden, `launch_supported=false` gates Launch actions with the Launch button
+disabled, and `LaunchRom` is a logged no-op). The 3DS/Switch interactive window
+uses the software renderer with input, F5/F9 quick save/load, F12 screenshots,
+quit support, interactive audio at the core sample rate (DS 32768, 3DS 32728,
+Switch 48000 Hz; DS DC/gain adjust is DS-only), keyboard overrides from the
+loaded config, startup config loading, `--log` output and `--diagnostics` log
+summary, plus the Hub overlay (Hub/recents, Settings persisting config and
+reopening audio at the console rate, managed saves slots using generic slots
+with preview/`rom_hash` guard and console inference from the seeded active ROM
+recent, Log and Firmware; emulation and audio pause while the Hub is open, and
+Log text input does not trigger emulator hotkeys).
 
 - `F12` — save a PNG screenshot into `--screenshot-dir` (default
   `screenshots`, relative to the process working directory) when the emulation
   view is active
 - `Esc` — quit when the Hub is closed; close the Hub or go back when it is open
-- `F2` (or `m`) — toggle the Start Hub; emulation pauses while the Hub is open
+- `F2` (or `m`) — toggle the Start Hub; emulation and audio pause while the Hub is open
 - `F5` / `F9` — quick save / quick load (slot 0, `quicksave.slot`, in the saves
   directory)
 - `P` — pause/resume emulation while the Hub is closed
@@ -120,18 +131,19 @@ the Settings UI are DS-only for now).
   are currently no-ops in the UI
 - DS controls: `X`/`Z`/`S`/`A` = DS `A`/`B`/`X`/`Y`, `Q`/`W` = `L`/`R`,
   arrow keys = D-pad, `Enter` = `Start`, `Tab` = `Select`
-- Hub: `Up`/`Down` select a recent ROM, `Enter` launches it, `s` opens Saves,
-  `g` opens Settings, `d` opens Debug, `f` opens Firmware, `l` opens Log,
-  `r` rescans the ROM library, `q` quits
+- Hub: `Up`/`Down` select a recent ROM, `Enter` launches it in DS sessions
+  (logged no-op in 3DS/Switch), `s` opens Saves, `g` opens Settings,
+  `d` opens Debug (DS-only; hidden in 3DS/Switch), `f` opens Firmware,
+  `l` opens Log, `r` rescans the ROM library, `q` quits
 - Settings: `Up`/`Down` select, `Enter` toggles/changes, `Esc`/`Backspace` goes back
 - Saves: `Up`/`Down` select, `1`-`9` select a slot, `s` save, `l` load,
   `d` delete, `Enter` saves the selected slot, `Esc`/`Backspace` goes back
-- Debug: `Up`/`Down` select, `PageUp`/`PageDown` page, `Enter` activates,
-  `Esc`/`Backspace` goes back
+- Debug (DS sessions only): `Up`/`Down` select, `PageUp`/`PageDown` page,
+  `Enter` activates, `Esc`/`Backspace` goes back
 - Firmware: `Enter` or `r` refreshes, `s` rescans, `Esc`/`Backspace` goes back
 - Log: `Up`/`Down` move, `PageUp`/`PageDown` page, `Home`/`End` jump,
   `Left`/`Right` change level, `Backspace` deletes search text, typing appends
-  to the search filter, `Esc` closes the Log
+  to the search filter without triggering emulator hotkeys, `Esc` closes the Log
 
 Keyboard bindings can be overridden with `input.keyboard` in the config file
 (applies to interactive input bindings for DS and 3DS/Switch).

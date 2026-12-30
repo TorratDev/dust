@@ -2,7 +2,8 @@
 
 Minimal standalone C11 + Blood spike for a Dust GPU host extension seam using
 the wgpu-native v29 C API (`webgpu.h` + `wgpu.h`) and `libwgpu_native.a`.
-It is **headless/offscreen only** and is **not linked into `desktop_ui`** yet.
+It is **headless/offscreen only** and is **not linked into `desktop_ui`** yet; no runtime
+GPU wiring is claimed.
 
 ## Files
 
@@ -1169,6 +1170,16 @@ WGSL post-process with RGBA8/BGRA8 pipelines and exact 8-bit integer math.
   are installed in an allowed system directory or vendored in-package. Blood
   wrappers are type/FFI-checked only, not natively linked or executed against
   the C library; `src/tests.blood` covers the pure source-slice guard.
+- **Runtime wiring blocked upstream:** the host shim renders offscreen and reads
+  pixels back on the CPU (`CopyTextureToBuffer` + `MapRead`). The official Blood
+  `ui` 0.0.26 Linux host does not advertise `CAP_EXTERNAL_TEX`, stubs external
+  texture uploads (`blood_ui_upload_external_pixels`), and its raw image upload
+  recreates a texture per call. True zero-copy/zero-recreate present is blocked
+  upstream: the `ui` Linux host needs external-texture/shared-device/
+  reused-texture support and `desktop_gpu` needs a same-device API;
+  `desktop_ui` remains a software UI upload. An optional interim CPU-roundtrip
+  opt-in would add a second WGPU device/readback while still recreating UI
+  textures, so it is not adopted.
 - **Headless/offscreen only:** no `WGPUSurface`/window swapchain or presentation
   timing yet; window presentation will later plug into this context.
 - Single mip level, unorm formats only (`RGBA8Unorm`/`BGRA8Unorm`); no sRGB,

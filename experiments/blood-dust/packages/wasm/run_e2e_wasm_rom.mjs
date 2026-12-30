@@ -14,7 +14,7 @@ const AUDIO_HASH_SILENCE = 0x5ed6b8c6a1c4c415n;
 const AUDIO_SAMPLES_TOTAL = 32822;
 const MIN_CONTENT_COLORS = 8;
 
-// Expected values match rust-bench / Blood native parity for the homebrew ROMs.
+// Expected values match the frozen golden oracle (tools/golden_oracle.json) for the homebrew ROMs.
 const ROM_CASES = [
   {
     file: "homebrew_ds.nds",
