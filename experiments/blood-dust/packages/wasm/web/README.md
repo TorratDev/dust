@@ -34,7 +34,7 @@ Standalone browser player for `dust_blood.wasm` — a zero-import WebAssembly bu
 | `timings.blood` | Real ARM9/ARM7 bus, fetch, data, DMA, TCM and CP15 cycle timings |
 | `savestate.blood` | Versioned (`DSSV` v8, adds `div_due`/`sqrt_due` for DIV/SQRT busy deadlines; v7 no longer loads) state serialization for all core subsystems |
 
-The workspace currently has **926** Blood `test` blocks in source (audit JSON `blood_totals.tests` = 926; `desktop_ui` 120, `desktop_control` 51, `desktop_dialogs` 24), and the last complete verified workspace `blood test` run passed **926/926** (`failed=0`, `skipped=0`, `refused=0`, `cached=327`; `blood check --all-errors` OK, `blood lint` 0 findings in touched/new migration packages, while the full workspace has 232 pre-existing findings in legacy/untouched packages). This includes `packages/ds` tests (audio-boundary, DMA 16-bit readback/write, transient audio-restart, timed-DMA, DIV/SQRT busy/deadline and GX FIFO IRQ/SWAP_BUFFERS). Counts are snapshots; see `packages/README.md` for the per-package breakdown. (The earlier `208`/`210` figure was a historical `packages/ds` snapshot, not the current workspace total.)
+The workspace currently has **933** Blood `test` blocks in source (audit JSON `blood_totals.tests` = 933; `ds` 176, `desktop_ui` 122, `desktop_hub` 101, `desktop_saves` 37, `desktop_console` 13, `desktop_gpu` 1, `desktop_control` 51, `desktop_dialogs` 24), and the last complete verified workspace `blood test` run passed **933/933** (listed/picked=933, executed=605, cached=328, `failed=0`, `skipped=0`, `refused=0`; `blood check --all-errors` OK, `blood lint` 0 findings in touched/new migration packages, while the full workspace has 232 pre-existing findings in legacy/untouched packages). This includes `packages/ds` tests (audio-boundary, DMA 16-bit readback/write, transient audio-restart, timed-DMA, DIV/SQRT busy/deadline and GX FIFO IRQ/SWAP_BUFFERS). Counts are snapshots; see `packages/README.md` for the per-package breakdown. (The earlier `208`/`210` figure was a historical `packages/ds` snapshot, not the current workspace total.)
 
 ### Current DS limitations
 
@@ -72,7 +72,7 @@ node packages/wasm/run_e2e_wasm_rom.mjs target/dust_blood.wasm
 Other useful commands (from `experiments/blood-dust`):
 
 ```bash
-tools/verify_all.sh                                   # Blood-only: check + tests + frozen oracle + WASM E2E
+tools/verify_all.sh                                   # Blood-only: check + tests + frozen oracle + GPU C/integration + WASM E2E (11 rows)
 tools/verify_all.sh --quick                           # 5 frames/ROM, no WASM/oracle (Blood-only)
 tools/verify_all.sh --rust-parity                     # legacy opt-in: + build/5-ROM Blood vs Rust parity
 ./bench.sh --with-rust --rom-homebrew --rom-frames 30 --runs 1  # legacy interleaved Blood vs Rust on the 5 DS ROMs (4 2D + 3D)

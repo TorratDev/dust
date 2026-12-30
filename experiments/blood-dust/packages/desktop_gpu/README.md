@@ -64,12 +64,13 @@ It is **headless/offscreen only** and is **not linked into `desktop_ui`** yet.
   apply and optional scene post-pass),
   offscreen render targets, and `CopyTextureToBuffer` + `MapRead` readback.
   Nearest filtering + clamped/wrapped UVs; no sRGB conversion.
-- `c/dust_gpu_host.h` / `c/dust_gpu_host.c` — thin C host bridge prepared for future
-  Blood FFI (not yet exposed to Blood: `package.blood`/`src/lib.blood` declare only
-  the base `dust_gpu_*` symbols, no `dust_gpu_host_*`; currently exercised only by
-  the sibling `desktop_gpu_integration` harness/tests (49 host-shim checks: 30
-  positive + 19 rejection), while the default `desktop_gpu` C suite focuses on
-  the 310 core GPU PASS checks and does not call `dust_gpu_host_*`):
+- `c/dust_gpu_host.h` / `c/dust_gpu_host.c` — thin C host bridge exposed through
+  `dust_gpu_host_create/destroy/present_rgba_u32/last_error` (declared in
+  `package.blood` and `src/lib.blood` alongside the unchanged base `dust_gpu_*`
+  symbols; exercised positively and by rejection checks in the sibling
+  `desktop_gpu_integration` harness/tests, 49 host-shim checks: 30 positive + 19
+  rejection, while the default `desktop_gpu` C suite focuses on the 310 core GPU
+  PASS checks and does not call `dust_gpu_host_*`):
   wraps a `dust_gpu` context handle (own magic and last-error string), exposes
   `dust_gpu_host_present_rgba_u32` for packed u32 framebuffers (`0xAABBGGRR`
   LE == RGBA8), validates pointers, nonzero dimensions within
@@ -240,12 +241,22 @@ It is **headless/offscreen only** and is **not linked into `desktop_ui`** yet.
   `render_scene_ex3` (via `dust_gpu_render_scene_ex3_ffi`, adding the
   `Mosaic` descriptor), `render_scene_ex4` (via
   `dust_gpu_render_scene_ex4_ffi`, adding the 3D `cull_mode`), and
-  `apply_brightness` (via `dust_gpu_apply_brightness`).
-- `package.blood` — FFI symbol declarations for the Blood package.
+  `apply_brightness` (via `dust_gpu_apply_brightness`). Also exposes the host
+  shim wrappers `host_create`, `host_destroy`, `host_present_rgba_u32`,
+  `host_last_error`, and the `host_src_slice_covers` source-length guard (raw
+  `@ptr` declarations match the pointer-only C signatures; `dst_cap` is the
+  `dst` slice byte length and `size_t` maps to `u64` on 64-bit desktop targets).
+- `package.blood` — FFI symbol declarations for the Blood package, including
+  `dust_gpu_host_create`, `dust_gpu_host_destroy`,
+  `dust_gpu_host_present_rgba_u32`, and `dust_gpu_host_last_error`.
+- `src/tests.blood` — 1 Blood VM test for the pure host source-slice guard
+  (short/overflowing buffers rejected, zero dimensions delegated to C, source
+  slice covering the pixels accepted); FFI calls themselves are not linked in
+  Blood tests. Run with `$B test packages/desktop_gpu`.
 - `build.sh` — compiles and runs the C spike/test (the host bridge is compiled and
-  linked but only exercised by the `desktop_gpu_integration` harness);
-  `--lib` builds the static `libdust_gpu.a` packaging target (`dust_gpu.o` +
-  `dust_gpu_host.o`).
+  linked; positive/rejection host-shim checks live in the
+  `desktop_gpu_integration` harness); `--lib` builds the static `libdust_gpu.a`
+  packaging target (`dust_gpu.o` + `dust_gpu_host.o`).
 
 ## Build and test
 
@@ -261,8 +272,9 @@ WGPU_NATIVE_PREFIX=/path/to/wgpu-native packages/desktop_gpu/build.sh
 packages/desktop_gpu/build.sh --lib
 # or: BUILD_LIB=1 packages/desktop_gpu/build.sh
 
-# Blood type/FFI check from the workspace root (experiments/blood-dust):
+# Blood type/FFI check and VM test from the workspace root (experiments/blood-dust):
 $B check packages/desktop_gpu
+$B test packages/desktop_gpu
 ```
 
 ### Static library packaging (`--lib`)
@@ -565,16 +577,29 @@ errors return negative codes via `dust_gpu_last_error`.
 
 ### Host shim
 
-`dust_gpu_host_present_rgba_u32` is the pointer-based C host entry point
-prepared for future Blood FFI (`dust_gpu_host_create/destroy`,
-`dust_gpu_host_last_error`). It is not yet exposed to Blood: `src/lib.blood` and
-`package.blood` declare only the base `dust_gpu_*` symbols, so currently only
-the sibling `desktop_gpu_integration` harness/tests
+`dust_gpu_host_present_rgba_u32` is the pointer-based C host entry point and is
+exposed to Blood through the unchanged base `dust_gpu_*` plus the host symbols
+`dust_gpu_host_create/destroy/present_rgba_u32/last_error` in
+`package.blood`/`src/lib.blood`:
+
+- `host_create() -> u64` / `host_destroy(gpu: u64)`
+- `host_present_rgba_u32(gpu, src: [u32], src_w, src_h, rotation, scale, mut dst: [u8],
+  dst_w, dst_h) -> i32` — passes raw `@ptr` slices (the C shim has pointer-only
+  `src`/`dst_u8` parameters) and the `dst` slice byte length as `dst_cap`.
+- `host_last_error(gpu) -> std.ffi.CStr`
+
+Because the C shim takes no source length, the Blood wrapper rejects a source
+slice shorter than `src_w * src_h` pixels with `-5` before FFI (via
+`host_src_slice_covers`; this wrapper-side rejection does not update the C error
+string); zero dimensions are still passed through to C (null buffers are checked
+first and return `-2`, otherwise zero dimensions return `-3`). The sibling `desktop_gpu_integration` harness/tests
 (`packages/desktop_gpu_integration/tests/test_gpu_integration.c`, 49 host-shim
-checks: 30 positive + 19 rejection) call it; the default `desktop_gpu` C suite
-focuses on the 310 core GPU PASS checks and never calls `dust_gpu_host_*`. Host handles
-are opaque wrappers around a `dust_gpu` context with their own error string;
-validation failures update `dust_gpu_host_last_error` (for example
+checks: 30 positive + 19 rejection) exercise the C entry points; the default
+`desktop_gpu` C suite focuses on the 310 core GPU PASS checks and never calls
+`dust_gpu_host_*`. The 1 Blood VM test covers the pure source-slice guard only
+(the package still does not link the C library, so FFI calls are check-only). Host
+handles are opaque wrappers around a `dust_gpu` context with their own error
+string; validation failures update `dust_gpu_host_last_error` (for example
 `invalid GPU handle`, `null source buffer`, `zero destination dimension`,
 `source dimensions too large`, `destination buffer too small`, `invalid
 rotation or scale`, `scaled framebuffer does not fit destination target`) and
@@ -1139,10 +1164,11 @@ WGSL post-process with RGBA8/BGRA8 pipelines and exact 8-bit integer math.
 - **Still standalone, not linked into `desktop_ui`:** the Blood 0.0.25/0.0.26
   manifest rejects `include_dirs`/`lib_dirs`/`libs`/`ld_flags` paths outside the
   package (and in-package symlinks to the external wgpu-native prefix), so
-  `package.blood` declares only FFI symbols; the C library is built/linked
-  separately via `build.sh` until wgpu-native headers/library are installed in
-  an allowed system directory or vendored in-package. Blood wrappers are
-  type/FFI-checked only, not natively linked or executed against the C library.
+  `package.blood` declares only FFI symbols (base and host-shim); the C library
+  is built/linked separately via `build.sh` until wgpu-native headers/library
+  are installed in an allowed system directory or vendored in-package. Blood
+  wrappers are type/FFI-checked only, not natively linked or executed against
+  the C library; `src/tests.blood` covers the pure source-slice guard.
 - **Headless/offscreen only:** no `WGPUSurface`/window swapchain or presentation
   timing yet; window presentation will later plug into this context.
 - Single mip level, unorm formats only (`RGBA8Unorm`/`BGRA8Unorm`); no sRGB,

@@ -30,7 +30,11 @@ Package {
             "dust_gpu_render_scene_ex3_ffi",
             "dust_gpu_render_scene_ex4_ffi",
             "dust_gpu_apply_brightness",
-            "dust_gpu_last_error"
+            "dust_gpu_last_error",
+            "dust_gpu_host_create",
+            "dust_gpu_host_destroy",
+            "dust_gpu_host_present_rgba_u32",
+            "dust_gpu_host_last_error"
         ]
     }
 }

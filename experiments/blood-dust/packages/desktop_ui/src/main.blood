@@ -1666,9 +1666,52 @@ fn run_interactive(
     0u8
 }
 
+fn quick_save_console(
+    mut state: desktop_console_ui.ConsoleUiState,
+    dir: str,
+    mut log: desktop_log.LogBuffer,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let ts: u64 = std.sys.Clock.now() / 1_000_000_000u64
+    match console_save_slot(mut state, dir, desktop_saves.QUICK_SLOT_ID, ts) {
+        .Ok(info) => {
+            let note: str = match info.preview {
+                .Some(p) => " preview=${p.width}x${p.height}",
+                .None => "",
+            }
+            let msg: str = "saved ${info.meta.name} frame=${info.meta.frame} state_bytes=${info.meta.state_len}${note}"
+            log_line(mut log, desktop_log.LogLevel.Info, "saves", msg)
+            eprintln("desktop_ui: ${msg}")
+        }
+        .Err(e) => {
+            let msg: str = "failed to save slot ${desktop_saves.QUICK_SLOT_ID}: ${e}"
+            log_line(mut log, desktop_log.LogLevel.Error, "saves", msg)
+            eprintln("desktop_ui: ${msg}")
+        }
+    }
+}
+
+fn quick_load_console(
+    mut state: desktop_console_ui.ConsoleUiState,
+    dir: str,
+    mut log: desktop_log.LogBuffer,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    match console_load_slot(mut state, dir, desktop_saves.QUICK_SLOT_ID) {
+        .Ok(meta) => {
+            let msg: str = "loaded ${meta.name} frame=${meta.frame} state_bytes=${meta.state_len}"
+            log_line(mut log, desktop_log.LogLevel.Info, "saves", msg)
+            eprintln("desktop_ui: ${msg}")
+        }
+        .Err(e) => {
+            log_line(mut log, desktop_log.LogLevel.Error, "saves", e)
+            eprintln("desktop_ui: ${e}")
+        }
+    }
+}
+
 // Non-DS interactive uses a simple main-thread loop with software video only;
-// hub/saves/debug/firmware/settings UI remain DS-only (audio, config, logging,
-// and input bindings are wired).
+// F5/F9 quick save/load use generic slots for all consoles while hub, managed
+// saves, debug, firmware, and settings UI remain DS-only (audio, config,
+// logging, and input bindings are wired).
 fn run_console_interactive(
     mut state: desktop_console_ui.ConsoleUiState,
     cli: UiConfig,
@@ -1739,6 +1782,7 @@ fn run_console_interactive(
         }
     }
     let screenshot_dir: str = screenshot_dir_or_default(cli.screenshot_dir)
+    let saves_dir: str = cfg.paths.saves_dir.clone()
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
         16u64,
         ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
@@ -1818,8 +1862,15 @@ fn run_console_interactive(
         pad_input = gamepad_input_from_state(pad)
         let input_frame: desktop_input.InputFrame = router.poll(kb_state, pad_input)
         for hi in 0u64..input_frame.hotkeys.len() {
-            if input_hotkey_to_ui(input_frame.hotkeys[hi], false) is .Quit {
-                open = false
+            match input_hotkey_to_ui(input_frame.hotkeys[hi], false) {
+                .Quit => { open = false }
+                .QuickSave => {
+                    quick_save_console(mut state, saves_dir.clone(), mut log)
+                }
+                .QuickLoad => {
+                    quick_load_console(mut state, saves_dir.clone(), mut log)
+                }
+                _ => {}
             }
         }
         if !open {

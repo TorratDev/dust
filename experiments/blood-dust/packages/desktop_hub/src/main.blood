@@ -149,6 +149,13 @@ pub struct RecentRomView {
     pub last_played: str
     pub play_count: u64
     pub size_bytes: u64
+    pub game_code: str = ""
+    pub maker_code: str = ""
+    pub version: u8 = 0u8
+    pub rom_size: u64 = 0u64
+    pub file_size: u64 = 0u64
+    pub digest: u64 = 0u64
+    pub console_kind: Option<desktop_recents.ConsoleKind> = .None
 }
 
 @derive(Eq, Show)
@@ -169,6 +176,7 @@ pub struct SaveSlot {
     pub preview_height: u32 = 0u32
     pub preview_bytes: u64 = 0u64
     pub preview_hash: u64 = 0u64
+    pub console_kind: Option<desktop_recents.ConsoleKind> = .None
 }
 
 @derive(Eq, Show)
@@ -221,6 +229,7 @@ pub struct HubState {
     pub saves: Vec<SaveSlot> = []
     pub selected_save: u64 = 0u64
     pub last_hub_action: Option<HubAction> = .None
+    pub last_launch_console: Option<desktop_recents.ConsoleKind> = .None
     pub last_settings_action: Option<SettingsAction> = .None
     pub last_saves_action: Option<SavesAction> = .None
     pub debug_open: bool = false
@@ -263,6 +272,13 @@ pub fn recent_entries_to_view(entries: Vec<desktop_recents.RomEntry>) -> Vec<Rec
             last_played: if e.last_played == 0u64 { "Never played" } else { "Last played ${e.last_played}" }
             play_count: e.play_count
             size_bytes: e.rom_size
+            game_code: e.game_code.clone()
+            maker_code: e.maker_code.clone()
+            version: e.version
+            rom_size: e.rom_size
+            file_size: e.file_size
+            digest: e.fnv1a
+            console_kind: .Some(e.console)
         })
     }
     out
@@ -373,20 +389,69 @@ pub fn recent_row_a11y_label(view: RecentRomView) -> str {
 }
 
 pub fn recent_row_a11y_value(view: RecentRomView) -> str {
-    "${view.play_count} plays, ${view.size_bytes} B, ${view.last_played}"
+    let out: str = "${view.play_count} plays, ${view.size_bytes} B"
+    if view.game_code.len > 0u64 {
+        out = "${out}, ${recent_launch_meta_label(view)}"
+    }
+    "${out}, ${recent_digest_label(view)}, ${view.last_played}"
+}
+
+pub fn recent_digest_label(view: RecentRomView) -> str {
+    "Digest ${std.text.fmt_hex_u64(view.digest, 16u64)}"
+}
+
+// Launch detail shown next to the console badge; DS headers carry code/version.
+pub fn recent_launch_meta_label(view: RecentRomView) -> str {
+    match view.console_kind {
+        .Some(.Ds) => {
+            if view.game_code.len > 0u64 {
+                "DS ${view.game_code} v${view.version}"
+            } else {
+                "DS"
+            }
+        }
+        .Some(.Ctr) => "3DS"
+        .Some(.Nx) => "Switch"
+        .None => {
+            if view.game_code.len > 0u64 {
+                "${view.console} ${view.game_code} v${view.version}"
+            } else {
+                view.console.clone()
+            }
+        }
+    }
 }
 
 pub fn save_slot_a11y_label(slot: SaveSlot) -> str {
     slot.name.clone()
 }
 
-pub fn save_slot_a11y_value(slot: SaveSlot) -> str {
+pub fn save_slot_console_name(kind: Option<desktop_recents.ConsoleKind>) -> str {
+    match kind {
+        .Some(k) => k.short_name()
+        .None => ""
+    }
+}
+
+pub fn save_slot_a11y_value_for_console(
+    slot: SaveSlot,
+    kind: Option<desktop_recents.ConsoleKind>,
+) -> str {
     let state: str = if slot.used { "Used" } else { "Empty" }
-    let out: str = "${state}, ${slot.summary}"
+    let console_name: str = save_slot_console_name(kind)
+    let out: str = if console_name.len > 0u64 {
+        "${console_name}, ${state}, ${slot.summary}"
+    } else {
+        "${state}, ${slot.summary}"
+    }
     if slot.has_preview {
         return "${out}, Preview ${slot.preview_width}x${slot.preview_height}"
     }
     out
+}
+
+pub fn save_slot_a11y_value(slot: SaveSlot) -> str {
+    save_slot_a11y_value_for_console(slot, slot.console_kind)
 }
 
 pub fn firmware_row_a11y_label(row: FirmwareFileRow) -> str {
@@ -740,6 +805,88 @@ pub fn save_slots_from_slot_infos(infos: Vec<desktop_saves.SlotInfo>) -> Vec<Sav
     out
 }
 
+priv fn normalize_rom_hash(h: u64) -> u64 {
+    if h == 0u64 { 1u64 } else { h }
+}
+
+// Saves store the same nonzero ROM digest that desktop_recents records in fnv1a.
+pub fn console_for_rom_hash(
+    entries: Vec<desktop_recents.RomEntry>,
+    rom_hash: u64,
+) -> Option<desktop_recents.ConsoleKind> {
+    let target: u64 = normalize_rom_hash(rom_hash)
+    for i in 0..entries.len() {
+        if normalize_rom_hash(entries[i].fnv1a) == target {
+            return .Some(entries[i].console)
+        }
+    }
+    .None
+}
+
+pub fn save_slot_console_kind(s: HubState, slot: SaveSlot) -> Option<desktop_recents.ConsoleKind> {
+    match slot.console_kind {
+        .Some(k) => .Some(k),
+        .None => {
+            if slot.used && slot.rom_hash != 0u64 {
+                console_for_rom_hash(s.recent_entries.clone(), slot.rom_hash)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub fn save_slots_with_consoles(
+    slots: Vec<SaveSlot>,
+    entries: Vec<desktop_recents.RomEntry>,
+) -> Vec<SaveSlot> {
+    let out: Vec<SaveSlot> = Vec.with_capacity(slots.len())
+    for i in 0..slots.len() {
+        let slot: SaveSlot = slots[i].clone()
+        if slot.used && slot.console_kind is .None && slot.rom_hash != 0u64 {
+            let target: u64 = normalize_rom_hash(slot.rom_hash)
+            for j in 0..entries.len() {
+                if normalize_rom_hash(entries[j].fnv1a) == target {
+                    slot.console_kind = .Some(entries[j].console)
+                    break
+                }
+            }
+        }
+        out.push(slot)
+    }
+    out
+}
+
+// Console-agnostic slot write with PNG preview for DS/CTR/NX savestate blobs.
+pub fn save_generic_slot_with_preview(
+    dir: str,
+    slot_id: u32,
+    name: str,
+    move state: Vec<u8>,
+    title: str,
+    rom_hash: u64,
+    frame: u64,
+    fb: dust_common.FrameBuffer,
+    timestamp: u64,
+    max_dim: u32,
+) -> Result<SaveSlot, str> needs { std.sys.Fs } {
+    match desktop_saves.save_state_slot_with_preview(
+        dir,
+        slot_id,
+        name,
+        move state,
+        title,
+        rom_hash,
+        frame,
+        fb,
+        timestamp,
+        max_dim,
+    ) {
+        .Ok(info) => .Ok(save_slot_from_slot_info(info))
+        .Err(message) => .Err(message)
+    }
+}
+
 // Merges preview metadata from list_slot_infos into slots already built from list_slots.
 pub fn merge_save_slots_with_infos(
     slots: Vec<SaveSlot>,
@@ -763,7 +910,10 @@ pub fn refresh_saves_from_dir(mut s: HubState, dir: str) needs { std.sys.Fs } {
     let clean: str = std.text.trim(dir)
     match desktop_saves.list_slot_infos(clean) {
         .Ok(infos) => {
-            s.saves = save_slots_from_slot_infos(infos)
+            s.saves = save_slots_with_consoles(
+                save_slots_from_slot_infos(infos),
+                s.recent_entries.clone(),
+            )
             if s.saves.len() == 0u64 {
                 s.selected_save = 0u64
             } else if s.selected_save >= s.saves.len() {
@@ -1028,16 +1178,27 @@ priv fn selected_slot_used(s: HubState) -> bool {
     s.saves[s.selected_save].used
 }
 
+pub fn console_for_rom_path(s: HubState, path: str) -> Option<desktop_recents.ConsoleKind> {
+    for i in 0..s.recent_entries.len() {
+        if s.recent_entries[i].path == path {
+            return .Some(s.recent_entries[i].console)
+        }
+    }
+    desktop_recents.ConsoleKind.from_extension(path)
+}
+
 priv fn launch_selected(mut s: HubState) {
     if s.recent_entries.len() > 0u64 {
         let entries: Vec<desktop_recents.RomEntry> = recent_models(s)
         if entries.len() == 0u64 || s.selected_recent >= entries.len() { return }
         let path: str = entries[s.selected_recent].path.clone()
+        s.last_launch_console = .Some(entries[s.selected_recent].console)
         s.last_hub_action = .Some(HubAction.LaunchRom(path))
         return
     }
     if s.recents.len() == 0u64 || s.selected_recent >= s.recents.len() { return }
     let path: str = s.recents[s.selected_recent].path.clone()
+    s.last_launch_console = console_for_rom_path(s, path)
     s.last_hub_action = .Some(HubAction.LaunchRom(path))
 }
 
@@ -1052,6 +1213,7 @@ priv fn launch_recent(mut s: HubState, index: u64) {
     if index >= entries.len() { return }
     let path: str = entries[index].path.clone()
     s.selected_recent = index
+    s.last_launch_console = .Some(entries[index].console)
     s.last_hub_action = .Some(HubAction.LaunchRom(path))
     s.last_recent_action = .Some(RecentAction.Launch(index))
 }
@@ -1247,6 +1409,7 @@ priv fn refresh_firmware(mut s: HubState) {
 
 priv fn apply_hub(mut s: HubState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     s.last_hub_action = .None
+    s.last_launch_console = .None
     s.last_settings_action = .None
     s.last_saves_action = .None
     s.last_debug_action = .None
@@ -1255,7 +1418,10 @@ priv fn apply_hub(mut s: HubState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     s.last_log_action = .None
     match msg {
         .Hub(action) => match action {
-            .LaunchRom(path) => { s.last_hub_action = .Some(HubAction.LaunchRom(path.clone())) }
+            .LaunchRom(path) => {
+                s.last_launch_console = console_for_rom_path(s, path)
+                s.last_hub_action = .Some(HubAction.LaunchRom(path.clone()))
+            }
             .ScanLibrary => { s.last_hub_action = .Some(HubAction.ScanLibrary) }
             .OpenSettings => {
                 s.screen = .Settings
@@ -1733,8 +1899,12 @@ pub fn draw_hub(s: HubState, mut v: ui.View<Msg>) {
                             }
                             v.col("meta", ui.Box { gap: 2.0 }) { mut v =>
                                 v.text("console", views[i].console, muted_st)
+                                if views[i].game_code.len > 0u64 {
+                                    v.text("game_code", recent_launch_meta_label(views[i]), muted_st)
+                                }
                                 v.text("plays", "${views[i].play_count} plays", muted_st)
                                 v.text("size", "${views[i].size_bytes} B", muted_st)
+                                v.text("digest", recent_digest_label(views[i]), muted_st)
                             }
                             v.text("played", views[i].last_played, muted_st)
                         }
@@ -1889,16 +2059,21 @@ pub fn draw_saves(s: HubState, mut v: ui.View<Msg>) {
                 for i in 0..s.saves.len() {
                     let selected = i == s.selected_save
                     let row = row_style(mut v, t, selected)
+                    let slot_console_kind: Option<desktop_recents.ConsoleKind> = save_slot_console_kind(s, s.saves[i])
+                    let console_name: str = save_slot_console_name(slot_console_kind)
                     v.row_ix(i, ui.Box { style: row, gap: 12.0, align: .Center }) { mut v =>
                         v.on_click(.Saves(.Select(i)))
                         v.describe_label(save_slot_a11y_label(s.saves[i]))
-                        v.describe(selection_flags(selected), save_slot_a11y_value(s.saves[i]))
+                        v.describe(selection_flags(selected), save_slot_a11y_value_for_console(s.saves[i], slot_console_kind))
                         v.describe_click_label("Select ${s.saves[i].name}")
                         v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                             v.text("name", s.saves[i].name, name_st)
                             v.text("summary", s.saves[i].summary, muted_st)
                             if slot_has_metadata(s.saves[i]) {
                                 v.row("meta", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                                    if console_name.len > 0u64 {
+                                        v.text("console", "${console_name} save", value_st)
+                                    }
                                     v.text("frame", "Frame ${s.saves[i].frame}", muted_st)
                                     v.text("size", "Size ${s.saves[i].state_len} B", muted_st)
                                     v.text("hash", "Hash ${std.text.fmt_hex_u64(s.saves[i].fb_hash, 16u64)}", muted_st)
@@ -1914,18 +2089,23 @@ pub fn draw_saves(s: HubState, mut v: ui.View<Msg>) {
         }
         // Preview metadata only; thumbnail image upload is handled by desktop_ui.
         if s.selected_save < s.saves.len() {
-            let preview_desc: str = if s.saves[s.selected_save].has_preview {
-                "${s.saves[s.selected_save].preview_width}x${s.saves[s.selected_save].preview_height}, ${s.saves[s.selected_save].preview_bytes} B"
+            let selected_slot: SaveSlot = s.saves[s.selected_save].clone()
+            let preview_console: str = save_slot_console_name(save_slot_console_kind(s, selected_slot))
+            let preview_desc: str = if selected_slot.has_preview {
+                "${selected_slot.preview_width}x${selected_slot.preview_height}, ${selected_slot.preview_bytes} B"
             } else {
                 "No preview"
             }
             v.row("preview", ui.Box { style: preview_panel, gap: 8.0, align: .Center }) { mut v =>
                 v.describe_label("Selected save preview")
                 v.describe(0u8, preview_desc)
-                if s.saves[s.selected_save].has_preview {
-                    v.text("preview_status", "Preview ${s.saves[s.selected_save].preview_width}x${s.saves[s.selected_save].preview_height}", value_st)
-                    v.text("preview_hash", "Preview hash ${std.text.fmt_hex_u64(s.saves[s.selected_save].preview_hash, 16u64)}", muted_st)
-                    v.text("preview_bytes", "Preview ${s.saves[s.selected_save].preview_bytes} B", muted_st)
+                if selected_slot.has_preview {
+                    if preview_console.len > 0u64 {
+                        v.text("preview_console", "${preview_console} preview", value_st)
+                    }
+                    v.text("preview_status", "Preview ${selected_slot.preview_width}x${selected_slot.preview_height}", value_st)
+                    v.text("preview_hash", "Preview hash ${std.text.fmt_hex_u64(selected_slot.preview_hash, 16u64)}", muted_st)
+                    v.text("preview_bytes", "Preview ${selected_slot.preview_bytes} B", muted_st)
                 } else {
                     v.text("preview_status", "No preview", muted_st)
                 }

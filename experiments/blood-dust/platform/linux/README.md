@@ -4,10 +4,10 @@
 3DS and Switch ROM support. Nintendo DS interactive mode provides the Hub,
 settings, saves, debug/firmware/log views, audio and battery saves; 3DS and
 Switch support headless/benchmark runs plus a basic interactive window
-(input, F12 screenshots, quit, startup config loading with keyboard overrides,
-interactive audio at the core sample rate, `--log` output and `--diagnostics`
-log summary; Hub, saves, debug/firmware views and the Settings UI are
-DS-only for now).
+(input, F5/F9 quick save/load, F12 screenshots, quit, startup config loading
+with keyboard overrides, interactive audio at the core sample rate, `--log`
+output and `--diagnostics` log summary; Hub, managed saves UI, debug/firmware
+views and the Settings UI are DS-only for now).
 
 This package contains the release binary, desktop entry, icon and documentation.
 
@@ -101,11 +101,12 @@ environment information and (for interactive runs) a log summary.
 ### Interactive controls
 
 These controls apply to interactive DS mode; the 3DS/Switch interactive window
-uses the software renderer with basic input, F12 screenshots, quit support,
-interactive audio at the core sample rate (DS 32768, 3DS 32728, Switch 48000
-Hz; DS DC/gain adjust is DS-only), keyboard overrides from the loaded config,
-startup config loading, `--log` output and `--diagnostics` log summary (Hub,
-saves, debug/firmware views and the Settings UI are DS-only for now).
+uses the software renderer with basic input, F5/F9 quick save/load, F12
+screenshots, quit support, interactive audio at the core sample rate (DS 32768,
+3DS 32728, Switch 48000 Hz; DS DC/gain adjust is DS-only), keyboard overrides
+from the loaded config, startup config loading, `--log` output and
+`--diagnostics` log summary (Hub, managed saves UI, debug/firmware views and
+the Settings UI are DS-only for now).
 
 - `F12` — save a PNG screenshot into `--screenshot-dir` (default
   `screenshots`, relative to the process working directory) when the emulation

@@ -2074,7 +2074,7 @@ test "a11y helpers expose stable screen titles labels values and selection flags
 
     let views: Vec<RecentRomView> = recent_entries_to_view(sample_recent_models())
     assert recent_row_a11y_label(views[0u64]) == "Chrono Trigger, DS"
-    assert recent_row_a11y_value(views[0u64]) == "3 plays, 33554432 B, Last played 100"
+    assert recent_row_a11y_value(views[0u64]) == "3 plays, 33554432 B, DS ABCE v2, Digest 1122334455667788, Last played 100"
 
     let slots: Vec<SaveSlot> = save_slots_from_slot_infos(sample_slot_infos_for_a11y())
     assert save_slot_a11y_label(slots[0u64]) == "quicksave"
@@ -2900,4 +2900,194 @@ test "log search combines with level filter and renders empty no-match state" {
     step_msg(mut s, .Log(.LevelPrev))
     assert s.log_viewer.min_level is desktop_log.LogLevel.Debug
     assert s.log_viewer.matched_count() == 9u64
+}
+
+priv fn sample_console_recent_entries() -> Vec<desktop_recents.RomEntry> {
+    let out: Vec<desktop_recents.RomEntry> = []
+    let ds = sample_recent_model("/roms/ds.nds", "DS Game", .Ds, 300u64, 4u64)
+    ds.fnv1a = 0xAAAA_0000_0000_0001u64
+    out.push(ds)
+    let ctr = sample_recent_model("/roms/app.3dsx", "CTR Game", .Ctr, 200u64, 2u64)
+    ctr.fnv1a = 0xBBBB_0000_0000_0002u64
+    out.push(ctr)
+    let nx = sample_recent_model("/roms/app.nro", "NX Game", .Nx, 100u64, 1u64)
+    nx.fnv1a = 0xCCCC_0000_0000_0003u64
+    out.push(nx)
+    out
+}
+
+test "recent views expose per-console launch metadata digest and launch console" {
+    let entries: Vec<desktop_recents.RomEntry> = sample_console_recent_entries()
+    let views: Vec<RecentRomView> = recent_entries_to_view(entries.clone())
+    assert views.len() == 3u64
+    assert views[0u64].console == "DS"
+    assert views[0u64].game_code == "ABCE" && views[0u64].version == 2u8
+    assert views[0u64].digest == 0xAAAA_0000_0000_0001u64
+    assert views[0u64].file_size == 0x200_0000u64
+    assert views[0u64].console_kind == .Some(.Ds)
+    assert views[1u64].console_kind == .Some(.Ctr)
+    assert views[2u64].console_kind == .Some(.Nx)
+    assert recent_launch_meta_label(views[0u64]) == "DS ABCE v2"
+    assert recent_launch_meta_label(views[1u64]) == "3DS"
+    assert recent_launch_meta_label(views[2u64]) == "Switch"
+    assert recent_digest_label(views[0u64]) == "Digest aaaa000000000001"
+    assert recent_digest_label(views[2u64]) == "Digest cccc000000000003"
+
+    let s = HubState { recent_entries: entries }
+    assert console_for_rom_path(s, "/roms/app.nro") == .Some(.Nx)
+    assert console_for_rom_path(s, "/other/game.3dsx") == .Some(.Ctr)
+    step_msg(mut s, .Recents(.Launch(2u64)))
+    assert s.last_launch_console == .Some(.Nx)
+    step_msg(mut s, .Recents(.Select(1u64)))
+    assert s.last_launch_console is .None
+    step_msg(mut s, .Activate)
+    assert s.last_launch_console == .Some(.Ctr)
+    step_msg(mut s, .Hub(.LaunchRom("/roms/other.3dsx")))
+    assert s.last_launch_console == .Some(.Ctr)
+    step_msg(mut s, .Hub(.LaunchRom("/roms/game.nds")))
+    assert s.last_launch_console == .Some(.Ds)
+}
+
+test "start hub renders per-console recent digest and launch metadata headlessly" {
+    let s = HubState { recent_entries: sample_console_recent_entries() }
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "DS Game")
+    assert frame_has(w, sh, "CTR Game")
+    assert frame_has(w, sh, "NX Game")
+    assert frame_has(w, sh, "DS")
+    assert frame_has(w, sh, "3DS")
+    assert frame_has(w, sh, "Switch")
+    assert frame_has(w, sh, "DS ABCE v2")
+    assert frame_has(w, sh, "Digest aaaa000000000001")
+    assert frame_has(w, sh, "Digest bbbb000000000002")
+    assert frame_has(w, sh, "Digest cccc000000000003")
+    assert sh.core.fb.images.len() == 0u64
+}
+
+test "save slots resolve console from recent rom digest and expose preview a11y" {
+    let entries: Vec<desktop_recents.RomEntry> = sample_console_recent_entries()
+    let meta: desktop_saves.SaveMetadata = sample_meta(2u32, "ctr-checkpoint", 300u64)
+    meta.rom_hash = 0xBBBB_0000_0000_0002u64
+    let info: desktop_saves.SlotInfo = desktop_saves.SlotInfo {
+        meta: meta
+        preview: .Some(desktop_saves.PreviewInfo {
+            width: 400u32
+            height: 240u32
+            png_len: 2048u64
+            png_hash: 0xABCD_0000_0000_1111u64
+        })
+    }
+    let infos: Vec<desktop_saves.SlotInfo> = []
+    infos.push(info)
+    let slots: Vec<SaveSlot> = save_slots_from_slot_infos(infos)
+    assert slots[0u64].console_kind is .None
+    let enriched: Vec<SaveSlot> = save_slots_with_consoles(slots.clone(), entries.clone())
+    assert enriched[0u64].console_kind == .Some(.Ctr)
+    assert save_slot_a11y_value(enriched[0u64]) == "3DS, Used, DUSTTEST, Preview 400x240"
+    assert save_slot_a11y_value_for_console(slots[0u64], .Some(.Ctr)) == "3DS, Used, DUSTTEST, Preview 400x240"
+    assert save_slot_a11y_value(slots[0u64]) == "Used, DUSTTEST, Preview 400x240"
+
+    let s = HubState {
+        screen: .Saves
+        saves: slots
+        recent_entries: entries
+        selected_save: 0u64
+    }
+    assert save_slot_console_kind(s, s.saves[0u64]) == .Some(.Ctr)
+    let w = ui.Scene.open<Msg>(160u64, 720.0, 480.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert frame_has(w, sh, "3DS save")
+    assert frame_has(w, sh, "3DS preview")
+    assert frame_has(w, sh, "Preview 400x240")
+    assert a11y_speak(w, ui.key("root").child("slots").index(0u64)).contains("3DS, Used, DUSTTEST, Preview 400x240")
+    assert sh.core.fb.images.len() == 0u64
+}
+
+priv fn sample_small_fb(w: u32, h: u32, px: u32) -> dust_common.FrameBuffer {
+    let layout: dust_common.ScreenLayout = dust_common.ScreenLayout {
+        top_w: w
+        top_h: h
+        bottom_w: 0u32
+        bottom_h: 0u32
+        screen_count: 1u32
+    }
+    let fb: dust_common.FrameBuffer = dust_common.FrameBuffer.new(layout)
+    for y in 0u64..h.to_u64() {
+        for x in 0u64..w.to_u64() {
+            dust_common.FrameBuffer.set_pixel(mut fb, 0u32, x.to_u32(), y.to_u32(), px)
+        }
+    }
+    fb
+}
+
+test "generic save slot with preview writes ctr state and roundtrips console mapping" {
+    provide { std.sys.MemFs } {
+        let state: Vec<u8> = Vec.with_capacity(8u64)
+        state.push_bytes([68u8, 51u8, 68u8, 66u8, 1u8, 0u8, 0u8, 0u8])
+        let fb: dust_common.FrameBuffer = sample_small_fb(8u32, 4u32, 0xFF33_6699u32)
+        let saved: Result<SaveSlot, str> = save_generic_slot_with_preview(
+            "/saves",
+            5u32,
+            "ctr slot",
+            move state,
+            "DUST 3DS",
+            0xBBBB_0000_0000_0002u64,
+            321u64,
+            fb,
+            999u64,
+            4u32,
+        )
+        let slot: SaveSlot = match saved {
+            .Ok(v) => v.clone()
+            .Err(_) => {
+                assert false
+                SaveSlot { index: 0u64, name: "", summary: "", used: false }
+            }
+        }
+        assert slot.slot_id == 5u32 && slot.name == "ctr slot" && slot.used
+        assert slot.title == "DUST 3DS"
+        assert slot.state_len == 8u64 && slot.rom_hash == 0xBBBB_0000_0000_0002u64
+        assert slot.has_preview
+        assert slot.preview_width == 4u32 && slot.preview_height == 2u32
+        assert slot.preview_bytes > 0u64 && slot.preview_hash != 0u64
+        assert slot.console_kind is .None
+
+        let entries: Vec<desktop_recents.RomEntry> = sample_console_recent_entries()
+        let s = HubState {
+            screen: .Saves
+            saves: []
+            recent_entries: entries
+        }
+        refresh_saves_from_dir(mut s, "/saves")
+        assert s.saves.len() == 1u64
+        assert s.saves[0u64].slot_id == 5u32
+        assert s.saves[0u64].console_kind == .Some(.Ctr)
+        assert s.saves[0u64].has_preview && s.saves[0u64].preview_width == 4u32
+        match load_save_preview_dims("/saves", 5u32) {
+            .Ok(dims) => {
+                let (w, h) = dims
+                assert w == 4u32 && h == 2u32
+            }
+            .Err(_) => assert false
+        }
+
+        let bad_state: Vec<u8> = Vec.with_capacity(4u64)
+        bad_state.push_bytes([1u8, 2u8, 3u8, 4u8])
+        let bad_fb: dust_common.FrameBuffer = sample_small_fb(8u32, 4u32, 0xFF33_6699u32)
+        assert save_generic_slot_with_preview(
+            "/saves",
+            10000u32,
+            "bad",
+            move bad_state,
+            "BAD",
+            1u64,
+            0u64,
+            bad_fb,
+            0u64,
+            4u32,
+        ).is_err()
+    }
 }

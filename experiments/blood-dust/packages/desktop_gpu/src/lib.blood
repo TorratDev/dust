@@ -686,6 +686,23 @@ extern service DustGpu {
         mut dst_pixels: [u8],
     ) -> i32 = "dust_gpu_apply_brightness"
     fn dust_gpu_last_error(gpu: u64) -> std.ffi.CStr = "dust_gpu_last_error"
+    // Host shim in dust_gpu_host.h. Raw @ptr slices match the pointer-only
+    // src/dst parameters; dst_cap is the destination byte capacity (size_t).
+    fn dust_gpu_host_create() -> u64 = "dust_gpu_host_create"
+    fn dust_gpu_host_destroy(gpu: u64) = "dust_gpu_host_destroy"
+    fn dust_gpu_host_present_rgba_u32(
+        gpu: u64,
+        @ptr src: [u32],
+        src_w: u32,
+        src_h: u32,
+        rotation: u32,
+        scale: u32,
+        @ptr mut dst_u8: [u8],
+        dst_cap: u64,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> i32 = "dust_gpu_host_present_rgba_u32"
+    fn dust_gpu_host_last_error(gpu: u64) -> std.ffi.CStr = "dust_gpu_host_last_error"
 }
 
 pub fn create() -> u64 needs { DustGpu } {
@@ -1457,4 +1474,50 @@ pub fn apply_brightness(
 
 pub fn last_error(gpu: u64) -> std.ffi.CStr needs { DustGpu } {
     DustGpu.dust_gpu_last_error(gpu)
+}
+
+// Source slice must cover src_w * src_h pixels because the C host shim takes
+// dimensions but no source length. Zero dimensions are left to C, which checks
+// null buffers first (-2) and otherwise returns -3.
+pub fn host_src_slice_covers(src_len: u64, src_w: u32, src_h: u32) -> bool {
+    if src_w == 0u32 || src_h == 0u32 {
+        return true
+    }
+    src_len >= src_w.to_u64() * src_h.to_u64()
+}
+
+pub fn host_create() -> u64 needs { DustGpu } {
+    DustGpu.dust_gpu_host_create()
+}
+
+pub fn host_destroy(gpu: u64) needs { DustGpu } {
+    DustGpu.dust_gpu_host_destroy(gpu)
+}
+
+// Presents packed u32 0xAABBGGRR pixels (RGBA8 bytes on little-endian) into dst.
+// The whole dst slice is exposed as the C dst_cap; C validates dimensions,
+// rotation/scale, fit and capacity, and updates host_last_error on rejection.
+// A src slice shorter than src_w * src_h is rejected with -5 before FFI
+// without updating host_last_error.
+pub fn host_present_rgba_u32(
+    gpu: u64,
+    src: [u32],
+    src_w: u32,
+    src_h: u32,
+    rotation: u32,
+    scale: u32,
+    mut dst: [u8],
+    dst_w: u32,
+    dst_h: u32,
+) -> i32 needs { DustGpu } {
+    if !host_src_slice_covers(src.len(), src_w, src_h) {
+        return -5i32
+    }
+    DustGpu.dust_gpu_host_present_rgba_u32(
+        gpu, src, src_w, src_h, rotation, scale, mut dst, dst.len(), dst_w, dst_h,
+    )
+}
+
+pub fn host_last_error(gpu: u64) -> std.ffi.CStr needs { DustGpu } {
+    DustGpu.dust_gpu_host_last_error(gpu)
 }

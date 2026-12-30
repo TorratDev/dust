@@ -5,14 +5,14 @@
 ## `verify_all.sh`
 
 Verificación integral del laboratorio `blood-dust`: typecheck, tests, oráculo
-congelado y E2E WASM en Node. **Por defecto es Blood-only**: no compila ni invoca
+congelado, checks C GPU (`desktop_gpu`/`desktop_gpu_integration`) y E2E WASM en Node. **Por defecto es Blood-only**: no compila ni invoca
 Rust ni ejecuta `compare_roms.py`; la paridad legacy de los 5 ROMs contra Rust es
 opt-in con `--rust-parity` o `DUST_VERIFY_RUST=1`. No arranca servidores en
 segundo plano y termina con un resumen `OK`/`FAIL`/`SKIP` por etapa (exit code 1
 si alguna falla).
 
 ```bash
-tools/verify_all.sh                # Blood-only: 30 frames, oráculo congelado + WASM
+tools/verify_all.sh                # Blood-only: 30 frames, oráculo congelado + GPU C/integration + WASM (11 filas)
 tools/verify_all.sh --skip-wasm    # sin compilación/E2E WASM
 tools/verify_all.sh --skip-oracle  # sin oráculo congelado
 tools/verify_all.sh --frames 60    # otro número de frames (omite el oráculo: golden de 30)
@@ -37,17 +37,30 @@ Etapas que ejecuta (desde `experiments/blood-dust/`):
    reutilizando `target/dust-blood-bench` con `DUST_RUST_BENCH_BIN=/nonexistent/dust-rust-bench`;
    con `--skip-oracle`, `--frames != 30` o golden ausente registra `SKIP`, y si falta
    el binario Blood registra `FAIL`
-8. (sin `--skip-wasm` ni `--quick`) compila `dust_wasm` con
+8. `desktop_gpu`: `bash packages/desktop_gpu/build.sh` (C11 standalone sobre
+   `wgpu-native` v29; autodetecta `WGPU_NATIVE_PREFIX` en `/tmp/opencode/wgpu-native`,
+   `/usr/local` o `/usr`; espera 310 checks `PASS` de núcleo GPU; `build/` está en
+   `.gitignore`)
+9. `desktop_gpu_integration`: `bash packages/desktop_gpu_integration/build.sh` con
+   `BLOOD_BIN=<Blood 0.0.26>`, `BLOOD_TOOLCHAIN` (`local` por defecto),
+   `DUST_BLOOD_CORE_LIB=target/libdust_blood_core.so` y `DUST_ROMS_DIR=target/roms`
+   (compila el C ABI si faltan lib/header y genera ROMs si faltan); ejecuta 5/5 ROMs
+   homebrew con 160 casos present pixel-exactos, 5 checks de hash 1x y 49 checks del host
+   shim (30 positivos + 19 rechazos)
+10. (sin `--skip-wasm` ni `--quick`) compila `dust_wasm` con
    `--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full`, copia el `.wasm` a
    `packages/wasm/web/dust_blood.wasm` y ejecuta:
    - `node packages/wasm/run_e2e_wasm.mjs target/dust_blood.wasm`
    - `node packages/wasm/run_e2e_wasm_rom.mjs target/dust_blood.wasm`
 
-El resumen final imprime una fila por etapa registrada (con `--rust-parity` añade
-build Rust + 5 paridades; sin opt-in registra `Rust parity SKIP`). Con `--skip-oracle`
-el oráculo registra `SKIP`; con `--quick` se fijan `SKIP_WASM=1`, `SKIP_ORACLE=1` y
-5 frames (salvo `--frames`): no se compila/ejecuta el bloque WASM ni el oráculo, pero el
-resumen registra `WASM build + E2E SKIP` y `oracle golden SKIP`.
+El resumen final imprime una fila por etapa registrada: por defecto Blood-only (30 frames,
+sin `--skip-*`) son 11 filas (typecheck, tests, ROMs, build bench Blood, `Rust parity SKIP`,
+oráculo, `desktop_gpu C test`, `desktop_gpu_integration C ABI + host shim`, build WASM y
+los dos E2E WASM). Con `--rust-parity` añade build Rust + 5 paridades; sin opt-in registra
+`Rust parity SKIP`. Con `--skip-oracle` el oráculo registra `SKIP`; con `--quick` se fijan
+`SKIP_WASM=1`, `SKIP_ORACLE=1` y 5 frames (salvo `--frames`): no se compila/ejecuta el bloque
+WASM ni el oráculo, pero el resumen registra `WASM build + E2E SKIP` y `oracle golden SKIP`
+(y sigue ejecutando las dos etapas GPU).
 
 Exige Blood `0.0.26` exacta (el workspace lo fija) y la resuelve entre
 `BLOOD_026_BIN`, `blood` del `PATH`, `/tmp/opencode/bloodtc/.toolchain/0.0.26/blood`
@@ -337,20 +350,20 @@ override del timeout.
 Verificación corta directa de 5 s bajo Xvfb **PASS** (~5001 ms, cadencia ~86 %
 en Xvfb; hashes release 7/7 sin cambios, 3D `bc52c854...`). Es una comprobación
 corta: el gate p99 sostenido a 59.8261 Hz con soak de 15–30 min en hardware real
-sigue pendiente y no hay resultado long-run aún. Soak real de 1 s con PCM nulo
-(`DESKTOP_AUDIO_PCM=null`) **PASS** con
+sigue pendiente y no hay resultado long-run aún. Soak real de 60 s con PCM nulo
+(`DESKTOP_AUDIO_PCM=null`) **PASS** en DS/3DS/Switch con
 `--require-audio --max-audio-underruns 0 --max-audio-latency-ms 50`
-(`audio_stats` con `frames=0/4096` en DS/32768 Hz, `0/4091` en 3DS/32728 Hz,
-`0/6000` en Switch/48000 Hz; 0 underruns y latencia <=50 ms; `frames=N/M`
-es profundidad de cola instantánea, no acumulada, por eso no hay
-`--min-audio-frames`).
+(`audio_stats`: rates/rings DS 32768/4096, 3DS 32728/4091, Switch 48000/6000;
+0 underruns, latencia 0 ms, wall p99 ~19–20 ms, `input->present n`=0 sin input;
+el soak previo de 1 s dio `frames=0/4096`, latencia <=50 ms; `frames=N/M` es
+profundidad de cola instantánea, no acumulada, por eso no hay `--min-audio-frames`).
 
 ```bash
 tools/soak_desktop_ui.sh --headless --frames 120 --runs 2 --skip-build
 tools/soak_desktop_ui.sh --frames 60 --skip-build --max-p99-ms 16.715
 tools/soak_desktop_ui.sh --soak-seconds 5 --skip-build
 tools/soak_desktop_ui.sh --soak-seconds 5 --skip-build --max-p99-ms 16.715 --min-cadence-pct 90
-DESKTOP_AUDIO_PCM=null tools/soak_desktop_ui.sh --soak-seconds 1 --skip-build --require-audio --max-audio-underruns 0 --max-audio-latency-ms 50
+DESKTOP_AUDIO_PCM=null tools/soak_desktop_ui.sh --soak-seconds 60 --skip-build --require-audio --max-audio-underruns 0 --max-audio-latency-ms 50   # DS/3DS/Switch PASS (--console/--rom)
 tools/soak_desktop_ui.sh --headless --frames 600 --runs 3 --skip-build
 tools/soak_desktop_ui.sh --headless --frames 120 --runs 2 --no-audio --no-gamepad --skip-build
 ```

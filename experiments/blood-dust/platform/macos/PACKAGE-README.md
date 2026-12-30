@@ -5,10 +5,11 @@
 settings, saves, debug/firmware/log views and battery saves (audio playback
 requires a native audio backend, which macOS does not have yet); 3DS and
 Switch support headless/benchmark runs plus a basic interactive window
-(input, screenshots, quit, startup config loading with keyboard overrides,
-interactive audio path at the core sample rate—muted on macOS because the null
-audio backend fails open—`--log` output and `--diagnostics` log summary; Hub,
-saves, debug/firmware views and the Settings UI are DS-only for now).
+(input, F5/F9 quick save/load, screenshots, quit, startup config loading with
+keyboard overrides, interactive audio path at the core sample rate—muted on
+macOS because the null audio backend fails open—`--log` output and
+`--diagnostics` log summary; Hub, managed saves UI, debug/firmware views and
+the Settings UI are DS-only for now).
 
 This package is a `Dust Blood UI.app` bundle built with the official Blood `ui`
 macOS host (AppKit + Metal).
@@ -92,12 +93,12 @@ environment information and (for interactive runs) a log summary.
 ### Interactive controls
 
 These controls apply to interactive DS mode; the 3DS/Switch interactive window
-uses the software renderer with basic input, F12 screenshots, quit support,
-startup config loading with keyboard overrides, the interactive audio path at
-the core sample rate (DS 32768, 3DS 32728, Switch 48000 Hz; DS DC/gain adjust
-is DS-only; muted on macOS because the null backend fails open), `--log`
-output and `--diagnostics` log summary (Hub, saves, debug/firmware views and
-the Settings UI are DS-only for now).
+uses the software renderer with basic input, F5/F9 quick save/load, F12
+screenshots, quit support, startup config loading with keyboard overrides, the
+interactive audio path at the core sample rate (DS 32768, 3DS 32728, Switch
+48000 Hz; DS DC/gain adjust is DS-only; muted on macOS because the null backend
+fails open), `--log` output and `--diagnostics` log summary (Hub, managed saves
+UI, debug/firmware views and the Settings UI are DS-only for now).
 
 - `F12` — save a PNG screenshot into `--screenshot-dir` (default
   `screenshots`, relative to the process working directory) when the emulation

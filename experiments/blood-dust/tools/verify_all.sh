@@ -365,7 +365,18 @@ else
     tools/verify_oracle.sh --skip-build || true
 fi
 
-# 8. WASM build and E2E.
+# 8-9. Standalone C GPU core and C ABI + host shim integration gates.
+run_stage "desktop_gpu C test" bash packages/desktop_gpu/build.sh || true
+run_stage "desktop_gpu_integration C ABI + host shim" env \
+  BLOOD_BIN="$BLOOD_026" \
+  BLOOD_026_BIN="$BLOOD_026" \
+  BLOOD_STD_STORE="${BLOOD_STD_STORE:-}" \
+  BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-local}" \
+  DUST_BLOOD_CORE_LIB="$ROOT/target/libdust_blood_core.so" \
+  DUST_ROMS_DIR="$ROMS_DIR" \
+  bash packages/desktop_gpu_integration/build.sh || true
+
+# 10. WASM build and E2E.
 if [[ "$SKIP_WASM" -eq 1 ]]; then
   echo "==> skipping WASM (--skip-wasm/--quick)"
   record "WASM build + E2E" SKIP

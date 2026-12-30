@@ -128,7 +128,7 @@ tools/verify_android.sh                     # JNI stub + C ABI + Android static 
 platform/android/build_apk.sh --help        # arm64 debug APK driver (--check prereq offline; --build/--out-dir)
 platform/android/build_apk.sh --check       # hosts Linux x86_64/macOS (Windows rejected); exact release tokens Blood 0.0.26 + NDK API 28 + SDK android-35/build-tools 35.0.0 + JDK 17+ + Gradle 8.9+ (AGP 8.7.3), macOS JDK fallback; real APK not built here
 
-# Full verification (Blood-only default: check + tests + frozen oracle + WASM E2E)
+# Full verification (Blood-only default: check + tests + frozen oracle + GPU C/integration + WASM E2E; 11 rows)
 tools/verify_all.sh                         # --quick, --skip-wasm, --skip-oracle, --frames N
 tools/verify_all.sh --skip-oracle
 tools/verify_all.sh --rust-parity           # legacy opt-in: + Rust build/5-ROM parity (DUST_VERIFY_RUST=1)
@@ -183,7 +183,7 @@ invented here.
 
 | Package | Name | Role | Deps / FFI | Key commands / tests | Status |
 |---|---|---|---|---|---|
-| `desktop_ui` | `dust_desktop_ui` | Blood-first desktop app entry (`dust_desktop_ui.main`): official `ui` scene/app, emulation thread, config/log/input/hub/saves/diagnostics/screenshots, native ROM/folder dialogs, optional Discord presence, interactive soak (`--soak-seconds`), DS full app + 3DS/Switch software modes | deps `dust_common`/`dust_ds`/`dust_ctr`/`dust_nx`, `desktop_console`/`desktop_console_ui`, `desktop_audio`, `desktop_gamepad`, `desktop_core`, `desktop_config`, `desktop_input`, `desktop_log`, `desktop_saves`, `desktop_png`, `desktop_hub`, `desktop_recents`, `desktop_debug`, `desktop_diagnostics`, `desktop_dialogs`, `desktop_presence`, `desktop_presence_ipc`, official `ui` (`allow_ffi`, live-relayout callback) and `ui.tokens` | `blood build dust_desktop_ui.main --release --opt 3 --lto full -o target/dust-desktop-ui`; `src/tests.blood` (120 test blocks); `tools/verify_desktop_ui.sh`, `bench_desktop_ui.sh`, `soak_desktop_ui.sh`, `smoke_desktop_ui_interactive.sh` | Active main app; ROM/folder dialogs wired (`desktop_dialogs`); optional Discord presence wired in DS and console-session loops (`--discord-client-id`/`DUST_DISCORD_CLIENT_ID`/`--no-presence`) with fake-transport tests only (real Discord untested); `desktop_cli`/`desktop_control`/`desktop_gdb` not wired; 3DS/Switch hub/saves/debug/firmware/settings UI remain DS-only, but console interactive logging and audio are wired: `desktop_audio` opens at the core sample rate (DS 32768, 3DS 32728, Switch 48000), applies DS DC/gain adjust only on DS, honors volume/mute/`audio.enabled`/`--no-audio`, queues `session.audio_samples` after each step, captures `audio_stats` before close only when diagnostics/soak metrics are on (`--diagnostics`/`--soak-seconds`; empty in normal interactive) and closes cleanly (`LogBuffer` with config/rom/window/`ui: exit` lines, `--log` flush, diagnostics log summary); console sessions load runtime config for startup/logging/diagnostics and keyboard input bindings (`input.keyboard`), while the Settings UI/hub and console non-keyboard binding UI remain DS-only; interactive smoke PASS locally (Xvfb+xdotool), CI runs strict; interactive soak short 5 s Xvfb PASS, sustained 15–30 min/hardware p99 pending |
+| `desktop_ui` | `dust_desktop_ui` | Blood-first desktop app entry (`dust_desktop_ui.main`): official `ui` scene/app, emulation thread, config/log/input/hub/saves/diagnostics/screenshots, native ROM/folder dialogs, optional Discord presence, interactive soak (`--soak-seconds`), DS full app + 3DS/Switch software modes | deps `dust_common`/`dust_ds`/`dust_ctr`/`dust_nx`, `desktop_console`/`desktop_console_ui`, `desktop_audio`, `desktop_gamepad`, `desktop_core`, `desktop_config`, `desktop_input`, `desktop_log`, `desktop_saves`, `desktop_png`, `desktop_hub`, `desktop_recents`, `desktop_debug`, `desktop_diagnostics`, `desktop_dialogs`, `desktop_presence`, `desktop_presence_ipc`, official `ui` (`allow_ffi`, live-relayout callback) and `ui.tokens` | `blood build dust_desktop_ui.main --release --opt 3 --lto full -o target/dust-desktop-ui`; `src/tests.blood` (122 test blocks); `tools/verify_desktop_ui.sh`, `bench_desktop_ui.sh`, `soak_desktop_ui.sh`, `smoke_desktop_ui_interactive.sh` | Active main app; ROM/folder dialogs wired (`desktop_dialogs`); optional Discord presence wired in DS and console-session loops (`--discord-client-id`/`DUST_DISCORD_CLIENT_ID`/`--no-presence`) with fake-transport tests only (real Discord untested); `desktop_cli`/`desktop_control`/`desktop_gdb` not wired; 3DS/Switch hub, managed saves UI, debug/firmware/settings UI remain DS-only, while quick save/load F5/F9 uses generic slots via `CoreSession`+`desktop_saves` for DS/3DS/Switch (with preview) and console interactive logging/audio are wired: `desktop_audio` opens at the core sample rate (DS 32768, 3DS 32728, Switch 48000), applies DS DC/gain adjust only on DS, honors volume/mute/`audio.enabled`/`--no-audio`, queues `session.audio_samples` after each step, captures `audio_stats` before close only when diagnostics/soak metrics are on (`--diagnostics`/`--soak-seconds`; empty in normal interactive) and closes cleanly (`LogBuffer` with config/rom/window/`ui: exit` lines, `--log` flush, diagnostics log summary); console sessions load runtime config for startup/logging/diagnostics and keyboard input bindings (`input.keyboard`), while the Settings UI/hub and console non-keyboard binding UI remain DS-only; interactive smoke PASS locally (Xvfb+xdotool), CI runs strict; interactive soak short 5 s Xvfb PASS + null-PCM 60 s PASS DS/3DS/Switch (0 underruns, latency 0 ms, wall p99 ~19–20 ms, input n=0), sustained 15–30 min/hardware p99 pending |
 | `desktop_core` | `desktop_core` | Worker thread + triple buffer + raw `blood_ui_image` upload | deps `dust_common`/`dust_ds`; FFI `blood_ui_image`, `caps: [.Clock]`, `test_caps: [.Scheduler]` | `blood test desktop_core`; `src/tests.blood` (scheduler-gated stress tests; prior timing flake was test deadline, now resolved with a longer guard) | Wired in `desktop_ui` |
 | `desktop_console` | `desktop_console` | Multi-console software headless session (DS/3DS/Switch), including per-console audio sample rate (32768/32728/48000) and deterministic ROM hash getters | deps `dust_common`/`dust_ds`/`dust_ctr`/`dust_nx` | `blood test desktop_console`; `src/tests.blood` | Used by `desktop_console_ui`/`desktop_ui` |
 | `desktop_console_ui` | `desktop_console_ui` | Official-`ui` adapter for console sessions | deps `desktop_console`/`dust_common`, official `ui` (`allow_ffi`) and `ui.tokens` | `blood test desktop_console_ui`; `src/tests.blood` | Used by `desktop_ui` (3DS/Switch) |
@@ -196,8 +196,8 @@ invented here.
 | Package | Name | Role | Deps / FFI | Key commands / tests | Status |
 |---|---|---|---|---|---|
 | `desktop_config` | `desktop_config` | Versioned JSON config, sections, overrides/clamping, XDG paths, backup recovery, per-game overrides | `caps: [.Fs]` | `blood test desktop_config`; `src/tests.blood` | Wired in `desktop_ui` for runtime config in DS and console sessions (startup/logging/diagnostics/keyboard bindings); Settings UI/hub is DS-only. Per-game override store/resolve APIs (`GameConfigKey`, `save/load/delete/list_game_overrides`, `resolve_config_for_game`) exist and are tested in `desktop_config`, but `desktop_ui`/`desktop_hub` do not call them and there is no UI wiring yet |
-| `desktop_saves` | `desktop_saves` | Save slots quick/1..9 (`DSLS` v1/v2, DSSV v8), battery sidecar/autosave, compressed PNG previews v2 | deps `dust_common`/`dust_ds`/`desktop_png`; `caps: [.Fs, .Env]` | `blood test desktop_saves`; `src/tests.blood` | Wired in `desktop_ui` |
-| `desktop_hub` | `desktop_hub` | Start Hub/Settings/Saves/Debug/Firmware/Log overlay UI (`HubApp`, reducer, a11y/snapshots) | deps `dust_common`/`desktop_debug`/`desktop_config`/`desktop_saves`/`desktop_recents`/`desktop_firmware`/`desktop_log`, official `ui`/`ui.tokens` | `blood test desktop_hub`; `src/tests.blood` | Wired; Log overlay synced to app `LogBuffer` via `sync_hub_log` |
+| `desktop_saves` | `desktop_saves` | Save slots quick/1..9 (`DSLS` v1/v2, DSSV v8), battery sidecar/autosave, compressed PNG previews v2; generic quick slots for DS/3DS/Switch via `desktop_ui` `CoreSession` | deps `dust_common`/`dust_ds`/`desktop_png`; `caps: [.Fs, .Env]` | `blood test desktop_saves`; `src/tests.blood` | Wired in `desktop_ui`: DS managed slots plus generic quick save/load F5/F9 via `CoreSession` for DS/3DS/Switch |
+| `desktop_hub` | `desktop_hub` | Start Hub/Settings/Saves/Debug/Firmware/Log overlay UI (`HubApp`, reducer, a11y/snapshots), per-console recent metadata/digest/launch console, save-slot console resolution and preview labels, `save_generic_slot_with_preview` | deps `dust_common`/`desktop_debug`/`desktop_config`/`desktop_saves`/`desktop_recents`/`desktop_firmware`/`desktop_log`, official `ui`/`ui.tokens` | `blood test desktop_hub`; `src/tests.blood` (101 tests) | Wired (DS-only UI); Log overlay synced to app `LogBuffer` via `sync_hub_log` |
 | `desktop_recents` | `desktop_recents` | ROM metadata parse, XDG recents persistence, directory scan/merge | deps `dust_common`/`dust_ds`; `caps: [.Fs]` | `blood test desktop_recents`; `src/tests.blood` | Wired |
 | `desktop_firmware` | `desktop_firmware` | BIOS7/BIOS9/firmware discovery, validation, resolution and bounded loading | deps `dust_common`; `caps: [.Fs]` | `blood test desktop_firmware`; `src/tests.blood` | Wired discovery; core loader pending |
 | `desktop_log` | `desktop_log` | Bounded log buffer, filters, rotating file sink, `LogViewer` model | `caps: [.Fs]` | `blood test desktop_log`; `src/tests.blood` | Wired in `desktop_ui` |
@@ -218,7 +218,7 @@ invented here.
 
 | Package | Name | Role | Deps / FFI | Key commands / tests | Status |
 |---|---|---|---|---|---|
-| `desktop_gpu` | `dust_desktop_gpu` | Standalone C11 `wgpu-native` v29 headless 2D/3D renderer prototypes (tiles/BG/OBJ/3D/scene/blend/mosaic/brightness/present) | FFI `dust_gpu_*` only (base symbols; `dust_gpu_host_*` not yet exposed to Blood); no C link in `package.blood`; C `c/dust_gpu.c` built separately against `wgpu-native` v29; C-only host bridge `c/dust_gpu_host.c`/`c/dust_gpu_host.h` | `packages/desktop_gpu/build.sh`; C `c/test_dust_gpu.c` (310 core pixel-diff CPU checks); 49 host checks (30 positive + 19 rejection) via sibling `desktop_gpu_integration`; no `tests.blood` | Standalone, not linked into `desktop_ui` |
+| `desktop_gpu` | `dust_desktop_gpu` | Standalone C11 `wgpu-native` v29 headless 2D/3D renderer prototypes (tiles/BG/OBJ/3D/scene/blend/mosaic/brightness/present) | FFI declarations `dust_gpu_*` plus host shim `dust_gpu_host_create/destroy/present_rgba_u32/last_error`; Blood wrappers with pure source-slice guard; no C link in `package.blood`; C `c/dust_gpu.c` built separately against `wgpu-native` v29; host bridge `c/dust_gpu_host.c`/`c/dust_gpu_host.h` | `packages/desktop_gpu/build.sh`; `blood test desktop_gpu` (1 VM test); C `c/test_dust_gpu.c` (310 core pixel-diff CPU checks); 49 host checks (30 positive + 19 rejection) via sibling `desktop_gpu_integration` | Standalone, not linked into `desktop_ui` |
 | `desktop_gpu_integration` | *(no `package.blood`)* | Headless C gate: real DS frames via C ABI presented through `desktop_gpu` (5 homebrew ROMs, rotations/scales/formats/letterbox) | C `tests/test_gpu_integration.c`; `build.sh`; depends on `cabi`, `desktop_gpu`, `wgpu-native` v29 | `packages/desktop_gpu_integration/build.sh`; run by `tools/ci_checks.sh` when wgpu-native available | Standalone C harness; not a Blood package |
 
 ### Web and Android (F4)
@@ -241,14 +241,16 @@ platform and remain under their own licenses, with per-platform notes under
 
 ## Known inconsistencies / notes
 
-- Source `test` block counts verified at this update: `desktop_ui` **120**, `desktop_core`
-  **11**, `desktop_config` **32**, `desktop_cli` **37**, `desktop_saves` **37**, `desktop_console`
-  **13**, `desktop_log`
-  **23**, `desktop_hub` **97**, `desktop_debug` **36**, `desktop_presence` **15**,
-  `desktop_presence_ipc` **18**, `desktop_dialogs` **24**, `desktop_control` **51**,
-  `desktop_control_client_ipc` **11**. Workspace sources contain **926** `test` blocks (audit JSON
-  `blood_totals.tests` = 926; `desktop_ui` gained tests including soak), and the last complete verified
-  `blood test` run passed **926/926 tests** (`failed=0`, `skipped=0`, `refused=0`, `cached=327`);
+- Source `test` block counts verified at this update: `ds` **176**, `desktop_ui` **122**,
+  `desktop_hub` **101**, `desktop_core` **11**, `desktop_config` **32**, `desktop_cli` **37**,
+  `desktop_saves` **37**, `desktop_console` **13**, `desktop_log` **23**, `desktop_gpu` **1**,
+  `desktop_debug` **36**, `desktop_presence` **15**, `desktop_presence_ipc` **18**,
+  `desktop_dialogs` **24**, `desktop_control` **51**, `desktop_control_client_ipc` **11**.
+  Workspace sources contain **933** `test` blocks (audit JSON `blood_totals.tests` = 933;
+  `desktop_ui` gained console-slot tests, `desktop_hub` metadata/console/preview tests and
+  `desktop_gpu` its VM guard test), and the last complete verified `blood test` run passed
+  **933/933 tests** (listed/picked=933, executed=605, cached=328, `failed=0`, `skipped=0`,
+  `refused=0`);
   `blood check --all-errors` OK, `blood lint` 0 findings in touched/new migration packages
   (`desktop_*`, `wasm`, `android`/`platform`); full workspace has 232 pre-existing findings in
   legacy/untouched packages (`ds` 162, `ctr` 28, `nx` 26, legacy `desktop` 13, `bench-cli` 1,
@@ -327,24 +329,26 @@ platform and remain under their own licenses, with per-platform notes under
   `input_to_present_samples` vector/count (`input->present n` table column and diagnostics field)
   cover only the prefix; no warning is emitted above the cap. Use <= ~1 h at 60 Hz for a valid p99. A direct
   5 s run under Xvfb passed (~5001 ms, cadence ~86 % on Xvfb; release 7/7 hashes unchanged, 3D
-  `bc52c854...`); a real 1 s null-PCM soak (`DESKTOP_AUDIO_PCM=null`) passed with `--require-audio
-  --max-audio-underruns 0 --max-audio-latency-ms 50` (`audio_stats` `frames=0/4096`, 0 underruns,
-  latency <=50 ms; DS/32768 Hz reports `0/4096`, 3DS/32728 Hz reports `0/4091`, Switch/48000 Hz
-  reports `0/6000`; console sessions had `audio.enabled=true`); the proxy fields were also verified with tests and a short xdotool soak.
-  Sustained 15–30 min/hardware p99 at 59.8261 Hz is still pending with no long-run result yet;
-  bench mode via `--bench-frames` remains unpaced.
+  `bc52c854...`); a real 60 s null-PCM soak (`DESKTOP_AUDIO_PCM=null`) passed on DS/3DS/Switch with
+  `--require-audio --max-audio-underruns 0 --max-audio-latency-ms 50` (`audio_stats`: rates/rings
+  DS 32768/4096, 3DS 32728/4091, Switch 48000/6000; 0 underruns, latency 0 ms, wall p99 ~19–20 ms,
+  `input->present n`=0 without input; console sessions had `audio.enabled=true`; the earlier 1 s
+  run passed with `frames=0/4096`, latency <=50 ms); the proxy fields were also verified with tests
+  and a short xdotool soak. Sustained 15–30 min/hardware p99 at 59.8261 Hz is still pending with no
+  long-run result yet; bench mode via `--bench-frames` remains unpaced.
 - `experiments/blood-dust/README.md` keeps dated historical sections (2026-12-27/2026-12-28)
   mentioning `0.0.23`/`208` tests/`--opt z` (explicitly marked historical), while the current
   workspace is Blood `0.0.26` and current docs mention `--opt 3 --lto full`.
 - `android_jni` and `desktop_gpu_integration` are under `packages/*` and match
   `workspace.blood`'s `members: ["packages/*"]`, but have no `package.blood`; they are
   invoked only through their own shell scripts/harnesses.
-- `desktop_gpu` declares only base FFI symbols (`dust_gpu_*`) in `package.blood` but cannot link its
-  C library from the manifest (paths outside the package are rejected), so `build.sh` links it
-  separately and `desktop_ui` does not use it yet; its C-only host bridge
-  `c/dust_gpu_host.c`/`c/dust_gpu_host.h` is not yet exposed to Blood FFI and is exercised by the
-  sibling `desktop_gpu_integration` harness (49 host checks: 30 positive + 19 rejection), while
-  `desktop_gpu`'s C suite covers 310 core checks.
+- `desktop_gpu` declares base (`dust_gpu_*`) and host-shim (`dust_gpu_host_*`) FFI symbols in
+  `package.blood`, with Blood wrappers including the pure `host_src_slice_covers` guard (1 VM test),
+  but cannot link its C library from the manifest (paths outside the package are rejected), so
+  `build.sh` links it separately and `desktop_ui` does not use it yet; the C host bridge
+  `c/dust_gpu_host.c`/`c/dust_gpu_host.h` is exercised by the sibling `desktop_gpu_integration`
+  harness (49 host checks: 30 positive + 19 rejection), while `desktop_gpu`'s C suite covers 310
+  core checks.
 - `desktop_cli`, `desktop_control*`, and `desktop_gdb` are implemented/tested but not
   wired into the main `desktop_ui` app; several app hotkeys remain no-ops. `desktop_dialogs`
   and optional Discord presence are wired into `desktop_ui`.

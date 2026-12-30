@@ -1,0 +1,13 @@
+namespace dust_desktop_gpu
+
+test "host present source slice guard rejects short buffers" {
+    assert host_src_slice_covers(16u64, 4u32, 4u32)
+    assert host_src_slice_covers(17u64, 4u32, 4u32)
+    assert !host_src_slice_covers(15u64, 4u32, 4u32)
+    assert !host_src_slice_covers(0u64, 1u32, 1u32)
+    assert !host_src_slice_covers(16u64, 0xFFFF_FFFFu32, 2u32)
+    assert !host_src_slice_covers(16u64, 8193u32, 1u32)
+    // Zero dimensions are delegated to C: null buffers return -2, otherwise -3.
+    assert host_src_slice_covers(0u64, 0u32, 4u32)
+    assert host_src_slice_covers(0u64, 4u32, 0u32)
+}

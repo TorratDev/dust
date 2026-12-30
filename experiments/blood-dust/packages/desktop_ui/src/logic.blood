@@ -1243,6 +1243,55 @@ pub fn quick_save_exists(dir: str) -> bool needs { std.sys.Fs } {
     exists
 }
 
+/// Serializes the active CoreSession console into a generic save slot with preview.
+pub fn console_save_slot(
+    mut state: desktop_console_ui.ConsoleUiState,
+    dir: str,
+    slot_id: u32,
+    timestamp: u64,
+) -> Result<desktop_saves.SlotInfo, str> needs { std.sys.Fs } {
+    let state_bytes: Vec<u8> = state.session.save_state()
+    let title: str = state.session.rom_metadata().title
+    let rom_hash: u64 = state.session.rom_hash()
+    desktop_saves.save_state_slot_with_preview(
+        dir,
+        slot_id,
+        "",
+        state_bytes,
+        title,
+        rom_hash,
+        state.frames,
+        state.framebuffer,
+        timestamp,
+        SAVE_PREVIEW_MAX_DIM,
+    )
+}
+
+/// Loads a generic save slot into the active CoreSession console and restores its frame counter.
+pub fn console_load_slot(
+    mut state: desktop_console_ui.ConsoleUiState,
+    dir: str,
+    slot_id: u32,
+) -> Result<desktop_saves.SaveMetadata, str> needs { std.sys.Fs } {
+    match desktop_saves.load_slot(dir, slot_id) {
+        .Ok(env) => {
+            // Legacy metadata with rom_hash 0 stays accepted for backward compatibility.
+            let active_hash: u64 = state.session.rom_hash()
+            if env.meta.rom_hash != 0u64 && env.meta.rom_hash != active_hash {
+                return .Err("slot ${slot_id} belongs to a different ROM")
+            }
+            match state.session.load_state(env.state.view_of()) {
+                .Ok(()) => {
+                    state.frames = env.meta.frame
+                    .Ok(env.meta)
+                }
+                .Err(e) => .Err("failed to apply slot ${slot_id}: ${e}")
+            }
+        }
+        .Err(e) => .Err("failed to load slot ${slot_id}: ${e}")
+    }
+}
+
 pub fn volume_milli_for_percent(percent: u8) -> i32 {
     desktop_config.clamp_volume(percent).to_i32() * 10i32
 }
