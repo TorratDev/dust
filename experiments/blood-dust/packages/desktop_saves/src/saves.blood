@@ -1,7 +1,8 @@
 namespace desktop_saves
 
 // Savestate slot envelope and battery-save helpers for the desktop frontend.
-// Inner state bytes are the core's DSSV v8 blob from DsCore.save_state().
+// Inner state bytes are the core's savestate blob: DSSV v8 (DS) or D3DB/DNXB
+// (CTR/NX).
 
 pub const SAVE_ENVELOPE_MAGIC: u32 = 0x534C_5344u32 // "DSLS" little-endian
 pub const SAVE_ENVELOPE_VERSION: u32 = 1u32
@@ -16,6 +17,8 @@ pub const MAX_STATE_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 pub const MAX_PREVIEW_BYTES: u64 = 512u64 * 1024u64
 pub const MAX_PREVIEW_DIM: u32 = 512u32
 
+// Core writes use nonzero FNV-1a (0 maps to 1); imported/legacy metadata with
+// rom_hash 0 is still accepted.
 pub struct SaveMetadata {
     pub slot_id: u32
     pub name: str
@@ -107,8 +110,14 @@ pub fn audio_hash(core: dust_ds.DsCore) -> u64 {
     h
 }
 
+// Same nonzero convention as desktop_console.CoreSession.rom_hash (0 maps to 1)
+// so core and generic-session saves agree for the same ROM bytes.
+priv fn nonzero_rom_hash(h: u64) -> u64 {
+    if h == 0u64 { 1u64 } else { h }
+}
+
 pub fn rom_hash(core: dust_ds.DsCore) -> u64 {
-    dust_common.fnv1a_bytes(dust_common.fnv1a_init(), core.rom_bytes.view_of())
+    nonzero_rom_hash(dust_common.fnv1a_bytes(dust_common.fnv1a_init(), core.rom_bytes.view_of()))
 }
 
 pub fn state_hash(state: [u8]) -> u64 {
@@ -525,11 +534,14 @@ pub fn build_preview_thumbnail(fb: dust_common.FrameBuffer, max_dim: u32) -> Res
     .Ok(SavePreview { width: out_w, height: out_h, png: png })
 }
 
-pub fn save_core_slot_with_preview(
+pub fn save_state_slot_with_preview(
     dir: str,
     slot_id: u32,
     name: str,
-    core: dust_ds.DsCore,
+    move state: Vec<u8>,
+    title: str,
+    rom_hash: u64,
+    frame: u64,
     fb: dust_common.FrameBuffer,
     timestamp: u64,
     max_dim: u32,
@@ -545,30 +557,52 @@ pub fn save_core_slot_with_preview(
     let fb_hash: u64 = framebuffer_hash(fb)
     let preview: SavePreview = build_preview_thumbnail(fb, max_dim)?
     let out_preview: PreviewInfo = preview_info(preview)
-    let state: Vec<u8> = core.save_state()
     let state_len: u64 = state.len()
     let out_meta: SaveMetadata = SaveMetadata {
         slot_id: slot_id
         name: resolved_name.clone()
-        frame: core.frame_count
+        frame: frame
         timestamp: timestamp
-        rom_hash: rom_hash(core)
-        title: core.metadata.title.clone()
+        rom_hash: rom_hash
+        title: title.clone()
         state_len: state_len
         fb_hash: fb_hash
     }
     let meta: SaveMetadata = SaveMetadata {
         slot_id: slot_id
         name: resolved_name.clone()
-        frame: core.frame_count
+        frame: frame
         timestamp: timestamp
-        rom_hash: rom_hash(core)
-        title: core.metadata.title.clone()
+        rom_hash: rom_hash
+        title: title.clone()
         state_len: state_len
         fb_hash: fb_hash
     }
     save_slot(dir, SaveEnvelope { meta: meta, state: state, preview: .Some(preview) })?
     .Ok(SlotInfo { meta: out_meta, preview: .Some(out_preview) })
+}
+
+pub fn save_core_slot_with_preview(
+    dir: str,
+    slot_id: u32,
+    name: str,
+    core: dust_ds.DsCore,
+    fb: dust_common.FrameBuffer,
+    timestamp: u64,
+    max_dim: u32,
+) -> Result<SlotInfo, str> needs { std.sys.Fs } {
+    save_state_slot_with_preview(
+        dir,
+        slot_id,
+        name,
+        move core.save_state(),
+        core.metadata.title,
+        rom_hash(core),
+        core.frame_count,
+        fb,
+        timestamp,
+        max_dim,
+    )
 }
 
 priv fn decode_save_preview(preview: SavePreview) -> Result<desktop_png.PngImage, str> {

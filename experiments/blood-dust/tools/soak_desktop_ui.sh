@@ -26,6 +26,12 @@ MAX_INPUT_P99_MS=""
 SAW_MAX_INPUT_P99_MS=0
 MIN_CADENCE_PCT=""
 SAW_MIN_CADENCE_PCT=0
+REQUIRE_AUDIO=0
+MAX_AUDIO_UNDERRUNS=""
+SAW_MAX_AUDIO_UNDERRUNS=0
+MAX_AUDIO_LATENCY_MS=""
+SAW_MAX_AUDIO_LATENCY_MS=0
+SAW_NO_AUDIO=0
 RSS_GROWTH_WARN_MB=20
 EXTRA_ARGS=()
 
@@ -45,6 +51,9 @@ usage: tools/soak_desktop_ui.sh [options]
   --max-p99-ms MS          Fail if wall p99 exceeds MS (default: report only).
   --max-input-p99-ms MS    Fail if input-to-present p99 exceeds MS (default: report only).
   --min-cadence-pct PCT    Fail if target_cadence_pct is below PCT (default: report only).
+  --require-audio          Fail if audio_stats is empty/missing or malformed (audio not opened).
+  --max-audio-underruns N  Fail if audio underruns > N (soak mode only; requires audio).
+  --max-audio-latency-ms MS Fail if audio latency_ms > MS (integer; soak mode only; requires audio).
   -h, --help               Show this help.
 
 Always runs one headless baseline with the same ROM/frames and compares each
@@ -55,7 +64,12 @@ With --soak-seconds S, runs the real interactive loop for S seconds instead,
 skips the headless baseline/hash parity, parses DESKTOP_UI_SOAK and applies
 --max-p99-ms/--max-input-p99-ms/--min-cadence-pct to
 wall_p99_ns/input_to_present_p99_ns/cadence_pct. --headless cannot be combined
-with --soak-seconds, and --max-input-p99-ms requires --soak-seconds.
+with --soak-seconds, and --max-input-p99-ms requires --soak-seconds. Audio gate
+options (--require-audio/--max-audio-underruns/--max-audio-latency-ms) also
+require --soak-seconds and cannot be combined with --no-audio. They fail if
+audio_stats is empty/missing (audio not enabled/opened); empty audio_stats is
+valid only when no audio gate option is passed. --require-audio checks for
+non-empty, parseable audio_stats, not a positive queued frame count.
 EOF
 }
 
@@ -114,8 +128,39 @@ while [[ $# -gt 0 ]]; do
       SKIP_BUILD=1
       shift
       ;;
-    --no-audio|--no-gamepad)
+    --no-audio)
+      SAW_NO_AUDIO=1
       EXTRA_ARGS+=("$1")
+      shift
+      ;;
+    --no-gamepad)
+      EXTRA_ARGS+=("$1")
+      shift
+      ;;
+    --require-audio)
+      REQUIRE_AUDIO=1
+      shift
+      ;;
+    --max-audio-underruns)
+      [[ $# -ge 2 ]] || { echo "error: missing value for --max-audio-underruns" >&2; exit 1; }
+      MAX_AUDIO_UNDERRUNS="$2"
+      SAW_MAX_AUDIO_UNDERRUNS=1
+      shift 2
+      ;;
+    --max-audio-underruns=*)
+      MAX_AUDIO_UNDERRUNS="${1#--max-audio-underruns=}"
+      SAW_MAX_AUDIO_UNDERRUNS=1
+      shift
+      ;;
+    --max-audio-latency-ms)
+      [[ $# -ge 2 ]] || { echo "error: missing value for --max-audio-latency-ms" >&2; exit 1; }
+      MAX_AUDIO_LATENCY_MS="$2"
+      SAW_MAX_AUDIO_LATENCY_MS=1
+      shift 2
+      ;;
+    --max-audio-latency-ms=*)
+      MAX_AUDIO_LATENCY_MS="${1#--max-audio-latency-ms=}"
+      SAW_MAX_AUDIO_LATENCY_MS=1
       shift
       ;;
     --max-p99-ms)
@@ -209,6 +254,25 @@ fi
 if [[ "$SAW_MIN_CADENCE_PCT" -eq 1 || -n "$MIN_CADENCE_PCT" ]]; then
   if ! [[ "$MIN_CADENCE_PCT" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     echo "error: --min-cadence-pct must be a non-negative number (got '$MIN_CADENCE_PCT')" >&2
+    exit 1
+  fi
+fi
+if [[ "$SAW_MAX_AUDIO_UNDERRUNS" -eq 1 || "$SAW_MAX_AUDIO_LATENCY_MS" -eq 1 \
+  || "$REQUIRE_AUDIO" -eq 1 ]]; then
+  if [[ "$SOAK_MODE" -ne 1 ]]; then
+    echo "error: audio gates require --soak-seconds (bench mode has no audio_stats)" >&2
+    exit 1
+  fi
+  if [[ "$SAW_NO_AUDIO" -eq 1 ]]; then
+    echo "error: --no-audio cannot be combined with audio gates (--require-audio/--max-audio-underruns/--max-audio-latency-ms)" >&2
+    exit 1
+  fi
+  if [[ "$SAW_MAX_AUDIO_UNDERRUNS" -eq 1 ]] && ! [[ "$MAX_AUDIO_UNDERRUNS" =~ ^[0-9]+$ ]]; then
+    echo "error: --max-audio-underruns must be a non-negative integer (got '$MAX_AUDIO_UNDERRUNS')" >&2
+    exit 1
+  fi
+  if [[ "$SAW_MAX_AUDIO_LATENCY_MS" -eq 1 ]] && ! [[ "$MAX_AUDIO_LATENCY_MS" =~ ^[0-9]+$ ]]; then
+    echo "error: --max-audio-latency-ms must be a non-negative integer (got '$MAX_AUDIO_LATENCY_MS')" >&2
     exit 1
   fi
 fi
@@ -375,10 +439,54 @@ fps_from_wall_ms() {
   LC_ALL=C awk -v w="$1" 'BEGIN { if ((w + 0) > 0) printf "%.2f", 1000.0 / (w + 0); else printf "0.00" }'
 }
 
+parse_audio_stats() {
+  local raw="$1"
+  local tok key val
+  local -a tokens=()
+  A=()
+  AUDIO_PARSE_ERROR=""
+  [[ -n "$raw" ]] || return 0
+  read -r -a tokens <<< "$raw" || { AUDIO_PARSE_ERROR="malformed audio_stats"; return 1; }
+  [[ ${#tokens[@]} -gt 0 ]] || { AUDIO_PARSE_ERROR="audio_stats has no fields"; return 1; }
+  for tok in "${tokens[@]}"; do
+    if [[ "$tok" != *=* ]]; then
+      AUDIO_PARSE_ERROR="malformed token '$tok' in audio_stats"
+      return 1
+    fi
+    key="${tok%%=*}"
+    val="${tok#*=}"
+    if [[ -z "$key" || -z "$val" ]]; then
+      AUDIO_PARSE_ERROR="empty key or value in audio_stats token '$tok'"
+      return 1
+    fi
+    case "$key" in
+      frames)
+        [[ "$val" =~ ^[0-9]+/[0-9]+$ ]] || { AUDIO_PARSE_ERROR="invalid frames '$val' (expected N/M)"; return 1; }
+        ;;
+      underruns|overflows|dropped|latency_ms|rate)
+        [[ "$val" =~ ^[0-9]+$ ]] || { AUDIO_PARSE_ERROR="invalid $key '$val' (expected non-negative integer)"; return 1; }
+        ;;
+      volume_milli|drift_ppm)
+        [[ "$val" =~ ^-?[0-9]+$ ]] || { AUDIO_PARSE_ERROR="invalid $key '$val' (expected integer)"; return 1; }
+        ;;
+      muted|paused|fast_forward)
+        [[ "$val" =~ ^[01]$ ]] || { AUDIO_PARSE_ERROR="invalid $key '$val' (expected 0 or 1)"; return 1; }
+        ;;
+      *)
+        AUDIO_PARSE_ERROR="unknown field '$key' in audio_stats"
+        return 1
+        ;;
+    esac
+    A["$key"]="$val"
+  done
+  return 0
+}
+
 parse_soak_line() {
   local out_file="$1"
   local line tok clean rest
   local -a tokens=()
+  SOAK_PARSE_ERROR=""
   line="$(grep '^DESKTOP_UI_SOAK ' "$out_file" | tail -n 1 || true)"
   [[ -n "$line" ]] || return 1
   [[ "$line" == *' audio_stats="'*'"' ]] || return 1
@@ -427,6 +535,10 @@ parse_soak_line() {
     [[ "${SOAK[input_to_present_p50_ns]}" =~ ^[0-9]+$ ]] || return 1
     [[ "${SOAK[input_to_present_p99_ns]}" =~ ^[0-9]+$ ]] || return 1
   fi
+  if ! parse_audio_stats "${SOAK[audio_stats]}"; then
+    SOAK_PARSE_ERROR="$AUDIO_PARSE_ERROR"
+    return 1
+  fi
   LAST_SOAK_LINE="$line"
   return 0
 }
@@ -460,8 +572,10 @@ run_soak_ui() {
 }
 
 if [[ "$SOAK_MODE" -eq 1 ]]; then
-  declare -A SOAK=()
+  declare -A SOAK=() A=()
   LAST_SOAK_LINE=""
+  AUDIO_PARSE_ERROR=""
+  SOAK_PARSE_ERROR=""
   declare -a S_BACKEND=() S_FRAMES=() S_DURATION=() S_WALL=() S_WALL_P50=() S_WALL_P99=() \
     S_FPS_P50=() S_FPS_P99=() S_FPS_MEAN=() S_CADENCE=() S_ON_TARGET=() S_DROPPED=() \
     S_PRESENT_P50=() S_PRESENT_P99=() S_INPUT_SAMPLES=() S_INPUT_P50=() \
@@ -487,7 +601,7 @@ if [[ "$SOAK_MODE" -eq 1 ]]; then
       continue
     fi
     if ! parse_soak_line "$out_file"; then
-      FAIL_REASONS+=("run $i: no complete DESKTOP_UI_SOAK line")
+      FAIL_REASONS+=("run $i: no complete DESKTOP_UI_SOAK line${SOAK_PARSE_ERROR:+ ($SOAK_PARSE_ERROR)}")
       S_BACKEND+=("-"); S_FRAMES+=("-"); S_DURATION+=("-"); S_WALL+=("-")
       S_WALL_P50+=("-"); S_WALL_P99+=("-"); S_FPS_P50+=("-"); S_FPS_P99+=("-")
       S_FPS_MEAN+=("-"); S_CADENCE+=("-"); S_ON_TARGET+=("-"); S_DROPPED+=("-")
@@ -520,6 +634,7 @@ if [[ "$SOAK_MODE" -eq 1 ]]; then
       input_p99="$(ns_to_ms "${SOAK[input_to_present_p99_ns]:-0}")"
     fi
     audio="${SOAK[audio_stats]-?}"
+    audio_raw="$audio"
     rss_kb="$(read_rss_kb "$time_file" || true)"
     rss_mb="-"
     if [[ -n "$rss_kb" ]]; then rss_mb="$(kb_to_mb "$rss_kb")"; fi
@@ -550,6 +665,27 @@ if [[ "$SOAK_MODE" -eq 1 ]]; then
         FAIL_REASONS+=("run $i: input_to_present_p99_ns missing (required by --max-input-p99-ms)")
       elif awk -v ns="${SOAK[input_to_present_p99_ns]}" -v t="$MAX_INPUT_P99_MS" 'BEGIN { exit !((ns + 0) > (t + 0) * 1000000.0) }'; then
         FAIL_REASONS+=("run $i: input-to-present p99 ${input_p99} ms > ${MAX_INPUT_P99_MS} ms")
+      fi
+    fi
+    if [[ "$REQUIRE_AUDIO" -eq 1 || "$SAW_MAX_AUDIO_UNDERRUNS" -eq 1 \
+      || "$SAW_MAX_AUDIO_LATENCY_MS" -eq 1 ]]; then
+      if [[ -z "$audio_raw" ]]; then
+        FAIL_REASONS+=("run $i: audio_stats missing or empty (audio not enabled/opened; required by audio gate)")
+      else
+        if [[ "$SAW_MAX_AUDIO_UNDERRUNS" -eq 1 ]]; then
+          if [[ -z "${A[underruns]:-}" ]]; then
+            FAIL_REASONS+=("run $i: audio_stats missing underruns (required by --max-audio-underruns)")
+          elif awk -v u="${A[underruns]}" -v m="$MAX_AUDIO_UNDERRUNS" 'BEGIN { exit !((u + 0) > (m + 0)) }'; then
+            FAIL_REASONS+=("run $i: audio underruns ${A[underruns]} > ${MAX_AUDIO_UNDERRUNS}")
+          fi
+        fi
+        if [[ "$SAW_MAX_AUDIO_LATENCY_MS" -eq 1 ]]; then
+          if [[ -z "${A[latency_ms]:-}" ]]; then
+            FAIL_REASONS+=("run $i: audio_stats missing latency_ms (required by --max-audio-latency-ms)")
+          elif awk -v l="${A[latency_ms]}" -v m="$MAX_AUDIO_LATENCY_MS" 'BEGIN { exit !((l + 0) > (m + 0)) }'; then
+            FAIL_REASONS+=("run $i: audio latency ${A[latency_ms]} ms > ${MAX_AUDIO_LATENCY_MS} ms")
+          fi
+        fi
       fi
     fi
 

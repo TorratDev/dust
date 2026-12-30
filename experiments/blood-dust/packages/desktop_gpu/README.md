@@ -64,8 +64,26 @@ It is **headless/offscreen only** and is **not linked into `desktop_ui`** yet.
   apply and optional scene post-pass),
   offscreen render targets, and `CopyTextureToBuffer` + `MapRead` readback.
   Nearest filtering + clamped/wrapped UVs; no sRGB conversion.
+- `c/dust_gpu_host.h` / `c/dust_gpu_host.c` — thin C host bridge prepared for future
+  Blood FFI (not yet exposed to Blood: `package.blood`/`src/lib.blood` declare only
+  the base `dust_gpu_*` symbols, no `dust_gpu_host_*`; currently exercised only by
+  the sibling `desktop_gpu_integration` harness/tests (49 host-shim checks: 30
+  positive + 19 rejection), while the default `desktop_gpu` C suite focuses on
+  the 310 core GPU PASS checks and does not call `dust_gpu_host_*`):
+  wraps a `dust_gpu` context handle (own magic and last-error string), exposes
+  `dust_gpu_host_present_rgba_u32` for packed u32 framebuffers (`0xAABBGGRR`
+  LE == RGBA8), validates pointers, nonzero dimensions within
+  `DUST_GPU_MAX_IMAGE_DIM` (8192) / `DUST_GPU_MAX_IMAGE_BYTES` (128 MiB),
+  destination capacity, rotation/scale and rotated/scaled target fit, then
+  delegates to `dust_gpu_present_framebuffer`. Validation failures update
+  `dust_gpu_host_last_error`. Little-endian is enforced at compile time when
+  endian macros are defined, with a runtime check fallback.
 - `c/test_dust_gpu.c` — standalone C test covering:
   - RGBA8/BGRA8 fullscreen quad formats and non-integer `2x2 -> 5x3` coverage;
+  - direct `dust_gpu_present_framebuffer` / `render_fullscreen_quad` invalid
+    input rejections (invalid handle, null buffers, short destination, zero
+    dst dimensions, overflowing `0x80000000` dimensions, huge scale) without
+    aborting;
   - 256x384 DS framebuffer presentation at 1x and 2x, rotations
     90/180/270 (clockwise), centered letterboxing, RGBA8/BGRA8 source/target,
     and invalid scale/fit/rotation rejection, all pixel-exact;
@@ -224,8 +242,10 @@ It is **headless/offscreen only** and is **not linked into `desktop_ui`** yet.
   `dust_gpu_render_scene_ex4_ffi`, adding the 3D `cull_mode`), and
   `apply_brightness` (via `dust_gpu_apply_brightness`).
 - `package.blood` — FFI symbol declarations for the Blood package.
-- `build.sh` — compiles and runs the C spike/test with clang/cc; `--lib`
-  builds the static `libdust_gpu.a` packaging target.
+- `build.sh` — compiles and runs the C spike/test (the host bridge is compiled and
+  linked but only exercised by the `desktop_gpu_integration` harness);
+  `--lib` builds the static `libdust_gpu.a` packaging target (`dust_gpu.o` +
+  `dust_gpu_host.o`).
 
 ## Build and test
 
@@ -237,7 +257,7 @@ packages/desktop_gpu/build.sh
 WGPU_NATIVE_PREFIX=/path/to/wgpu-native packages/desktop_gpu/build.sh
 
 # Build the static C library packaging target (build/libdust_gpu.a,
-# build/include/dust_gpu.h, build/dust_gpu.pc):
+# build/include/dust_gpu.h, build/include/dust_gpu_host.h, build/dust_gpu.pc):
 packages/desktop_gpu/build.sh --lib
 # or: BUILD_LIB=1 packages/desktop_gpu/build.sh
 
@@ -247,11 +267,15 @@ $B check packages/desktop_gpu
 
 ### Static library packaging (`--lib`)
 
-`build.sh --lib` compiles `c/dust_gpu.c` with `-O2 -fPIC` and archives only
-`dust_gpu.o` into `build/libdust_gpu.a` (no wgpu-native objects are included;
-it self-checks archive members and defined symbols). It also stages the
-standalone public header at `build/include/dust_gpu.h` (same as `c/dust_gpu.h`,
-which only needs `<stddef.h>`/`<stdint.h>`) and writes `build/dust_gpu.pc`.
+`build.sh --lib` compiles `c/dust_gpu.c` and `c/dust_gpu_host.c` with
+`-O2 -fPIC` and archives exactly `dust_gpu.o` and `dust_gpu_host.o` into
+`build/libdust_gpu.a` (no wgpu-native objects are included; it self-checks the
+exact archive members, required `dust_gpu`/`dust_gpu_host` symbols, and rejects
+any defined symbol containing `wgpu`/`WGPU` across nm symbol types including
+weak/common). It also stages the standalone public headers at
+`build/include/dust_gpu.h` and `build/include/dust_gpu_host.h` (`dust_gpu.h`
+only needs `<stddef.h>`/`<stdint.h>`; `dust_gpu_host.h` includes it) and writes
+`build/dust_gpu.pc`.
 
 Consumers can compile against the installed header and link the archive plus
 wgpu-native and system libs (examples below run from this package directory):
@@ -299,7 +323,7 @@ clang -std=c11 -O2 -Wall -Wextra -Werror \
 The C test prints PASS lines for each tilemap case followed by:
 
 ```
-dust_gpu C test OK: fullscreen RGBA8/BGRA8, 256x384 presentation (1x/2x, rotation 90/180/270, letterbox), alpha-blended tile scene, DS tilemap background pixel-diff gate (4bpp/8bpp, banks, flips, scroll/wrap, backdrop), DS affine BG tilemap pixel-diff gate (identity/scroll, 2x/0.5x scale, 90/180/270 rotation, arbitrary fixed-point angle, fractional ref, wrap/clamp, 4bpp/8bpp, banks/flips, transparency/backdrop, RGBA8/BGRA8), 3D triangle pipeline pixel-diff gate (solid quad/triangle, nearest texture, depth test both orders, alpha blend, perspective trapezoid, RGBA8/BGRA8), 3D paletted texture pixel-diff gate (4bpp/8bpp, palette banks, nibble order, hflip/negative UV, wrap/clamp, index0 transparency, vertex color modulation, blend, depth both orders, perspective, 256x192/256x384, RGBA8/BGRA8), 3D linear fog pixel-diff gate (solid/textured/paletted, BGR555 colors, alpha/depth range clamping, depth+blend, interpolated depth, 256x192/256x384, RGBA8/BGRA8, invalid inputs), 3D edge marking pixel-diff gate (single triangle/quad silhouettes, overlapping triangles/quads with different IDs, same-ID seams, depth threshold, alpha/coverage blending, textured/paletted paths, blend, 256x192/256x384, RGBA8/BGRA8, invalid inputs), and DS OBJ sprite pixel-diff gate (8x8..64x64, 4bpp/8bpp, banks, flips, transparency, overlap order, edge clipping/offscreen skip, BG+OBJ composite with backdrop), and multi-layer scene compositor pixel-diff gate (BG/3D/OBJ layer orders BG_3D_OBJ / 3D_BG_OBJ / BG_OBJ_3D, tilemap+affine BG, opaque/blended/textured 3D, BG+3D, 3D+OBJ, full scene, affine OBJ layer across layer orders/rotations/angles, 4bpp/8bpp banks, transparency/backdrop, 256x192/256x384, RGBA8/BGRA8, priority/semi OBJ in all layer orders/affine BG/FFI, fog/edge/fog+edge combos, extended FFI, invalid inputs), and DS master brightness post-process pixel-diff gate (none/EVY 0/1/8/16 increase/decrease, black/white/saturated colors, alpha preservation, in-place, 256x192/256x384, RGBA8/BGRA8, scene compositing + brightness, invalid inputs) verified
+dust_gpu C test OK: fullscreen RGBA8/BGRA8, 256x384 presentation (1x/2x, rotation 90/180/270, letterbox), alpha-blended tile scene, DS tilemap background pixel-diff gate (4bpp/8bpp, banks, flips, scroll/wrap, backdrop), DS affine BG tilemap pixel-diff gate (identity/scroll, 2x/0.5x scale, 90/180/270 rotation, arbitrary fixed-point angle, fractional ref, wrap/clamp, 4bpp/8bpp, banks/flips, transparency/backdrop, RGBA8/BGRA8), 3D triangle pipeline pixel-diff gate (solid quad/triangle, nearest texture, depth test both orders, alpha blend, perspective trapezoid, RGBA8/BGRA8), 3D paletted texture pixel-diff gate (4bpp/8bpp, palette banks, nibble order, hflip/negative UV, wrap/clamp, index0 transparency, vertex color modulation, blend, depth both orders, perspective, 256x192/256x384, RGBA8/BGRA8), 3D face-culling pixel-diff gate (none/back/front, clip-CCW/CW winding, solid/textured/paletted, depth/blend, 256x192/256x384, RGBA8/BGRA8, scene ex4, invalid enums), 3D linear fog pixel-diff gate (solid/textured/paletted, BGR555 colors, alpha/depth range clamping, depth+blend, interpolated depth, 256x192/256x384, RGBA8/BGRA8, invalid inputs), 3D edge marking pixel-diff gate (single triangle/quad silhouettes, overlapping triangles/quads with different IDs, same-ID seams, depth threshold, alpha/coverage blending, textured/paletted paths, blend, 256x192/256x384, RGBA8/BGRA8, invalid inputs), and DS OBJ sprite pixel-diff gate (8x8..64x64, 4bpp/8bpp, banks, flips, transparency, overlap order, edge clipping/offscreen skip, BG+OBJ composite with backdrop), DS affine OBJ sprite pixel-diff gate (identity/translation, 2x/0.5x scale, double-size, 90/180/270 rotation, 30deg arbitrary matrix, hflip/vflip+matrix, clip box, edge clipping/offscreen skip, overlap order, 4bpp/8bpp banks, transparency/backdrop, 256x192/256x384, RGBA8/BGRA8, BG+affine OBJ composite, invalid inputs), DS OBJ priority/semi-transparent pixel-diff gate (behind/above BG, checkerboard BG transparency, semi over backdrop/BG/sprites, affine combos, 4/8bpp, 256x192/256x384, RGBA8/BGRA8, invalid priority/semi fields), and multi-layer scene compositor pixel-diff gate (BG/3D/OBJ layer orders BG_3D_OBJ / 3D_BG_OBJ / BG_OBJ_3D, tilemap+affine BG, opaque/blended/textured/paletted 3D, scene 3D fog and edge marking incl. fog+edge, BG+3D, 3D+OBJ, full scene, affine OBJ layer across layer orders/rotations/angles, 4bpp/8bpp banks, transparency/backdrop, 256x192/256x384, RGBA8/BGRA8, priority/semi OBJ in all layer orders/affine BG/FFI, fog/edge/fog+edge combos, extended FFI, invalid inputs), and DS master brightness post-process pixel-diff gate (none/EVY 0/1/8/16 increase/decrease, black/white/saturated colors, alpha preservation, in-place, 256x192/256x384, RGBA8/BGRA8, scene compositing + brightness, invalid inputs), and DS EVA/EVB scene layer blend pixel-diff gate (0/16, 8/8, 6/10, 16/0, 0/16, 0/0, 16/16 clamp, BG over backdrop, OBJ over BG/3D/backdrop, 4/8bpp, affine BG/OBJ, transparent index0, semi force-alpha, 256x192/256x384, RGBA8/BGRA8, ex2 FFI, invalid EVA/EVB/flags), and DS-style 2D mosaic pixel-diff gate (BG tilemap/affine and OBJ/affine OBJ 2/4/8 block sizes, disabled 0/1, offscreen/clip, 4/8bpp, 256x192/256x384, RGBA8/BGRA8, combined priority/semi/blend, ex3 FFI, invalid >16 sizes) verified
 ```
 (with priority/semi-transparent OBJ coverage in standalone/affine/BG+OBJ/scene
 gates and the extended FFI bridge).
@@ -538,6 +562,31 @@ content dimensions. The destination target is cleared to opaque black and the
 integer-scaled content is centered, so 1x into 256x384 is pixel-exact and 2x
 into 512x768 duplicates each source pixel into a 2x2 block. Scale/fit/rotation
 errors return negative codes via `dust_gpu_last_error`.
+
+### Host shim
+
+`dust_gpu_host_present_rgba_u32` is the pointer-based C host entry point
+prepared for future Blood FFI (`dust_gpu_host_create/destroy`,
+`dust_gpu_host_last_error`). It is not yet exposed to Blood: `src/lib.blood` and
+`package.blood` declare only the base `dust_gpu_*` symbols, so currently only
+the sibling `desktop_gpu_integration` harness/tests
+(`packages/desktop_gpu_integration/tests/test_gpu_integration.c`, 49 host-shim
+checks: 30 positive + 19 rejection) call it; the default `desktop_gpu` C suite
+focuses on the 310 core GPU PASS checks and never calls `dust_gpu_host_*`. Host handles
+are opaque wrappers around a `dust_gpu` context with their own error string;
+validation failures update `dust_gpu_host_last_error` (for example
+`invalid GPU handle`, `null source buffer`, `zero destination dimension`,
+`source dimensions too large`, `destination buffer too small`, `invalid
+rotation or scale`, `scaled framebuffer does not fit destination target`) and
+return negative codes (`-1` invalid handle, `-2` null buffer, `-3`
+dimension/size, `-5` buffer too small/overflow, `-6` rotation/scale/fit).
+`DUST_GPU_MAX_IMAGE_DIM` (8192) and `DUST_GPU_MAX_IMAGE_BYTES` (128 MiB) are
+enforced by the host shim and by direct image APIs such as
+`dust_gpu_present_framebuffer`, `dust_gpu_render_fullscreen_quad` and the
+other image entry points; oversized dimensions are rejected before any size
+multiplication or wgpu call (including `bytesPerRow`/readback calculations).
+The host shim takes no source byte length, so callers must supply
+`src_w * src_h` packed u32 pixels.
 
 Tile destination/source rectangles must be inside the target/atlas. The
 fragment output is blended with `SrcAlpha/OneMinusSrcAlpha` (alpha:

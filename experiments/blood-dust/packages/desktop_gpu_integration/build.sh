@@ -65,7 +65,7 @@ fi
 mkdir -p "$OUT"
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
     -I"$GPU_DIR/c" -I"$TARGET" -I"$WGPU_PREFIX/include" \
-    "$GPU_DIR/c/dust_gpu.c" \
+    "$GPU_DIR/c/dust_gpu.c" "$GPU_DIR/c/dust_gpu_host.c" \
     "$DIR/tests/test_gpu_integration.c" \
     "$LIB" -Wl,-rpath,"$(dirname "$LIB")" \
     "$WGPU_PREFIX/lib/libwgpu_native.a" \

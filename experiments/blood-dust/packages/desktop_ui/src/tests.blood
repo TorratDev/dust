@@ -1859,6 +1859,41 @@ test "desktop ui console frame steps apply deterministic input and canvas size" 
     assert img.width == 400u32 && img.height == 480u32
 }
 
+test "desktop ui console audio rate and adjust mapping cover ds ctr and nx" {
+    let kinds: [desktop_console.ConsoleKind; 3] = [.Ds, .Ctr, .Nx]
+    let rates: [u32; 3] = [32_768u32, 32_728u32, 48_000u32]
+    for i in 0u64..kinds.len() {
+        let .Some(state) = synthetic_console_state(kinds[i]) else { assert false; return }
+        assert console_audio_sample_rate(state.session) == rates[i]
+        assert console_audio_adjust_ds(state.kind) == (kinds[i] == .Ds)
+    }
+}
+
+test "desktop ui loaded runtime keyboard overrides apply to console bindings" {
+    provide { std.sys.MemFs } {
+        let cfg: desktop_config.Config = desktop_config.Config.default()
+        cfg.input.keyboard.insert("a", "k")
+        match save_config_file("/console-input/dust.json", cfg) {
+            .Ok(()) => {}
+            .Err(_) => { assert false; return }
+        }
+        let runtime: RuntimeConfig = load_runtime_config("/console-input/dust.json")
+        assert runtime.loaded_from_file && runtime.note.len() == 0u64
+        let setup: InputSetup = build_input_bindings(runtime.config)
+        assert setup.note.len() == 0u64
+        let router: desktop_input.InputRouter = desktop_input.InputRouter.new(setup.table)
+        let pad: desktop_input.GamepadInput = desktop_input.GamepadInput.default()
+        let kb: desktop_input.RawKeyboard = desktop_input.RawKeyboard.new()
+        let _ = apply_host_key_down(mut kb, ui.KeyIn.Char { ch: 120u32 }, 0u32)
+        assert router.poll(kb, pad).input.buttons == 0u32
+        let _ = apply_host_key_up(mut kb, ui.KeyIn.Char { ch: 120u32 }, 0u32)
+        let _ = router.poll(kb, pad)
+        let _ = apply_host_key_down(mut kb, ui.KeyIn.Char { ch: 107u32 }, 0u32)
+        assert router.poll(kb, pad).input.buttons == dust_common.BTN_A
+        std.sys.Fs.remove_tree("/console-input")?
+    }
+}
+
 priv fn diag_env_map(pairs: [str]) -> std.Map<str, str> {
     let m: std.Map<str, str> = std.Map.new()
     let i: u64 = 0u64

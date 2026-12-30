@@ -360,6 +360,41 @@ static int test_present(dust_gpu_handle gpu) {
         fprintf(stderr, "FAIL: present accepted invalid rotation\n");
         failed = 1;
     }
+    if (dust_gpu_present_framebuffer(
+            0u, src, (size_t)DS_W * DS_H * 4u, DS_W, DS_H, DUST_GPU_PIXEL_RGBA8,
+            0u, 1u, tiny_out, sizeof(tiny_out), 256u, 384u, DUST_GPU_PIXEL_RGBA8) >= 0 ||
+        dust_gpu_present_framebuffer(
+            gpu, NULL, (size_t)DS_W * DS_H * 4u, DS_W, DS_H, DUST_GPU_PIXEL_RGBA8,
+            0u, 1u, tiny_out, sizeof(tiny_out), 256u, 384u, DUST_GPU_PIXEL_RGBA8) >= 0 ||
+        dust_gpu_present_framebuffer(
+            gpu, src, (size_t)DS_W * DS_H * 4u, DS_W, DS_H, DUST_GPU_PIXEL_RGBA8,
+            0u, 1u, NULL, sizeof(tiny_out), 256u, 384u, DUST_GPU_PIXEL_RGBA8) >= 0 ||
+        dust_gpu_present_framebuffer(
+            gpu, src, (size_t)DS_W * DS_H * 4u, DS_W, DS_H, DUST_GPU_PIXEL_RGBA8,
+            0u, 1u, tiny_out, sizeof(tiny_out) - 1u, 256u, 384u, DUST_GPU_PIXEL_RGBA8) >= 0 ||
+        dust_gpu_present_framebuffer(
+            gpu, src, 0u, 0x80000000u, 0x80000000u, DUST_GPU_PIXEL_RGBA8,
+            0u, 1u, tiny_out, sizeof(tiny_out), 4u, 4u, DUST_GPU_PIXEL_RGBA8) >= 0 ||
+        dust_gpu_present_framebuffer(
+            gpu, src, (size_t)DS_W * DS_H * 4u, DS_W, DS_H, DUST_GPU_PIXEL_RGBA8,
+            0u, 1u, tiny_out, 0u, 0x80000000u, 0x80000000u,
+            DUST_GPU_PIXEL_RGBA8) >= 0 ||
+        dust_gpu_present_framebuffer(
+            gpu, src, (size_t)DS_W * DS_H * 4u, DS_W, DS_H, DUST_GPU_PIXEL_RGBA8,
+            0u, 1u, tiny_out, sizeof(tiny_out), 256u, 0u, DUST_GPU_PIXEL_RGBA8) >= 0 ||
+        dust_gpu_present_framebuffer(
+            gpu, src, (size_t)DS_W * DS_H * 4u, DS_W, DS_H, DUST_GPU_PIXEL_RGBA8,
+            0u, 0xFFFFFFFFu, tiny_out, sizeof(tiny_out), 256u, 384u,
+            DUST_GPU_PIXEL_RGBA8) >= 0 ||
+        dust_gpu_render_fullscreen_quad(
+            gpu, src, 0u, 0x80000000u, 0x80000000u, DUST_GPU_PIXEL_RGBA8,
+            tiny_out, sizeof(tiny_out), 4u, 4u, DUST_GPU_PIXEL_RGBA8) >= 0 ||
+        dust_gpu_render_fullscreen_quad(
+            gpu, src, (size_t)DS_W * DS_H * 4u, DS_W, DS_H, DUST_GPU_PIXEL_RGBA8,
+            tiny_out, 0u, 0x80000000u, 0x80000000u, DUST_GPU_PIXEL_RGBA8) >= 0) {
+        fprintf(stderr, "FAIL: oversized/null/short present or quad input accepted\n");
+        failed = 1;
+    }
     free(src);
     return failed;
 }

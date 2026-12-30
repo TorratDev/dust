@@ -81,15 +81,110 @@ if [[ "$QUICK" -eq 1 ]]; then
   fi
 fi
 
+canonicalize_path() {
+  local path="$1" out dir base physical target link cur count
+  [[ -n "$path" ]] || return 1
+  if out="$(readlink -f -- "$path" 2>/dev/null)" && [[ -n "$out" ]]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  if command -v realpath >/dev/null 2>&1; then
+    if out="$(realpath -- "$path" 2>/dev/null)" && [[ -n "$out" ]]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    if out="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$path" 2>/dev/null)" && [[ -n "$out" ]]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  # Portable fallback: physical parent dirs plus symlink-chain resolution.
+  case "$path" in
+    /*) cur="$path" ;;
+    *) cur="$PWD/$path" ;;
+  esac
+  while [[ "$cur" == */ && "$cur" != "/" ]]; do
+    cur="${cur%/}"
+  done
+  [[ -n "$cur" ]] || cur="/"
+  count=0
+  while [[ "$count" -lt 40 ]]; do
+    count=$((count + 1))
+    if [[ "$cur" == "/" ]]; then
+      printf '/\n'
+      return 0
+    fi
+    dir="$(dirname -- "$cur")" || return 1
+    base="$(basename -- "$cur")" || return 1
+    if [[ "$base" == "." ]]; then
+      cur="$dir"
+      while [[ "$cur" == */ && "$cur" != "/" ]]; do
+        cur="${cur%/}"
+      done
+      continue
+    fi
+    if ! physical="$(cd -P -- "$dir" 2>/dev/null && pwd -P)"; then
+      return 1
+    fi
+    [[ -n "$physical" ]] || physical="/"
+    if [[ "$base" == ".." ]]; then
+      if [[ "$physical" == "/" ]]; then
+        cur="/"
+      else
+        cur="$(dirname -- "$physical")" || return 1
+      fi
+      continue
+    fi
+    if [[ "$physical" == "/" ]]; then
+      cur="/$base"
+    else
+      cur="$physical/$base"
+    fi
+    if [[ -L "$cur" ]]; then
+      target=""
+      if command -v readlink >/dev/null 2>&1; then
+        target="$(readlink "$cur" 2>/dev/null)" || target=""
+      fi
+      if [[ -z "$target" ]]; then
+        link="$(ls -ld "$cur" 2>/dev/null)" || link=""
+        case "$link" in
+          l*' -> '*) target="${link##* -> }" ;;
+        esac
+      fi
+      [[ -n "$target" ]] || return 1
+      case "$target" in
+        /*) cur="$target" ;;
+        *) cur="$physical/$target" ;;
+      esac
+      while [[ "$cur" == */ && "$cur" != "/" ]]; do
+        cur="${cur%/}"
+      done
+      continue
+    fi
+    printf '%s\n' "$cur"
+    return 0
+  done
+  return 1
+}
+
+LOCAL_BLOOD_026="/tmp/opencode/bloodtc/.toolchain/0.0.26/blood"
+LOCAL_STD_STORE_026="/tmp/opencode/bloodtc/.toolchain/0.0.26/std-store"
+LOCAL_BLOOD_026_CANON="$(canonicalize_path "$LOCAL_BLOOD_026" 2>/dev/null || true)"
+[[ -n "$LOCAL_BLOOD_026_CANON" ]] || LOCAL_BLOOD_026_CANON="$LOCAL_BLOOD_026"
+LOCAL_STD_STORE_026_CANON="$(canonicalize_path "$LOCAL_STD_STORE_026" 2>/dev/null || true)"
+[[ -n "$LOCAL_STD_STORE_026_CANON" ]] || LOCAL_STD_STORE_026_CANON="$LOCAL_STD_STORE_026"
+
 BLOOD_026=""
 FOUND_BLOOD_VERSIONS=()
 for candidate in \
   "${BLOOD_026_BIN:-}" \
   "$(command -v blood 2>/dev/null || true)" \
-  /tmp/opencode/bloodtc/.toolchain/0.0.26/blood \
-  "$HOME/.blood/bin/blood"; do
+  "$LOCAL_BLOOD_026" \
+  "${HOME:-}/.blood/bin/blood"; do
   [[ -n "$candidate" && -x "$candidate" ]] || continue
-  candidate="$(readlink -f -- "$candidate" 2>/dev/null || true)"
+  candidate="$(canonicalize_path "$candidate")" || continue
   [[ -n "$candidate" && -x "$candidate" ]] || continue
   version="$("$candidate" --version 2>&1 | head -n 1 || true)"
   if [[ "$version" =~ ^blood[[:space:]]+0\.0\.26([[:space:]]|$) ]]; then
@@ -108,8 +203,8 @@ if [[ -z "$BLOOD_026" ]]; then
   fi
   exit 1
 fi
-if [[ "$BLOOD_026" == /tmp/opencode/bloodtc/.toolchain/0.0.26/blood ]]; then
-  export BLOOD_STD_STORE="${BLOOD_STD_STORE:-/tmp/opencode/bloodtc/.toolchain/0.0.26/std-store}"
+if [[ "$BLOOD_026" == "$LOCAL_BLOOD_026_CANON" ]]; then
+  export BLOOD_STD_STORE="${BLOOD_STD_STORE:-$LOCAL_STD_STORE_026_CANON}"
 fi
 export PATH="$(dirname "$BLOOD_026"):$PATH"
 export BLOOD_026_BIN="$BLOOD_026"

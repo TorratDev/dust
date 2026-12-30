@@ -10,6 +10,12 @@ extern "C" {
 
 typedef uint64_t dust_gpu_handle;
 
+// Hard limits for pixel image dimensions and buffers accepted by the API
+// (host shim enforces the same bounds). Oversized inputs are rejected with a
+// negative error instead of overflowing size arithmetic.
+#define DUST_GPU_MAX_IMAGE_DIM 8192u
+#define DUST_GPU_MAX_IMAGE_BYTES (128ull * 1024ull * 1024ull)
+
 typedef enum dust_gpu_pixel_format {
     DUST_GPU_PIXEL_RGBA8 = 0,
     DUST_GPU_PIXEL_BGRA8 = 1

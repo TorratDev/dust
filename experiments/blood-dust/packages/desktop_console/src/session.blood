@@ -126,6 +126,8 @@ pub struct CoreSession {
     pub core: CoreVariant
     pub kind: ConsoleKind
     pub metadata: dust_common.RomMetadata
+    pub audio_rate: u32
+    pub rom_digest: u64
 }
 
 pub fn from_bytes(kind: ConsoleKind, rom_bytes: [u8]) -> Result<CoreSession, str> {
@@ -133,10 +135,13 @@ pub fn from_bytes(kind: ConsoleKind, rom_bytes: [u8]) -> Result<CoreSession, str
     if header_kind is .Some(detected) && detected != kind {
         return .Err("ROM is a ${detected.short_name()} image, not ${kind.short_name()}")
     }
+    let rom_digest: u64 = hash_rom_bytes(rom_bytes)
     match kind {
         .Ds => match dust_ds.DsCore.from_bytes(rom_bytes) {
             .Ok(c) => .Ok(CoreSession {
                 metadata: c.rom_metadata()
+                audio_rate: c.audio.sample_rate
+                rom_digest: rom_digest
                 core: .Ds(c)
                 kind: .Ds
             })
@@ -145,6 +150,8 @@ pub fn from_bytes(kind: ConsoleKind, rom_bytes: [u8]) -> Result<CoreSession, str
         .Ctr => match dust_ctr.CtrCore.from_bytes(rom_bytes, dust_ctr.CTR_E2E_CYCLES_PER_FRAME) {
             .Ok(c) => .Ok(CoreSession {
                 metadata: c.rom_metadata()
+                audio_rate: c.audio.sample_rate
+                rom_digest: rom_digest
                 core: .Ctr(c)
                 kind: .Ctr
             })
@@ -153,6 +160,8 @@ pub fn from_bytes(kind: ConsoleKind, rom_bytes: [u8]) -> Result<CoreSession, str
         .Nx => match dust_nx.NxCore.from_bytes(rom_bytes, dust_nx.NX_E2E_CYCLES_PER_FRAME) {
             .Ok(c) => .Ok(CoreSession {
                 metadata: c.rom_metadata()
+                audio_rate: c.audio.sample_rate
+                rom_digest: rom_digest
                 core: .Nx(c)
                 kind: .Nx
             })
@@ -171,6 +180,19 @@ pub fn CoreSession.framebuffer_for(c: CoreSession) -> dust_common.FrameBuffer {
 
 pub fn CoreSession.rom_metadata(c: CoreSession) -> dust_common.RomMetadata {
     c.metadata.clone()
+}
+
+priv fn hash_rom_bytes(rom: [u8]) -> u64 {
+    let h: u64 = dust_common.fnv1a_bytes(dust_common.fnv1a_init(), rom)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+pub fn CoreSession.audio_sample_rate(c: CoreSession) -> u32 {
+    c.audio_rate
+}
+
+pub fn CoreSession.rom_hash(c: CoreSession) -> u64 {
+    c.rom_digest
 }
 
 pub fn CoreSession.set_input(mut c: CoreSession, input: dust_common.InputState) {
@@ -294,8 +316,15 @@ pub fn CoreSession.load_state(mut c: CoreSession, data: [u8]) -> Result<(), str>
     let pair: (CoreVariant, Result<(), str>) = match move k {
         .Ds(core) => {
             let r: Result<(), str> = core.load_state(data)
+            if r.is_ok() {
+                // DS savestates embed ROM bytes, metadata and audio sample rate.
+                c.metadata = core.rom_metadata()
+                c.audio_rate = core.audio.sample_rate
+                c.rom_digest = hash_rom_bytes(core.rom_bytes.view_of())
+            }
             (.Ds(core), r)
         }
+        // CTR/NX savestates do not carry ROM bytes/metadata or audio rate.
         .Ctr(core) => {
             let r: Result<(), str> = core.load_state(data)
             (.Ctr(core), r)

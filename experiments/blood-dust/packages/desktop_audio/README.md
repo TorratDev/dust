@@ -1,12 +1,13 @@
 # desktop_audio — F0 emulator audio host extension
 
-Small Blood + C11 host output stream for Dust DS audio: stereo 32768 Hz S16,
-bounded ring buffer, writer thread and simple dynamic rate control (DRC) over
-Linux ALSA, with a portable null backend on macOS/Windows (compile/check only,
-no sound). The C shim owns
-only host mechanics (ring, interpolation, ALSA), never emulator domain logic;
-the Blood side exposes thin `extern service` wrappers plus pure Blood
-ring/DC/drift models with VM tests.
+Small Blood + C11 host output stream for Dust audio: interleaved stereo S16 at
+the requested rate (8000–192000 Hz accepted; DS uses 32768 Hz, while the UI
+opens 32728 Hz for 3DS and 48000 Hz for Switch), bounded ring buffer, writer
+thread and simple dynamic rate control (DRC) over Linux ALSA, with a portable
+null backend on macOS/Windows (compile/check only, no sound; the DC/gain
+adjust hook is DS-only). The C shim owns only host mechanics (ring,
+interpolation, ALSA), never emulator domain logic; the Blood side exposes thin
+`extern service` wrappers plus pure Blood ring/DC/drift models with VM tests.
 
 ## Files
 
@@ -19,9 +20,12 @@ ring/DC/drift models with VM tests.
   `desktop_audio_stats_get` plus scalar telemetry getters and `apply_volume`.
   Stats include `paused`/`fast_forward` flags, and `desktop_audio_paused` /
   `desktop_audio_fast_forward` mirror the mode setters.
-- `c/desktop_audio_alsa.c` — ALSA S16_LE playback, 4096-frame ring (drop oldest
-  on overflow), writer thread, linear resampler with Q32 ratio, proportional
-  fill controller (`target = capacity / 16`, 256 frames / ~7.8 ms at 32768 Hz),
+- `c/desktop_audio_alsa.c` — ALSA S16_LE playback, sample-rate-scaled ring
+  capacity `sample_rate / 8` clamped to `[1024, 32768]` frames (32768 → 4096,
+  32728 → 4091, 48000 → 6000; drop oldest on overflow), writer thread, linear
+  resampler with Q32 ratio, proportional fill controller (`target = capacity /
+  16`, clamped to at least 64 frames: 256 frames / ~7.8 ms at 32768 Hz, 255 at
+  32728 Hz, 375 at 48000 Hz),
   ALSA underrun recovery/counter, click-free volume/mute gain ramp (128 frames
   for 0..200%, clamped i16 output), pause/fast-forward modes, overflow/drop
   counters and optional drift/DC/gain hooks. Pause drops the device stream and

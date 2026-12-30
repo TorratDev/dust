@@ -401,6 +401,36 @@ test "core savestate slot restores framebuffer ram and audio hashes" {
     }
 }
 
+test "rom hash matches core bytes maps zero to one and accepts imported zero metadata" {
+    let core: dust_ds.DsCore = match test_core() {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let raw: u64 = dust_common.fnv1a_bytes(dust_common.fnv1a_init(), core.rom_bytes.view_of())
+    assert raw != 0u64
+    assert rom_hash(core) == raw
+    assert nonzero_rom_hash(0u64) == 1u64
+    assert nonzero_rom_hash(0x1234u64) == 0x1234u64
+
+    let imported: SaveMetadata = SaveMetadata {
+        slot_id: 1u32
+        name: "imported"
+        frame: 0u64
+        timestamp: 0u64
+        rom_hash: 0u64
+        title: "DUSTTEST"
+        state_len: 12u64
+        fb_hash: 0u64
+    }
+    let encoded: Vec<u8> = expect_bytes(serialize_envelope(SaveEnvelope {
+        meta: imported
+        state: test_state_bytes()
+        preview: .None
+    }))
+    let decoded: SaveEnvelope = expect_env(parse_envelope(encoded.view_of()))
+    assert decoded.meta.rom_hash == 0u64
+}
+
 test "battery save helper copies loads and rejects missing or wrong-size ram" {
     let core: dust_ds.DsCore = match test_core() {
         .Ok(c) => c
@@ -1381,6 +1411,114 @@ test "compressed preview thumbnail roundtrips pixel exact" {
     let encoded: Vec<u8> = expect_bytes(serialize_envelope(env))
     let from_slot: desktop_png.PngImage = expect_image(parse_slot_preview(encoded.view_of()))
     assert state_hash(from_slot.pixels.view_of()) == state_hash(img.pixels.view_of())
+}
+
+test "generic state slot with preview writes v2 roundtrips and overwrites" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("desktop-saves-generic")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = std.test.TempDir.path(t)
+        let dir: str = std.path.join(root, "saves")
+
+        let fb: dust_common.FrameBuffer = test_fb_layout(8u32, 4u32)
+        test_fill_solid_fb(mut fb, 8u32, 4u32, 0xFF22_4466u32)
+        let info: SlotInfo = expect_slot_info(save_state_slot_with_preview(
+            dir,
+            12u32,
+            "generic slot",
+            move test_state_bytes(),
+            "GENERIC",
+            0x1234_5678_9ABC_DEF0u64,
+            321u64,
+            fb,
+            999u64,
+            4u32,
+        ))
+        assert info.meta.slot_id == 12u32
+        assert info.meta.name == "generic slot"
+        assert info.meta.title == "GENERIC"
+        assert info.meta.rom_hash == 0x1234_5678_9ABC_DEF0u64
+        assert info.meta.frame == 321u64
+        assert info.meta.timestamp == 999u64
+        assert info.meta.state_len == 12u64
+        assert info.meta.fb_hash == framebuffer_hash(fb)
+        let first_preview_hash: u64 = match info.preview {
+            .Some(p) => {
+                assert p.width == 4u32 && p.height == 2u32
+                assert p.png_len > 0u64 && p.png_hash != 0u64
+                p.png_hash
+            }
+            .None => { assert false; 0u64 }
+        }
+
+        let raw: Vec<u8> = std.sys.Fs.read(slot_path(dir, 12u32))?
+        assert raw[4u64] == 2u8
+        let env: SaveEnvelope = expect_env(load_slot(dir, 12u32))
+        assert env.meta.slot_id == 12u32
+        assert env.meta.name == "generic slot"
+        assert env.meta.title == "GENERIC"
+        assert env.meta.rom_hash == 0x1234_5678_9ABC_DEF0u64
+        assert env.meta.frame == 321u64
+        assert env.meta.timestamp == 999u64
+        assert env.meta.state_len == env.state.len()
+        assert state_hash(env.state.view_of()) == state_hash(test_state_bytes().view_of())
+        let img: desktop_png.PngImage = expect_image(load_slot_preview(dir, 12u32))
+        assert img.width == 4u32 && img.height == 2u32
+        assert img.pixels.len() == 4u64 * 2u64 * 4u64
+
+        let single: SlotInfo = expect_slot_info(slot_info(dir, 12u32))
+        assert single.meta.name == "generic slot"
+        match single.preview {
+            .Some(p) => assert p.png_hash == first_preview_hash
+            .None => assert false
+        }
+
+        let fb2: dust_common.FrameBuffer = test_fb_layout(8u32, 4u32)
+        test_fill_solid_fb(mut fb2, 8u32, 4u32, 0xFFAA_CC88u32)
+        let state2: Vec<u8> = test_state_bytes()
+        state2[5u64] = 0xABu8
+        let info2: SlotInfo = expect_slot_info(save_state_slot_with_preview(
+            dir,
+            12u32,
+            "overwritten",
+            move state2,
+            "OVERWRITE",
+            0xFEDC_BA98_7654_3210u64,
+            654u64,
+            fb2,
+            1000u64,
+            4u32,
+        ))
+        assert info2.meta.name == "overwritten"
+        assert info2.meta.title == "OVERWRITE"
+        assert info2.meta.rom_hash == 0xFEDC_BA98_7654_3210u64
+        assert info2.meta.frame == 654u64
+        assert info2.meta.timestamp == 1000u64
+        let second_preview_hash: u64 = match info2.preview {
+            .Some(p) => p.png_hash
+            .None => { assert false; 0u64 }
+        }
+        assert second_preview_hash != first_preview_hash
+        let env2: SaveEnvelope = expect_env(load_slot(dir, 12u32))
+        assert env2.meta.name == "overwritten"
+        assert env2.meta.title == "OVERWRITE"
+        assert env2.meta.frame == 654u64
+        assert state_hash(env2.state.view_of()) != state_hash(test_state_bytes().view_of())
+
+        assert save_state_slot_with_preview(
+            dir,
+            MAX_SLOT_ID + 1u32,
+            "bad",
+            move test_state_bytes(),
+            "BAD",
+            1u64,
+            0u64,
+            fb2,
+            0u64,
+            4u32,
+        ).is_err()
+        assert !std.sys.Fs.exists(slot_path(dir, MAX_SLOT_ID + 1u32))?
+    }
 }
 
 test "stored v2 previews remain readable after compressed encoder switch" {

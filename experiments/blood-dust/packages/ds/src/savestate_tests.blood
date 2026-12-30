@@ -247,6 +247,61 @@ test "savestate core rejects corrupt truncated and bad version data" {
     assert ds_savestate_load_mem(mut m_dst, bad_mem.view_of()).is_err()
 }
 
+test "savestate core load_state is atomic on trailing bytes and truncation" {
+    let source: DsCore = match sv_test_synthetic_core(2u64) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    // Make the source visibly distinct from the target before loading.
+    source.rom_bytes[0u64] = source.rom_bytes[0u64] ^ 0x01u8
+    source.metadata.title = "LOADED"
+    source.metadata.publisher = "LOADED PUB"
+    source.metadata.title_id = 0x55AAu64
+    source.audio.sample_rate = 48000u32
+    let valid: Vec<u8> = source.save_state()
+
+    let rom: Vec<u8> = build_synthetic_nds()
+    let target: DsCore = match DsCore.from_bytes(rom.view_of()) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let before: Vec<u8> = target.save_state()
+    let before_hash: u64 = sv_test_hash(before.view_of())
+    let before_title: str = target.metadata.title.clone()
+    let before_rate: u32 = target.audio.sample_rate
+    assert before_title != source.metadata.title
+    assert before_rate != source.audio.sample_rate
+
+    let extra: Vec<u8> = Vec.with_capacity<u8>(valid.len() + 1u64)
+    extra.push_bytes(valid.view_of())
+    extra.push_byte(0xAAu8)
+    assert target.load_state(extra.view_of()).is_err()
+    let after_extra: Vec<u8> = target.save_state()
+    assert sv_test_hash(after_extra.view_of()) == before_hash
+    assert target.metadata.title == before_title
+    assert target.audio.sample_rate == before_rate
+    assert target.rom_bytes[0u64] == rom[0u64]
+
+    let half: u64 = valid.len() / 2u64
+    assert target.load_state(valid.view_of()[0u64..valid.len() - 1u64]).is_err()
+    assert target.load_state(valid.view_of()[0u64..half]).is_err()
+    let after_trunc: Vec<u8> = target.save_state()
+    assert sv_test_hash(after_trunc.view_of()) == before_hash
+    assert target.metadata.title == before_title
+    assert target.audio.sample_rate == before_rate
+    assert target.rom_bytes[0u64] == rom[0u64]
+
+    // Valid load still restores the full state.
+    assert target.load_state(valid.view_of()).is_ok()
+    assert target.metadata.title == source.metadata.title
+    assert target.metadata.publisher == source.metadata.publisher
+    assert target.metadata.title_id == source.metadata.title_id
+    assert target.audio.sample_rate == 48000u32
+    assert target.rom_bytes[0u64] == source.rom_bytes[0u64]
+    let restored: Vec<u8> = target.save_state()
+    assert sv_test_hash(restored.view_of()) == sv_test_hash(valid.view_of())
+}
+
 @overflow(wrap)
 priv fn sv_test_mutated_cart() -> DsCart {
     let empty: Vec<u8> = Vec.with_capacity<u8>(0u64)
@@ -400,6 +455,23 @@ test "savestate subsystem roundtrips and full container" {
     let cart2: DsCart = ds_cart_new(empty.view_of())
     let spi2: DsSpi = ds_spi_new()
     let rtc2: DsRtc = ds_rtc_new()
+    let before_bad: Vec<u8> = ds_savestate_save_full(core2, cart2, spi2, rtc2)
+    let hbefore_bad: u64 = sv_test_hash(before_bad.view_of())
+    assert hbefore_bad != hfull
+    let bad_full: Vec<u8> = Vec.with_capacity<u8>(full.len() + 1u64)
+    bad_full.push_bytes(full.view_of())
+    bad_full.push_byte(0xAAu8)
+    let bad_res: Result<(), str> = ds_savestate_load_full(
+        mut core2, mut cart2, mut spi2, mut rtc2, bad_full.view_of()
+    )
+    assert bad_res.is_err()
+    let bad_msg: str = match bad_res {
+        .Ok(_) => { assert false; "" }
+        .Err(msg) => msg
+    }
+    assert bad_msg == "trailing bytes in DS full savestate"
+    let after_bad: Vec<u8> = ds_savestate_save_full(core2, cart2, spi2, rtc2)
+    assert hbefore_bad == sv_test_hash(after_bad.view_of())
     let loaded_full: Result<(), str> = ds_savestate_load_full(
         mut core2, mut cart2, mut spi2, mut rtc2, full.view_of()
     )

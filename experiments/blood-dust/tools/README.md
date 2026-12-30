@@ -52,9 +52,20 @@ resumen registra `WASM build + E2E SKIP` y `oracle golden SKIP`.
 Exige Blood `0.0.26` exacta (el workspace lo fija) y la resuelve entre
 `BLOOD_026_BIN`, `blood` del `PATH`, `/tmp/opencode/bloodtc/.toolchain/0.0.26/blood`
 y `~/.blood/bin/blood`; si solo encuentra otra versión falla con error claro
-(exit 1). Este enforcement exacto también está en `bench.sh` y CI; en cambio
-`verify_web.sh` y `verify_android.sh` solo prefieren `0.0.26` y caen a cualquier
-`blood` del `PATH` sin comprobar la versión. Autodetecta el wrapper/sysroot local
+(exit 1). Un `BLOOD_026_BIN` relativo se ancla al cwd del llamador antes de
+entrar al directorio del experimento. Canonicaliza las rutas con fallback portable (`readlink -f`, `realpath`,
+`python3` o `pwd -P` + resolución de symlinks) y, al resolver la toolchain local
+`0.0.26` (aunque `/tmp` sea symlink, p.ej. `/private/tmp` en macOS), exporta
+`BLOOD_STD_STORE` al `std-store` canónico salvo override del llamador. Este
+enforcement exacto también está en `bench.sh`, `bench_desktop.sh` y CI; en cambio
+`verify_desktop_ui.sh`, `bench_desktop_ui.sh`, `verify_oracle.sh`,
+`soak_desktop_ui.sh` y `package_desktop_ui.sh` usan el patrón preferir/fallback
+(`BLOOD_026_BIN` si está definido →
+`/tmp/opencode/bloodtc/.toolchain/0.0.26/blood` si es ejecutable → `blood` del
+`PATH`, sin validar versión ni caer a `~/.blood/bin/blood`; un
+`BLOOD_026_BIN` definido no ejecutable falla), y `verify_web.sh` y
+`verify_android.sh` también prefieren `0.0.26` y caen a cualquier `blood` del
+`PATH` sin comprobar la versión. Autodetecta el wrapper/sysroot local
 (`/tmp/opencode/llvm/bin/wgpu-clang`, `/tmp/opencode/sysroot`). `--help` lista
 todas las opciones.
 
@@ -66,10 +77,13 @@ Verificación F4 del shell web/PWA: compila `dust_wasm` con Blood (prefiere
 si faltan y ejecuta los E2E Node `run_e2e_wasm.mjs` (core) y
 `run_e2e_wasm_rom.mjs` (ROMs + shell), `packages/wasm/web/check_static.py`,
 `packages/wasm/web/tests/test_server.py` y el E2E navegador real raw-CDP
-`packages/wasm/web/tests/test_browser.mjs` (con `DUST_WASM` y `DUST_ROM`). La
+`packages/wasm/web/tests/test_browser.mjs` (con `DUST_WASM` y `DUST_ROM`;
+`test_browser.mjs` acepta también `[wasm] [rom]` posicionales, que tienen
+precedencia sobre esas variables; CI usa posicionales). La
 etapa de navegador usa `DUST_BROWSER_BIN` o busca Brave/Chrome/Chromium en el
-`PATH`; sin navegador imprime `SKIP` y sale 0, salvo
-`DUST_REQUIRE_BROWSER=1` que falla; `verify_web.sh` registra `SKIP` (no `OK`) si
+`PATH`; un `DUST_BROWSER_BIN` definido pero inválido/no ejecutable falla con
+exit 1 aunque `DUST_REQUIRE_BROWSER` no sea 1; sin navegador imprime `SKIP` y sale 0,
+salvo `DUST_REQUIRE_BROWSER=1` que falla; `verify_web.sh` registra `SKIP` (no `OK`) si
 `test_browser.mjs` imprime `SKIP:`. Imprime `OK`/`FAIL`/`SKIP` por etapa y
 `RESULT: PASS|FAIL` (exit 1 si alguna falla). La generación de ROMs va por
 `run_stage`, así que si falla imprime `RESULT: FAIL` normal. Prefiere/autodetecta
@@ -97,7 +111,10 @@ También stubea un `AudioContext`/`AudioWorkletNode` suspendido y comprueba el
 resume inicial acotado a 250 ms, que no se rearme en cargas repetidas de ROM, el
 alta/baja real de listeners de gesto persistentes, el reintento tras timeout
 pendiente de 500 ms, el fallback tras rechazo y el cierre/reset/reintento del
-contexto si falla `addModule`.
+contexto si falla `addModule`. Dos cargas de ROM solapadas mientras el resume
+inicial sigue pendiente comparten una única entrada/timer de resume y una sola
+llamada `ctx.resume()`, con un único fallback a listeners de gesto y limpieza
+posterior.
 Cubre Chromium/Brave/Chrome; instalación PWA real del SO, Firefox y Safari
 siguen manuales/sin verificar. En CI, el workflow ejecuta esta etapa tras los
 E2E Node WASM cuando Blood está disponible (`Setup Chrome for WASM browser CDP
@@ -107,7 +124,8 @@ packages/wasm/web/tests/test_browser.mjs target/dust_blood.wasm
 target/roms/homebrew_ds.nds` desde `experiments/blood-dust` y `DUST_BROWSER_BIN`
 del output `chrome-path`); YAML/run blocks validados localmente, Actions no
 ejecutadas localmente. En local, `verify_web.sh`/`test_browser.mjs` siguen
-haciendo `SKIP` si no hay navegador salvo `DUST_REQUIRE_BROWSER=1`.
+haciendo `SKIP` si no hay navegador salvo `DUST_REQUIRE_BROWSER=1` (un
+`DUST_BROWSER_BIN` inválido/no ejecutable sale 1 siempre).
 
 ## `verify_android.sh`
 
@@ -139,7 +157,7 @@ tools/verify_android.sh --skip-build
 - `compare_roms.py`: compara hashes `ROM_RESULT` entre los harness Blood y Rust (5 ROMs homebrew DS, 2D + 3D, y ROMs reales como `ref660.nds`).
 - `../bench.sh --with-rust --rom-homebrew --rom-frames 30 --runs 3`: benchmark legacy intercalado Blood vs Rust de los 5 ROMs DS homebrew con tabla combinada y puerta de paridad. Requiere `--with-rust` o `BENCH_WITH_RUST=1`; sin opt-in sale con error y remite a `tools/verify_oracle.sh` / `tools/bench_desktop_ui.sh`. Compila/usa el binario nativo `dust_bench_cli.main` (`BLOOD_CPU=x86-64-v3 --release --opt 3 --lto full`); `--rom-homebrew` (y `--rom-only`) sale tras la comparativa nativa sin compilar WASM, mientras que en los modos que llegan a la suite completa se compilan además, salvo `--skip-wasm`, los WASM `dust_wasm_bench` y `dust_wasm` (`--target wasm32-unknown-unknown --emit cdylib --opt 3 --lto full`).
 - `../bench.sh --with-rust --rom-only --rom /ruta/rom.nds --rom-frames 30 --runs 3`: benchmark legacy intercalado con verificación de paridad sobre un ROM real (p.ej. `ref660.nds` a 30/120 frames).
-- `../bench_desktop.sh --rom-homebrew --frames 30 --runs 3`: comparativa de frontends desktop con `emu`/`present`/`wall` ms/frame y `fb_hash`; por defecto Blood-only (`blood_desktop` + `blood_headless`), `--with-rust`/`BENCH_WITH_RUST=1` añade Rust desktop/headless/C ABI con binarios Rust precompilados (no los compila; falla si faltan) y `--skip-rust-desktop` es alias del default Blood-only. En ROMs cifrados usar `--rom <rom.nds>`.
+- `../bench_desktop.sh --rom-homebrew --frames 30 --runs 3`: comparativa de frontends desktop con `emu`/`present`/`wall` ms/frame y `fb_hash`; por defecto Blood-only (`blood_desktop` + `blood_headless`), `--with-rust`/`BENCH_WITH_RUST=1` añade Rust desktop/headless/C ABI con binarios Rust precompilados (no los compila; falla si faltan) y `--skip-rust-desktop` es alias del default Blood-only. Exige Blood `0.0.26` exacta con el mismo resolver que `verify_all.sh`/`bench.sh` (`BLOOD_026_BIN` → `blood` del `PATH` → `/tmp/opencode/bloodtc/.toolchain/0.0.26/blood` → `~/.blood/bin/blood`, canonicalización portable y `BLOOD_STD_STORE` local canónico; un `BLOOD_026_BIN` relativo se ancla al cwd del llamador antes de entrar al directorio del experimento) y rechaza otra versión con error claro. En ROMs cifrados usar `--rom <rom.nds>`.
 
 ## `verify_desktop_ui.sh`
 
@@ -150,9 +168,11 @@ a `refs/tags/v0.0.26` commit `5e39bf1d...`; caché `~/.cache/blood/v1/pkgs/...`,
 UI vendorizada). Requiere Blood **0.0.26** (workspace fijado), el host Linux oficial
 de `ui` con **Clang 19+** (C23 `#embed` en `pkg/ui/linux/shaders_wgsl.h`; Clang 18
 falla), **wgpu-native v29** y paquetes dev Linux Wayland/XCB/xkbcommon/FreeType/
-HarfBuzz/Fontconfig (y dbus/vulkan). Usa el compilador Blood 0.0.26 si está en
-`/tmp/opencode/bloodtc/.toolchain/0.0.26/blood` (o `BLOOD_026_BIN`), y si no, `blood`
-del `PATH`; si existe el wrapper/sysroot local `/tmp/opencode/llvm/bin/wgpu-clang`
+HarfBuzz/Fontconfig (y dbus/vulkan). Resuelve el compilador Blood en orden
+`BLOOD_026_BIN` (si está definido) → `/tmp/opencode/bloodtc/.toolchain/0.0.26/blood`
+(si es ejecutable) → `blood` del `PATH`; no valida la versión ni tiene fallback a
+`~/.blood/bin/blood`, y un `BLOOD_026_BIN` definido no ejecutable falla con error.
+Si existe el wrapper/sysroot local `/tmp/opencode/llvm/bin/wgpu-clang`
 (Clang 19) y `/tmp/opencode/sysroot/...`, `verify_desktop_ui.sh` y `verify_all.sh`
 lo autodetectan exportando `BLOOD_CC`, `PKG_CONFIG_PATH`, `LIBRARY_PATH` y
 `LD_LIBRARY_PATH` (setup del entorno local, no código del repo). Compila el paquete y
@@ -165,7 +185,9 @@ otros frames) y además comprueba 3DS (`homebrew_3ds.3dsx`, 5 frames,
 por defecto `RESULT: PASS (7/7)`; `--skip-consoles` omite 3DS/Switch y conserva
 `PASS (5/5)` solo DS. `--rom` verifica un único ROM contra `dust-blood-bench`
 (sin consolas). Imprime `PASS`/`FAIL` por ROM y `RESULT: PASS|FAIL`, con exit code
-1 si hay discrepancia o falta el binario.
+1 si hay discrepancia o falta el binario. Acepta `DUST_DESKTOP_UI_BIN` (binario
+UI, por defecto `target/dust-desktop-ui`) y `DUST_BLOOD_BENCH_BIN` (binario
+bench, por defecto `target/dust-blood-bench`).
 
 ```bash
 tools/verify_desktop_ui.sh                    # 5 ROMs DS + 3DS/Switch (7/7)
@@ -190,14 +212,18 @@ los hashes conocidos de 30 frames (`d441745aa1af2325`, `85b79a202ddf56aa`,
 `9a024109e3df4494`, `4bb1203367c3b2b8`, `bc52c854787b4034`) para los ROMs
 homebrew a 30 frames; con `--rom` o `--frames != 30` marca `skipped` salvo que
 el ROM sea uno de esos homebrew a 30 frames. Autodetecta el compilador Blood
-0.0.26 (`BLOOD_026_BIN` o `/tmp/opencode/bloodtc/...`, si no `blood` del `PATH`)
-y el wrapper/sysroot local `/tmp/opencode/llvm/bin/wgpu-clang` +
+en orden `BLOOD_026_BIN` (si está definido) → `/tmp/opencode/bloodtc/.toolchain/0.0.26/blood`
+(si es ejecutable) → `blood` del `PATH`; no valida la versión ni cae a
+`~/.blood/bin/blood`, y un `BLOOD_026_BIN` definido no ejecutable falla con error.
+También autodetecta el wrapper/sysroot local `/tmp/opencode/llvm/bin/wgpu-clang` +
 `/tmp/opencode/sysroot` igual que `verify_desktop_ui.sh`; si no existen usa las
 dependencias del sistema (Clang 19, `wgpu-native` v29, Wayland/XCB/FreeType/
 HarfBuzz/Fontconfig). Compila `target/dust-desktop-ui` salvo `--skip-build`.
 Opciones: `--headless`, `--rom <path>`, `--frames N` (30 por defecto),
 `--runs R` (1 por defecto), `--skip-build`, `--no-audio`/`--no-gamepad`
 (reenviados a `desktop_ui`), `--output markdown|json` y `-h`/`--help`.
+Acepta `DUST_DESKTOP_UI_BIN` (binario UI, por defecto `target/dust-desktop-ui`)
+y `BENCH_DESKTOP_UI_TIMEOUT` (timeout por corrida, 300 s por defecto).
 
 ```bash
 tools/bench_desktop_ui.sh --headless --frames 30 --skip-build
@@ -263,44 +289,68 @@ Discord IPC. Tiene dos modos:
   stats de audio). Requiere línea completa y verifica `frames>0`,
   `duration_ms` razonable (`>=` 95 % de S o S−1 s, el mayor, y `<=` min(S+5 s, timeout)) y
   `target_interval_ns>0`; los tres campos `input_to_present_*` se aceptan todos
-  o ninguno y deben ser numéricos. `--max-p99-ms`/`--max-input-p99-ms` (exige
-  `--soak-seconds`, rechazado en bench/headless; falla si falta el p99 de input o
-  lo excede)/`--min-cadence-pct` se aplican a wall p99, input-to-present p99 y
-  `cadence_pct` reales. `desktop_ui` mide periodos
+  o ninguno y deben ser numéricos. `audio_stats` se parsea y valida campo a campo
+  (`frames=N/M`, enteros no negativos para `underruns`/`overflows`/`dropped`/`latency_ms`/`rate`,
+  enteros con signo para `volume_milli`/`drift_ppm`, `muted/paused/fast_forward` 0/1); campos
+  desconocidos o malformados fallan con detalle, y vacío solo es válido sin gates
+  de audio. Gates de audio (todos exigen `--soak-seconds`, rechazan `--no-audio`
+  y fallan si `audio_stats` está vacío —audio no habilitado/abierto—):
+  `--require-audio` (basta `audio_stats` no vacío y parseable; no exige
+  `frames>0` porque la profundidad de cola `frames=N/M` es instantánea al salir,
+  no acumulada), `--max-audio-underruns N` y `--max-audio-latency-ms MS`
+  (entero; usa `latency_ms`). Bench/headless rechaza los gates de audio (no hay
+  `audio_stats`); no existe gate de frames mínimos de audio. `--max-p99-ms`
+  (wall p99, aplicable en bench y soak), `--max-input-p99-ms` (exige
+  `--soak-seconds`, rechazado en bench/headless; falla si falta el p99 de input
+  o lo excede) y `--min-cadence-pct` se aplican a wall p99, input-to-present p99
+  y `cadence_pct` reales. `desktop_ui` mide periodos
   reales con pacing por deadline absoluto, auto-exit y muestras capadas a
   `SOAK_SAMPLE_CAP` (262144; ~72.8 min a 60 Hz, ~18.2 min a 240 Hz), e incluye
   el proxy input-to-present poll→present-return. La tabla Markdown incluye
-  `input->present n` y `input->present p50/p99 ms`. El tope es un prefijo solo
-  para los percentiles: aunque `--soak-seconds` admite hasta 86400 (24 h),
+  `input->present n` y `input->present p50/p99 ms`. El tope es un prefijo:
+  aunque `--soak-seconds` admite hasta 86400 (24 h),
   pasadas las 262144 muestras `frames`, totales de wall, `wall_ms_per_frame`,
   `fps_mean`, `on_target_frames`, `dropped_frames` y `cadence_pct` siguen
   contando la corrida completa, mientras que percentiles (wall/present/
-  input-to-present p50/p99 y `fps_p50`/`fps_p99` derivados) solo reflejan el
+  input-to-present p50/p99 y `fps_p50`/`fps_p99` derivados) y el vector/contador
+  `input_to_present_samples` (columna `input->present n`) solo reflejan el
   prefijo; no se emite aviso al superar el tope. Usar <= ~1 h a 60 Hz para p99
   válido. No usa baseline headless ni compara hashes.
 
 En ambos modos valida `--rom` no vacío, `--frames`/`--runs` enteros positivos y
-los umbrales no negativos; imprime tabla Markdown y `RESULT: PASS|WARN|FAIL`
-(`WARN` sale 0, `FAIL` sale 1). Opciones: `--headless`, `--windowed`, `--rom
-<path>` (por defecto `target/roms/homebrew_ds_3d.nds`), `--frames N` (600 por
-defecto), `--soak-seconds S` (modo interactivo, máx. 86400), `--runs R` (1 por
+los umbrales no negativos; `--frames` solo se usa en bench/headless (en modo
+interactivo/soak se valida pero se ignora). Imprime tabla Markdown y
+`RESULT: PASS|WARN|FAIL` (`WARN` sale 0, `FAIL` sale 1). Opciones: `--headless`,
+`--windowed`, `--rom <path>` (por defecto `target/roms/homebrew_ds_3d.nds`),
+`--frames N` (600 por defecto; solo bench/headless, ignorado en modo soak),
+`--soak-seconds S` (modo interactivo, máx. 86400), `--runs R` (1 por
 defecto), `--skip-build`, `--no-audio`/`--no-gamepad` (reenviados a
-`desktop_ui`), `--max-p99-ms MS`, `--max-input-p99-ms MS` (requiere
-`--soak-seconds`; rechazado en bench/headless), `--min-cadence-pct PCT` y
+`desktop_ui`), `--require-audio`, `--max-audio-underruns N`,
+`--max-audio-latency-ms MS`, `--max-p99-ms MS`, `--max-input-p99-ms MS`
+(requiere `--soak-seconds`; rechazado en bench/headless),
+`--min-cadence-pct PCT` y
 `-h`/`--help` (ayuda del arnés actualizada con esta regla).
-También acepta `SOAK_DESKTOP_UI_TIMEOUT` (entero positivo) como override del
-timeout.
+También acepta `DUST_DESKTOP_UI_BIN` (binario UI, por defecto
+`target/dust-desktop-ui`) y `SOAK_DESKTOP_UI_TIMEOUT` (entero positivo) como
+override del timeout.
 
 Verificación corta directa de 5 s bajo Xvfb **PASS** (~5001 ms, cadencia ~86 %
 en Xvfb; hashes release 7/7 sin cambios, 3D `bc52c854...`). Es una comprobación
 corta: el gate p99 sostenido a 59.8261 Hz con soak de 15–30 min en hardware real
-sigue pendiente y no hay resultado long-run aún.
+sigue pendiente y no hay resultado long-run aún. Soak real de 1 s con PCM nulo
+(`DESKTOP_AUDIO_PCM=null`) **PASS** con
+`--require-audio --max-audio-underruns 0 --max-audio-latency-ms 50`
+(`audio_stats` con `frames=0/4096` en DS/32768 Hz, `0/4091` en 3DS/32728 Hz,
+`0/6000` en Switch/48000 Hz; 0 underruns y latencia <=50 ms; `frames=N/M`
+es profundidad de cola instantánea, no acumulada, por eso no hay
+`--min-audio-frames`).
 
 ```bash
 tools/soak_desktop_ui.sh --headless --frames 120 --runs 2 --skip-build
 tools/soak_desktop_ui.sh --frames 60 --skip-build --max-p99-ms 16.715
 tools/soak_desktop_ui.sh --soak-seconds 5 --skip-build
 tools/soak_desktop_ui.sh --soak-seconds 5 --skip-build --max-p99-ms 16.715 --min-cadence-pct 90
+DESKTOP_AUDIO_PCM=null tools/soak_desktop_ui.sh --soak-seconds 1 --skip-build --require-audio --max-audio-underruns 0 --max-audio-latency-ms 50
 tools/soak_desktop_ui.sh --headless --frames 600 --runs 3 --skip-build
 tools/soak_desktop_ui.sh --headless --frames 120 --runs 2 --no-audio --no-gamepad --skip-build
 ```
@@ -372,7 +422,8 @@ full`) si falta o está obsoleto, genera los ROMs homebrew si faltan, autodetect
 el wrapper/sysroot local como `verify_desktop_ui.sh`, imprime `PASS`/`FAIL` por
 ROM y `RESULT: PASS|FAIL` (exit 1 si hay discrepancia). Opciones: `--rom
 <path>`, `--frames N` (el golden actual es de 30 frames; otro valor exige
-`--update`), `--golden <file>`, `--json`, `--update`, `--skip-build`.
+`--update`), `--golden <file>`, `--json`, `--update`, `--skip-build`. Acepta
+`DUST_BLOOD_BENCH_BIN` (binario bench, por defecto `target/dust-blood-bench`).
 
 ```bash
 tools/verify_oracle.sh                      # 5 ROMs homebrew, 30 frames, sin Rust
@@ -388,8 +439,8 @@ verificación no depende del oráculo Rust.
 ## `ci_checks.sh`
 
 Complemento de CI para lo que `blood test` no cubre: comprueba entorno Blood
-0.0.26 y autodetección de `BLOOD_CC`/sysroot/`wgpu-native`, sintaxis de todos
-los `*.sh` (`bash -n`) y `*.py` (`ast.parse`), genera ROMs homebrew si faltan,
+(sin forzar versión exacta) y autodetección de `BLOOD_CC`/sysroot/`wgpu-native`,
+sintaxis de todos los `*.sh` (`bash -n`) y `*.py` (`ast.parse`), genera ROMs homebrew si faltan,
 compila/ejecuta `dust_cabi` + `test_cabi`, corre el oráculo congelado
 (`verify_oracle.sh --json` con Rust inexistente), builds/humo C de
 `desktop_audio` (Linux ALSA/PCM null + `test_desktop_audio_null`), `desktop_gamepad`
@@ -418,8 +469,10 @@ Termina con `ci_checks: OK` y exit 0; si falta una herramienta opcional imprime
 
 Sin argumentos ejecuta la suite completa. `-h`/`--help` imprime la ayuda y sale 0
 sin ejecutar comprobaciones ni efectos laterales; una opción desconocida sale con
-error (exit 2). `BLOOD_BIN` (o `BLOOD_026_BIN`) permite seleccionar el compilador
-Blood.
+error (exit 2). Resuelve Blood en orden `BLOOD_BIN`/`BLOOD_026_BIN` →
+`/tmp/opencode/bloodtc/.toolchain/0.0.26/blood` → `blood` en `PATH` →
+`~/.blood/bin/blood`, y acepta cualquier `blood` ejecutable (no impone 0.0.26
+exacta).
 
 ```bash
 tools/ci_checks.sh
@@ -497,20 +550,28 @@ lo ejecuta como etapa `Web dev server tests`.
 python3 packages/wasm/web/tests/test_server.py
 ```
 
-E2E de navegador real: `node packages/wasm/web/tests/test_browser.mjs` (Node 22
-sin dependencias, raw CDP) usa Brave/Chrome/Chromium (`DUST_BROWSER_BIN` o PATH),
-`DUST_WASM`/`DUST_ROM` opcionales, y crea shell/servidor/perfil/descargas
-temporales. Verifica service worker y control de página, caché y precache
-completo, manifest/installability, reload offline tras detener el servidor, ROM
-inyectado con `DataTransfer`, avance de frames, save/load, PNG screenshot válido
-con nombre `dust-homebrew_ds-*` y cero `Runtime.exceptionThrown`. Además stubea un
-`AudioContext`/`AudioWorkletNode` suspendido para comprobar resume inicial
-acotado a 250 ms, no rearme en cargas repetidas, alta/baja real de listeners de
-gesto persistentes, reintento tras timeout pendiente de 500 ms, fallback tras
-rechazo y cierre/reset/reintento del contexto si falla `addModule`. Lee el endpoint
-CDP de `DevToolsActivePort` del perfil (con fallback al stderr), y limpia
-navegador/servidor/temporales en SIGINT/SIGTERM (exit 130/143). Sin navegador
-hace `SKIP` (exit 0) salvo `DUST_REQUIRE_BROWSER=1` (exit 1). No cubre
+E2E de navegador real: `node packages/wasm/web/tests/test_browser.mjs [wasm] [rom]`
+(Node 22 sin dependencias, raw CDP) usa Brave/Chrome/Chromium (`DUST_BROWSER_BIN` o PATH);
+los argumentos posicionales `[wasm]`/`[rom]` tienen precedencia sobre
+`DUST_WASM`/`DUST_ROM` (por defecto `target/dust_blood.wasm`,
+`target/roms/homebrew_ds.nds`; CI usa posicionales), y crea
+shell/servidor/perfil/descargas temporales. Verifica service worker y control de
+página, caché y precache completo, manifest/installability, reload offline tras
+detener el servidor, ROM inyectado con `DataTransfer`, avance de frames,
+save/load, PNG screenshot válido con nombre `dust-homebrew_ds-*` y cero
+`Runtime.exceptionThrown`. Además stubea un `AudioContext`/`AudioWorkletNode`
+suspendido para comprobar resume inicial acotado a 250 ms, no rearme en cargas
+repetidas, alta/baja real de listeners de gesto persistentes, reintento tras
+timeout pendiente de 500 ms, fallback tras rechazo y cierre/reset/reintento del
+contexto si falla `addModule`; también comprueba que dos cargas de ROM
+solapadas con el resume inicial pendiente comparten una única entrada/timer de
+resume y una sola llamada `ctx.resume()`, con un único fallback a listeners de
+gesto y limpieza posterior. Lee el endpoint CDP de `DevToolsActivePort` del
+perfil (con fallback al stderr), y limpia
+navegador/servidor/temporales en SIGINT/SIGTERM (exit 130/143). Un
+`DUST_BROWSER_BIN` definido pero inválido/no ejecutable sale 1 aunque
+`DUST_REQUIRE_BROWSER` no sea 1; sin navegador hace `SKIP` (exit 0) salvo
+`DUST_REQUIRE_BROWSER=1` (exit 1). No cubre
 instalación PWA real del SO, Firefox ni Safari; `verify_web.sh` lo ejecuta como
 etapa `Web browser CDP E2E`.
 En CI se ejecuta tras los E2E Node WASM cuando Blood está disponible con Chrome
@@ -520,6 +581,7 @@ instalado por `browser-actions/setup-chrome@v1` y `DUST_REQUIRE_BROWSER=1`
 ```bash
 DUST_WASM=target/dust_blood.wasm DUST_ROM=target/roms/homebrew_ds.nds \
   node packages/wasm/web/tests/test_browser.mjs
+node packages/wasm/web/tests/test_browser.mjs target/dust_blood.wasm target/roms/homebrew_ds.nds
 ```
 
 ## `platform/android/check_static.py`
@@ -594,7 +656,8 @@ tools/smoke_desktop_ui_interactive.sh --strict --rom target/roms/homebrew_ds.nds
 
 ## `verify_packaging_repro.sh`
 
-Requiere `target/dust-desktop-ui` ejecutable y `platform/check_packaging_static.py`
+Requiere `target/dust-desktop-ui` ejecutable, `tools/package_desktop_ui.sh`,
+`platform/check_packaging_static.py` y los templates `platform/linux/`
 (falla con error si faltan). Verifica reproducibilidad byte a byte del empaquetado
 Linux de `target/dust-desktop-ui`: ejecuta dos veces `tools/package_desktop_ui.sh`
 con `--no-build` reutilizando el binario existente, la primera con `umask 002` y la

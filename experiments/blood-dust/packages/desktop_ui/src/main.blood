@@ -1667,13 +1667,14 @@ fn run_interactive(
 }
 
 // Non-DS interactive uses a simple main-thread loop with software video only;
-// hub/saves/debug/audio output remain DS-only (config startup/logging is wired).
+// hub/saves/debug/firmware/settings UI remain DS-only (audio, config, logging,
+// and input bindings are wired).
 fn run_console_interactive(
     mut state: desktop_console_ui.ConsoleUiState,
     cli: UiConfig,
     rom_diag: DiagnosticRom,
     env: std.Map<str, str>,
-) -> u8 needs { ui.WindowHost, desktop_core.CoreHost, desktop_gamepad.GamepadHost, desktop_presence_ipc.PresenceTransport, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+) -> u8 needs { ui.WindowHost, desktop_core.CoreHost, desktop_audio.DesktopAudio, desktop_gamepad.GamepadHost, desktop_presence_ipc.PresenceTransport, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let log: desktop_log.LogBuffer = new_log_buffer()
     let runtime: RuntimeConfig = diag_runtime_config(cli, env)
     let cfg: desktop_config.Config = runtime.config.clone()
@@ -1706,8 +1707,26 @@ fn run_console_interactive(
     let w: ui.Scene<u32> = ui.Scene.open<u32>(64u64, state.width.to_f32(), state.height.to_f32())
     let canvas: Vec<u8> = Vec.with_capacity<u8>(state.width.to_u64() * state.height.to_u64() * 4u64)
     let image: ui.ImageId = ui.ImageId.none()
-    let input_setup: InputSetup = build_input_bindings(desktop_config.Config.default())
+    let input_setup: InputSetup = build_input_bindings(cfg)
+    if input_setup.note.len() > 0u64 {
+        log_line(mut log, desktop_log.LogLevel.Warn, "input", input_setup.note)
+        eprintln(input_setup.note)
+    }
     let router: desktop_input.InputRouter = desktop_input.InputRouter.new(input_setup.table)
+    let audio_on: bool = false
+    if effective_audio(cli.audio, cfg.audio.enabled) {
+        let audio_rate: u32 = console_audio_sample_rate(state.session)
+        if desktop_audio.open(audio_rate, desktop_audio.CHANNELS_STEREO) == 0i32 {
+            if console_audio_adjust_ds(state.kind) {
+                desktop_audio.set_ds_adjust()
+            }
+            apply_audio_config(cfg)
+            audio_on = true
+        } else {
+            log_line(mut log, desktop_log.LogLevel.Warn, "audio", "audio device unavailable; continuing muted")
+            eprintln("desktop_ui: audio device unavailable; continuing muted")
+        }
+    }
     let kb_state: desktop_input.RawKeyboard = desktop_input.RawKeyboard.new()
     let pad_input: desktop_input.GamepadInput = desktop_input.GamepadInput.default()
     let pad_on: bool = false
@@ -1808,6 +1827,12 @@ fn run_console_interactive(
         }
         state.set_input(input_frame.input)
         step_console_state(mut state)
+        if audio_on {
+            let samples: Vec<i16> = state.session.audio_samples()
+            if samples.len() > 0u64 {
+                let _ = desktop_audio.queue(samples.view_of())
+            }
+        }
         let present_start: u64 = std.sys.Clock.now()
         image = upload_frame(mut sh, image, state.framebuffer, mut canvas)
         let view: desktop_console_ui.ConsoleView = state.view(image)
@@ -1884,6 +1909,14 @@ fn run_console_interactive(
     if pad_on {
         desktop_gamepad.close()
     }
+    let diag_audio_stats: str = if metrics_on && audio_on {
+        desktop_audio.format_stats(desktop_audio.stats())
+    } else {
+        ""
+    }
+    if audio_on {
+        desktop_audio.close()
+    }
     sh.close()
     log_line(mut log, desktop_log.LogLevel.Info, "ui", "exit")
     flush_ui_log(cli.log_path, log)
@@ -1910,7 +1943,7 @@ fn run_console_interactive(
             on_target_frames: diag_on_target
             audio_samples: 0u64
             audio_hash: 0u64
-            audio_stats: ""
+            audio_stats: diag_audio_stats
         }
         if soak_on {
             print_line(format_soak_line("blood_ui", cli.rom_path, soak_elapsed_ms, pacing))

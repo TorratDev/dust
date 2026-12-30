@@ -142,8 +142,11 @@ using `--rom "%1"` if you want one.
   DS has interactive Hub/saves/debug/firmware/log/audio/battery-sidecar
   support, while 3DS and Switch use the software renderer for
   headless/benchmark and basic interactive runs with input, screenshots,
-  `--log`, `--diagnostics`, quit and startup config loading (Hub, saves,
-  debug/firmware views and audio are DS-only).
+  `--log`, `--diagnostics`, quit, startup config loading with keyboard
+  overrides and the same interactive audio path at the core sample rate (DS
+  32768, 3DS 32728, Switch 48000 Hz; DS DC/gain adjust is DS-only), but on
+  Windows the null audio backend fails open and stays muted (Hub, saves,
+  debug/firmware views and the Settings UI are DS-only).
 - F12 screenshots (`--screenshot-dir`), `--diagnostics <path>`, `--log <path>`,
   `--config <path>`, `--no-audio` and `--no-gamepad` are implemented by the
   current CLI; their Windows runtime behavior is included in the untested

@@ -1,14 +1,21 @@
 #include "dust_core.h"
 #include "dust_gpu.h"
+#include "dust_gpu_host.h"
 
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "test_gpu_integration assumes a little-endian host (C ABI fb byte layout)"
 #endif
+
+static int test_little_endian(void) {
+    const uint16_t one = 1u;
+    return *(const uint8_t *)&one == 1u;
+}
 
 #define DS_W 256u
 #define DS_H 384u
@@ -281,6 +288,178 @@ static int check_present_hash_1x(
     return failed;
 }
 
+static int run_host_present_case(
+    dust_gpu_handle host, const uint32_t *fb, const uint8_t *src_rgba,
+    const char *rom_name, const char *label, uint32_t rot, uint32_t scale,
+    uint32_t dst_w, uint32_t dst_h, int *checks_run
+) {
+    const size_t dst_pixels = (size_t)dst_w * (size_t)dst_h;
+    uint8_t *dst_buf = (uint8_t *)malloc(dst_pixels * 4u);
+    uint8_t *exp_buf = (uint8_t *)malloc(dst_pixels * 4u);
+    if (!dst_buf || !exp_buf) {
+        fprintf(stderr, "FAIL: %s out of memory for host shim %s\n", rom_name, label);
+        free(dst_buf);
+        free(exp_buf);
+        return 1;
+    }
+    expected_present(exp_buf, src_rgba, DS_W, DS_H, rot, scale, dst_w, dst_h, 0);
+    int rc = dust_gpu_host_present_rgba_u32(
+        host, fb, DS_W, DS_H, rot, scale,
+        dst_buf, dst_pixels * 4u, dst_w, dst_h);
+    int failed = 0;
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: %s host shim %s rc=%d (%s)\n",
+                rom_name, label, rc, dust_gpu_host_last_error(host));
+        failed = 1;
+    } else if (memcmp(dst_buf, exp_buf, dst_pixels * 4u) != 0) {
+        fprintf(stderr, "FAIL: %s host shim %s output differs from reference\n",
+                rom_name, label);
+        failed = 1;
+    }
+    free(dst_buf);
+    free(exp_buf);
+    if (!failed) (*checks_run)++;
+    return failed;
+}
+
+static int check_host_shim(
+    dust_gpu_handle host, const uint32_t *fb, const uint8_t *src_rgba,
+    const char *rom_name, uint64_t expected_hash, int *checks_run
+) {
+    uint8_t *dst_buf = (uint8_t *)malloc(FB_BYTES);
+    if (!dst_buf) {
+        fprintf(stderr, "FAIL: %s out of memory for host shim checks\n", rom_name);
+        return 1;
+    }
+    int failed = 0;
+
+    int rc = dust_gpu_host_present_rgba_u32(
+        host, fb, DS_W, DS_H, DUST_GPU_ROTATION_0, 1u,
+        dst_buf, FB_BYTES, DS_W, DS_H);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: %s host shim 1x rot0 rc=%d (%s)\n",
+                rom_name, rc, dust_gpu_host_last_error(host));
+        failed = 1;
+    } else {
+        if (memcmp(dst_buf, src_rgba, FB_BYTES) != 0) {
+            fprintf(stderr, "FAIL: %s host shim 1x rot0 bytes differ\n", rom_name);
+            failed = 1;
+        }
+        uint64_t hash = fnv1a_bytes(FNV_OFFSET, dst_buf, FB_BYTES);
+        if (hash != expected_hash) {
+            fprintf(stderr,
+                    "FAIL: %s host shim 1x rot0 hash 0x%016llx != expected 0x%016llx\n",
+                    rom_name, (unsigned long long)hash,
+                    (unsigned long long)expected_hash);
+            failed = 1;
+        }
+        if (!failed) (*checks_run)++;
+    }
+    free(dst_buf);
+
+    failed |= run_host_present_case(host, fb, src_rgba, rom_name, "rot90 1x",
+        DUST_GPU_ROTATION_90, 1u, DS_H, DS_W, checks_run);
+    failed |= run_host_present_case(host, fb, src_rgba, rom_name, "rot180 1x",
+        DUST_GPU_ROTATION_180, 1u, DS_W, DS_H, checks_run);
+    failed |= run_host_present_case(host, fb, src_rgba, rom_name, "rot270 1x",
+        DUST_GPU_ROTATION_270, 1u, DS_H, DS_W, checks_run);
+    failed |= run_host_present_case(host, fb, src_rgba, rom_name, "2x scale",
+        DUST_GPU_ROTATION_0, 2u, DS_W * 2u, DS_H * 2u, checks_run);
+    failed |= run_host_present_case(host, fb, src_rgba, rom_name,
+        "rot270 2x letterbox odd margins",
+        DUST_GPU_ROTATION_270, 2u, 801u, 801u, checks_run);
+    return failed;
+}
+
+static int check_host_rejections(dust_gpu_handle host, int *checks_run) {
+    uint32_t src[16];
+    uint8_t dst[16u * 16u * 4u];
+    memset(src, 0, sizeof(src));
+    memset(dst, 0, sizeof(dst));
+    int failed = 0;
+    struct {
+        const char *name;
+        dust_gpu_handle gpu;
+        const uint32_t *src;
+        uint32_t sw;
+        uint32_t sh;
+        uint32_t rot;
+        uint32_t scale;
+        uint8_t *dst;
+        size_t cap;
+        uint32_t dw;
+        uint32_t dh;
+        int want_rc;
+        const char *want_error;
+    } cases[] = {
+        { "invalid handle", 0u, src, 4u, 4u, 0u, 1u, dst, sizeof(dst), 4u, 4u,
+          -1, "invalid GPU handle" },
+        { "null source", host, NULL, 4u, 4u, 0u, 1u, dst, sizeof(dst), 4u, 4u,
+          -2, "null source buffer" },
+        { "null destination", host, src, 4u, 4u, 0u, 1u, NULL, sizeof(dst), 4u, 4u,
+          -2, "null destination buffer" },
+        { "short destination", host, src, 4u, 4u, 0u, 1u, dst, 4u * 4u * 4u - 1u, 4u, 4u,
+          -5, "destination buffer too small" },
+        { "zero source width", host, src, 0u, 4u, 0u, 1u, dst, sizeof(dst), 4u, 4u,
+          -3, "zero source dimension" },
+        { "zero source height", host, src, 4u, 0u, 0u, 1u, dst, sizeof(dst), 4u, 4u,
+          -3, "zero source dimension" },
+        { "zero destination width", host, src, 4u, 4u, 0u, 1u, dst, sizeof(dst), 0u, 4u,
+          -3, "zero destination dimension" },
+        { "zero destination height", host, src, 4u, 4u, 0u, 1u, dst, sizeof(dst), 4u, 0u,
+          -3, "zero destination dimension" },
+        { "overflow source dims", host, src, 0x80000000u, 0x80000000u, 0u, 1u,
+          dst, sizeof(dst), 4u, 4u, -3, "source dimensions too large" },
+        { "oversized source dims", host, src, DUST_GPU_MAX_IMAGE_DIM + 1u, 4u, 0u, 1u,
+          dst, sizeof(dst), 4u, 4u, -3, "source dimensions too large" },
+        { "source image too large", host, src, DUST_GPU_MAX_IMAGE_DIM,
+          DUST_GPU_MAX_IMAGE_DIM, 0u, 1u, dst, sizeof(dst), 4u, 4u,
+          -3, "source image too large" },
+        { "overflow destination dims", host, src, 4u, 4u, 0u, 1u, dst, sizeof(dst),
+          0x80000000u, 0x80000000u, -3, "destination dimensions too large" },
+        { "oversized destination dims", host, src, 4u, 4u, 0u, 1u, dst, sizeof(dst),
+          DUST_GPU_MAX_IMAGE_DIM + 1u, 4u, -3, "destination dimensions too large" },
+        { "destination image too large", host, src, 4u, 4u, 0u, 1u, dst, sizeof(dst),
+          DUST_GPU_MAX_IMAGE_DIM, DUST_GPU_MAX_IMAGE_DIM,
+          -3, "destination image too large" },
+        { "invalid rotation", host, src, 4u, 4u, 4u, 1u, dst, sizeof(dst), 4u, 4u,
+          -6, "invalid rotation or scale" },
+        { "zero scale", host, src, 4u, 4u, 0u, 0u, dst, sizeof(dst), 4u, 4u,
+          -6, "invalid rotation or scale" },
+        { "does not fit", host, src, 4u, 4u, 0u, 2u, dst, sizeof(dst), 4u, 4u,
+          -6, "scaled framebuffer does not fit destination target" },
+        { "scale overflow", host, src, 4u, 4u, 0u, 0xFFFFFFFFu,
+          dst, sizeof(dst), 16u, 16u, -6,
+          "scaled framebuffer does not fit destination target" },
+        { "rotated does not fit", host, src, 4u, 8u, DUST_GPU_ROTATION_90, 1u,
+          dst, sizeof(dst), 4u, 8u, -6,
+          "scaled framebuffer does not fit destination target" },
+    };
+    const int count = (int)(sizeof(cases) / sizeof(cases[0]));
+    for (int i = 0; i < count; i++) {
+        int rc = dust_gpu_host_present_rgba_u32(
+            cases[i].gpu, cases[i].src, cases[i].sw, cases[i].sh,
+            cases[i].rot, cases[i].scale, cases[i].dst, cases[i].cap,
+            cases[i].dw, cases[i].dh);
+        const char *err = dust_gpu_host_last_error(cases[i].gpu);
+        if (rc != cases[i].want_rc || !err ||
+            strcmp(err, cases[i].want_error) != 0) {
+            fprintf(stderr,
+                    "FAIL: host shim %s rc=%d (want %d) error='%s' (want '%s')\n",
+                    cases[i].name, rc, cases[i].want_rc,
+                    err ? err : "<null>", cases[i].want_error);
+            failed = 1;
+        } else {
+            (*checks_run)++;
+        }
+    }
+    if (!dust_gpu_host_last_error(0) || !dust_gpu_host_last_error(host)) {
+        fprintf(stderr, "FAIL: host shim last_error returned NULL\n");
+        failed = 1;
+    }
+    return failed;
+}
+
 static int run_rom_gpu_cases(
     dust_gpu_handle gpu, const char *rom_name, const uint8_t *src_rgba,
     int *cases_run
@@ -311,7 +490,10 @@ static int run_rom_gpu_cases(
     return failed;
 }
 
-static int test_rom(dust_gpu_handle gpu, const char *rom_dir, const RomCase *rc, int *cases_run) {
+static int test_rom(
+    dust_gpu_handle gpu, dust_gpu_handle host, const char *rom_dir,
+    const RomCase *rc, int *cases_run, int *host_checks_run
+) {
     char path[4096];
     int n = snprintf(path, sizeof(path), "%s/%s", rom_dir, rc->file);
     if (n <= 0 || (size_t)n >= sizeof(path)) {
@@ -407,13 +589,15 @@ static int test_rom(dust_gpu_handle gpu, const char *rom_dir, const RomCase *rc,
         free(fb);
         goto done;
     }
-    free(fb);
 
     int rom_cases = 0;
     failed |= run_rom_gpu_cases(gpu, rc->file, rgba, &rom_cases);
     uint64_t out_hash = 0u;
     failed |= check_present_hash_1x(gpu, rgba, rc->file, rc->fb_hash, &out_hash);
+    failed |= check_host_shim(host, fb, rgba, rc->file, rc->fb_hash,
+                              host_checks_run);
     *cases_run += rom_cases;
+    free(fb);
     free(rgba);
 
     if (failed) {
@@ -434,6 +618,10 @@ done:
 
 int main(int argc, char **argv) {
     const char *rom_dir = argc > 1 ? argv[1] : "target/roms";
+    if (!test_little_endian()) {
+        fprintf(stderr, "FAIL: test_gpu_integration requires a little-endian host\n");
+        return 1;
+    }
     if (dust_core_abi_version() != 1u) {
         fprintf(stderr, "FAIL: unexpected dust_core_abi_version=%u\n",
                 dust_core_abi_version());
@@ -444,18 +632,31 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAIL: dust_gpu_create failed (%s)\n", dust_gpu_last_error(0));
         return 1;
     }
+    dust_gpu_handle host = dust_gpu_host_create();
+    if (!host) {
+        fprintf(stderr, "FAIL: dust_gpu_host_create failed (%s)\n",
+                dust_gpu_host_last_error(0));
+        dust_gpu_destroy(gpu);
+        return 1;
+    }
 
     int failed = 0;
     int passed_roms = 0;
     int total_cases = 0;
+    int host_checks = 0;
     const int rom_count = (int)(sizeof(ROM_CASES) / sizeof(ROM_CASES[0]));
     for (int i = 0; i < rom_count; i++) {
-        if (test_rom(gpu, rom_dir, &ROM_CASES[i], &total_cases) == 0) {
+        if (test_rom(gpu, host, rom_dir, &ROM_CASES[i], &total_cases,
+                     &host_checks) == 0) {
             passed_roms++;
         } else {
             failed = 1;
         }
     }
+    const int host_positive = host_checks;
+    failed |= check_host_rejections(host, &host_checks);
+    const int host_rejection = host_checks - host_positive;
+    dust_gpu_host_destroy(host);
     dust_gpu_destroy(gpu);
 
     if (failed) {
@@ -463,6 +664,8 @@ int main(int argc, char **argv) {
                 passed_roms, rom_count, total_cases);
         return 1;
     }
+    printf("GPU host shim PASS: %d positive + %d rejection checks (%d total)\n",
+           host_positive, host_rejection, host_checks);
     printf("GPU integration gate PASS: %d/%d ROMs, %d pixel-exact present cases "
            "+ %d 1x hash-preservation checks\n",
            passed_roms, rom_count, total_cases, rom_count);

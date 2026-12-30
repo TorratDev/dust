@@ -45,14 +45,19 @@ mkdir -p "$OUT"
 
 if [[ "$BUILD_LIB" == "1" ]]; then
     OBJ="$OUT/dust_gpu.o"
+    HOST_OBJ="$OUT/dust_gpu_host.o"
     LIB="$OUT/libdust_gpu.a"
     "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
         -I"$DIR/c" -I"$WGPU_PREFIX/include" \
         -c "$DIR/c/dust_gpu.c" -o "$OBJ"
+    "$CC" -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
+        -I"$DIR/c" -I"$WGPU_PREFIX/include" \
+        -c "$DIR/c/dust_gpu_host.c" -o "$HOST_OBJ"
     mkdir -p "$OUT/include"
     cp "$DIR/c/dust_gpu.h" "$OUT/include/dust_gpu.h"
+    cp "$DIR/c/dust_gpu_host.h" "$OUT/include/dust_gpu_host.h"
     rm -f "$LIB"
-    "$AR" rcs "$LIB" "$OBJ"
+    "$AR" rcs "$LIB" "$OBJ" "$HOST_OBJ"
     cat > "$OUT/dust_gpu.pc" <<EOF
 prefix=\${pcfiledir}
 libdir=\${prefix}
@@ -67,29 +72,29 @@ Libs: -L\${libdir} -ldust_gpu
 Libs.private: \${wgpu_prefix}/lib/libwgpu_native.a -lm -ldl -lpthread
 EOF
 
-    # Self-check: only our object in the archive, key API defined, no wgpu-native objects/symbols.
+    # Self-check: only our objects in the archive, key API defined, no wgpu-native objects/symbols.
     members="$("$AR" t "$LIB")"
-    if [[ "$members" != "dust_gpu.o" ]]; then
+    if [[ "$members" != $'dust_gpu.o\ndust_gpu_host.o' ]]; then
         echo "error: unexpected archive members: $members" >&2
         exit 1
     fi
     symbols="$("$NM" -g --defined-only "$LIB")"
-    if ! grep -q ' T dust_gpu_create$' <<<"$symbols" || ! grep -q ' T dust_gpu_render_scene_ex_ffi$' <<<"$symbols"; then
+    if ! grep -q ' T dust_gpu_create$' <<<"$symbols" || ! grep -q ' T dust_gpu_render_scene_ex_ffi$' <<<"$symbols" || ! grep -q ' T dust_gpu_host_create$' <<<"$symbols" || ! grep -q ' T dust_gpu_host_present_rgba_u32$' <<<"$symbols" || ! grep -q ' T dust_gpu_host_last_error$' <<<"$symbols"; then
         echo "error: expected dust_gpu symbols missing from $LIB" >&2
         exit 1
     fi
-    if grep -qE ' [TDBR] wgpu' <<<"$symbols"; then
+    if grep -qE '[[:space:]][A-Za-z] [^[:space:]]*[Ww][Gg][Pp][Uu][^[:space:]]*$' <<<"$symbols"; then
         echo "error: wgpu-native object leaked into $LIB" >&2
         exit 1
     fi
-    rm -f "$OBJ"
-    echo "built $LIB ($(wc -c < "$LIB") bytes), $OUT/include/dust_gpu.h, $OUT/dust_gpu.pc"
+    rm -f "$OBJ" "$HOST_OBJ"
+    echo "built $LIB ($(wc -c < "$LIB") bytes), $OUT/include/dust_gpu.h, $OUT/include/dust_gpu_host.h, $OUT/dust_gpu.pc"
     exit 0
 fi
 
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
     -I"$DIR/c" -I"$WGPU_PREFIX/include" \
-    "$DIR/c/dust_gpu.c" "$DIR/c/test_dust_gpu.c" \
+    "$DIR/c/dust_gpu.c" "$DIR/c/dust_gpu_host.c" "$DIR/c/test_dust_gpu.c" \
     "$WGPU_PREFIX/lib/libwgpu_native.a" \
     -lm -ldl -lpthread \
     -o "$OUT/test_dust_gpu"

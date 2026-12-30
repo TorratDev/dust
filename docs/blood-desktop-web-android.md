@@ -290,7 +290,7 @@ after caching/verifying Blood `0.0.26` (cache key `blood-toolchain-0.0.26-...` p
 `Verify Blood toolchain version` step that fails unless `blood --version` reports `0.0.26`).
 The static shell/PWA check (11 groups, including `dust-blood-v6` cache and
 Install/Update wiring) runs without a browser and is part of
-`tools/ci_checks.sh`; `verify_web.sh --skip-build` passes with a 974513-byte WASM, 11 static
+`tools/ci_checks.sh`; `verify_web.sh --skip-build` passes with a 974632-byte WASM, 11 static
 groups, 51 dev-server checks, and the Chromium CDP browser E2E when Brave/Chrome/
 Chromium is available (verified: Brave direct PASS, browser-less PATH reports
 browser `SKIP` PASS, `DUST_REQUIRE_BROWSER=1` FAIL, custom `DUST_WASM`/

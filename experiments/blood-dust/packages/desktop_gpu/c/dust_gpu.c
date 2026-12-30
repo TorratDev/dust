@@ -1787,6 +1787,16 @@ static bool valid_format(dust_gpu_pixel_format format) {
     return format == DUST_GPU_PIXEL_RGBA8 || format == DUST_GPU_PIXEL_BGRA8;
 }
 
+static bool image_dims_in_range(uint32_t width, uint32_t height) {
+    if (width == 0u || height == 0u ||
+        width > DUST_GPU_MAX_IMAGE_DIM || height > DUST_GPU_MAX_IMAGE_DIM) {
+        return false;
+    }
+    uint64_t pixels = (uint64_t)width * (uint64_t)height;
+    return pixels <= DUST_GPU_MAX_IMAGE_BYTES / 4u &&
+           pixels <= (uint64_t)SIZE_MAX / 4u;
+}
+
 static bool valid_cull_mode(uint32_t cull_mode) {
     return cull_mode <= (uint32_t)DUST_GPU_CULL_FRONT;
 }
@@ -3337,6 +3347,10 @@ static int submit_and_readback(
     uint32_t dst_width,
     uint32_t dst_height
 ) {
+    if (!image_dims_in_range(dst_width, dst_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     WGPUBuffer readback = NULL;
     WGPUCommandBuffer commands = NULL;
     bool readback_mapped = false;
@@ -3421,6 +3435,11 @@ static int render_textured_quad(
     uint32_t vp_width,
     uint32_t vp_height
 ) {
+    if (!image_dims_in_range(src_width, src_height) ||
+        !image_dims_in_range(dst_width, dst_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     int rc = -1;
     WGPUTexture src_tex = NULL;
     WGPUTextureView src_view = NULL;
@@ -3565,13 +3584,18 @@ int dust_gpu_render_fullscreen_quad(
         set_error(ctx, "zero image dimension");
         return -3;
     }
+    if (!image_dims_in_range(src_width, src_height) ||
+        !image_dims_in_range(dst_width, dst_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     if (!valid_format(src_format) || !valid_format(dst_format)) {
         set_error(ctx, "unsupported pixel format");
         return -4;
     }
     uint64_t src_need = (uint64_t)src_width * (uint64_t)src_height * 4u;
     uint64_t dst_need = (uint64_t)dst_width * (uint64_t)dst_height * 4u;
-    if (src_need > SIZE_MAX || dst_need > SIZE_MAX || src_len < src_need || dst_len < dst_need) {
+    if (src_len < src_need || dst_len < dst_need) {
         set_error(ctx, "pixel buffer too small");
         return -5;
     }
@@ -3606,6 +3630,11 @@ int dust_gpu_present_framebuffer(
         set_error(ctx, "zero image dimension");
         return -3;
     }
+    if (!image_dims_in_range(src_width, src_height) ||
+        !image_dims_in_range(dst_width, dst_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     if (!valid_format(src_format) || !valid_format(dst_format)) {
         set_error(ctx, "unsupported pixel format");
         return -4;
@@ -3616,7 +3645,7 @@ int dust_gpu_present_framebuffer(
     }
     uint64_t src_need = (uint64_t)src_width * (uint64_t)src_height * 4u;
     uint64_t dst_need = (uint64_t)dst_width * (uint64_t)dst_height * 4u;
-    if (src_need > SIZE_MAX || dst_need > SIZE_MAX || src_len < src_need || dst_len < dst_need) {
+    if (src_len < src_need || dst_len < dst_need) {
         set_error(ctx, "pixel buffer too small");
         return -5;
     }
@@ -3669,9 +3698,14 @@ int dust_gpu_render_tiles(
         set_error(ctx, "unsupported pixel format");
         return -4;
     }
+    if (!image_dims_in_range(tile_width, tile_height) ||
+        !image_dims_in_range(dst_width, dst_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     uint64_t tile_need = (uint64_t)tile_width * (uint64_t)tile_height * 4u;
     uint64_t dst_need = (uint64_t)dst_width * (uint64_t)dst_height * 4u;
-    if (tile_need > SIZE_MAX || dst_need > SIZE_MAX || tile_len < tile_need || dst_len < dst_need) {
+    if (tile_len < tile_need || dst_len < dst_need) {
         set_error(ctx, "pixel buffer too small");
         return -5;
     }
@@ -3880,6 +3914,10 @@ int dust_gpu_render_bg_tilemap(
         set_error(ctx, "zero image dimension");
         return -3;
     }
+    if (!image_dims_in_range(dst_width, dst_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     if (!valid_format(dst_format)) {
         set_error(ctx, "unsupported pixel format");
         return -4;
@@ -3907,7 +3945,7 @@ int dust_gpu_render_bg_tilemap(
         return -5;
     }
     uint64_t dst_need = (uint64_t)dst_width * (uint64_t)dst_height * 4u;
-    if (dst_need > SIZE_MAX || dst_len < dst_need) {
+    if (dst_len < dst_need) {
         set_error(ctx, "pixel buffer too small");
         return -5;
     }
@@ -4090,6 +4128,10 @@ int dust_gpu_render_bg_affine(
         set_error(ctx, "zero image dimension");
         return -3;
     }
+    if (!image_dims_in_range(dst_width, dst_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     if (!valid_format(dst_format)) {
         set_error(ctx, "unsupported pixel format");
         return -4;
@@ -4121,7 +4163,7 @@ int dust_gpu_render_bg_affine(
         return -5;
     }
     uint64_t dst_need = (uint64_t)dst_width * (uint64_t)dst_height * 4u;
-    if (dst_need > SIZE_MAX || dst_len < dst_need) {
+    if (dst_len < dst_need) {
         set_error(ctx, "pixel buffer too small");
         return -5;
     }
@@ -4312,8 +4354,12 @@ static int render_obj_scene(
         set_error(ctx, "unsupported pixel format");
         return -4;
     }
+    if (!image_dims_in_range(dst_width, dst_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     uint64_t dst_need = (uint64_t)dst_width * (uint64_t)dst_height * 4u;
-    if (dst_need > SIZE_MAX || dst_len < dst_need) {
+    if (dst_len < dst_need) {
         set_error(ctx, "pixel buffer too small");
         return -5;
     }
@@ -4820,8 +4866,12 @@ static int render_obj_affine_scene(
         set_error(ctx, "unsupported pixel format");
         return -4;
     }
+    if (!image_dims_in_range(dst_width, dst_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     uint64_t dst_need = (uint64_t)dst_width * (uint64_t)dst_height * 4u;
-    if (dst_need > SIZE_MAX || dst_len < dst_need) {
+    if (dst_len < dst_need) {
         set_error(ctx, "pixel buffer too small");
         return -5;
     }
@@ -5590,6 +5640,10 @@ static int render_3d_common(
         set_error(ctx, "texture dimensions must both be zero or nonzero");
         return -3;
     }
+    if (!image_dims_in_range(dst_width, dst_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     bool textured = texture_width != 0;
     uint64_t tex_need = 0;
     if (textured) {
@@ -5601,14 +5655,18 @@ static int render_3d_common(
             set_error(ctx, "unsupported pixel format");
             return -4;
         }
+        if (!image_dims_in_range(texture_width, texture_height)) {
+            set_error(ctx, "texture dimensions too large");
+            return -3;
+        }
         tex_need = (uint64_t)texture_width * (uint64_t)texture_height * 4u;
-        if (tex_need > SIZE_MAX || texture_len < tex_need) {
+        if (texture_len < tex_need) {
             set_error(ctx, "texture buffer too small");
             return -5;
         }
     }
     uint64_t dst_need = (uint64_t)dst_width * (uint64_t)dst_height * 4u;
-    if (dst_need > SIZE_MAX || dst_len < dst_need) {
+    if (dst_len < dst_need) {
         set_error(ctx, "pixel buffer too small");
         return -5;
     }
@@ -6025,6 +6083,11 @@ static int render_3d_paletted_common(
         set_error(ctx, "zero image dimension");
         return -3;
     }
+    if (!image_dims_in_range(dst_width, dst_height) ||
+        !image_dims_in_range(texture_width, texture_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     if (!valid_format(dst_format)) {
         set_error(ctx, "unsupported pixel format");
         return -4;
@@ -6069,12 +6132,12 @@ static int render_3d_paletted_common(
         ? (uint32_t)(((uint64_t)texture_width + 1u) / 2u)
         : texture_width;
     uint64_t tex_need = (uint64_t)packed_width * (uint64_t)texture_height;
-    if (tex_need > SIZE_MAX || texture_len < tex_need) {
+    if (texture_len < tex_need) {
         set_error(ctx, "texture buffer too small");
         return -5;
     }
     uint64_t dst_need = (uint64_t)dst_width * (uint64_t)dst_height * 4u;
-    if (dst_need > SIZE_MAX || dst_len < dst_need) {
+    if (dst_len < dst_need) {
         set_error(ctx, "pixel buffer too small");
         return -5;
     }
@@ -6733,6 +6796,10 @@ static int scene_setup_3d(
             set_error(ctx, "zero scene 3D paletted texture dimension");
             return -3;
         }
+        if (!image_dims_in_range(d->texture_width, d->texture_height)) {
+            set_error(ctx, "scene 3D texture dimensions too large");
+            return -3;
+        }
         if (d->texture_bpp != DUST_GPU_TILE_BPP_4 &&
             d->texture_bpp != DUST_GPU_TILE_BPP_8) {
             set_error(ctx, "unsupported scene 3D texture bpp");
@@ -6755,7 +6822,7 @@ static int scene_setup_3d(
             ? (uint32_t)(((uint64_t)d->texture_width + 1u) / 2u)
             : d->texture_width;
         tex_need = (uint64_t)packed_width * (uint64_t)d->texture_height;
-        if (tex_need > SIZE_MAX || d->texture_len < tex_need) {
+        if (d->texture_len < tex_need) {
             set_error(ctx, "scene 3D paletted texture buffer too small");
             return -5;
         }
@@ -6774,8 +6841,12 @@ static int scene_setup_3d(
                 set_error(ctx, "unsupported scene 3D texture format");
                 return -4;
             }
+            if (!image_dims_in_range(d->texture_width, d->texture_height)) {
+                set_error(ctx, "scene 3D texture dimensions too large");
+                return -3;
+            }
             tex_need = (uint64_t)d->texture_width * (uint64_t)d->texture_height * 4u;
-            if (tex_need > SIZE_MAX || d->texture_len < tex_need) {
+            if (d->texture_len < tex_need) {
                 set_error(ctx, "scene 3D texture buffer too small");
                 return -5;
             }
@@ -7547,8 +7618,12 @@ int dust_gpu_render_scene(
         set_error(ctx, "unsupported pixel format");
         return -4;
     }
+    if (!image_dims_in_range(dst_width, dst_height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     uint64_t dst_need = (uint64_t)dst_width * (uint64_t)dst_height * 4u;
-    if (dst_need > SIZE_MAX || dst_len < dst_need) {
+    if (dst_len < dst_need) {
         set_error(ctx, "pixel buffer too small");
         return -5;
     }
@@ -7839,8 +7914,12 @@ int dust_gpu_apply_brightness(
         set_error(ctx, "unsupported pixel format");
         return -4;
     }
+    if (!image_dims_in_range(width, height)) {
+        set_error(ctx, "image dimensions too large");
+        return -3;
+    }
     uint64_t need = (uint64_t)width * (uint64_t)height * 4u;
-    if (need > SIZE_MAX || src_len < need || dst_len < need) {
+    if (src_len < need || dst_len < need) {
         set_error(ctx, "pixel buffer too small");
         return -5;
     }

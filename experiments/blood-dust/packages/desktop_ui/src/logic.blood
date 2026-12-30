@@ -706,6 +706,16 @@ priv fn effective_audio(cli_audio: bool, config_audio: bool) -> bool {
     cli_audio && config_audio
 }
 
+/// Sample rate reported by the loaded console core's audio buffer.
+pub fn console_audio_sample_rate(session: desktop_console.CoreSession) -> u32 {
+    session.audio_sample_rate()
+}
+
+/// Only Dust DS output is biased 10-bit and needs the DC/gain conversion.
+pub fn console_audio_adjust_ds(kind: desktop_console.ConsoleKind) -> bool {
+    kind == .Ds
+}
+
 pub fn frame_interval_ns(frame_limit_hz: u32) -> u64 {
     let hz: u32 = desktop_config.clamp_frame_limit_hz(frame_limit_hz)
     if hz == 60u32 {
