@@ -1328,7 +1328,14 @@ impl Vram {
                         0..4,
                     ),
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank C: {}", prev_value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank C MST value {}; leaving bank unmapped",
+                                prev_value.mst()
+                            );
+                        }
                     }
                 }
             }
@@ -1357,7 +1364,14 @@ impl Vram {
                     }
                     4 => self.map_b_bg::<_, _, 0x1_FFFF, 0>(arm9, self.banks.c.as_mut_ptr(), 0..4),
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank C: {}", value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank C MST value {}; leaving bank unmapped",
+                                value.mst()
+                            );
+                        }
                     }
                 }
             }
@@ -1403,7 +1417,14 @@ impl Vram {
                     }
                     4 => self.unmap_b_obj::<_, 0x1_FFFF, 0>(arm9, self.banks.d.as_mut_ptr()),
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank D: {}", prev_value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank D MST value {}; leaving bank unmapped",
+                                prev_value.mst()
+                            );
+                        }
                     }
                 }
             }
@@ -1430,7 +1451,14 @@ impl Vram {
                     }
                     4 => self.map_b_obj::<_, 0x1_FFFF, 0>(arm9, self.banks.d.as_mut_ptr()),
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank D: {}", value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank D MST value {}; leaving bank unmapped",
+                                value.mst()
+                            );
+                        }
                     }
                 }
             }
@@ -1469,7 +1497,14 @@ impl Vram {
                     }
                     4 => self.unmap_a_bg_ext_pal::<_, 0>(0..2),
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank E: {}", prev_value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank E MST value {}; leaving bank unmapped",
+                                prev_value.mst()
+                            );
+                        }
                     }
                 }
             }
@@ -1484,7 +1519,14 @@ impl Vram {
                     }
                     4 => self.map_a_bg_ext_pal::<_, 0xFFFF, 0>(self.banks.e.as_mut_ptr(), 0..2),
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank E: {}", value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank E MST value {}; leaving bank unmapped",
+                                value.mst()
+                            );
+                        }
                     }
                 }
             }
@@ -1549,7 +1591,14 @@ impl Vram {
                     }
                     5 => self.unmap_a_obj_ext_pal::<0>(),
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank F: {}", prev_value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank F MST value {}; leaving bank unmapped",
+                                prev_value.mst()
+                            );
+                        }
                     }
                 }
             }
@@ -1588,7 +1637,14 @@ impl Vram {
                     }
                     5 => self.map_a_obj_ext_pal::<0x3FFF, 0>(self.banks.f.as_mut_ptr()),
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank F: {}", value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank F MST value {}; leaving bank unmapped",
+                                value.mst()
+                            );
+                        }
                     }
                 }
             }
@@ -1653,7 +1709,14 @@ impl Vram {
                     }
                     5 => self.unmap_a_obj_ext_pal::<1>(),
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank G: {}", prev_value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank G MST value {}; leaving bank unmapped",
+                                prev_value.mst()
+                            );
+                        }
                     }
                 }
             }
@@ -1692,7 +1755,14 @@ impl Vram {
                     }
                     5 => self.map_a_obj_ext_pal::<0x3FFF, 1>(self.banks.g.as_mut_ptr()),
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank G: {}", value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank G MST value {}; leaving bank unmapped",
+                                value.mst()
+                            );
+                        }
                     }
                 }
             }
@@ -1735,7 +1805,14 @@ impl Vram {
                         });
                     }
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank H: {}", prev_value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank H MST value {}; leaving bank unmapped",
+                                prev_value.mst()
+                            );
+                        }
                     }
                 }
             }
@@ -1750,7 +1827,14 @@ impl Vram {
                         });
                     }
                     _ => {
-                        unimplemented!("Specified invalid mapping for bank H: {}", value.mst())
+                        {
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                arm9.logger,
+                                "Invalid VRAM bank H MST value {}; leaving bank unmapped",
+                                value.mst()
+                            );
+                        }
                     }
                 }
             }

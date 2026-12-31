@@ -7,6 +7,7 @@ use crate::{
         hle_bios,
         psr::{Mode, Psr},
     },
+    diag::DiagId,
     dldi,
     emu::Emu,
 };
@@ -92,6 +93,14 @@ fn restore_spsr_arm9(emu: &mut Emu<Jit>) {
     if emu.arm9.engine_data.regs.has_spsr() {
         let spsr = emu.arm9.engine_data.regs.spsr;
         set_cpsr_arm9(emu, spsr);
+    } else {
+        let pc = emu.arm9.engine_data.regs.cur[15];
+        emu.diag.record(DiagId::CpuUnpredictable, 9, 0, pc, 0);
+        #[cfg(feature = "log")]
+        slog::warn!(
+            emu.arm9.logger,
+            "Unpredictable SPSR restore in non-exception mode @ {pc:#010X}; preserving CPSR"
+        );
     }
 }
 
@@ -100,6 +109,14 @@ fn restore_spsr_arm7(emu: &mut Emu<Jit>) {
     if emu.arm7.engine_data.regs.has_spsr() {
         let spsr = emu.arm7.engine_data.regs.spsr;
         set_cpsr_arm7(emu, spsr);
+    } else {
+        let pc = emu.arm7.engine_data.regs.cur[15];
+        emu.diag.record(DiagId::CpuUnpredictable, 7, 0, pc, 0);
+        #[cfg(feature = "log")]
+        slog::warn!(
+            emu.arm7.logger,
+            "Unpredictable SPSR restore in non-exception mode @ {pc:#010X}; preserving CPSR"
+        );
     }
 }
 
@@ -631,7 +648,7 @@ pub extern "C" fn arm9_msr(emu: *mut Emu<Jit>, instr: u32) {
     let emu = unsafe { &mut *emu };
     let is_imm = instr & (1 << 25) != 0;
     let spsr = instr & (1 << 22) != 0;
-    let value = if is_imm {
+    let mut value = if is_imm {
         (instr & 0xFF).rotate_right(instr >> 7 & 0x1E)
     } else {
         emu.arm9.engine_data.regs.cur[(instr & 0xF) as usize]
@@ -650,6 +667,16 @@ pub extern "C" fn arm9_msr(emu: *mut Emu<Jit>, instr: u32) {
             );
         }
     } else {
+        if mask & value & 0x20 != 0 {
+            let pc = emu.arm9.engine_data.regs.cur[15];
+            emu.diag.record(DiagId::CpuUnpredictable, 9, 1, pc, value);
+            #[cfg(feature = "log")]
+            slog::warn!(
+                emu.arm9.logger,
+                "MSR CPSR T bit change is unpredictable; ignoring T bit"
+            );
+            value &= !0x20;
+        }
         let new_cpsr = Psr::from_raw((emu.arm9.engine_data.regs.cpsr.raw() & !mask) | (value & mask));
         set_cpsr_arm9(emu, new_cpsr);
     }
@@ -659,7 +686,7 @@ pub extern "C" fn arm7_msr(emu: *mut Emu<Jit>, instr: u32) {
     let emu = unsafe { &mut *emu };
     let is_imm = instr & (1 << 25) != 0;
     let spsr = instr & (1 << 22) != 0;
-    let value = if is_imm {
+    let mut value = if is_imm {
         (instr & 0xFF).rotate_right(instr >> 7 & 0x1E)
     } else {
         emu.arm7.engine_data.regs.cur[(instr & 0xF) as usize]
@@ -678,6 +705,16 @@ pub extern "C" fn arm7_msr(emu: *mut Emu<Jit>, instr: u32) {
             );
         }
     } else {
+        if mask & value & 0x20 != 0 {
+            let pc = emu.arm7.engine_data.regs.cur[15];
+            emu.diag.record(DiagId::CpuUnpredictable, 7, 1, pc, value);
+            #[cfg(feature = "log")]
+            slog::warn!(
+                emu.arm7.logger,
+                "MSR CPSR T bit change is unpredictable; ignoring T bit"
+            );
+            value &= !0x20;
+        }
         let new_cpsr = Psr::from_raw((emu.arm7.engine_data.regs.cpsr.raw() & !mask) | (value & mask));
         set_cpsr_arm7(emu, new_cpsr);
     }
@@ -1153,6 +1190,14 @@ pub extern "C" fn arm9_undef(emu: *mut Emu<Jit>, instr: u32, cur_pc: u32, is_thu
         }
     }
 
+    emu.diag
+        .record(DiagId::CpuUndefInstr, 9, instr, cur_pc, instr);
+    #[cfg(feature = "log")]
+    slog::warn!(
+        emu.arm9.logger,
+        "Undefined instruction {instr:#010X} @ {cur_pc:#010X} ({} state, JIT)",
+        if thumb { "Thumb" } else { "ARM" },
+    );
     let prev_cpsr = emu.arm9.engine_data.regs.cpsr;
     let new_cpsr = prev_cpsr
         .with_mode(Mode::UNDEFINED)
@@ -1215,6 +1260,14 @@ pub extern "C" fn arm7_undef(emu: *mut Emu<Jit>, instr: u32, cur_pc: u32, is_thu
         }
     }
 
+    emu.diag
+        .record(DiagId::CpuUndefInstr, 7, instr, cur_pc, instr);
+    #[cfg(feature = "log")]
+    slog::warn!(
+        emu.arm7.logger,
+        "Undefined instruction {instr:#010X} @ {cur_pc:#010X} ({} state, JIT)",
+        if thumb { "Thumb" } else { "ARM" },
+    );
     let prev_cpsr = emu.arm7.engine_data.regs.cpsr;
     let new_cpsr = prev_cpsr
         .with_mode(Mode::UNDEFINED)

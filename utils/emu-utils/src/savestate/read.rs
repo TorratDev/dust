@@ -26,6 +26,11 @@ pub trait ReadSavestate: Sized {
     fn load_bytes(&mut self, len: usize) -> Result<*const u8, Self::Error>;
 
     fn invalid_enum() -> Self::Error;
+    fn invalid_length() -> Self::Error;
+
+    fn remaining_len(&self) -> Option<usize> {
+        None
+    }
 
     fn start_struct(&mut self) -> Result<(), Self::Error>;
     fn end_struct(&mut self) -> Result<(), Self::Error>;
@@ -63,6 +68,10 @@ impl<'a> ReadSavestate for TransientReadSavestate<'a> {
     const TRANSIENT: bool = true;
 
     fn invalid_enum() -> Self::Error {
+        unreachable!();
+    }
+
+    fn invalid_length() -> Self::Error {
         unreachable!();
     }
 
@@ -129,6 +138,7 @@ pub enum ReadError {
     UnexpectedEof,
     NoStructPresent,
     InvalidEnum,
+    InvalidLength,
 }
 
 impl<'a> ReadSavestate for PersistentReadSavestate<'a> {
@@ -138,6 +148,14 @@ impl<'a> ReadSavestate for PersistentReadSavestate<'a> {
 
     fn invalid_enum() -> Self::Error {
         ReadError::InvalidEnum
+    }
+
+    fn invalid_length() -> Self::Error {
+        ReadError::InvalidLength
+    }
+
+    fn remaining_len(&self) -> Option<usize> {
+        Some(self.save.len().saturating_sub(self.pos as usize))
     }
 
     #[inline]
@@ -164,33 +182,45 @@ impl<'a> ReadSavestate for PersistentReadSavestate<'a> {
 
     #[inline]
     fn start_struct(&mut self) -> Result<(), Self::Error> {
-        let mut pos = self.load_raw::<u32>()? as usize;
-        let fields_len = *self.save.get(pos).ok_or(ReadError::UnexpectedEof)? as usize;
-        pos += 1;
+        let struct_start = self.pos as usize;
+        let fields_table_pos = self.load_raw::<u32>()? as usize;
+        if fields_table_pos < struct_start + 4 {
+            return Err(ReadError::UnexpectedEof);
+        }
+        let fields_len = *self
+            .save
+            .get(fields_table_pos)
+            .ok_or(ReadError::UnexpectedEof)? as usize;
+        let mut pos = fields_table_pos
+            .checked_add(1)
+            .ok_or(ReadError::UnexpectedEof)?;
 
         let mut fields = Vec::with_capacity(fields_len);
         for _ in 0..fields_len {
-            let ident_bytes: &'a [u8] = unsafe { self.save.get_unchecked(pos..) };
-            let len = ident_bytes
+            let rest = self.save.get(pos..).ok_or(ReadError::UnexpectedEof)?;
+            let len = rest
                 .iter()
                 .position(|b| *b == 0)
-                .unwrap_or(ident_bytes.len());
-            let ident_bytes = &ident_bytes[..len];
-            let ident_end = pos + len + 1;
-
-            pos = ident_end + 4;
-            if pos > self.save.len() {
-                return Err(ReadError::UnexpectedEof);
-            }
-
-            fields.push((ident_bytes, unsafe {
-                u32::read_le(self.save.as_ptr().add(ident_end) as *const u32)
-            }));
+                .ok_or(ReadError::UnexpectedEof)?;
+            let ident_bytes = &rest[..len];
+            let ident_end = pos.checked_add(len + 1).ok_or(ReadError::UnexpectedEof)?;
+            let field_pos_end = ident_end.checked_add(4).ok_or(ReadError::UnexpectedEof)?;
+            let field_pos_bytes = self
+                .save
+                .get(ident_end..field_pos_end)
+                .ok_or(ReadError::UnexpectedEof)?;
+            let field_pos = u32::from_le_bytes(
+                field_pos_bytes
+                    .try_into()
+                    .map_err(|_| ReadError::UnexpectedEof)?,
+            );
+            pos = field_pos_end;
+            fields.push((ident_bytes, field_pos));
         }
 
         self.structs.push(StructInfo {
             fields,
-            end: pos as u32,
+            end: u32::try_from(pos).map_err(|_| ReadError::UnexpectedEof)?,
             cur_field: 0,
         });
         Ok(())
@@ -210,6 +240,9 @@ impl<'a> ReadSavestate for PersistentReadSavestate<'a> {
     #[inline]
     fn start_field(&mut self, ident: &[u8]) -> Result<(), Self::Error> {
         let cur_struct = self.structs.last_mut().ok_or(ReadError::NoStructPresent)?;
+        if cur_struct.fields.is_empty() {
+            return Err(ReadError::FieldNotFound);
+        }
         let mut i = cur_struct.cur_field;
         let len = cur_struct.fields.len() as u8;
         loop {
@@ -353,7 +386,16 @@ where
     #[inline]
     fn load<S: ReadSavestate>(save: &mut S) -> Result<Self, S::Error> {
         let len = save.load_raw::<u32>()? as usize;
-        let mut result = Vec::with_capacity(len);
+        if let Some(remaining) = save.remaining_len() {
+            let min_bytes = size_of::<T>().max(1);
+            if len > remaining / min_bytes {
+                return Err(S::invalid_length());
+            }
+        }
+        let mut result = Vec::new();
+        if result.try_reserve_exact(len).is_err() {
+            return Err(S::invalid_length());
+        }
         for _ in 0..len {
             result.push(save.load()?);
         }
@@ -559,4 +601,48 @@ pub fn load_slice_in_place<S: ReadSavestate, T: LoadableInPlace>(
         save.load_into(elem)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_struct_field_lookup_returns_error() {
+        // Empty struct: field table offset 4, zero fields at offset 4.
+        let data = [4, 0, 0, 0, 0];
+        let mut save = PersistentReadSavestate::new(&data).unwrap();
+        save.start_struct().unwrap();
+        assert!(matches!(
+            save.start_field(b"len"),
+            Err(ReadError::FieldNotFound)
+        ));
+    }
+
+    #[test]
+    fn malformed_struct_table_is_rejected() {
+        let data = [0, 0, 0, 0];
+        let mut save = PersistentReadSavestate::new(&data).unwrap();
+        assert!(matches!(
+            save.start_struct(),
+            Err(ReadError::UnexpectedEof)
+        ));
+
+        let data = [4, 0, 0, 0, 1, b'x', 0];
+        let mut save = PersistentReadSavestate::new(&data).unwrap();
+        assert!(matches!(
+            save.start_struct(),
+            Err(ReadError::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn oversized_vec_length_is_rejected_without_allocating() {
+        let data = [0xFF, 0xFF, 0xFF, 0xFF];
+        let mut save = PersistentReadSavestate::new(&data).unwrap();
+        assert!(matches!(
+            Vec::<u32>::load(&mut save),
+            Err(ReadError::InvalidLength)
+        ));
+    }
 }

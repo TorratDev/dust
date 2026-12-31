@@ -23,7 +23,8 @@ pub(super) mod perms {
             3 => perms | (PRIV_R | PRIV_W | UNPRIV_R | UNPRIV_W),
             5 => (perms & !(PRIV_W | UNPRIV_R | UNPRIV_W)) | PRIV_R,
             6 => (perms & !(PRIV_W | UNPRIV_W)) | (PRIV_R | UNPRIV_R),
-            _ => unimplemented!("Unpredictable data access perms: {:#X}", value),
+            // Reserved/UNPREDICTABLE AP encodings: deny access instead of panicking.
+            _ => perms & !(PRIV_R | PRIV_W | UNPRIV_R | UNPRIV_W),
         }
     }
 
@@ -32,7 +33,8 @@ pub(super) mod perms {
             0 => perms & !(PRIV_X | UNPRIV_X),
             1 | 5 => (perms & !UNPRIV_X) | PRIV_X,
             2 | 3 | 6 => perms | (PRIV_X | UNPRIV_X),
-            _ => unimplemented!("Unpredictable code access perms: {:#X}", value),
+            // Reserved/UNPREDICTABLE AP encodings: deny execution instead of panicking.
+            _ => perms & !(PRIV_X | UNPRIV_X),
         }
     }
 }

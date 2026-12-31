@@ -979,6 +979,15 @@ pub fn stm<
     }
 }
 
-pub fn pld(_emu: &mut Emu<Interpreter>, _instr: u32) {
-    todo!("pld");
+pub fn pld(emu: &mut Emu<Interpreter>, instr: u32) {
+    let pc = reg!(emu.arm9, 15);
+    emu.diag
+        .record(crate::diag::DiagId::CpuHint, 9, instr, pc, instr);
+    #[cfg(feature = "log")]
+    slog::debug!(
+        emu.arm9.logger,
+        "PLD treated as a one-cycle hint NOP @ {pc:#010X} ({instr:#010X})"
+    );
+    prefetch_arm::<true, true>(emu);
+    add_cycles(emu, 1);
 }

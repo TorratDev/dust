@@ -930,13 +930,36 @@ pub fn write_8<A: AccessType, E: Engine>(emu: &mut Emu<E>, addr: u32, value: u8)
                     0x301 => match value >> 6 {
                         0 => {}
                         1 => {
-                            unimplemented!("GBA mode switch");
+                            emu.diag.record(
+                                crate::diag::DiagId::HaltGbaMode,
+                                7,
+                                0,
+                                addr,
+                                u32::from(value),
+                            );
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                emu.arm7.logger,
+                                "GBA mode switch requested via HALTCNT={value:#04X}; ignoring"
+                            );
                         }
                         2 => {
                             emu.arm7.irqs.halt(&mut emu.arm7.schedule);
                         }
                         _ => {
-                            todo!("Sleep mode switch");
+                            emu.diag.record(
+                                crate::diag::DiagId::HaltSleepMode,
+                                7,
+                                0,
+                                addr,
+                                u32::from(value),
+                            );
+                            #[cfg(feature = "log")]
+                            slog::warn!(
+                                emu.arm7.logger,
+                                "Sleep mode requested via HALTCNT={value:#04X}; halting ARM7 instead"
+                            );
+                            emu.arm7.irqs.halt(&mut emu.arm7.schedule);
                         }
                     },
 

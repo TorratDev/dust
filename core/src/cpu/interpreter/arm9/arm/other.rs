@@ -33,7 +33,7 @@ pub fn mrs<const SPSR: bool>(emu: &mut Emu<Interpreter>, instr: u32) {
 }
 
 pub fn msr<const IMM: bool, const SPSR: bool>(emu: &mut Emu<Interpreter>, instr: u32) {
-    let value = if IMM {
+    let mut value = if IMM {
         (instr & 0xFF).rotate_right(instr >> 7 & 0x1E)
     } else {
         let src_reg = (instr & 0xF) as u8;
@@ -55,7 +55,17 @@ pub fn msr<const IMM: bool, const SPSR: bool>(emu: &mut Emu<Interpreter>, instr:
         update_spsr!(emu.arm9, mask, value);
     } else {
         #[cfg(not(feature = "interp-pipeline-accurate-reloads"))]
-        assert!(mask & value & 0x20 == 0, "msr CPSR T bit change");
+        if mask & value & 0x20 != 0 {
+            let pc = reg!(emu.arm9, 15);
+            emu.diag
+                .record(crate::diag::DiagId::CpuUnpredictable, 9, 1, pc, value);
+            #[cfg(feature = "log")]
+            slog::warn!(
+                emu.arm9.logger,
+                "MSR CPSR T bit change is unpredictable; ignoring T bit"
+            );
+            value &= !0x20;
+        }
         set_cpsr_update_control(
             emu,
             Psr::from_raw((emu.arm9.engine_data.regs.cpsr.raw() & !mask) | (value & mask)),

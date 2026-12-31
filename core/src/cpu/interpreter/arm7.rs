@@ -339,7 +339,15 @@ fn set_cpsr_update_control(emu: &mut Emu<Interpreter>, value: Psr) {
 
 fn restore_spsr(emu: &mut Emu<Interpreter>) {
     if !emu.arm7.engine_data.regs.has_spsr() {
-        unimplemented!("Unpredictable SPSR restore in non-exception mode");
+        let pc = reg!(emu.arm7, 15);
+        emu.diag
+            .record(crate::diag::DiagId::CpuUnpredictable, 7, 0, pc, 0);
+        #[cfg(feature = "log")]
+        slog::warn!(
+            emu.arm7.logger,
+            "Unpredictable SPSR restore in non-exception mode @ {pc:#010X}; preserving CPSR"
+        );
+        return;
     }
     set_cpsr_update_control(emu, emu.arm7.engine_data.regs.spsr);
     #[cfg(feature = "interp-pipeline-accurate-reloads")]
@@ -349,17 +357,19 @@ fn restore_spsr(emu: &mut Emu<Interpreter>) {
     }
 }
 
-fn handle_undefined<const THUMB: bool>(emu: &mut Emu<Interpreter>, _instr: u32) {
+fn handle_undefined<const THUMB: bool>(emu: &mut Emu<Interpreter>, instr: u32) {
+    let pc = reg!(emu.arm7, 15).wrapping_sub(8 >> THUMB as u8);
+    emu.diag
+        .record(crate::diag::DiagId::CpuUndefInstr, 7, instr, pc, instr);
     #[cfg(feature = "log")]
     slog::warn!(
         emu.arm7.logger,
-        "Undefined instruction @ {:#010X} ({} state)",
-        reg!(emu.arm7, 15).wrapping_sub(8 >> THUMB as u8),
+        "Undefined instruction {instr:#010X} @ {pc:#010X} ({} state)",
         if THUMB { "Thumb" } else { "ARM" },
     );
     #[cfg(feature = "debugger-hooks")]
     if let Some(undef_hook) = emu.arm7.undef_hook() {
-        if unsafe { undef_hook.get()(emu, _instr, THUMB) } {
+        if unsafe { undef_hook.get()(emu, instr, THUMB) } {
             emu.arm7
                 .schedule
                 .set_target_time(emu.arm7.schedule.cur_time());

@@ -25,6 +25,7 @@ pub extern crate emu_utils as utils;
 
 pub mod audio;
 pub mod cpu;
+pub mod diag;
 pub mod dldi;
 pub mod ds_slot;
 pub mod emu;

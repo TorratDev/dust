@@ -19,14 +19,13 @@ where
 
         save.start_field(b"len")?;
         let len = save.load_raw::<u32>()? as usize;
+        if len > CAPACITY {
+            return Err(S::invalid_length());
+        }
 
         save.start_field(b"buffer")?;
         let mut buffer = [MaybeUninit::uninit(); CAPACITY];
-        let slice = if S::TRANSIENT {
-            unsafe { buffer.get_unchecked_mut(..len) }
-        } else {
-            &mut buffer[..len]
-        };
+        let slice = &mut buffer[..len];
         for elem in slice {
             *elem = MaybeUninit::new(save.load()?);
         }
@@ -52,13 +51,12 @@ where
 
         save.start_field(b"len")?;
         self.len = save.load_raw::<u32>()? as usize;
+        if self.len > CAPACITY {
+            return Err(S::invalid_length());
+        }
 
         save.start_field(b"buffer")?;
-        let slice = if S::TRANSIENT {
-            unsafe { self.buffer.get_unchecked_mut(..self.len) }
-        } else {
-            &mut self.buffer[..self.len]
-        };
+        let slice = &mut self.buffer[..self.len];
         for elem in slice {
             *elem = MaybeUninit::new(save.load()?);
         }
@@ -220,5 +218,30 @@ impl<T: Copy, const CAPACITY: usize> Default for Fifo<T, CAPACITY> {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::savestate::{PersistentReadSavestate, PersistentWriteSavestate, ReadError};
+
+    use super::*;
+
+    #[test]
+    fn oversized_fifo_length_is_rejected() {
+        let mut fifo = Fifo::<u8, 4>::new();
+        let _ = fifo.write(7);
+        let _ = fifo.write(8);
+        let mut bytes = Vec::new();
+        let mut writer = PersistentWriteSavestate::new(&mut bytes);
+        fifo.store(&mut writer).unwrap();
+        // Length field starts after the 4-byte struct header.
+        bytes[4..8].copy_from_slice(&5u32.to_le_bytes());
+
+        let mut reader = PersistentReadSavestate::new(&bytes).unwrap();
+        assert!(matches!(
+            Fifo::<u8, 4>::load(&mut reader),
+            Err(ReadError::InvalidLength)
+        ));
     }
 }

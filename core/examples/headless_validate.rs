@@ -81,15 +81,23 @@ impl Renderer3dTx for Dummy3dRendererTx {
 
 fn build_emu<E: cpu::Engine>(engine: E, rom_bytes: Vec<u8>) -> Emu<E> {
     let model = Model::Ds;
+    #[cfg(feature = "log")]
+    let logger = dust_core::emu::discard_logger();
     let firmware = Flash::new(
         SaveContents::Existing(firmware::default(model)),
         firmware::id_for_model(model),
+        #[cfg(feature = "log")]
+        logger.clone(),
     )
     .ok()
     .unwrap();
     let mut rom = BoxedByteSlice::new_zeroed(rom_bytes.len());
     rom.copy_from_slice(&rom_bytes);
-    let spi = ds_slot::spi::Empty::new().into();
+    let spi = ds_slot::spi::Empty::new(
+        #[cfg(feature = "log")]
+        logger.clone(),
+    )
+    .into();
     let mut builder = Builder::new(
         firmware,
         Some(Box::new(rom)),
@@ -100,6 +108,8 @@ fn build_emu<E: cpu::Engine>(engine: E, rom_bytes: Vec<u8>) -> Emu<E> {
         Box::new(Dummy2dRenderer::new()),
         Box::new(Dummy3dRendererTx),
         None,
+        #[cfg(feature = "log")]
+        logger,
     );
     builder.model = model;
     builder.direct_boot = true;
@@ -117,7 +127,13 @@ fn fb_hash(fb: &Framebuffer) -> u64 {
     hash
 }
 
-fn run<E: cpu::Engine>(engine: E, rom: Vec<u8>, frames: u64, label: &str) {
+fn run<E: cpu::Engine>(
+    engine: E,
+    rom: Vec<u8>,
+    frames: u64,
+    label: &str,
+    diag_json: Option<&std::path::Path>,
+) {
     let mut emu = build_emu(engine, rom);
     for _ in 0..frames {
         match emu.run() {
@@ -134,25 +150,47 @@ fn run<E: cpu::Engine>(engine: E, rom: Vec<u8>, frames: u64, label: &str) {
     let a9 = emu.arm9.regs();
     let a7 = emu.arm7.regs();
     println!(
-        "{label}: frames={frames} fb_hash={:016x} arm9_pc={:#010x} arm7_pc={:#010x} arm9_r0={:#010x} arm7_r0={:#010x}",
+        "{label}: frames={frames} fb_hash={:016x} arm9_pc={:#010x} arm7_pc={:#010x} arm9_r0={:#010x} arm7_r0={:#010x} {}",
         fb_hash(fb),
         a9.gprs[15],
         a7.gprs[15],
         a9.gprs[0],
-        a7.gprs[0]
+        a7.gprs[0],
+        emu.diag.summary_line(),
     );
+    if let Some(path) = diag_json {
+        let mut json = String::new();
+        emu.diag
+            .write_json_summary(&mut json)
+            .expect("format diag summary");
+        fs::write(path, json).expect("write diagnostic summary");
+    }
 }
 
 fn main() {
+    let mut positional = Vec::new();
+    let mut diag_json = None;
     let mut args = std::env::args().skip(1);
-    let rom_path = args.next().expect("usage: headless_validate <rom.nds> [frames] [interp|jit]");
-    let frames: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(60);
-    let engine = args.next().unwrap_or_else(|| "interp".into());
+    while let Some(arg) = args.next() {
+        if arg == "--diag-json" {
+            diag_json = Some(std::path::PathBuf::from(
+                args.next().expect("--diag-json expects a path"),
+            ));
+        } else {
+            positional.push(arg);
+        }
+    }
+    let mut positional = positional.into_iter();
+    let rom_path = positional
+        .next()
+        .expect("usage: headless_validate <rom.nds> [frames] [interp|jit] [--diag-json path]");
+    let frames: u64 = positional.next().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let engine = positional.next().unwrap_or_else(|| "interp".into());
     let rom = fs::read(&rom_path).expect("failed to read ROM");
     match engine.as_str() {
-        "interp" => run(Interpreter, rom, frames, "interp"),
+        "interp" => run(Interpreter, rom, frames, "interp", diag_json.as_deref()),
         #[cfg(feature = "jit")]
-        "jit" => run(dust_core::cpu::jit::Jit, rom, frames, "jit"),
+        "jit" => run(dust_core::cpu::jit::Jit, rom, frames, "jit", diag_json.as_deref()),
         other => panic!("unknown/unsupported engine {other}"),
     }
 }
