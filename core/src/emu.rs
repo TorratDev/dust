@@ -7,6 +7,7 @@ pub mod swram;
 
 use crate::{
     audio::{self, Audio},
+    diag::Diagnostics,
     cpu::{
         self,
         arm7::{self, Arm7},
@@ -111,6 +112,8 @@ pub struct Emu<E: cpu::Engine> {
     pub wifi: WiFi,
     #[savestate(skip)]
     pub dldi: Option<Dldi>,
+    #[savestate(skip)]
+    pub diag: Diagnostics,
     rcnt: u16, // TODO: Move to SIO
     is_debugger: bool,
     #[cfg(feature = "debugger-hooks")]
@@ -333,6 +336,7 @@ impl Builder {
             ),
             wifi: WiFi::new(),
             dldi,
+            diag: Diagnostics::new(),
             rcnt: 0,
             schedule: global_schedule,
             arm7,
@@ -352,6 +356,11 @@ impl Builder {
         }
         Ok(emu)
     }
+}
+
+#[cfg(feature = "log")]
+pub fn discard_logger() -> slog::Logger {
+    slog::Logger::root(slog::Discard, slog::o!())
 }
 
 #[cfg(feature = "debugger-hooks")]
@@ -651,6 +660,7 @@ macro_rules! run {
                     gpu::Event::EndHBlank => Gpu::end_hblank($emu, time),
                     gpu::Event::FinishFrame => {
                         Gpu::end_hblank($emu, time);
+                        $emu.diag.advance_frame();
                         #[cfg(feature = "debugger-hooks")]
                         {
                             $emu.frame_finished = true;

@@ -30,7 +30,7 @@ pub fn mrs<const SPSR: bool>(emu: &mut Emu<Interpreter>, instr: u32) {
 
 pub fn msr<const IMM: bool, const SPSR: bool>(emu: &mut Emu<Interpreter>, instr: u32) {
     // TODO: Can reserved bits be modified in the SPSRs?
-    let value = if IMM {
+    let mut value = if IMM {
         (instr & 0xFF).rotate_right(instr >> 7 & 0x1E)
     } else {
         reg!(emu.arm7, instr & 0xF)
@@ -46,7 +46,15 @@ pub fn msr<const IMM: bool, const SPSR: bool>(emu: &mut Emu<Interpreter>, instr:
         update_spsr!(emu.arm7, mask, value);
     } else {
         if mask & value & 0x20 != 0 {
-            unimplemented!("msr CPSR T bit change");
+            let pc = reg!(emu.arm7, 15);
+            emu.diag
+                .record(crate::diag::DiagId::CpuUnpredictable, 7, 1, pc, value);
+            #[cfg(feature = "log")]
+            slog::warn!(
+                emu.arm7.logger,
+                "MSR CPSR T bit change is unpredictable; ignoring T bit"
+            );
+            value &= !0x20;
         }
         set_cpsr_update_control(
             emu,

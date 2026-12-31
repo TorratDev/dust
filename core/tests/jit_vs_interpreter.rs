@@ -139,14 +139,22 @@ fn make_minimal_rom(arm9_code: &[u32], arm7_code: &[u32]) -> Box<dyn ds_slot::ro
 
 fn build_emu<E: Engine>(engine: E, arm9_code: &[u32], arm7_code: &[u32]) -> Emu<E> {
     let model = Model::Ds;
+    #[cfg(feature = "log")]
+    let logger = dust_core::emu::discard_logger();
     let firmware = Flash::new(
         SaveContents::Existing(firmware::default(model)),
         firmware::id_for_model(model),
+        #[cfg(feature = "log")]
+        logger.clone(),
     )
     .ok()
     .unwrap();
     let rom = make_minimal_rom(arm9_code, arm7_code);
-    let spi = ds_slot::spi::Empty::new().into();
+    let spi = ds_slot::spi::Empty::new(
+        #[cfg(feature = "log")]
+        logger.clone(),
+    )
+    .into();
 
     let mut builder = Builder::new(
         firmware,
@@ -158,6 +166,8 @@ fn build_emu<E: Engine>(engine: E, arm9_code: &[u32], arm7_code: &[u32]) -> Emu<
         Box::new(Dummy2dRenderer::new()),
         Box::new(Dummy3dRendererTx),
         None,
+        #[cfg(feature = "log")]
+        logger,
     );
     builder.model = model;
     builder.direct_boot = true;

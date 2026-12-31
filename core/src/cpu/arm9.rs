@@ -38,7 +38,7 @@ pub const BIOS_BUFFER_SIZE: usize = bus::ptrs::Ptrs::PAGE_SIZE;
 pub struct Arm9<E: Engine> {
     #[cfg(feature = "log")]
     #[savestate(skip)]
-    pub(super) logger: slog::Logger,
+    pub(crate) logger: slog::Logger,
     #[cfg(feature = "debugger-hooks")]
     #[savestate(skip)]
     pub(super) debug: debug::Arm9Data<E>,

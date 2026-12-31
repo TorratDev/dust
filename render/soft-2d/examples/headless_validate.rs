@@ -57,15 +57,23 @@ impl dust_core::gpu::engine_3d::RendererTx for Dummy3dRendererTx {
 
 fn build_emu<E: cpu::Engine>(engine: E, rom_bytes: Vec<u8>) -> Emu<E> {
     let model = Model::Ds;
+    #[cfg(feature = "log")]
+    let logger = dust_core::emu::discard_logger();
     let firmware = Flash::new(
         SaveContents::Existing(firmware::default(model)),
         firmware::id_for_model(model),
+        #[cfg(feature = "log")]
+        logger.clone(),
     )
     .ok()
     .unwrap();
     let mut rom = BoxedByteSlice::new_zeroed(rom_bytes.len());
     rom.copy_from_slice(&rom_bytes);
-    let spi = ds_slot::spi::Empty::new().into();
+    let spi = ds_slot::spi::Empty::new(
+        #[cfg(feature = "log")]
+        logger.clone(),
+    )
+    .into();
     let renderer_2d = dust_soft_2d::sync::Renderer::new(Box::new(DummySoft3dRx::new()));
     let mut builder = Builder::new(
         firmware,
@@ -77,6 +85,8 @@ fn build_emu<E: cpu::Engine>(engine: E, rom_bytes: Vec<u8>) -> Emu<E> {
         Box::new(renderer_2d),
         Box::new(Dummy3dRendererTx),
         None,
+        #[cfg(feature = "log")]
+        logger,
     );
     builder.model = model;
     builder.direct_boot = true;

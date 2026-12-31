@@ -300,7 +300,7 @@ pub fn handle_swi<E: Engine>(emu: &mut Emu<E>, number: u8, mut r0_3: [u32; 4]) {
         emu.arm9.logger,
         "SWI {:#04X} ({})",
         number,
-        SWI_NAMES[number as usize]
+        SWI_NAMES.get(number as usize).copied().unwrap_or("?")
     );
 
     match number {
@@ -364,7 +364,19 @@ pub fn handle_swi<E: Engine>(emu: &mut Emu<E>, number: u8, mut r0_3: [u32; 4]) {
         }
 
         _ => {
-            unimplemented!("Invalid ARM9 SWI {:#X}", number);
+            let pc = emu.arm9.engine_data.r15();
+            emu.diag.record(
+                crate::diag::DiagId::HleBiosInvalidSwi,
+                9,
+                u32::from(number),
+                pc,
+                u32::from(number),
+            );
+            #[cfg(feature = "log")]
+            slog::warn!(
+                emu.arm9.logger,
+                "Invalid ARM9 HLE SWI {number:#04X} @ {pc:#010X}; returning without effect"
+            );
         }
     }
 
